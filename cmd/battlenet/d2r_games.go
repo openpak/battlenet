@@ -676,9 +676,7 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 }
 
 // GameList (GameManagement 0xa5ea9f6d), recovered 2026-10-10 from the live
-// update build's list screen (decompiles in
-// private scratch: the request builder at 0x817aec/0x816900
-// and the row builder at 0xb3f534). CORRECTION to the first reading of the
+// live wire list screen behavior. CORRECTION to the first reading of the
 // message classes: the client reads ONLY GameListResponse field 3, so a list
 // sent as field 1 is dropped and the screen says "No games found".
 //

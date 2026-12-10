@@ -394,18 +394,7 @@ func buildRPCResponse(requestID uint64, msg []byte) []byte {
 	return append(out, msg...)
 }
 
-// Experiment discriminator: replay the captured ConnectResponse verbatim
-// (real A/C/D/µs/session id — including its 67-minute D-vs-µs gap) instead
-// of generating fresh values. Selected by BATTLENET_CR_MODE=replay.
-var replayCR = mustHex(connectResponseReplayHex)
-
-// Captured verbatim, 2026-09-14 11:47 relayed session (SYNTHETIC_SESSION).
-const connectResponseReplayHex = "REDACTED_REPLAY"
-
 func (s *gatewaySession) connectResponse() []byte {
-	if env("BATTLENET_CR_MODE", "") == "replay" {
-		return replayCR
-	}
 	return s.buildConnectResponse()
 }
 

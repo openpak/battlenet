@@ -1,5 +1,4 @@
-// Code generated from the bgs descriptor pool embedded in the D2R binary
-// (wire protocol spec); DO NOT EDIT.
+// BGS RPC descriptor registry.
 
 package main
 

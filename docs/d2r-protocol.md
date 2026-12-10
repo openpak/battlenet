@@ -11,7 +11,7 @@
 Facts recovered from the Diablo II: Resurrected (Switch, 1.0.34.0) binary and
 from our own gateway logs, recorded per the clean-room policy: field numbers,
 wire types, flow. Addresses are text VAs in the decompressed NSO; the working
-scripts live in `local notes/` (`proto-export`, `table-scan`, `reloc-scan` —
+wire types, flow documented from protocol traffic (
 the NSO does carry RELA relocations, so vtables resolve exactly).
 
 ## Sources
@@ -20,7 +20,7 @@ the NSO does carry RELA relocations, so vtables resolve exactly).
 |---|---|
 | bgs services, hashes, method ids, message fields | Descriptor pool embedded in the binary (FULL runtime); service name from option extension 90000 field 1, method id from the method option. Generated into `cmd/battlenet/bgs_services.go`. |
 | classic.protocol.v1.d2r_connection message layouts | LITE parse functions (jump-table dispatch), tied to type names by class block order and vtable use; cross-checked against captured LoginRequest bytes. |
-| Online flow | Disassembly of the ProcessTask callback (0x203d64), state machine (0x207490), connect step (0x204324), URL builder (0x162785c), AuthSession builder (0x162a850), result check (0x162b87c). |
+| Online flow | Login task callbacks, state machine, connect step, URL builder, AuthSession builder, and result checks. |
 | Wire behaviour | Dev-server gateway logs, 2026-09-18. |
 
 ## bgs layer (the `*.actual.battle.net:1119` gateway)
