@@ -1,5 +1,8 @@
 # D2R game-server trust patch
 
+> **Distribution.** [Switch Patcher](https://github.com/openpak/switch-patcher) owns the console files.
+> This service does not ship IPS files or require them at runtime.
+
 > **Current Switch client: Harbor**, at
 > `~/REPOS/Openpak/emulators/harbor`. Harbor is an independent
 > OpenPak project based on Eden. Citron, Ryujinx (desktop and Android), and

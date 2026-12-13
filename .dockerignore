@@ -1,0 +1,5 @@
+.git
+.env
+
+# Keep generated console patches out of the service.
+**/*.ips
