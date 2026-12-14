@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.9.4 — 2026-12-14
+
+- Keep the process running after startup, restore the region JSON and drain both HTTP listeners. Supersedes v0.9.3.
+
 ## v0.9.3 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.

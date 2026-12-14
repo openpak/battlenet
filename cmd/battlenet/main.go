@@ -159,7 +159,7 @@ func main() {
 	}
 
 	startRewards(listeners.ctx)
-	serveErase()
+	serveErase(listeners)
 
 	mux := http.NewServeMux()
 
@@ -189,7 +189,6 @@ func main() {
     "telemetry": {"name": "telemetry-in.battle.net"},
     "gateway": {"name": "us.actual.battle.net", "port": 1119}
   }
- listeners.wait()
 }`))
 	}
 
@@ -316,6 +315,7 @@ func main() {
 	}
 
 	listeners.listen(server)
+	listeners.wait()
 }
 
 // identities is the account-core client the check_token exchange resolves

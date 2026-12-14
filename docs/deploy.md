@@ -75,6 +75,8 @@ The website finaliser step is called `battlenet`.
 
 ## Process termination
 
+Use v0.9.4 or newer. Version v0.9.3 exits immediately after starting the listeners.
+
 Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
 Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
 Check the service logs before retrying interrupted writes.

@@ -177,8 +177,8 @@ func eraseHandler(key string, lister func() linkLister) http.HandlerFunc {
 	}
 }
 
-// serveErase starts the erase listener when ACCOUNT_ERASE_KEY is set.
-func serveErase() {
+// serveErase registers the private listener for the same drain as the public API.
+func serveErase(listeners *httpGroup) {
 	key := os.Getenv("ACCOUNT_ERASE_KEY")
 	mux := http.NewServeMux()
 	mux.HandleFunc("DELETE /internal/accounts/{account_id}/data", eraseHandler(key, func() linkLister {
@@ -189,9 +189,6 @@ func serveErase() {
 		log.Printf("ACCOUNT_ERASE_KEY unset: erase endpoint answers 503")
 	}
 	addr := env("BATTLENET_ERASE_ADDR", ":21502")
-	go func() {
-		srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-		log.Printf("erase endpoint on %s", addr)
-		log.Printf("erase endpoint stopped: %v", srv.ListenAndServe())
-	}()
+	log.Printf("erase endpoint on %s", addr)
+	listeners.listen(&http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second})
 }
