@@ -72,3 +72,9 @@ Erased: the account's D2R characters, its `baas_map` rows, and any live seat or 
 that identifies the account; the `session_state` clock and `d2r_char_state` counter carry no player rows
 (clock keys are per live game and drop out on the next tick). Games are not user content, so none are kept.
 The website finaliser step is called `battlenet`.
+
+## Process termination
+
+Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
+Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+Check the service logs before retrying interrupted writes.

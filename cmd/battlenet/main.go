@@ -130,6 +130,8 @@ func dump(w http.ResponseWriter, r *http.Request, what string) []byte {
 }
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	// Sub-second timestamps: the gateway schedule races the title's connect
 	// timeout, and seconds-only logs made the two indistinguishable.
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -156,7 +158,7 @@ func main() {
 		identities = ident
 	}
 
-	startRewards(context.Background())
+	startRewards(listeners.ctx)
 	serveErase()
 
 	mux := http.NewServeMux()
@@ -187,6 +189,7 @@ func main() {
     "telemetry": {"name": "telemetry-in.battle.net"},
     "gateway": {"name": "us.actual.battle.net", "port": 1119}
   }
+ listeners.wait()
 }`))
 	}
 
@@ -306,13 +309,13 @@ func main() {
 
 	log.Printf("battlenet web tier on %s (geo, telemetry-in, account)", addr)
 
-	go gatewaySink(env("BATTLENET_GATEWAY_ADDR", ":21501"))
-	go gameServer(env("BATTLENET_GAME_ADDR", ":21503"))
+	go gatewaySink(listeners.ctx, env("BATTLENET_GATEWAY_ADDR", ":21501"))
+	go gameServer(listeners.ctx, env("BATTLENET_GAME_ADDR", ":21503"))
 	if certFile := env("BATTLENET_GAME_TLS_CERT", ""); certFile != "" {
-		go gameServerTLS(env("BATTLENET_GAME_TLS_ADDR", ":21504"), certFile, env("BATTLENET_GAME_TLS_KEY", ""))
+		go gameServerTLS(listeners.ctx, env("BATTLENET_GAME_TLS_ADDR", ":21504"), certFile, env("BATTLENET_GAME_TLS_KEY", ""))
 	}
 
-	log.Fatal(server.ListenAndServe())
+	listeners.listen(server)
 }
 
 // identities is the account-core client the check_token exchange resolves
@@ -340,7 +343,7 @@ func (s stubIdentity) Close()                                              {}
 // protobuf RPC — so the sink completes the upgrade and logs the decoded
 // frames. It answers nothing else: the RPC payloads are the evidence this
 // stage exists to capture.
-func gatewaySink(addr string) {
+func gatewaySink(ctx context.Context, addr string) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Printf("gateway sink on %s: %v", addr, err)
@@ -356,11 +359,15 @@ func gatewaySink(addr string) {
 		listener = tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{cert}})
 		log.Printf("gateway sink TLS enabled on %s", addr)
 	}
+	context.AfterFunc(ctx, func() { _ = listener.Close() })
 	log.Printf("gateway sink on %s", addr)
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			log.Printf("gateway accept: %v", err)
 			continue
 		}

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -36,13 +38,14 @@ const (
 	d2gsFlagExpansion = 0x100000
 )
 
-func gameServer(addr string) {
+func gameServer(ctx context.Context, addr string) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Printf("game server on %s: %v", addr, err)
 		return
 	}
 	log.Printf("game server on %s (d2gs.battle.net handshake)", addr)
+	context.AfterFunc(ctx, func() { _ = listener.Close() })
 	acceptGames(listener)
 }
 
@@ -53,7 +56,7 @@ func gameServer(addr string) {
 // carries DigiCert Global Root G2), for the name GameJoin field 1 hands out
 // (BATTLENET_GAMEMASTER_HOST). TLS 1.2 at most: the client's TLS 1.3 Finished
 // waits for its next write, a 5 s stall (next-session.md, 2026-10-01).
-func gameServerTLS(addr, certFile, keyFile string) {
+func gameServerTLS(ctx context.Context, addr, certFile, keyFile string) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		log.Printf("game server TLS on %s: %v", addr, err)
@@ -69,6 +72,7 @@ func gameServerTLS(addr, certFile, keyFile string) {
 		return
 	}
 	log.Printf("game server TLS on %s", addr)
+	context.AfterFunc(ctx, func() { _ = listener.Close() })
 	acceptGames(listener)
 }
 
@@ -76,6 +80,9 @@ func acceptGames(listener net.Listener) {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			log.Printf("D2GS accept: %v", err)
 			continue
 		}
