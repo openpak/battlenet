@@ -32,7 +32,7 @@ Two builds exist, and the patch is generated for both (`BUILDS` in `make-ips.py`
 | Build | What | Slot |
 |---|---|---|
 | `4DE22400C997ED2373F0643E9FE9B079DB0E8D72` | base cartridge/eShop NSP; the binary all RE addresses in docs/d2r-protocol.md refer to | 0x1b00033, 4741 bytes, 3 certs (DigiCert High Assurance EV root + intermediate) |
-| `DB0507F36B84200AC05F75D76ED5026F903E6C9` | update v2228224 "1.0.34.0", **the build consoles and emulators actually run** | 0x1d6539a, 13093 bytes, 8 certs (adds DigiCert Global Root CA / G2, TLS RSA SHA256 2020 CA1, and Blizzard's own `*.diablo2.blizzard.com` leaf) |
+| `DB0507F36B84200AC05F75D76ED5026F903E6C90` | update v2228224 "1.0.34.0", **the build consoles and emulators actually run** | 0x1d6539a, 13093 bytes, 8 certs (adds DigiCert Global Root CA / G2, TLS RSA SHA256 2020 CA1, and Blizzard's own `*.diablo2.blizzard.com` leaf) |
 
 A path exists that needs no patch, and it was not taken (owner decision 2026-10-24). The update
 build also trusts DigiCert Global Root G2, which DigiCert still issues under. With a bought
