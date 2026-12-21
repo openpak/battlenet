@@ -877,6 +877,18 @@ func dispatchEngineEvent(ev engineEvent) {
 		return
 	}
 	switch ev.Kind {
+	case engEventMonsterKill:
+		mlvl := int(ev.Arg2)
+		xpGain := uint32(25)
+		if g := mlvl * mlvl * 18; g > 25 {
+			xpGain = uint32(g)
+		}
+		worldsMu.Lock()
+		p.char.XP += xpGain
+		totalXP := p.char.XP
+		worldsMu.Unlock()
+		p.send(buildStatU32(statExperience, totalXP))
+		log.Printf("D2GS game %d player %d: monster slain (class=%d mlvl=%d xp=%d)", ev.GameID, p.id, ev.Arg1, ev.Arg2, totalXP)
 	case engEventBossKill:
 		log.Printf("D2GS game %d player %d: boss slain (class=%d act=%d)", ev.GameID, p.id, ev.Arg1, ev.Arg2)
 		emitD2RBossSlain(p.subject, ev.Arg1)

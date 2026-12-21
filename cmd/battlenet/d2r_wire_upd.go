@@ -185,8 +185,8 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 				out = append(out, pkt...)
 			}
-		case 0x0A: // RemoveObject: never remove the local player unit (0x0A on self deletes pLocalPlayer and crashes)
-			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
+		case 0x0A: // RemoveObject: never remove local player (crashes pLocalPlayer) or unspawned 1.14d items (unitType 4)
+			if (pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID) || pkt[1] == 4 {
 				continue
 			}
 			out = append(out, pkt...)
@@ -313,14 +313,12 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			} else {
 				out = append(out, pkt...)
 			}
-		case 0x9C: // ItemAction (ground/world): validate length 8..0xFC
-			if len(pkt) >= 8 && len(pkt) <= 0xFC {
-				out = append(out, pkt...)
-			}
-		case 0x9D: // ItemAction (owned): validate length >= 0x0D
-			if len(pkt) >= 0x0D && len(pkt) <= 0xFC {
-				out = append(out, pkt...)
-			}
+		case 0x9C, 0x9D:
+			// 1.14d/stub item bitstreams are incompatible with D2R v1.0.35.0
+			// (0x4707dc expects D2R Huffman item encoding and asserts on 1.14d
+			// payloads when monsters drop ground loot). Strip until a D2R
+			// bitstream encoder is implemented.
+			continue
 		default:
 			// Pass through verified UPD-identical packets.
 			out = append(out, pkt...)

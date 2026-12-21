@@ -472,4 +472,16 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	if len(q52) != 42 || q52[0] != 0x52 || len(q5e) != 38 || q5e[0] != 0x5E {
 		t.Fatalf("quest init builders invalid: 52=%dB 5E=%dB", len(q52), len(q5e))
 	}
+
+	// 1.14d ground/owned ItemAction (0x9C/0x9D) and item RemoveObject (0x0A type 4)
+	// must be stripped so D2R v1.0.35.0 does not assert on 1.14d item bitstreams,
+	// while monster RemoveObject (0x0A type 1) passes through intact.
+	item9c := []byte{0x9C, 0x00, 0x10, 0x10, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 'g', 'l', 'd', ' '}
+	item0a := []byte{0x0A, 0x04, 0x01, 0x00, 0x00, 0x00}
+	mon0a := []byte{0x0A, 0x01, 0x09, 0x00, 0x00, 0x00}
+	stream := append(append(append([]byte(nil), item9c...), item0a...), mon0a...)
+	gotDeath := translateS2C114dToUPDGuarded(stream, 7, false, nil)
+	if len(gotDeath) != len(mon0a) || gotDeath[0] != 0x0A || gotDeath[1] != 0x01 {
+		t.Fatalf("expected only monster 0x0A preserved, got %x", gotDeath)
+	}
 }
