@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.4 — 2026-12-21
+
+- **Prevent D2R UPD client abort on `0x09`/`0x51` (`openpak/prds#678`):**
+  - Emit `S2C 0x09 AssignLevelWarp` with `unit_type = 5` (`UNIT_TILE`) instead of `2` (`UNIT_OBJECT`) and skip synthetic outdoor town seams (`class_id = 0` = `Objects.txt` `Dummy/test data` with zero anim modes, which aborted D2R with `2010-0212`).
+  - Guard `S2C 0x09` (`unit_type == 5`) and `S2C 0x51` (`unit_type == 2 && class_id != 0`) in `translateS2C114dToUPD` so non-object missiles or dummy class-0 records never hit D2R's `0x461430` abort path.
+
 ## v0.10.3 — 2026-12-21
 
 - **All 5 Acts town NPCs, objects, stash & tick-1 delivery (`openpak/prds#678`):**

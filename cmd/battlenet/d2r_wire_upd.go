@@ -161,6 +161,14 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 		case 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x60, 0x70, 0x80, 0x81, 0x82, 0x83, 0xAF, 0xB0, 0xB4:
 			// Invalid or incompatible in UPD; drop so the client never desyncs or aborts.
 			continue
+		case 0x09: // AssignLevelWarp: UPD requires unitType == 5 (UNIT_TILE); drop bogus object warps
+			if pkt[1] == 5 {
+				out = append(out, pkt...)
+			}
+		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId == 0
+			if pkt[1] == 2 && binary.LittleEndian.Uint16(pkt[6:8]) != 0 {
+				out = append(out, pkt...)
+			}
 		case 0x15: // ReassignPlayer: suppress local player position echo unless teleporting.
 			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
 				continue
