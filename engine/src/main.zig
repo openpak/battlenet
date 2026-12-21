@@ -353,11 +353,40 @@ fn collectRooms(gpa: std.mem.Allocator, ls: *gs.LevelState, out: *std.ArrayListU
     return count;
 }
 
+fn collectLevelAndSeamNeighbors(gpa: std.mem.Allocator, hg: *HostedGame, ls: *gs.LevelState, out: *std.ArrayListUnmanaged(u8)) !u16 {
+    var count = try collectRooms(gpa, ls, out);
+    const lvl = ls.level orelse return count;
+    var seen: [8]u16 = @splat(0);
+    var nseen: usize = 0;
+    seen[nseen] = ls.level_id;
+    nseen += 1;
+    for (lvl.exits) |ex| {
+        if (ex.kind != .seam) continue;
+        if (ex.to_level <= 0) continue;
+        const dest: u16 = @intCast(ex.to_level);
+        var dup = false;
+        for (seen[0..nseen]) |s| {
+            if (s == dest) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (nseen < seen.len) {
+            seen[nseen] = dest;
+            nseen += 1;
+        }
+        const nls = hg.gi.ensureLevel(dest) catch continue;
+        count += try collectRooms(gpa, nls, out);
+    }
+    return count;
+}
+
 fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) void {
     const ls = hg.gi.levels.get(hc.client.level_id) orelse return;
     var room_bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer room_bytes.deinit(gpa);
-    const rcount = collectRooms(gpa, ls, &room_bytes) catch return;
+    const rcount = collectLevelAndSeamNeighbors(gpa, hg, ls, &room_bytes) catch return;
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(gpa);
@@ -580,7 +609,7 @@ pub fn main() !void {
                 defer room_bytes.deinit(gpa);
                 var rcount: u16 = 0;
                 if (hg.gi.levels.get(cl.level_id)) |ls| {
-                    rcount = try collectRooms(gpa, ls, &room_bytes);
+                    rcount = try collectLevelAndSeamNeighbors(gpa, hg, ls, &room_bytes);
                 }
 
                 var rep: std.ArrayListUnmanaged(u8) = .empty;
@@ -660,26 +689,46 @@ pub fn main() !void {
                                 const w_sub: i32 = lvl.w;
                                 const h_sub: i32 = lvl.h;
                                 if (lx < 0 or ly < 0 or lx >= w_sub or ly >= h_sub) {
-                                    // Find nearest seam exit destination and transition seamlessly.
+                                    var matched_dest: u16 = 0;
+                                    // Prefer exact world bounding-box containment on any seam neighbor.
                                     for (lvl.exits) |ex| {
-                                        if (ex.kind != .seam) continue;
-                                        const dx = lx - ex.x;
-                                        const dy = ly - ex.y;
-                                        if (dx * dx + dy * dy <= 40 * 40) {
-                                            const dest: u16 = @intCast(ex.to_level);
-                                            hg.gi.warpClient(hc.client, dest);
-                                            if (hg.gi.levels.get(dest)) |dls| {
-                                                if (dls.units.getPtr(hc.client.player_guid)) |du| {
-                                                    du.x = x;
-                                                    du.y = y;
-                                                    hc.client.x = x;
-                                                    hc.client.y = y;
+                                        if (ex.kind != .seam or ex.to_level <= 0) continue;
+                                        const dest: u16 = @intCast(ex.to_level);
+                                        if (hg.gi.levels.get(dest)) |dls| {
+                                            if (dls.level) |dlvl| {
+                                                const dlx: i32 = @as(i32, x) - dlvl.origin_x * 5;
+                                                const dly: i32 = @as(i32, y) - dlvl.origin_y * 5;
+                                                if (dlx >= 0 and dly >= 0 and dlx < dlvl.w and dly < dlvl.h) {
+                                                    matched_dest = dest;
+                                                    break;
                                                 }
                                             }
-                                            hc.last_level_id = dest;
-                                            emitLevelRooms(gpa, hg, hc);
-                                            break;
                                         }
+                                    }
+                                    if (matched_dest == 0) {
+                                        for (lvl.exits) |ex| {
+                                            if (ex.kind != .seam or ex.to_level <= 0) continue;
+                                            const dx = lx - ex.x;
+                                            const dy = ly - ex.y;
+                                            if (dx * dx + dy * dy <= 60 * 60) {
+                                                matched_dest = @intCast(ex.to_level);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (matched_dest != 0) {
+                                        hg.gi.warpClient(hc.client, matched_dest);
+                                        if (hg.gi.levels.get(matched_dest)) |dls| {
+                                            if (dls.units.getPtr(hc.client.player_guid)) |du| {
+                                                du.x = x;
+                                                du.y = y;
+                                                hc.client.x = x;
+                                                hc.client.y = y;
+                                                dls.settle(hc.client.player_guid, du);
+                                            }
+                                        }
+                                        hc.last_level_id = matched_dest;
+                                        emitLevelRooms(gpa, hg, hc);
                                     }
                                 }
                             }

@@ -48,6 +48,7 @@ type gsPlayer struct {
 	x, y       uint16
 	partyID       uint16
 	invitedBy     map[uint32]bool // sender unit ids that invited this player
+	sentLevels    map[uint8]bool  // areas whose 0x07 AddRoom set was already sent in this act
 	ready         bool            // join burst queued: may receive and be seen
 	pendingEngine [][]byte        // engine S2C/room frames queued before enterTown()
 	out           chan []byte
@@ -163,11 +164,12 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		levelID:   townArea,
 		x:         spawnX,
 		y:         spawnY,
-		partyID:   noPartyID,
-		invitedBy: map[uint32]bool{},
-		out:       make(chan []byte, 512),
-		conn:      conn,
-		world:     w,
+		partyID:    noPartyID,
+		invitedBy:  map[uint32]bool{},
+		sentLevels: map[uint8]bool{},
+		out:        make(chan []byte, 512),
+		conn:       conn,
+		world:      w,
 	}
 	if engJoin != nil {
 		p.id = engJoin.PlayerGUID
@@ -175,6 +177,9 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		p.levelID = engJoin.LevelID
 		p.x = engJoin.X
 		p.y = engJoin.Y
+		for _, rm := range engJoin.Rooms {
+			p.sentLevels[rm.Area] = true
+		}
 	}
 
 	worldsMu.Lock()
@@ -637,11 +642,29 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	worldsMu.Lock()
 	prevAct := p.act
+	prevX, prevY := p.x, p.y
 	p.act = lr.Act
 	p.levelID = lr.LevelID
 	p.x = lr.X
 	p.y = lr.Y
+	if lr.Act != prevAct {
+		clear(p.sentLevels)
+	}
+	var newRooms []engineRoom
+	newAreas := make(map[uint8]bool)
+	for _, rm := range lr.Rooms {
+		if !p.sentLevels[rm.Area] {
+			newRooms = append(newRooms, rm)
+			newAreas[rm.Area] = true
+		}
+	}
+	for area := range newAreas {
+		p.sentLevels[area] = true
+	}
 	worldsMu.Unlock()
+
+	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d new_rooms=%d/%d pos=(%d,%d)",
+		p.id, prevAct, lr.Act, lr.LevelID, len(newRooms), len(lr.Rooms), lr.X, lr.Y)
 
 	var out []byte
 	if lr.Act != prevAct {
@@ -653,22 +676,33 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		binary.LittleEndian.PutUint32(actPkt[8:12], townSeed2)
 		out = append(out, actPkt...)
 	}
-	for _, rm := range lr.Rooms {
+	for _, rm := range newRooms {
 		out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
 	}
 	if lr.Act != prevAct {
 		out = append(out, assignPlayer(p.id, p.class, p.name, lr.X, lr.Y)...)
 		out = append(out, 0x04) // LoadDone
 	}
-	// ReassignPlayer (0x15) places the player in the new level.
-	re := make([]byte, 11)
-	re[0] = 0x15
-	re[1] = 0 // player
-	binary.LittleEndian.PutUint32(re[2:6], p.id)
-	binary.LittleEndian.PutUint16(re[6:8], lr.X)
-	binary.LittleEndian.PutUint16(re[8:10], lr.Y)
-	re[10] = 1
-	out = append(out, re...)
+	// Send ReassignPlayer (0x15) on act changes or non-seamless warps (waypoints/stairs);
+	// skip during continuous outdoor seam walks so the client doesn't rubber-band.
+	dx := int(lr.X) - int(prevX)
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := int(lr.Y) - int(prevY)
+	if dy < 0 {
+		dy = -dy
+	}
+	if lr.Act != prevAct || dx > 16 || dy > 16 {
+		re := make([]byte, 11)
+		re[0] = 0x15
+		re[1] = 0 // player
+		binary.LittleEndian.PutUint32(re[2:6], p.id)
+		binary.LittleEndian.PutUint16(re[6:8], lr.X)
+		binary.LittleEndian.PutUint16(re[8:10], lr.Y)
+		re[10] = 1
+		out = append(out, re...)
+	}
 	p.sendOrQueueEngine(out)
 }
 
