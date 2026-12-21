@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.3 — 2026-12-21
+
+- **All 5 Acts town NPCs, objects, stash & tick-1 delivery (`openpak/prds#678`):**
+  - Spawn passive town NPCs (`MonStats.txt` `maxHP=0`) alive in `d2engine` (`buildMonsterUnit`) so all Acts I–V townfolk (Akara, Charsi, Warriv, Kashya, Gheed, Atma, Drognan, Fara, Ormus, Jamella, Larzuk, Malah, etc.) appear and open dialogs (`0x27`/`0x28`).
+  - Attach seeded act objects (`ad.levelObjs`) to preset towns and interior dungeons in `world.zig` (`populated()`) so Stash (`267`), Waypoints (`119`/`156`/`237`/`398`/`429`), lit Bonfires (`39`), doors, chests, shrines, and seals spawn across all 5 Acts and anchor town spawns right beside Stash/Waypoint.
+  - Wire `.open_stash` to emit `S2C 0x77` (`0x10`) and buffer pre-ready `d2engine` S2C frames in `d2r_world.go` until `enterTown()` flushes them after `0x04 LoadComplete` so tick-1 NPCs/objects/warps are never dropped.
+
 ## v0.10.2 — 2026-12-21
 
 - **D2R Switch UPD S2C wire parity (`openpak/prds#678`):** translate `0x18` Life/Mana/Stamina+regen (15B → 19B), `0x20` PlayerAttribute (10B → 13B), and `0x9E`–`0xA2`/`0xA7`/`0xA9` widened stat/state packets, and strip invalid UPD opcodes (`0x57`, `0x60`, `0x80`–`0x83`, `0xAF`, `0xB0`, `0xB4`) so tick-1 packets never stall the client S2C reassembler.

@@ -671,6 +671,26 @@ pub const World = struct {
         if (pop.level) |lv| {
             pop.summary.collision_cells = @intCast(@max(0, lv.w) * @max(0, lv.h));
             if (!outdoor) pop.rebase(lv.origin_x, lv.origin_y);
+            // Attach seeded act objects (Stash, Waypoint, Bonfire, chests, shrines, doors,
+            // seals) for non-outdoor levels (all 5 towns + interior dungeons). Objects from
+            // ensureAct are already in world-subtile coordinates, so attach them after rebase.
+            if (!outdoor and pop.objects.len == 0) {
+                const act_no = self.levelAct(level_id);
+                if (self.acts.get(act_no)) |ad| {
+                    const src_objs = ad.levelObjs(level_id);
+                    if (src_objs.len > 0) {
+                        var objects: std.ArrayListUnmanaged(Object) = .empty;
+                        errdefer objects.deinit(self.gpa);
+                        for (src_objs) |o| try objects.append(self.gpa, .{
+                            .class_id = o.class_id,
+                            .x = o.x,
+                            .y = o.y,
+                            .operate_fn = self.objtbl.operateFn(o.class_id),
+                        });
+                        pop.objects = try objects.toOwnedSlice(self.gpa);
+                    }
+                }
+            }
             // Town levels (Acts I-V: 1, 40, 75, 103, 109): room 0 is often an outer border
             // room (e.g. riverbank outside Rogue Encampment's palisade wall). Anchor the
             // spawn near the Stash, Waypoint, Rogue Bonfire, or the level midpoint so

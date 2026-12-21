@@ -46,10 +46,11 @@ type gsPlayer struct {
 	act        byte
 	levelID    uint16
 	x, y       uint16
-	partyID    uint16
-	invitedBy  map[uint32]bool // sender unit ids that invited this player
-	ready      bool            // join burst queued: may receive and be seen
-	out        chan []byte
+	partyID       uint16
+	invitedBy     map[uint32]bool // sender unit ids that invited this player
+	ready         bool            // join burst queued: may receive and be seen
+	pendingEngine [][]byte        // engine S2C/room frames queued before enterTown()
+	out           chan []byte
 	conn       net.Conn
 	world      *gsWorld
 }
@@ -216,6 +217,12 @@ func (p *gsPlayer) enterTown() {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
 	p.ready = true
+	// Flush any engine S2C packets emitted between engineAddClient and enterTown
+	// (e.g. tick-1 town NPCs, objects, and warps) so nothing is ever lost.
+	for _, buf := range p.pendingEngine {
+		p.send(buf)
+	}
+	p.pendingEngine = nil
 	// Announce self to self for the Party/Roster screen.
 	p.send(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID))
 	for _, o := range p.world.players {
@@ -653,17 +660,32 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	binary.LittleEndian.PutUint16(re[8:10], lr.Y)
 	re[10] = 1
 	out = append(out, re...)
-	p.send(out)
+	p.sendOrQueueEngine(out)
+}
+
+func (p *gsPlayer) sendOrQueueEngine(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	worldsMu.Lock()
+	ready := p.ready
+	if !ready {
+		p.pendingEngine = append(p.pendingEngine, b)
+	}
+	worldsMu.Unlock()
+	if ready {
+		p.send(b)
+	}
 }
 
 func dispatchEngineS2C(msg engineS2C) {
 	p := lookupWorldPlayer(msg.GameID, msg.ConnID)
-	if p == nil || !p.ready {
+	if p == nil {
 		return
 	}
 	upd := translateS2C114dToUPD(msg.Raw114d, p.id, false)
 	if len(upd) > 0 {
-		p.send(upd)
+		p.sendOrQueueEngine(upd)
 	}
 }
 

@@ -1575,7 +1575,11 @@ pub const GameInstance = struct {
                 }
             },
             .warp_level => |w| self.warpClient(c, w.level_id),
-            .open_stash => {}, // personal stash UI is client-side; nothing to mutate server-side yet
+            .open_stash => {
+                // S2C 0x77 ButtonAction (0x10 = open personal stash UI).
+                const stash_pkt = [_]u8{ 0x77, 0x10 };
+                self.queueToClient(c, &stash_pkt);
+            },
             .curse_area => |ca| {
                 if (self.skills == null or self.buff_ctx == null) return;
                 const sk = &self.skills.?;
@@ -2621,7 +2625,8 @@ pub const GameInstance = struct {
         // difficulty at the AREA monster level; fall back to the class' default when the area has none.
         const mon_level: i32 = @intCast(world.monLvl(level_id, self.difficulty));
         const scaled: ?[2]i32 = if (mon_level > 0) world.monScaledHp(class_id, mon_level) else world.monBaseScaledHp(class_id);
-        const maxhp: i32 = if (scaled) |s| s[1] else if (unique) 200 else 60;
+        const raw_hp: i32 = if (scaled) |s| s[1] else 0;
+        const maxhp: i32 = if (raw_hp > 0) raw_hp else if (unique) 200 else 100;
         u.set(.maxhp, maxhp);
         u.setLife(u.get(.maxhp));
         // MonLvl-scaled COMBAT stats (same 0x6538a0 path): real AC / attack rating / A1 physical
