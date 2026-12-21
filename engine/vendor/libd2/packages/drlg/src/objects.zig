@@ -91,18 +91,38 @@ pub fn load(gpa: std.mem.Allocator) !Table {
     var t = try txt.Table.parse(gpa, d2data.file("Objects"));
     defer t.deinit();
     const n = t.rowCount();
-    const cel = try gpa.alloc(i32, n);
+    const has_id = t.col("Id") != null;
+    var max_id: usize = n;
+    if (has_id) {
+        max_id = 0;
+        var j: usize = 0;
+        while (j < n) : (j += 1) {
+            const id_str = t.str(j, "Id");
+            const id = std.fmt.parseInt(usize, id_str, 10) catch continue;
+            if (id + 1 > max_id) max_id = id + 1;
+        }
+    }
+    const cel = try gpa.alloc(i32, max_id);
     errdefer gpa.free(cel);
-    const coll = try gpa.alloc(Coll, n);
+    @memset(cel, 0);
+    const coll = try gpa.alloc(Coll, max_id);
     errdefer gpa.free(coll);
-    const light = try gpa.alloc(Light, n);
+    @memset(coll, .{ .has = false, .sx = 0, .sy = 0 });
+    const light = try gpa.alloc(Light, max_id);
     errdefer gpa.free(light);
-    const operate = try gpa.alloc(i32, n);
+    @memset(light, .{ .r = 0, .g = 0, .b = 0, .radius = 0 });
+    const operate = try gpa.alloc(i32, max_id);
     errdefer gpa.free(operate);
+    @memset(operate, 0);
     var i: usize = 0;
     while (i < n) : (i += 1) {
-        cel[i] = @intCast(t.int(i, "AutoMap"));
-        coll[i] = .{
+        const slot: usize = if (has_id)
+            std.fmt.parseInt(usize, t.str(i, "Id"), 10) catch continue
+        else
+            i;
+        if (slot >= max_id) continue;
+        cel[slot] = @intCast(t.int(i, "AutoMap"));
+        coll[slot] = .{
             .has = t.int(i, "HasCollision0") != 0,
             .sx = @intCast(t.int(i, "SizeX")),
             .sy = @intCast(t.int(i, "SizeY")),
@@ -111,7 +131,7 @@ pub fn load(gpa: std.mem.Allocator) !Table {
             .block_missile = t.int(i, "BlockMissile") != 0,
             .is_corpse = t.int(i, "SubClass") & 4 != 0,
         };
-        operate[i] = @intCast(t.int(i, "OperateFn"));
+        operate[slot] = @intCast(t.int(i, "OperateFn"));
         // Brightest lit mode -> emit diameter; engine radius = (Lit>>1) clamped
         // to 18 subtiles. Color is Red/Green/Blue verbatim.
         var max_lit: i64 = 0;
@@ -120,7 +140,7 @@ pub fn load(gpa: std.mem.Allocator) !Table {
             if (v > max_lit) max_lit = v;
         }
         const radius: i32 = @intCast(@min(@divTrunc(max_lit, 2), 18));
-        light[i] = .{
+        light[slot] = .{
             .r = @intCast(std.math.clamp(t.int(i, "Red"), 0, 255)),
             .g = @intCast(std.math.clamp(t.int(i, "Green"), 0, 255)),
             .b = @intCast(std.math.clamp(t.int(i, "Blue"), 0, 255)),

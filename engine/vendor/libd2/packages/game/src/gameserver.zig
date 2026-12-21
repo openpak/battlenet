@@ -1122,6 +1122,7 @@ pub const GameInstance = struct {
                 .class_id = @truncate(@as(u32, @bitCast(o.class_id))),
                 .x = clampU16(o.x),
                 .y = clampU16(o.y),
+                .state = if (o.operate_fn == 23) 2 else o.anim_mode,
             });
             c.known_objects.put(self.gpa, o.guid, {}) catch {};
         }
@@ -1651,7 +1652,7 @@ pub const GameInstance = struct {
             },
             .activate_waypoint => |w| {
                 if (objectByGuid(ls, w.guid)) |o| {
-                    o.anim_mode = 1;
+                    o.anim_mode = 2;
                     self.broadcastObjectState(ls, o);
                     // Open the client Waypoint destination menu (S2C 0x63, 17 bytes):
                     // [0x63 | u32 objGuid | 0x02 0x01 | 10-byte waypoint bitmask].
@@ -5917,7 +5918,7 @@ test "operate waypoint / well / door through the resolve->apply path" {
     var buf: [12]u8 = undefined;
 
     _ = gi.handleCommand(c, (cs.InteractWithEntity{ .unit_type = 2, .guid = wp }).encode(&buf));
-    try std.testing.expectEqual(@as(u8, 1), GameInstance.objectByGuid(ls, wp).?.anim_mode); // waypoint active
+    try std.testing.expectEqual(@as(u8, 2), GameInstance.objectByGuid(ls, wp).?.anim_mode); // waypoint active
 
     p.setLife(1); // wounded, then the well tops life+mana back up
     _ = gi.handleCommand(c, (cs.InteractWithEntity{ .unit_type = 2, .guid = well }).encode(&buf));

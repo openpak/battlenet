@@ -883,3 +883,8 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 - **Full `LoadAct` reloads & peer departure:** On waypoint/stair transitions (`fullReload`), the
   server sends `S2C 0x0A RemoveObject` for the departing player to peers remaining on `prevLevelID`
   and assigns the arriving player to peers on the destination level.
+- **`Objects.txt` `Id`-column indexing & lit Waypoints (`v0.10.21`):** `libd2`'s `objects.zig`
+  now indexes `Objects.txt` by the `Id` column instead of raw TSV row number (avoiding the 2–3
+  row drift after row 250 that shifted Act IV/V waypoints `398`/`429` onto wrong `OperateFn`
+  entries), and `/d2engine` spawns/activates Waypoints in `state = 2` (`Selectable2 = 1`, blue
+  flames lit).
