@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.6 — 2026-12-21
+
+- **Prevent `d2engine` IPC deadlock on missing game/client or unassociated TCP probes (`openpak/prds#678`):**
+  - Always emit a reply frame (`REP_OK`) on missing/failed `OP_ADD_CLIENT`, `OP_REMOVE_CLIENT`, `OP_CLIENT_STAT`, and `OP_QUERY_SNAP` in `engine/src/main.zig` so Go's `readFrameLocked()` can never block forever holding `d2Engine.mu`.
+  - Skip `d2engine` world creation when `join.gameID == 0` (unassociated/probe connections) so concurrent probes can never collide on `game_id == 0`.
+
 ## v0.10.5 — 2026-12-21
 
 - **D2R UPD `S2C 0x63 WaypointMenu` wire layout (`openpak/prds#678`):** translate 1.14d `[63 | u32 objId | 02 01 | 10B mask]` to UPD `[63 | 02 01 | 10B mask | 00 00 00 00]` (matching D2R `v1.0.35.0` `0x40c670`, which validates `u16@1 == 0x0102` and aborts otherwise).

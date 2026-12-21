@@ -129,9 +129,10 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	worldsMu.Unlock()
 
 	// Spin up engine game & client outside worldsMu so slow DRLG generation never
-	// stalls other games' movement relays.
+	// stalls other games' movement relays. Never route unassociated probes
+	// (gameID == 0) through d2engine so stale/probe sockets cannot collide on ID 0.
 	var engJoin *engineJoinResult
-	if engineAvailable() {
+	if engineAvailable() && w.gameID != 0 {
 		if created {
 			if engineCreateGame(w.gameID, w.seed, w.difficulty, c.CurrentAct) {
 				worldsMu.Lock()

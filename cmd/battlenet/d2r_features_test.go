@@ -255,6 +255,14 @@ func TestD2EngineLiveIntegration(t *testing.T) {
 		engineDestroyGame(gid)
 	}
 
+	// Verify missing game/client RPCs always reply without deadlocking.
+	if snap, ok := engineRemoveClient(99999, 1); ok || snap != nil {
+		t.Fatalf("expected missing remove to return false, got ok=%v snap=%+v", ok, snap)
+	}
+	if snap, ok := engineClientStat(99999, 1, 0, 1); ok || snap != nil {
+		t.Fatalf("expected missing stat to return false, got ok=%v snap=%+v", ok, snap)
+	}
+
 	// 2. Full TCP serveGame round-trip backed by d2engine!
 	resetGameRegistry()
 	t.Setenv("BATTLENET_CHARACTER_STORE", filepath.Join(t.TempDir(), "chars.json"))

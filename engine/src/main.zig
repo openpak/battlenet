@@ -535,9 +535,13 @@ pub fn main() !void {
                 const name_len = @min(body[54], @as(u8, @intCast(body.len - 55)));
                 const charname = body[55 .. 55 + name_len];
 
-                const hg = games.get(game_id) orelse continue;
+                const hg = games.get(game_id) orelse {
+                    writeFrame(REP_OK, body[0..4]);
+                    continue;
+                };
                 const cl = hg.gi.addClient(@intCast(conn_id), "", charname) catch |err| {
                     logErr("d2engine: addClient failed: {s}\n", .{@errorName(err)});
+                    writeFrame(REP_OK, body[0..4]);
                     continue;
                 };
                 if (hg.gi.levels.get(cl.level_id)) |ls| {
@@ -600,16 +604,22 @@ pub fn main() !void {
                 writeFrame(REP_CLIENT_JOINED, rep.items);
             },
             OP_REMOVE_CLIENT => {
-                if (body.len < 8) continue;
+                if (body.len < 8) {
+                    writeFrame(REP_OK, &.{ 0, 0, 0, 0 });
+                    continue;
+                }
                 const game_id = std.mem.readInt(u32, body[0..4], .little);
                 const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                var replied = false;
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.fetchRemove(conn_id)) |kv| {
                         var hc = kv.value;
                         sendSnapshot(hg, &hc);
                         hg.gi.removeClient(hc.client);
+                        replied = true;
                     }
                 }
+                if (!replied) writeFrame(REP_OK, body[0..4]);
             },
             OP_CLIENT_CMD => {
                 if (body.len < 9) continue;
@@ -678,11 +688,15 @@ pub fn main() !void {
                 }
             },
             OP_CLIENT_STAT => {
-                if (body.len < 12) continue;
+                if (body.len < 12) {
+                    writeFrame(REP_OK, &.{ 0, 0, 0, 0 });
+                    continue;
+                }
                 const game_id = std.mem.readInt(u32, body[0..4], .little);
                 const conn_id = std.mem.readInt(u32, body[4..8], .little);
                 const stat_id = std.mem.readInt(u16, body[8..10], .little);
                 const count = @max(@as(u16, 1), std.mem.readInt(u16, body[10..12], .little));
+                var replied = false;
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         const spend = @min(count, hc.stat_pts);
@@ -711,8 +725,10 @@ pub fn main() !void {
                             }
                         }
                         sendSnapshot(hg, hc);
+                        replied = true;
                     }
                 }
+                if (!replied) writeFrame(REP_OK, body[0..4]);
             },
             OP_CLIENT_WARP => {
                 if (body.len < 10) continue;
@@ -747,14 +763,20 @@ pub fn main() !void {
                 writeFrame(REP_TICK_DONE, &rep);
             },
             OP_QUERY_SNAP => {
-                if (body.len < 8) continue;
+                if (body.len < 8) {
+                    writeFrame(REP_OK, &.{ 0, 0, 0, 0 });
+                    continue;
+                }
                 const game_id = std.mem.readInt(u32, body[0..4], .little);
                 const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                var replied = false;
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         sendSnapshot(hg, hc);
+                        replied = true;
                     }
                 }
+                if (!replied) writeFrame(REP_OK, body[0..4]);
             },
             else => {},
         }
