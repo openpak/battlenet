@@ -1,34 +1,30 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"log"
 	"net"
 	"sync"
+	"time"
 )
 
-// The shared part of a game: every connection seated in the same GameJoin
-// game sees the other players in town and their movement. Town only: no
-// monsters, items or combat yet (docs/d2r-protocol.md, "Game server
-// milestones").
+// The shared world of a D2R game:
 //
-// Wire facts (update build, client->server table in docs/d2r-protocol.md):
-//   - the local player is never position-corrected by 0F/24, so movement is
-//     relayed to the other clients only, never echoed to the mover;
-//   - c2s 42 (analog stick, once per frame) is relayed as s2c 24
-//     `24 | u8 type | u32 id | u16 dir | u8 0 | u16 x | u16 y` (13 bytes);
-//   - c2s 01/03 (walk/run to a point, 210 bytes) is relayed as s2c 0F
-//     `0F | u8 type | u32 id | u8 mode | u16 x | u16 y | u8 0 | u16 curX | u16 curY` (16 bytes);
-//   - a remote player appears with the same 59 AssignPlayer the local one
-//     gets (it creates a type-0 unit; no 0B for it) and goes with 0A
-//     `0A | u8 type | u32 id` (6 bytes).
+// When d2engine is active (BATTLENET_D2_DATA_DIR set), each game hosts a live
+// 5-act clean-room Diablo II simulation (DRLG map generation, full room reveal
+// for every act/level, real NPC presets, monsters, combat, skills, missiles,
+// shrines/chests/doors/waypoints, warps, item drops, XP and progression) with
+// every 1.14d packet translated to D2R Switch v1.0.34.0 on the fly.
+//
+// When d2engine is unavailable (minimal/test deploys), the world runs in
+// built-in social Act I town mode with full multiplayer visibility, analog and
+// click movement relay, roster/party panels (5B/5C/4F/8B/8C/8D), emote shouts
+// (3D->2C), persisted stats/quests/waypoints, and townsfolk dialogs.
 
 const maxPlayersPerGame = 8
 
-// A unit placed outside an active room makes the client exit ("Unable to find
-// room for unit"). Players can only walk inside the rooms the burst revealed,
-// so this box (the 3x3 reveal cells, in subtiles) only guards against a bad
-// report.
+// Town bounds used only in built-in fallback mode (the 3x3 reveal cells).
 const (
 	townMinX = 0x460 * 5
 	townMaxX = (0x470 + 8) * 5
@@ -36,20 +32,38 @@ const (
 	townMaxY = (0x458 + 8) * 5
 )
 
+const noPartyID = uint16(0xFFFF)
+
 type gsPlayer struct {
-	id    uint32
-	class byte
-	name  string
-	x, y  uint16
-	ready bool // its own join burst is queued: it may receive and be seen
-	out   chan []byte
-	conn  net.Conn
-	world *gsWorld
+	id         uint32
+	connID     uint32
+	charID     uint64
+	subject    string
+	class      byte
+	level      uint16
+	name       string
+	char       d2rCharacter
+	act        byte
+	levelID    uint16
+	x, y       uint16
+	partyID    uint16
+	invitedBy  map[uint32]bool // sender unit ids that invited this player
+	ready      bool            // join burst queued: may receive and be seen
+	out        chan []byte
+	conn       net.Conn
+	world      *gsWorld
 }
 
 type gsWorld struct {
-	gameID  uint32
-	players map[uint32]*gsPlayer
+	gameID       uint32
+	seed         uint32
+	difficulty   byte
+	createdAt    time.Time
+	engineBacked bool
+	nextPartyID  uint16
+	nextConnID   uint32
+	players      map[uint32]*gsPlayer
+	byConn       map[uint32]*gsPlayer
 }
 
 var (
@@ -57,30 +71,117 @@ var (
 	worlds   = map[uint32]*gsWorld{}
 )
 
-// joinWorld seats a new player in the game's world (a private one when the
-// connection matched no GameJoin) and starts its writer. ok=false: the game
-// is full.
-func joinWorld(gameID uint32, class byte, name string, conn net.Conn) (*gsPlayer, bool) {
-	worldsMu.Lock()
-	defer worldsMu.Unlock()
-	w := worlds[gameID]
-	if gameID == 0 || w == nil {
-		w = &gsWorld{gameID: gameID, players: map[uint32]*gsPlayer{}}
-		if gameID != 0 {
-			worlds[gameID] = w
+func randomSeed() uint32 {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		if s := binary.LittleEndian.Uint32(b[:]); s != 0 {
+			return s
 		}
 	}
+	return townSeed
+}
+
+// joinWorld seats a new player in the game's world (creating the world and,
+// when d2engine is available, the 5-act engine GameInstance) and starts its
+// writer. ok=false when the game is full.
+func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, bool) {
+	c := join.char.withDefaults()
+	if c.Name == "" {
+		c.Name = join.name
+	}
+	if c.Name == "" {
+		c.Name = "Player"
+	}
+
+	worldsMu.Lock()
+	w := worlds[join.gameID]
+	created := false
+	if join.gameID == 0 || w == nil {
+		seed := uint32(townSeed)
+		if engineAvailable() {
+			seed = randomSeed()
+		}
+		w = &gsWorld{
+			gameID:      join.gameID,
+			seed:        seed,
+			difficulty:  join.difficulty,
+			createdAt:   time.Now().UTC(),
+			nextPartyID: 1,
+			players:     map[uint32]*gsPlayer{},
+			byConn:      map[uint32]*gsPlayer{},
+		}
+		if join.gameID != 0 {
+			worlds[join.gameID] = w
+		}
+		created = true
+	}
 	if len(w.players) >= maxPlayersPerGame {
-		return nil, false
+		worldsMu.Unlock()
+		return nil, nil, false
 	}
-	id := uint32(1)
-	for w.players[id] != nil {
-		id++
+	w.nextConnID++
+	connID := w.nextConnID
+	fallbackID := uint32(1)
+	for w.players[fallbackID] != nil {
+		fallbackID++
 	}
-	p := &gsPlayer{id: id, class: class, name: name, x: spawnX, y: spawnY, out: make(chan []byte, 512), conn: conn, world: w}
-	w.players[id] = p
+	worldsMu.Unlock()
+
+	// Spin up engine game & client outside worldsMu so slow DRLG generation never
+	// stalls other games' movement relays.
+	var engJoin *engineJoinResult
+	if engineAvailable() {
+		if created {
+			if engineCreateGame(w.gameID, w.seed, w.difficulty, c.CurrentAct) {
+				worldsMu.Lock()
+				w.engineBacked = true
+				worldsMu.Unlock()
+			}
+		}
+		worldsMu.Lock()
+		useEng := w.engineBacked
+		worldsMu.Unlock()
+		if useEng {
+			if res, ok := engineAddClient(w.gameID, connID, c); ok {
+				engJoin = res
+			}
+		}
+	}
+
+	p := &gsPlayer{
+		id:        fallbackID,
+		connID:    connID,
+		charID:    join.charID,
+		subject:   join.subject,
+		class:     join.class,
+		level:     uint16(c.Level),
+		name:      c.Name,
+		char:      c,
+		act:       c.CurrentAct,
+		levelID:   townArea,
+		x:         spawnX,
+		y:         spawnY,
+		partyID:   noPartyID,
+		invitedBy: map[uint32]bool{},
+		out:       make(chan []byte, 512),
+		conn:      conn,
+		world:     w,
+	}
+	if engJoin != nil {
+		p.id = engJoin.PlayerGUID
+		p.act = engJoin.Act
+		p.levelID = engJoin.LevelID
+		p.x = engJoin.X
+		p.y = engJoin.Y
+	}
+
+	worldsMu.Lock()
+	w.players[p.id] = p
+	w.byConn[p.connID] = p
+	worldsMu.Unlock()
+
 	go p.writer()
-	return p, true
+	return p, engJoin, true
 }
 
 func (p *gsPlayer) writer() {
@@ -97,6 +198,9 @@ func (p *gsPlayer) writer() {
 // send queues bytes for this player in order. A client too slow to drain 512
 // queued packets is cut off rather than allowed to stall the game.
 func (p *gsPlayer) send(b []byte) {
+	if len(b) == 0 {
+		return
+	}
 	select {
 	case p.out <- b:
 	default:
@@ -105,45 +209,107 @@ func (p *gsPlayer) send(b []byte) {
 	}
 }
 
-// enterTown runs once the player's own join burst is queued: the others
-// already in town are assigned to the newcomer, and the newcomer to them.
+// enterTown runs once the player's own join burst is queued: every player
+// receives PlayerInGame (5B) roster entries and AssignPlayer (59) units for
+// players in the same level.
 func (p *gsPlayer) enterTown() {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
 	p.ready = true
+	// Announce self to self for the Party/Roster screen.
+	p.send(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID))
 	for _, o := range p.world.players {
 		if o == p || !o.ready {
 			continue
 		}
-		p.send(assignPlayer(o.id, o.class, o.name, o.x, o.y))
-		o.send(assignPlayer(p.id, p.class, p.name, p.x, p.y))
+		// Roster entries both ways (game-wide, regardless of act/level).
+		p.send(buildPlayerInGame5B(o.id, o.class, o.name, o.level, o.partyID))
+		o.send(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID))
+		// Physical unit assignment when in the same level.
+		if o.levelID == p.levelID {
+			p.send(assignPlayer(o.id, o.class, o.name, o.x, o.y))
+			o.send(assignPlayer(p.id, p.class, p.name, p.x, p.y))
+		}
 	}
 }
 
-// leave removes the player and tells the others to drop its unit.
+// leave removes the player, persists its character snapshot to Postgres, tells
+// other players to drop its unit (0A) and roster entry (5C), and tears down
+// empty engine worlds.
 func (p *gsPlayer) leave() {
 	worldsMu.Lock()
-	defer worldsMu.Unlock()
+	engineBacked := p.world.engineBacked
+	gameID := p.world.gameID
+	connID := p.connID
 	delete(p.world.players, p.id)
-	if len(p.world.players) == 0 && worlds[p.world.gameID] == p.world {
-		delete(worlds, p.world.gameID)
+	delete(p.world.byConn, p.connID)
+	empty := len(p.world.players) == 0
+	if empty && worlds[gameID] == p.world {
+		delete(worlds, gameID)
 	}
 	for _, o := range p.world.players {
+		delete(o.invitedBy, p.id)
 		if !p.ready || !o.ready {
 			continue
 		}
 		o.send([]byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)})
+		o.send(buildPlayerLeft5C(p.id))
 	}
 	close(p.out)
+	worldsMu.Unlock()
+
+	if engineBacked {
+		if snap, ok := engineRemoveClient(gameID, connID); ok {
+			updateCharacterProgress(p.subject, p.charID, snap, 0)
+		}
+		if empty {
+			engineDestroyGame(gameID)
+		}
+	} else {
+		// Persist any stat/gold/quest changes made in fallback mode.
+		snap := &charSnapshot{
+			Level:      p.char.Level,
+			Strength:   p.char.Strength,
+			Dexterity:  p.char.Dexterity,
+			Vitality:   p.char.Vitality,
+			Energy:     p.char.Energy,
+			HP:         p.char.HP,
+			MaxHP:      p.char.MaxHP,
+			Mana:       p.char.Mana,
+			MaxMana:    p.char.MaxMana,
+			Stamina:    p.char.Stamina,
+			MaxStamina: p.char.MaxStamina,
+			Gold:       p.char.Gold,
+			XP:         p.char.XP,
+			StatPts:    p.char.StatPts,
+			SkillPts:   p.char.SkillPts,
+			CurrentAct: p.act,
+		}
+		updateCharacterProgress(p.subject, p.charID, snap, 0)
+	}
 }
 
-func (p *gsPlayer) broadcast(b []byte) {
+func (p *gsPlayer) broadcastLevel(b []byte) {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
 	for _, o := range p.world.players {
-		if o != p && o.ready {
+		if o != p && o.ready && o.levelID == p.levelID {
 			o.send(b)
 		}
+	}
+}
+
+func (p *gsPlayer) broadcastGame(b []byte, includeSelf bool) {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	for _, o := range p.world.players {
+		if !o.ready {
+			continue
+		}
+		if o == p && !includeSelf {
+			continue
+		}
+		o.send(b)
 	}
 }
 
@@ -155,27 +321,41 @@ func inTown(x, y uint16) bool {
 func (p *gsPlayer) analogMove(pkt []byte) {
 	dir := binary.LittleEndian.Uint16(pkt[1:3])
 	x, y := binary.LittleEndian.Uint16(pkt[3:5]), binary.LittleEndian.Uint16(pkt[5:7])
-	if !inTown(x, y) {
+	worldsMu.Lock()
+	eng := p.world.engineBacked
+	worldsMu.Unlock()
+	if !eng && !inTown(x, y) {
 		return
 	}
 	p.setPos(x, y)
+	if eng {
+		engineClientPos(p.world.gameID, p.connID, x, y)
+	}
 	out := make([]byte, 13)
 	out[0] = 0x24
 	binary.LittleEndian.PutUint32(out[2:6], p.id)
 	binary.LittleEndian.PutUint16(out[6:8], dir)
 	binary.LittleEndian.PutUint16(out[9:11], x)
 	binary.LittleEndian.PutUint16(out[11:13], y)
-	p.broadcast(out)
+	p.broadcastLevel(out)
 }
 
 // walkTo handles c2s 01 (walk) / 03 (run): target @1, current position @5.
 func (p *gsPlayer) walkTo(pkt []byte) {
 	tx, ty := binary.LittleEndian.Uint16(pkt[1:3]), binary.LittleEndian.Uint16(pkt[3:5])
 	cx, cy := binary.LittleEndian.Uint16(pkt[5:7]), binary.LittleEndian.Uint16(pkt[7:9])
-	if !inTown(tx, ty) || !inTown(cx, cy) {
+	worldsMu.Lock()
+	eng := p.world.engineBacked
+	worldsMu.Unlock()
+	if !eng && (!inTown(tx, ty) || !inTown(cx, cy)) {
 		return
 	}
 	p.setPos(tx, ty)
+	if eng {
+		if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
+			engineClientCmd(p.world.gameID, p.connID, raw)
+		}
+	}
 	mode := byte(0x01) // walk
 	if pkt[0] == 0x03 {
 		mode = 0x17 // run
@@ -188,13 +368,365 @@ func (p *gsPlayer) walkTo(pkt []byte) {
 	binary.LittleEndian.PutUint16(out[9:11], ty)
 	binary.LittleEndian.PutUint16(out[12:14], cx)
 	binary.LittleEndian.PutUint16(out[14:16], cy)
-	p.broadcast(out)
+	p.broadcastLevel(out)
+}
+
+// handleShout handles c2s 3D (emote wheel shouts) by broadcasting S2C 2C PlaySound.
+func (p *gsPlayer) handleShout(pkt []byte) {
+	if len(pkt) < 3 {
+		return
+	}
+	soundID := binary.LittleEndian.Uint16(pkt[1:3])
+	p.broadcastGame(buildPlaySound2C(0, p.id, soundID), true)
+}
+
+// handlePartyAction handles c2s 4F `4F | u8 action | u32 targetPlayerId`:
+//   - 0x06: invite player to party
+//   - 0x07: cancel invite
+//   - 0x08: accept invite (forms or joins party; emits d2r_party_sessions Reward!)
+//   - 0x09: leave party
+func (p *gsPlayer) handlePartyAction(pkt []byte) {
+	if len(pkt) < 6 {
+		return
+	}
+	action := pkt[1]
+	targetID := binary.LittleEndian.Uint32(pkt[2:6])
+
+	var partyEmit []string
+	var gameID uint32
+	var createdNano int64
+
+	worldsMu.Lock()
+	w := p.world
+	gameID = w.gameID
+	createdNano = w.createdAt.UnixNano()
+	target := w.players[targetID]
+
+	switch action {
+	case 0x06: // invite
+		if target != nil && target != p && target.ready {
+			target.invitedBy[p.id] = true
+			target.send(buildPartyRelation8B(p.id, 2)) // invited
+			p.send(buildPartyRelation8B(target.id, 2))
+		}
+	case 0x07: // cancel invite
+		if target != nil && target != p {
+			delete(target.invitedBy, p.id)
+			target.send(buildPartyRelation8B(p.id, 0))
+			p.send(buildPartyRelation8B(target.id, 0))
+		}
+	case 0x08: // accept invite from target
+		if target != nil && target != p && target.ready && p.invitedBy[target.id] {
+			delete(p.invitedBy, target.id)
+			pid := target.partyID
+			if pid == noPartyID {
+				pid = w.nextPartyID
+				w.nextPartyID++
+				if w.nextPartyID == noPartyID || w.nextPartyID == 0 {
+					w.nextPartyID = 1
+				}
+				target.partyID = pid
+			}
+			p.partyID = pid
+			for _, o := range w.players {
+				if !o.ready {
+					continue
+				}
+				o.send(buildAssignToParty8D(target.id, pid))
+				o.send(buildAssignToParty8D(p.id, pid))
+			}
+			for _, o := range w.players {
+				if !o.ready || o == p || o.partyID != pid {
+					continue
+				}
+				p.send(buildPartyRelation8B(o.id, 1))
+				o.send(buildPartyRelation8B(p.id, 1))
+			}
+			// Record Rewards party session for both players.
+			if p.subject != "" {
+				partyEmit = append(partyEmit, p.subject)
+			}
+			if target.subject != "" {
+				partyEmit = append(partyEmit, target.subject)
+			}
+		}
+	case 0x09: // leave party
+		if p.partyID != noPartyID {
+			oldParty := p.partyID
+			p.partyID = noPartyID
+			for _, o := range w.players {
+				if !o.ready {
+					continue
+				}
+				o.send(buildAssignToParty8D(p.id, noPartyID))
+				if o.partyID == oldParty {
+					o.send(buildPartyRelation8B(p.id, 0))
+					p.send(buildPartyRelation8B(o.id, 0))
+				}
+			}
+		}
+	}
+	worldsMu.Unlock()
+
+	for _, subj := range partyEmit {
+		emitD2RPartySession(subj, gameID, createdNano)
+	}
+}
+
+// handleStatAlloc handles c2s 3A `3A | u16 stat | u16 count`.
+func (p *gsPlayer) handleStatAlloc(pkt []byte) {
+	if len(pkt) < 5 {
+		return
+	}
+	statID := binary.LittleEndian.Uint16(pkt[1:3])
+	count := binary.LittleEndian.Uint16(pkt[3:5])
+	if count == 0 {
+		count = 1
+	}
+
+	worldsMu.Lock()
+	eng := p.world.engineBacked
+	worldsMu.Unlock()
+
+	if eng {
+		if snap, ok := engineClientStat(p.world.gameID, p.connID, statID, count); ok {
+			p.applySnapshot(snap)
+			updateCharacterProgress(p.subject, p.charID, snap, 0)
+			p.send(buildCharacterStats(p.char))
+		}
+		return
+	}
+
+	worldsMu.Lock()
+	if p.char.StatPts > 0 {
+		spend := count
+		if spend > p.char.StatPts {
+			spend = p.char.StatPts
+		}
+		switch statID {
+		case statStrength:
+			p.char.Strength += spend
+		case statEnergy:
+			p.char.Energy += spend
+			p.char.MaxMana += uint32(spend) * 2
+			p.char.Mana = p.char.MaxMana
+		case statDexterity:
+			p.char.Dexterity += spend
+		case statVitality:
+			p.char.Vitality += spend
+			p.char.MaxHP += uint32(spend) * 2
+			p.char.HP = p.char.MaxHP
+			p.char.MaxStamina += uint32(spend)
+			p.char.Stamina = p.char.MaxStamina
+		}
+		p.char.StatPts -= spend
+	}
+	c := p.char
+	worldsMu.Unlock()
+	p.send(buildCharacterStats(c))
+}
+
+func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
+	if snap == nil {
+		return
+	}
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	if snap.Level > 0 {
+		p.char.Level = snap.Level
+		p.level = uint16(snap.Level)
+	}
+	if snap.Strength > 0 {
+		p.char.Strength = snap.Strength
+	}
+	if snap.Dexterity > 0 {
+		p.char.Dexterity = snap.Dexterity
+	}
+	if snap.Vitality > 0 {
+		p.char.Vitality = snap.Vitality
+	}
+	if snap.Energy > 0 {
+		p.char.Energy = snap.Energy
+	}
+	if snap.MaxHP > 0 {
+		p.char.MaxHP = snap.MaxHP
+		p.char.HP = snap.HP
+	}
+	if snap.MaxMana > 0 {
+		p.char.MaxMana = snap.MaxMana
+		p.char.Mana = snap.Mana
+	}
+	if snap.MaxStamina > 0 {
+		p.char.MaxStamina = snap.MaxStamina
+		p.char.Stamina = snap.Stamina
+	}
+	p.char.Gold = snap.Gold
+	p.char.XP = snap.XP
+	p.char.StatPts = snap.StatPts
+	p.char.SkillPts = snap.SkillPts
+	p.act = snap.CurrentAct
+	p.char.CurrentAct = snap.CurrentAct
 }
 
 func (p *gsPlayer) setPos(x, y uint16) {
 	worldsMu.Lock()
 	p.x, p.y = x, y
 	worldsMu.Unlock()
+}
+
+// worldPlayerInfo snapshots the live players in a game for GameDetail.
+type worldPlayerInfo struct {
+	Name  string
+	Class byte
+	Level uint16
+}
+
+func liveWorldPlayers(gameID uint32) []worldPlayerInfo {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	w := worlds[gameID]
+	if w == nil {
+		return nil
+	}
+	out := make([]worldPlayerInfo, 0, len(w.players))
+	for _, p := range w.players {
+		out = append(out, worldPlayerInfo{Name: p.name, Class: p.class, Level: p.level})
+	}
+	return out
+}
+
+func hasActiveEngineWorlds() bool {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	for _, w := range worlds {
+		if w.engineBacked && len(w.players) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupWorldPlayer(gameID, connID uint32) *gsPlayer {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	w := worlds[gameID]
+	if w == nil {
+		return nil
+	}
+	return w.byConn[connID]
+}
+
+// dispatchEngineLevelRooms streams LoadAct + every 0x07 AddRoom + ReassignPlayer
+// when a player transitions to a new area or act in d2engine.
+func dispatchEngineLevelRooms(lr engineLevelRooms) {
+	p := lookupWorldPlayer(lr.GameID, lr.ConnID)
+	if p == nil {
+		return
+	}
+	worldsMu.Lock()
+	prevAct := p.act
+	p.act = lr.Act
+	p.levelID = lr.LevelID
+	p.x = lr.X
+	p.y = lr.Y
+	worldsMu.Unlock()
+
+	var out []byte
+	if lr.Act != prevAct {
+		actPkt := make([]byte, 12)
+		actPkt[0] = 0x03
+		actPkt[1] = lr.Act
+		binary.LittleEndian.PutUint32(actPkt[2:6], lr.Seed)
+		binary.LittleEndian.PutUint16(actPkt[6:8], lr.LevelID)
+		binary.LittleEndian.PutUint32(actPkt[8:12], townSeed2)
+		out = append(out, actPkt...)
+	}
+	for _, rm := range lr.Rooms {
+		out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
+	}
+	// ReassignPlayer (0x15) places the player in the new level.
+	re := make([]byte, 11)
+	re[0] = 0x15
+	re[1] = 0 // player
+	binary.LittleEndian.PutUint32(re[2:6], p.id)
+	binary.LittleEndian.PutUint16(re[6:8], lr.X)
+	binary.LittleEndian.PutUint16(re[8:10], lr.Y)
+	re[10] = 1
+	out = append(out, re...)
+	p.send(out)
+}
+
+func dispatchEngineS2C(msg engineS2C) {
+	p := lookupWorldPlayer(msg.GameID, msg.ConnID)
+	if p == nil || !p.ready {
+		return
+	}
+	upd := translateS2C114dToUPD(msg.Raw114d, p.id, false)
+	if len(upd) > 0 {
+		p.send(upd)
+	}
+}
+
+func dispatchEngineEvent(ev engineEvent) {
+	p := lookupWorldPlayer(ev.GameID, ev.ConnID)
+	if p == nil {
+		return
+	}
+	switch ev.Kind {
+	case engEventBossKill:
+		log.Printf("D2GS game %d player %d: boss slain (class=%d act=%d)", ev.GameID, p.id, ev.Arg1, ev.Arg2)
+		emitD2RBossSlain(p.subject, ev.Arg1)
+	case engEventLevelUp:
+		newLvl := ev.Arg1
+		totalXP := ev.Arg2
+		worldsMu.Lock()
+		p.level = uint16(newLvl)
+		p.char.Level = uint64(newLvl)
+		p.char.XP = totalXP
+		p.char.StatPts += 5
+		p.char.SkillPts += 1
+		p.char.MaxHP += 2
+		p.char.HP = p.char.MaxHP
+		p.char.MaxMana += 2
+		p.char.Mana = p.char.MaxMana
+		p.char.MaxStamina += 1
+		p.char.Stamina = p.char.MaxStamina
+		c := p.char
+		worldsMu.Unlock()
+		p.send(buildCharacterStats(c))
+		// Refresh roster level for everyone in the game.
+		p.broadcastGame(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID), true)
+		updateCharacterProgress(p.subject, p.charID, &charSnapshot{
+			Level:      c.Level,
+			Strength:   c.Strength,
+			Dexterity:  c.Dexterity,
+			Vitality:   c.Vitality,
+			Energy:     c.Energy,
+			HP:         c.HP,
+			MaxHP:      c.MaxHP,
+			Mana:       c.Mana,
+			MaxMana:    c.MaxMana,
+			Stamina:    c.Stamina,
+			MaxStamina: c.MaxStamina,
+			Gold:       c.Gold,
+			XP:         c.XP,
+			StatPts:    c.StatPts,
+			SkillPts:   c.SkillPts,
+			CurrentAct: p.act,
+		}, 0)
+		emitD2RLevelUp(p.subject, p.charID, newLvl)
+	case engEventActClear:
+		actNum := ev.Arg1
+		diff := ev.Arg2
+		// Update character progression (4 acts/diff classic, 5 acts/diff expansion).
+		step := uint64(4)
+		if p.char.Field4 == 2 || p.char.Flags&0x20 != 0 {
+			step = 5
+		}
+		prog := uint64(diff)*step + uint64(actNum)
+		updateCharacterProgress(p.subject, p.charID, nil, prog)
+		emitD2RActClear(p.subject, actNum, diff)
+	}
 }
 
 // assignPlayer is s2c 59 (71 bytes on the update build): u32 id, u8 class,

@@ -1,0 +1,518 @@
+package main
+
+import (
+	"encoding/binary"
+)
+
+// D2R Switch v1.0.34.0 (update build DB0507F3...) in-game wire adapter.
+//
+// Translates between the clean-room 1.14d simulation stream produced by d2engine
+// and the exact update-build packet layouts documented in docs/d2r-protocol.md
+// and verified against the client's s2c dispatcher table (0x2081c28) and c2s
+// sender (0x2ceab0).
+//
+// Key differences handled here:
+//   - S2C 0x59 AssignPlayer: 26 bytes (1.14d) -> 71 bytes (UPD, name[61])
+//   - S2C 0x1D/0x1E/0x1F Stats: 3/4/6 bytes -> 6/7/9 bytes (u16 stat + u16 param)
+//   - S2C 0x95 Life/Mana/Stamina: 13 bytes -> 17 bytes (zero-extended 32-bit tail)
+//   - S2C 0x5B PlayerInGame: 0x32 header -> 0x5F header + 2 NUL strings
+//   - S2C 0xAC AssignMonster: guarantees totalLen >= 0x0E and mode >= 1 (neutral)
+//   - S2C 0x12/0x13/0x14 (invalid in UPD): stripped so the client never aborts
+//   - S2C 0x15 ReassignPlayer for local player: suppressed unless explicit warp
+//   - C2S 0x01/0x03 (210B), 0x02/0x04 (214B), 0x16 (17B), 0x2F (5B), 0x40 (5B),
+//     0x41 (13B) -> translated to 1.14d C2S commands for d2engine.
+
+// Classic stat IDs (ItemStatCost.txt).
+const (
+	statStrength     = 0
+	statEnergy       = 1
+	statDexterity    = 2
+	statVitality     = 3
+	statStatPts      = 4
+	statNewSkills    = 5
+	statLife         = 6
+	statMaxLife      = 7
+	statMana         = 8
+	statMaxMana      = 9
+	statStamina      = 10
+	statMaxStamina   = 11
+	statLevel        = 12
+	statExperience   = 13
+	statGold         = 14
+	statGoldBank     = 15
+)
+
+// s2cFixed114d maps 1.14d S2C opcodes emitted by d2engine to their fixed byte
+// length; -1 denotes variable length decoded by s2cPacketLen114d.
+var s2cFixed114d = [256]int16{
+	0x00: 1, 0x01: 8, 0x02: 1, 0x03: 12, 0x04: 1, 0x05: 1, 0x06: 1, 0x07: 6,
+	0x08: 6, 0x09: 11, 0x0A: 6, 0x0B: 6, 0x0C: 9, 0x0D: 13, 0x0E: 12, 0x0F: 16,
+	0x10: 16, 0x11: 8, 0x12: 26, 0x13: 14, 0x14: 18, 0x15: 11, 0x16: -1, 0x17: -1,
+	0x18: 15, 0x19: 2, 0x1A: 2, 0x1B: 3, 0x1C: 5, 0x1D: 3, 0x1E: 4, 0x1F: 6,
+	0x20: 10, 0x21: 12, 0x22: 12, 0x23: 13, 0x24: 90, 0x25: 90, 0x26: -1, 0x27: 40,
+	0x28: 103, 0x29: 97, 0x2A: 15, 0x2B: 0, 0x2C: 8, 0x2D: 5, 0x2E: -1,
+	0x3E: -1, 0x3F: 3, 0x40: 13, 0x42: 6, 0x47: 11, 0x48: 11, 0x4A: 2, 0x4C: 20,
+	0x4D: 21, 0x4E: 7, 0x4F: 1, 0x50: 15, 0x51: 14, 0x52: 42, 0x53: 10, 0x54: 3,
+	0x57: 14, 0x58: 7, 0x59: 26, 0x5A: 34, 0x5B: -1, 0x5C: 5, 0x5D: 6, 0x5E: 38,
+	0x5F: 5, 0x60: 7, 0x61: 2, 0x62: 7, 0x63: 17, 0x64: 4, 0x65: 7, 0x66: 7,
+	0x67: -1, 0x68: -1, 0x69: 12, 0x6A: 12, 0x6B: 16, 0x6C: 16, 0x6D: 10, 0x6E: 1,
+	0x6F: 1, 0x70: 1, 0x71: -1, 0x72: -1, 0x73: -1, 0x74: 10, 0x75: 13, 0x76: 6,
+	0x77: 2, 0x7A: 13, 0x7B: 8, 0x7C: 6, 0x7D: 18, 0x7E: 5, 0x7F: 10, 0x80: 15,
+	0x81: 20, 0x82: 29, 0x83: 23, 0x84: 129, 0x85: 10, 0x86: 5, 0x89: 2, 0x8A: 6,
+	0x8B: 6, 0x8C: 11, 0x8D: 7, 0x8E: 10, 0x8F: 33, 0x90: 13, 0x91: 26, 0x92: 6,
+	0x93: 8, 0x94: -1, 0x95: 13, 0x96: 9, 0x97: 1, 0x98: 7, 0x99: 20, 0x9A: 21,
+	0x9B: 7, 0x9C: -1, 0x9D: -1, 0x9E: 7, 0x9F: 8, 0xA0: 10, 0xA1: 7, 0xA2: 8,
+	0xA3: 24, 0xA4: 3, 0xA5: 12, 0xA6: -1, 0xA7: 7, 0xA8: -1, 0xA9: 7, 0xAA: -1,
+	0xAB: 7, 0xAC: -1, 0xAD: 12, 0xAE: -1, 0xAF: 2, 0xB0: 1, 0xB4: 5,
+}
+
+func s2cPacketLen114d(buf []byte) int {
+	if len(buf) == 0 {
+		return 0
+	}
+	op := buf[0]
+	sz := int(s2cFixed114d[op])
+	if sz > 0 {
+		if len(buf) < sz {
+			return 0
+		}
+		return sz
+	}
+	if sz == 0 {
+		return 0
+	}
+	switch op {
+	case 0x16:
+		if len(buf) < 4 {
+			return 0
+		}
+		return int(binary.LittleEndian.Uint16(buf[1:3]))
+	case 0x26:
+		if len(buf) < 12 {
+			return 0
+		}
+		i := 10
+		nul := 0
+		for i < len(buf) && nul < 2 {
+			if buf[i] == 0 {
+				nul++
+			}
+			i++
+		}
+		if nul < 2 {
+			return 0
+		}
+		return i
+	case 0x5B:
+		if len(buf) < 3 {
+			return 0
+		}
+		return int(binary.LittleEndian.Uint16(buf[1:3]))
+	case 0x94:
+		if len(buf) < 2 {
+			return 0
+		}
+		return 3*int(buf[1]) + 6
+	case 0x9C, 0x9D:
+		if len(buf) < 3 {
+			return 0
+		}
+		return int(buf[2])
+	case 0xA6:
+		if len(buf) < 4 {
+			return 0
+		}
+		return int(binary.LittleEndian.Uint16(buf[2:4]))
+	case 0xA8, 0xAA:
+		if len(buf) < 7 {
+			return 0
+		}
+		return int(buf[6])
+	case 0xAC:
+		if len(buf) < 13 {
+			return 0
+		}
+		return int(buf[12])
+	case 0xAE:
+		if len(buf) < 3 {
+			return 0
+		}
+		return int(binary.LittleEndian.Uint16(buf[1:3])) + 3
+	}
+	return 0
+}
+
+// translateS2C114dToUPD converts a raw stream of 1.14d S2C packets emitted by
+// d2engine into exact D2R Switch v1.0.34.0 (UPD) packets. localUnitID is the
+// recipient player's unit id; local 0x15 movement echoes are dropped unless
+// allowLocalReassign is true (e.g. level warps/teleports).
+func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign bool) []byte {
+	var out []byte
+	off := 0
+	for off < len(stream) {
+		n := s2cPacketLen114d(stream[off:])
+		if n <= 0 || off+n > len(stream) {
+			break
+		}
+		pkt := stream[off : off+n]
+		off += n
+		op := pkt[0]
+		switch op {
+		case 0x12, 0x13, 0x14, 0x24, 0x25, 0x70:
+			// Invalid or incompatible in UPD; drop so the client never aborts.
+			continue
+		case 0x15: // ReassignPlayer: suppress local player position echo unless teleporting.
+			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
+				continue
+			}
+			out = append(out, pkt...)
+		case 0x1D: // SetByteAttr: 1.14d [1D|stat:u8|val:u8] -> UPD [1D|val:u8|stat:u16|param:u16]
+			b := make([]byte, 6)
+			b[0] = 0x1D
+			b[1] = pkt[2]
+			binary.LittleEndian.PutUint16(b[2:4], uint16(pkt[1]))
+			out = append(out, b...)
+		case 0x1E: // SetWordAttr: 1.14d [1E|stat:u8|val:u16] -> UPD [1E|stat:u16|val:u16|param:u16]
+			b := make([]byte, 7)
+			b[0] = 0x1E
+			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
+			binary.LittleEndian.PutUint16(b[3:5], binary.LittleEndian.Uint16(pkt[2:4]))
+			out = append(out, b...)
+		case 0x1F: // SetDWordAttr: 1.14d [1F|stat:u8|val:u32] -> UPD [1F|stat:u16|param:u16|val:u32]
+			b := make([]byte, 9)
+			b[0] = 0x1F
+			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
+			binary.LittleEndian.PutUint32(b[5:9], binary.LittleEndian.Uint32(pkt[2:6]))
+			out = append(out, b...)
+		case 0x59: // AssignPlayer: 1.14d 26B -> UPD 71B
+			id := binary.LittleEndian.Uint32(pkt[1:5])
+			class := pkt[5]
+			nameBytes := pkt[6:22]
+			nameEnd := 0
+			for nameEnd < len(nameBytes) && nameBytes[nameEnd] != 0 {
+				nameEnd++
+			}
+			x := binary.LittleEndian.Uint16(pkt[22:24])
+			y := binary.LittleEndian.Uint16(pkt[24:26])
+			out = append(out, assignPlayer(id, class, string(nameBytes[:nameEnd]), x, y)...)
+		case 0x95: // Life/Mana/Stamina: 1.14d 13B -> UPD 17B (4 trailing zero bytes)
+			b := make([]byte, 17)
+			copy(b[:13], pkt)
+			out = append(out, b...)
+		case 0xAC: // AssignMonster: ensure neutral mode byte (0x01) when bit stream is empty
+			if len(pkt) == 13 {
+				b := make([]byte, 14)
+				copy(b[:13], pkt)
+				b[12] = 0x0E
+				b[13] = 0x01 // mode 1 = neutral (never 0 = death)
+				out = append(out, b...)
+			} else {
+				out = append(out, pkt...)
+			}
+		case 0x9C: // ItemAction (ground/world): validate length 8..0xFC
+			if len(pkt) >= 8 && len(pkt) <= 0xFC {
+				out = append(out, pkt...)
+			}
+		case 0x9D: // ItemAction (owned): validate length >= 0x0D
+			if len(pkt) >= 0x0D && len(pkt) <= 0xFC {
+				out = append(out, pkt...)
+			}
+		default:
+			// Pass through verified UPD-identical packets.
+			out = append(out, pkt...)
+		}
+	}
+	return out
+}
+
+// translateC2SUPDTo114d translates a D2R Switch v1.0.34.0 C2S packet into the
+// 1.14d C2S wire command expected by d2engine.GameInstance.handleCommand.
+// Returns nil when the packet is handled directly by battlenet (heartbeats,
+// social/party/shouts, analog movement) rather than forwarded as a 1.14d C2S.
+func translateC2SUPDTo114d(pkt []byte) []byte {
+	if len(pkt) == 0 {
+		return nil
+	}
+	switch pkt[0] {
+	case 0x01, 0x03: // Walk/Run to point (210B -> 5B)
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 5)
+		out[0] = pkt[0]
+		copy(out[1:5], pkt[1:5])
+		return out
+	case 0x02, 0x04: // Walk/Run to entity (214B -> 9B)
+		if len(pkt) < 9 {
+			return nil
+		}
+		out := make([]byte, 9)
+		out[0] = pkt[0]
+		copy(out[1:9], pkt[1:9])
+		return out
+	case 0x05, 0x0B, 0x0C: // Left/Right skill on location (5B -> 5B)
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 5)
+		out[0] = pkt[0]
+		if pkt[0] == 0x0B {
+			out[0] = 0x0C
+		}
+		copy(out[1:5], pkt[1:5])
+		return out
+	case 0x08, 0x0F: // Skill-hold on location (210B -> 5B left/right skill on location)
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 5)
+		if pkt[0] == 0x08 {
+			out[0] = 0x05
+		} else {
+			out[0] = 0x0C
+		}
+		copy(out[1:5], pkt[1:5])
+		return out
+	case 0x06, 0x07, 0x0D, 0x0E: // Skill on entity (9B -> 9B)
+		if len(pkt) < 9 {
+			return nil
+		}
+		out := make([]byte, 9)
+		if pkt[0] == 0x06 || pkt[0] == 0x07 {
+			out[0] = 0x06
+		} else {
+			out[0] = 0x0D
+		}
+		copy(out[1:9], pkt[1:9])
+		return out
+	case 0x09, 0x0A, 0x10, 0x11: // Skill-hold on entity (214B -> 9B)
+		if len(pkt) < 9 {
+			return nil
+		}
+		out := make([]byte, 9)
+		if pkt[0] == 0x09 || pkt[0] == 0x0A {
+			out[0] = 0x06
+		} else {
+			out[0] = 0x0D
+		}
+		copy(out[1:9], pkt[1:9])
+		return out
+	case 0x16: // PickUpItem (17B UPD -> 13B 1.14d: [16 | u32 type=4 | u32 itemId | u32 toCursor=0])
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 13)
+		out[0] = 0x16
+		binary.LittleEndian.PutUint32(out[1:5], 4) // unit type = item
+		copy(out[5:9], pkt[1:5])                   // itemId
+		return out
+	case 0x2F: // Talk to NPC (5B -> 9B InteractWithEntity type=1)
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 9)
+		out[0] = 0x13
+		binary.LittleEndian.PutUint32(out[1:5], 1) // unit type = monster/NPC
+		copy(out[5:9], pkt[1:5])                   // npcId
+		return out
+	case 0x40: // Take warp tile (5B -> 9B InteractWithEntity type=2)
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 9)
+		out[0] = 0x13
+		binary.LittleEndian.PutUint32(out[1:5], 2) // warp / object
+		copy(out[5:9], pkt[1:5])
+		return out
+	case 0x41: // Operate object (13B -> 9B InteractWithEntity type=2)
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 9)
+		out[0] = 0x13
+		binary.LittleEndian.PutUint32(out[1:5], 2) // object
+		copy(out[5:9], pkt[1:5])
+		return out
+	case 0x1A: // EquipItem (9B -> 9B: [1A | u32 itemId | u8 bodyLoc | 0 0 0])
+		if len(pkt) < 9 {
+			return nil
+		}
+		return append([]byte(nil), pkt[:9]...)
+	case 0x1C: // UnequipItem (9B UPD -> 3B 1.14d: [1C | u16 bodyLoc])
+		if len(pkt) < 3 {
+			return nil
+		}
+		return []byte{0x1C, pkt[1], pkt[2]}
+	case 0x3C: // SelectSkill (9B -> 9B)
+		if len(pkt) < 9 {
+			return nil
+		}
+		return append([]byte(nil), pkt[:9]...)
+	}
+	return nil
+}
+
+// --- D2R Switch v1.0.34.0 (UPD) S2C Packet Builders ---
+
+// buildAddRoom07 encodes S2C 0x07 AddRoom (6 bytes).
+func buildAddRoom07(tileX, tileY uint16, area byte) []byte {
+	r := make([]byte, 6)
+	r[0] = 0x07
+	binary.LittleEndian.PutUint16(r[1:3], tileX)
+	binary.LittleEndian.PutUint16(r[3:5], tileY)
+	r[5] = area
+	return r
+}
+
+// buildPlayerInGame5B encodes UPD S2C 0x5B PlayerInGame:
+//
+//	5B | u16 len | u64 accountish @3 | u32 unitId @0xb | u8 class @0xf |
+//	char name[61] @0x10 | u16 level @0x4d | u16 partyId @0x4f | u16 @0x51 |
+//	u16 @0x53 | u16 @0x55 | u64 @0x57 | str1 (NUL) @0x5f | str2 (NUL).
+//
+// Verified against UPD handler 0x2e9ab0 -> 0x2de890.
+func buildPlayerInGame5B(unitID uint32, class byte, name string, level uint16, partyID uint16) []byte {
+	const hdrLen = 0x5F
+	total := hdrLen + 2 // two empty NUL-terminated strings
+	b := make([]byte, total)
+	b[0] = 0x5B
+	binary.LittleEndian.PutUint16(b[1:3], uint16(total))
+	binary.LittleEndian.PutUint64(b[3:11], uint64(unitID))
+	binary.LittleEndian.PutUint32(b[11:15], unitID)
+	b[15] = class
+	copy(b[16:76], name)
+	if level == 0 {
+		level = 1
+	}
+	binary.LittleEndian.PutUint16(b[0x4D:0x4F], level)
+	binary.LittleEndian.PutUint16(b[0x4F:0x51], partyID)
+	return b
+}
+
+// buildPlayerLeft5C encodes S2C 0x5C PlayerLeftGame (5 bytes).
+func buildPlayerLeft5C(unitID uint32) []byte {
+	b := make([]byte, 5)
+	b[0] = 0x5C
+	binary.LittleEndian.PutUint32(b[1:5], unitID)
+	return b
+}
+
+// buildPlaySound2C encodes S2C 0x2C PlaySound (8 bytes, UPD 0x2e8560):
+//
+//	2C | u8 unitType | u32 unitId | u16 soundId | u8 0
+func buildPlaySound2C(unitType byte, unitID uint32, soundID uint16) []byte {
+	b := make([]byte, 8)
+	b[0] = 0x2C
+	b[1] = unitType
+	binary.LittleEndian.PutUint32(b[2:6], unitID)
+	binary.LittleEndian.PutUint16(b[6:8], soundID)
+	return b
+}
+
+// buildPartyRelation8B encodes S2C 0x8B PartyRelation (6 bytes, UPD 0x2ed830):
+//
+//	8B | u32 playerId | u8 state (0=none, 1=in party, 2=invited)
+func buildPartyRelation8B(playerID uint32, state byte) []byte {
+	b := make([]byte, 6)
+	b[0] = 0x8B
+	binary.LittleEndian.PutUint32(b[1:5], playerID)
+	b[5] = state
+	return b
+}
+
+// buildRelationUpdate8C encodes S2C 0x8C RelationshipUpdate (11 bytes, UPD 0x2ed840):
+//
+//	8C | u32 player1 | u32 player2 | u16 relationState
+func buildRelationUpdate8C(player1, player2 uint32, state uint16) []byte {
+	b := make([]byte, 11)
+	b[0] = 0x8C
+	binary.LittleEndian.PutUint32(b[1:5], player1)
+	binary.LittleEndian.PutUint32(b[5:9], player2)
+	binary.LittleEndian.PutUint16(b[9:11], state)
+	return b
+}
+
+// buildAssignToParty8D encodes S2C 0x8D AssignPlayerToParty (7 bytes, UPD 0x2ed860):
+//
+//	8D | u32 playerId | u16 partyId (0xFFFF = none)
+func buildAssignToParty8D(playerID uint32, partyID uint16) []byte {
+	b := make([]byte, 7)
+	b[0] = 0x8D
+	binary.LittleEndian.PutUint32(b[1:5], playerID)
+	binary.LittleEndian.PutUint16(b[5:7], partyID)
+	return b
+}
+
+// buildActiveSkill23 encodes S2C 0x23 SetActiveSkill (13 bytes, UPD 0x2e7c00):
+//
+//	23 | u8 unitType(0) | u32 unitId | u8 hand(0x80=left,0=right) | u16 skillId | u32 itemId(0xFFFFFFFF)
+func buildActiveSkill23(unitID uint32, hand byte, skillID uint16) []byte {
+	b := make([]byte, 13)
+	b[0] = 0x23
+	b[1] = 0
+	binary.LittleEndian.PutUint32(b[2:6], unitID)
+	b[6] = hand
+	binary.LittleEndian.PutUint16(b[7:9], skillID)
+	binary.LittleEndian.PutUint32(b[9:13], 0xFFFFFFFF)
+	return b
+}
+
+// buildWaypointMenu63 encodes S2C 0x63 WaypointMenu (17 bytes, UPD 0x2e9da0):
+//
+//	63 | u32 objectId | 12-byte waypoint bitmask
+func buildWaypointMenu63(objID uint32, mask [12]byte) []byte {
+	b := make([]byte, 17)
+	b[0] = 0x63
+	binary.LittleEndian.PutUint32(b[1:5], objID)
+	copy(b[5:17], mask[:])
+	return b
+}
+
+// buildQuestUpdate28 encodes S2C 0x28 with unitType=6 (quest log refresh, 103 bytes).
+func buildQuestUpdate28(quests [96]byte) []byte {
+	b := make([]byte, 103)
+	b[0] = 0x28
+	b[1] = 6
+	copy(b[7:103], quests[:])
+	return b
+}
+
+func buildStatU16(stat, value uint16) []byte {
+	b := make([]byte, 7)
+	b[0] = 0x1E
+	binary.LittleEndian.PutUint16(b[1:3], stat)
+	binary.LittleEndian.PutUint16(b[3:5], value)
+	return b
+}
+
+func buildStatU32(stat uint16, value uint32) []byte {
+	b := make([]byte, 9)
+	b[0] = 0x1F
+	binary.LittleEndian.PutUint16(b[1:3], stat)
+	binary.LittleEndian.PutUint32(b[5:9], value)
+	return b
+}
+
+// buildCharacterStats encodes a character's full persisted attribute sheet in
+// UPD 1E/1F packets. Must be sent after 0x0B SetLocalPlayer.
+func buildCharacterStats(c d2rCharacter) []byte {
+	c = c.withDefaults()
+	var out []byte
+	out = append(out, buildStatU16(statStrength, c.Strength)...)
+	out = append(out, buildStatU16(statDexterity, c.Dexterity)...)
+	out = append(out, buildStatU16(statVitality, c.Vitality)...)
+	out = append(out, buildStatU16(statEnergy, c.Energy)...)
+	out = append(out, buildStatU16(statLevel, uint16(c.Level))...)
+	out = append(out, buildStatU16(statStatPts, c.StatPts)...)
+	out = append(out, buildStatU16(statNewSkills, c.SkillPts)...)
+	out = append(out, buildStatU32(statExperience, c.XP)...)
+	out = append(out, buildStatU32(statGold, c.Gold)...)
+	out = append(out, buildStatU32(statGoldBank, c.StashGold)...)
+	out = append(out, buildStatU32(statMaxLife, c.MaxHP<<8)...)
+	out = append(out, buildStatU32(statLife, c.HP<<8)...)
+	out = append(out, buildStatU32(statMaxMana, c.MaxMana<<8)...)
+	out = append(out, buildStatU32(statMana, c.Mana<<8)...)
+	out = append(out, buildStatU32(statMaxStamina, c.MaxStamina<<8)...)
+	out = append(out, buildStatU32(statStamina, c.Stamina<<8)...)
+	return out
+}

@@ -308,6 +308,7 @@ func main() {
 
 	log.Printf("battlenet web tier on %s (geo, telemetry-in, account)", addr)
 
+	startD2Engine(listeners.ctx)
 	go gatewaySink(listeners.ctx, env("BATTLENET_GATEWAY_ADDR", ":21501"))
 	go gameServer(listeners.ctx, env("BATTLENET_GAME_ADDR", ":21503"))
 	if certFile := env("BATTLENET_GAME_TLS_CERT", ""); certFile != "" {

@@ -1,0 +1,615 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Clean-room d2engine subprocess bridge.
+//
+// When BATTLENET_D2_DATA_DIR is set (pointing to a runtime directory holding
+// excel/*.txt, strings/*.tbl, blobs/{ds1_blob.bin,dt1_blob.bin,PresetObjectTable.bin})
+// and the d2engine binary is present, battlenet starts one persistent d2engine
+// process and routes every live D2R game through it for full 5-act DRLG map
+// generation, monster AI, combat, skills, TreasureClass loot, warps, and
+// character progression.
+//
+// When BATTLENET_D2_DATA_DIR is unset (e.g. unit tests or minimal deploys),
+// engineAvailable() returns false and battlenet serves its built-in pure-Go
+// social Act I town world without error.
+
+const (
+	engOpCreateGame   = 0x01
+	engOpDestroyGame  = 0x02
+	engOpAddClient    = 0x03
+	engOpRemoveClient = 0x04
+	engOpClientCmd    = 0x05
+	engOpClientPos    = 0x06
+	engOpClientStat   = 0x07
+	engOpClientWarp   = 0x08
+	engOpTickAll      = 0x09
+	engOpQuerySnap    = 0x0A
+	engOpPing         = 0x0B
+
+	engRepGameCreated  = 0x81
+	engRepOK           = 0x82
+	engRepClientJoined = 0x83
+	engRepClientSnap   = 0x84
+	engRepTickDone     = 0x89
+	engRepPong         = 0x8B
+	engEvtS2CPackets   = 0x90
+	engEvtLevelRooms   = 0x91
+	engEvtGameEvent    = 0x92
+
+	engEventMonsterKill = 1
+	engEventBossKill    = 2
+	engEventLevelUp     = 3
+	engEventActClear    = 4
+)
+
+type engineRoom struct {
+	TileX uint16
+	TileY uint16
+	Area  byte
+}
+
+type engineJoinResult struct {
+	GameID     uint32
+	ConnID     uint32
+	PlayerGUID uint32
+	Act        byte
+	LevelID    uint16
+	Seed       uint32
+	X, Y       uint16
+	Rooms      []engineRoom
+	Burst114d  []byte
+}
+
+type engineLevelRooms struct {
+	GameID  uint32
+	ConnID  uint32
+	Act     byte
+	LevelID uint16
+	Seed    uint32
+	X, Y    uint16
+	Rooms   []engineRoom
+}
+
+type engineS2C struct {
+	GameID  uint32
+	ConnID  uint32
+	Raw114d []byte
+}
+
+type engineEvent struct {
+	GameID uint32
+	ConnID uint32
+	Kind   byte
+	Arg1   uint32
+	Arg2   uint32
+}
+
+type charSnapshot struct {
+	GameID     uint32
+	ConnID     uint32
+	Level      uint64
+	Strength   uint16
+	Dexterity  uint16
+	Vitality   uint16
+	Energy     uint16
+	HP         uint32
+	MaxHP      uint32
+	Mana       uint32
+	MaxMana    uint32
+	Stamina    uint32
+	MaxStamina uint32
+	Gold       uint32
+	XP         uint32
+	StatPts    uint16
+	SkillPts   uint16
+	CurrentAct byte
+}
+
+type d2EngineProc struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  *bufio.Reader
+	binPath string
+	dataDir string
+	alive   bool
+}
+
+var (
+	d2Engine     *d2EngineProc
+	d2EngineOnce sync.Once
+)
+
+func resolveEngineBin() string {
+	if p := os.Getenv("BATTLENET_D2_ENGINE_BIN"); p != "" {
+		return p
+	}
+	for _, cand := range []string{
+		"/d2engine",
+		"./d2engine",
+		"./engine/zig-out/bin/d2engine",
+		filepath.Join("..", "..", "engine", "zig-out", "bin", "d2engine"),
+	} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// startD2Engine initializes the clean-room d2engine subprocess when
+// BATTLENET_D2_DATA_DIR is configured. Safe to call even without data: logs
+// and stays in built-in social-town mode.
+func startD2Engine(ctx context.Context) {
+	d2EngineOnce.Do(func() {
+		dataDir := os.Getenv("BATTLENET_D2_DATA_DIR")
+		if dataDir == "" {
+			log.Printf("D2ENGINE: BATTLENET_D2_DATA_DIR unset; running built-in social-town world")
+			return
+		}
+		bin := resolveEngineBin()
+		if bin == "" {
+			log.Printf("D2ENGINE: BATTLENET_D2_DATA_DIR set but d2engine binary not found; running built-in social-town world")
+			return
+		}
+		p := &d2EngineProc{binPath: bin, dataDir: dataDir}
+		if err := p.spawnLocked(); err != nil {
+			log.Printf("D2ENGINE: failed to start %s: %v; falling back to built-in social-town world", bin, err)
+			return
+		}
+		d2Engine = p
+		log.Printf("D2ENGINE: running clean-room 5-act engine (%s, data=%s)", bin, dataDir)
+		context.AfterFunc(ctx, func() { p.close() })
+		go runEngineTicker(ctx)
+	})
+}
+
+func engineAvailable() bool {
+	return d2Engine != nil
+}
+
+func (p *d2EngineProc) spawnLocked() error {
+	cmd := exec.Command(p.binPath)
+	cmd.Env = append(os.Environ(), "BATTLENET_D2_DATA_DIR="+p.dataDir)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	p.cmd = cmd
+	p.stdin = stdin
+	p.stdout = bufio.NewReaderSize(stdout, 256*1024)
+	p.alive = true
+
+	// Verify liveness with PING/PONG.
+	if err := p.writeFrameLocked(engOpPing, nil); err != nil {
+		p.killLocked()
+		return err
+	}
+	op, _, err := p.readFrameLocked()
+	if err != nil || op != engRepPong {
+		p.killLocked()
+		return errors.New("d2engine failed ping handshake")
+	}
+	return nil
+}
+
+func (p *d2EngineProc) killLocked() {
+	p.alive = false
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	if p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+		_ = p.cmd.Wait()
+	}
+	p.cmd = nil
+	p.stdin = nil
+	p.stdout = nil
+}
+
+func (p *d2EngineProc) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.killLocked()
+}
+
+func (p *d2EngineProc) ensureAliveLocked() error {
+	if p.alive {
+		return nil
+	}
+	return p.spawnLocked()
+}
+
+func (p *d2EngineProc) writeFrameLocked(op byte, body []byte) error {
+	var hdr [5]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(body)+1))
+	hdr[4] = op
+	if _, err := p.stdin.Write(hdr[:]); err != nil {
+		p.killLocked()
+		return err
+	}
+	if len(body) > 0 {
+		if _, err := p.stdin.Write(body); err != nil {
+			p.killLocked()
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *d2EngineProc) readFrameLocked() (byte, []byte, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(p.stdout, lenBuf[:]); err != nil {
+		p.killLocked()
+		return 0, nil, err
+	}
+	n := binary.LittleEndian.Uint32(lenBuf[:])
+	if n == 0 || n > 16*1024*1024 {
+		p.killLocked()
+		return 0, nil, errors.New("invalid engine frame length")
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(p.stdout, buf); err != nil {
+		p.killLocked()
+		return 0, nil, err
+	}
+	return buf[0], buf[1:], nil
+}
+
+func parseRooms(body []byte, count int) ([]engineRoom, int) {
+	rooms := make([]engineRoom, 0, count)
+	off := 0
+	for i := 0; i < count && off+5 <= len(body); i++ {
+		rooms = append(rooms, engineRoom{
+			TileX: binary.LittleEndian.Uint16(body[off : off+2]),
+			TileY: binary.LittleEndian.Uint16(body[off+2 : off+4]),
+			Area:  body[off+4],
+		})
+		off += 5
+	}
+	return rooms, off
+}
+
+func parseLevelRoomsFrame(body []byte) (engineLevelRooms, bool) {
+	if len(body) < 21 {
+		return engineLevelRooms{}, false
+	}
+	rcount := int(binary.LittleEndian.Uint16(body[19:21]))
+	rooms, _ := parseRooms(body[21:], rcount)
+	return engineLevelRooms{
+		GameID:  binary.LittleEndian.Uint32(body[0:4]),
+		ConnID:  binary.LittleEndian.Uint32(body[4:8]),
+		Act:     body[8],
+		LevelID: binary.LittleEndian.Uint16(body[9:11]),
+		Seed:    binary.LittleEndian.Uint32(body[11:15]),
+		X:       binary.LittleEndian.Uint16(body[15:17]),
+		Y:       binary.LittleEndian.Uint16(body[17:19]),
+		Rooms:   rooms,
+	}, true
+}
+
+func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
+	if len(body) < 54 {
+		return nil, false
+	}
+	return &charSnapshot{
+		GameID:     binary.LittleEndian.Uint32(body[0:4]),
+		ConnID:     binary.LittleEndian.Uint32(body[4:8]),
+		Level:      uint64(body[8]),
+		Strength:   binary.LittleEndian.Uint16(body[9:11]),
+		Dexterity:  binary.LittleEndian.Uint16(body[11:13]),
+		Vitality:   binary.LittleEndian.Uint16(body[13:15]),
+		Energy:     binary.LittleEndian.Uint16(body[15:17]),
+		HP:         binary.LittleEndian.Uint32(body[17:21]),
+		MaxHP:      binary.LittleEndian.Uint32(body[21:25]),
+		Mana:       binary.LittleEndian.Uint32(body[25:29]),
+		MaxMana:    binary.LittleEndian.Uint32(body[29:33]),
+		Stamina:    binary.LittleEndian.Uint32(body[33:37]),
+		MaxStamina: binary.LittleEndian.Uint32(body[37:41]),
+		Gold:       binary.LittleEndian.Uint32(body[41:45]),
+		XP:         binary.LittleEndian.Uint32(body[45:49]),
+		StatPts:    binary.LittleEndian.Uint16(body[49:51]),
+		SkillPts:   binary.LittleEndian.Uint16(body[51:53]),
+		CurrentAct: body[53],
+	}, true
+}
+
+func engineCreateGame(gameID, seed uint32, difficulty, act byte) bool {
+	if d2Engine == nil {
+		return false
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if err := d2Engine.ensureAliveLocked(); err != nil {
+		return false
+	}
+	var body [10]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], seed)
+	body[8] = difficulty
+	body[9] = act
+	if err := d2Engine.writeFrameLocked(engOpCreateGame, body[:]); err != nil {
+		return false
+	}
+	op, rep, err := d2Engine.readFrameLocked()
+	return err == nil && op == engRepGameCreated && len(rep) >= 5 && rep[4] == 1
+}
+
+func engineDestroyGame(gameID uint32) {
+	if d2Engine == nil {
+		return
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return
+	}
+	var body [4]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	if err := d2Engine.writeFrameLocked(engOpDestroyGame, body[:]); err != nil {
+		return
+	}
+	_, _, _ = d2Engine.readFrameLocked()
+}
+
+func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, bool) {
+	if d2Engine == nil {
+		return nil, false
+	}
+	c = c.withDefaults()
+	name := c.Name
+	if len(name) > 60 {
+		name = name[:60]
+	}
+	body := make([]byte, 55+len(name))
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	body[8] = byte(c.Class)
+	body[9] = byte(c.Level)
+	binary.LittleEndian.PutUint16(body[10:12], c.Strength)
+	binary.LittleEndian.PutUint16(body[12:14], c.Dexterity)
+	binary.LittleEndian.PutUint16(body[14:16], c.Vitality)
+	binary.LittleEndian.PutUint16(body[16:18], c.Energy)
+	binary.LittleEndian.PutUint32(body[18:22], c.HP)
+	binary.LittleEndian.PutUint32(body[22:26], c.MaxHP)
+	binary.LittleEndian.PutUint32(body[26:30], c.Mana)
+	binary.LittleEndian.PutUint32(body[30:34], c.MaxMana)
+	binary.LittleEndian.PutUint32(body[34:38], c.Stamina)
+	binary.LittleEndian.PutUint32(body[38:42], c.MaxStamina)
+	binary.LittleEndian.PutUint32(body[42:46], c.Gold)
+	binary.LittleEndian.PutUint32(body[46:50], c.XP)
+	binary.LittleEndian.PutUint16(body[50:52], c.StatPts)
+	binary.LittleEndian.PutUint16(body[52:54], c.SkillPts)
+	body[54] = byte(len(name))
+	copy(body[55:], name)
+
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if err := d2Engine.ensureAliveLocked(); err != nil {
+		return nil, false
+	}
+	if err := d2Engine.writeFrameLocked(engOpAddClient, body); err != nil {
+		return nil, false
+	}
+	op, rep, err := d2Engine.readFrameLocked()
+	if err != nil || op != engRepClientJoined || len(rep) < 29 {
+		return nil, false
+	}
+	rcount := int(binary.LittleEndian.Uint16(rep[23:25]))
+	rooms, consumed := parseRooms(rep[25:], rcount)
+	off := 25 + consumed
+	var burst []byte
+	if off+4 <= len(rep) {
+		blen := int(binary.LittleEndian.Uint32(rep[off : off+4]))
+		off += 4
+		if off+blen <= len(rep) {
+			burst = append([]byte(nil), rep[off:off+blen]...)
+		}
+	}
+	return &engineJoinResult{
+		GameID:     binary.LittleEndian.Uint32(rep[0:4]),
+		ConnID:     binary.LittleEndian.Uint32(rep[4:8]),
+		PlayerGUID: binary.LittleEndian.Uint32(rep[8:12]),
+		Act:        rep[12],
+		LevelID:    binary.LittleEndian.Uint16(rep[13:15]),
+		Seed:       binary.LittleEndian.Uint32(rep[15:19]),
+		X:          binary.LittleEndian.Uint16(rep[19:21]),
+		Y:          binary.LittleEndian.Uint16(rep[21:23]),
+		Rooms:      rooms,
+		Burst114d:  burst,
+	}, true
+}
+
+func engineRemoveClient(gameID, connID uint32) (*charSnapshot, bool) {
+	if d2Engine == nil {
+		return nil, false
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return nil, false
+	}
+	var body [8]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	if err := d2Engine.writeFrameLocked(engOpRemoveClient, body[:]); err != nil {
+		return nil, false
+	}
+	op, rep, err := d2Engine.readFrameLocked()
+	if err != nil || op != engRepClientSnap {
+		return nil, false
+	}
+	return parseSnapshotFrame(rep)
+}
+
+func engineClientCmd(gameID, connID uint32, raw114d []byte) {
+	if d2Engine == nil || len(raw114d) == 0 {
+		return
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return
+	}
+	body := make([]byte, 8+len(raw114d))
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	copy(body[8:], raw114d)
+	_ = d2Engine.writeFrameLocked(engOpClientCmd, body)
+}
+
+func engineClientPos(gameID, connID uint32, x, y uint16) {
+	if d2Engine == nil {
+		return
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return
+	}
+	var body [12]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	binary.LittleEndian.PutUint16(body[8:10], x)
+	binary.LittleEndian.PutUint16(body[10:12], y)
+	_ = d2Engine.writeFrameLocked(engOpClientPos, body[:])
+}
+
+func engineClientStat(gameID, connID uint32, statID, count uint16) (*charSnapshot, bool) {
+	if d2Engine == nil {
+		return nil, false
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return nil, false
+	}
+	var body [12]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	binary.LittleEndian.PutUint16(body[8:10], statID)
+	binary.LittleEndian.PutUint16(body[10:12], count)
+	if err := d2Engine.writeFrameLocked(engOpClientStat, body[:]); err != nil {
+		return nil, false
+	}
+	op, rep, err := d2Engine.readFrameLocked()
+	if err != nil || op != engRepClientSnap {
+		return nil, false
+	}
+	return parseSnapshotFrame(rep)
+}
+
+func engineClientWarp(gameID, connID uint32, destLevel uint16) {
+	if d2Engine == nil {
+		return
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return
+	}
+	var body [10]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	binary.LittleEndian.PutUint16(body[8:10], destLevel)
+	_ = d2Engine.writeFrameLocked(engOpClientWarp, body[:])
+}
+
+func engineTickAll(gameID uint32) ([]engineS2C, []engineLevelRooms, []engineEvent) {
+	if d2Engine == nil {
+		return nil, nil, nil
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return nil, nil, nil
+	}
+	var body [4]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	if err := d2Engine.writeFrameLocked(engOpTickAll, body[:]); err != nil {
+		return nil, nil, nil
+	}
+	var pkts []engineS2C
+	var rooms []engineLevelRooms
+	var events []engineEvent
+	for {
+		op, rep, err := d2Engine.readFrameLocked()
+		if err != nil {
+			return pkts, rooms, events
+		}
+		switch op {
+		case engRepTickDone:
+			return pkts, rooms, events
+		case engEvtS2CPackets:
+			if len(rep) > 8 {
+				pkts = append(pkts, engineS2C{
+					GameID:  binary.LittleEndian.Uint32(rep[0:4]),
+					ConnID:  binary.LittleEndian.Uint32(rep[4:8]),
+					Raw114d: append([]byte(nil), rep[8:]...),
+				})
+			}
+		case engEvtLevelRooms:
+			if lr, ok := parseLevelRoomsFrame(rep); ok {
+				rooms = append(rooms, lr)
+			}
+		case engEvtGameEvent:
+			if len(rep) >= 17 {
+				events = append(events, engineEvent{
+					GameID: binary.LittleEndian.Uint32(rep[0:4]),
+					ConnID: binary.LittleEndian.Uint32(rep[4:8]),
+					Kind:   rep[8],
+					Arg1:   binary.LittleEndian.Uint32(rep[9:13]),
+					Arg2:   binary.LittleEndian.Uint32(rep[13:17]),
+				})
+			}
+		}
+	}
+}
+
+func runEngineTicker(ctx context.Context) {
+	ticker := time.NewTicker(40 * time.Millisecond) // 25 fps Diablo II game loop
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !hasActiveEngineWorlds() {
+				continue
+			}
+			pkts, rooms, events := engineTickAll(0)
+			for _, lr := range rooms {
+				dispatchEngineLevelRooms(lr)
+			}
+			for _, p := range pkts {
+				dispatchEngineS2C(p)
+			}
+			for _, ev := range events {
+				dispatchEngineEvent(ev)
+			}
+		}
+	}
+}

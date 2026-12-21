@@ -567,6 +567,42 @@ func loadGameDetailTune() gameDetailTune {
 func gameDetailBody(name string) ([]byte, gameDetailTune) {
 	t := loadGameDetailTune()
 
+	// If no research override file is active and a real live game exists, build
+	// the live GameDetailResponse from the game record and seated world players.
+	if t.Field1 == nil && t.Field2 == "" && t.Field3 == 0 && t.Field4 == 0 && t.Field5 == "" &&
+		t.Field6 == 0 && t.Field7 == 0 && t.Field8 == 0 && t.Players == 0 {
+		if rec, ok := lookupGame(name); ok {
+			elapsed := uint64(time.Since(rec.CreatedAt).Seconds())
+			if elapsed == 0 {
+				elapsed = 1
+			}
+			players := liveWorldPlayers(rec.ID)
+			creatorLvl := uint64(1)
+			if len(players) > 0 && players[0].Level > 0 {
+				creatorLvl = uint64(players[0].Level)
+			}
+			levelDiff := rec.LevelDiff
+			if levelDiff == 0 {
+				levelDiff = 99
+			}
+			out := pbBytes(1, []byte(rec.DisplayName))
+			out = append(out, pbVarint(4, elapsed)...)
+			out = append(out, pbVarint(6, creatorLvl)...)
+			out = append(out, pbVarint(7, levelDiff)...)
+			for _, pl := range players {
+				entry := pbBytes(1, []byte(pl.Name))
+				entry = append(entry, pbVarint(2, uint64(pl.Class))...)
+				entry = append(entry, pbVarint(3, uint64(pl.Level))...)
+				out = append(out, pbBytes(9, entry)...)
+			}
+			t.Field4 = elapsed
+			t.Field6 = creatorLvl
+			t.Field7 = levelDiff
+			t.Players = len(players)
+			return out, t
+		}
+	}
+
 	first := name
 	if t.Field1 != nil {
 		first = *t.Field1
@@ -657,12 +693,22 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			return nil, false
 		}
 		body := gameJoinBody(rec.Host, rec.ID)
-		rememberPendingJoin(s.subject, req.CharacterID, rec.ID)
+		rememberPendingJoin(s.subject, req.CharacterID, rec.ID, byte(rec.Difficulty))
 		if c, ok := findCharacter(s.subject, req.CharacterID); ok {
 			stampGameCharacter(rec, s.subject, c.runtimeFlags())
 		}
-		log.Printf("D2RSVC %s: GameJoin %s -> host=%s port=%d id=%d (%d-byte body)",
-			s.remote, redact.Tag(req.Key), rec.Host, rec.Port, rec.ID, len(body))
+		log.Printf("D2RSVC %s: GameJoin %s -> host=%s port=%d id=%d diff=%d (%d-byte body)",
+			s.remote, redact.Tag(req.Key), rec.Host, rec.Port, rec.ID, rec.Difficulty, len(body))
+		return body, true
+	case gameCreateCan:
+		log.Printf("D2RSVC %s: GameCreateCancel acknowledged", s.remote)
+		return []byte{}, true
+	case gameGetSitePings:
+		// Return a single OpenPak site entry so client ping icons populate cleanly.
+		site := pbBytes(1, []byte("openpak"))
+		site = append(site, pbBytes(2, []byte(env("BATTLENET_GAME_HOST", defaultGameHost)))...)
+		body := pbBytes(1, site)
+		log.Printf("D2RSVC %s: GameGetSitePingList -> 1 site (%d-byte body)", s.remote, len(body))
 		return body, true
 	case gameListAll:
 		f := parseGameListRequest(h.body)

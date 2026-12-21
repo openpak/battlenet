@@ -199,10 +199,10 @@ func TestPendingJoinsQueuePerAccount(t *testing.T) {
 
 	ca, _ := addCharacter("1001", d2rCharacter{Name: "Hosta", Class: 4})
 	cb, _ := addCharacter("1002", d2rCharacter{Name: "Joina", Class: 1})
-	rememberPendingJoin("1001", ca.ID, 5)
-	rememberPendingJoin("1002", cb.ID, 5)
+	rememberPendingJoin("1001", ca.ID, 5, 0)
+	rememberPendingJoin("1002", cb.ID, 5, 0)
 	// An ID from another account's roster resolves to nothing.
-	rememberPendingJoin("1002", ca.ID, 5)
+	rememberPendingJoin("1002", ca.ID, 5, 0)
 
 	first, second, third := takePendingJoin(), takePendingJoin(), takePendingJoin()
 	if first.subject != "1001" || first.name != "Hosta" || second.subject != "1002" || second.name != "Joina" {

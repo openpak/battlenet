@@ -3,12 +3,12 @@
 ## Image and build
 
 - Image: `ghcr.io/openpak/battlenet`, built for amd64 and arm64.
-- Dockerfile: `golang:1.26-alpine` build stage running
-  `go build -trimpath -ldflags="-s -w" -o /out/battlenet ./cmd/battlenet`;
-  runtime `gcr.io/distroless/static`, `USER nonroot:nonroot`,
-  `ENTRYPOINT ["/battlenet"]`.
-- `EXPOSE 21500 21501`. The game-server listener on `:21503` is not in
-  `EXPOSE`.
+- Dockerfile: multi-stage build — `golang:1.26-alpine` builds `/battlenet`
+  (`CGO_ENABLED=0`), and `alpine:3.21` with SHA-256-verified Zig 0.17.1 compiles
+  the static musl `/d2engine` binary from `engine/` (clean-room MIT `libd2` core
+  with zero proprietary assets); runtime `gcr.io/distroless/static`,
+  `USER nonroot:nonroot`, `ENTRYPOINT ["/battlenet"]`.
+- `EXPOSE 21500 21501 21503`.
 - Plain HTTP inside the pod network. Traefik terminates the guest's TLS for
   the three hostnames, the same arrangement as the among-us front.
 - Release: a `v*.*.*` tag publishes `:<version>`, `:<major>.<minor>` and
@@ -57,8 +57,9 @@ working configuration and its history are kept in the maintainers' private notes
 | `NX_INTERNAL_URL`, `NX_INTERNAL_KEY` | nx-baas internal API (default `http://openpak-nx-baas:20070`) asked `/internal/title-version` at every gateway login; the verdict is logged as `VERSION ...`, and any failure means allowed |
 | `BATTLENET_GAME_UPDATE_PUSH` | Probe: after SetGameVersion, push GameVersion.GameUpdateRequired to a player whose login was outdated (off by default; what the title shows is untested, see `d2r-protocol.md`) |
 | `BATTLENET_CHECK_TOKEN_TEMPLATE` | Full check_token JSON template with `${UID}`, overriding the built-in shape |
-| `BATTLENET_DATABASE_URL` | Postgres (pool of 3) holding the Battle.net-subject to BAAS-user-id map and the rewards session clock, so a restart loses neither. Unset only for local runs (memory only). The service waits up to a minute for Postgres at boot and exits if it is unreachable |
-| `REWARDS_EVENTS_URL`, `REWARDS_EVENTS_KEY` | Rewards events (unset = off). Sends `game_sessions.diablo-ii-resurrected`: a player counts once per D2R game after 3 unbroken minutes seated in the game server with at least one other seated player (`REWARDS_SESSION_MIN` overrides). Identity is the Switch BAAS user id proven by the verified id_token at check_token; accounts without one are not counted |
+| `BATTLENET_D2_DATA_DIR`, `BATTLENET_D2_ENGINE_BIN` | Optional runtime data pack directory (`excel/*.txt`, `strings/*.tbl`, `blobs/{ds1_blob.bin,dt1_blob.bin,PresetObjectTable.bin}`) and engine binary path (defaults to `/d2engine`). When set, every D2R game runs the full 5-act clean-room engine (DRLG room generation, monsters, combat, skills, warps, item drops, XP and progression) translated to D2R Switch v1.0.34.0 wire packets; when unset, the service runs its built-in social Act I town world. Zero proprietary game files are committed to this repository or baked into the container image |
+| `BATTLENET_DATABASE_URL` | Postgres (pool of 3) holding D2R characters (including persisted stats, level, XP, gold, progression, quests and waypoints), the Battle.net-subject to BAAS-user-id map and the rewards session clock. Unset only for local runs (`BATTLENET_ALLOW_FILE_STORE=1`). The service waits up to a minute for Postgres at boot and exits if it is unreachable |
+| `REWARDS_EVENTS_URL`, `REWARDS_EVENTS_KEY` | Rewards events (unset = off). Emits `game_sessions.diablo-ii-resurrected` (3 unbroken minutes seated with another player), `d2r_party_sessions` (forming an active in-game party), `d2r_bosses_slain` (Act bosses defeated online), `d2r_levels_gained` (online character level-ups), and `d2r_acts_cleared` (Acts completed online). Identity is the Switch BAAS user id proven at check_token |
 
 ## Account erasure
 

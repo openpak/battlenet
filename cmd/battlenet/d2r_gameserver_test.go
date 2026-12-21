@@ -10,7 +10,7 @@ import (
 // The one check: the server speaks first, accepts the logon, answers flags with
 // bit 0x4, then `00`, then `02` after the first ping and pongs it.
 func TestGameServerHandshake(t *testing.T) {
-	rememberPendingJoin("", 999, 7) // unknown character: falls back to "Player"
+	rememberPendingJoin("", 999, 7, 0) // unknown character: falls back to "Player"
 	server, client := net.Pipe()
 	go serveGame(server)
 
@@ -55,7 +55,7 @@ func TestGameServerHandshake(t *testing.T) {
 		}
 		ids = append(ids, head[0])
 	}
-	want := []byte{0x8F, 0x01, 0x00, 0x8F, 0x03, 0x8F, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x8F, 0x59, 0x8F, 0x0B, 0x8F, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x8F, 0x04}
+	want := []byte{0x8F, 0x01, 0x00, 0x8F, 0x03, 0x8F, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x8F, 0x59, 0x8F, 0x0B, 0x8F, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x8F, 0x04}
 	if string(ids) != string(want) {
 		t.Fatalf("sequence = %x, want %x", ids, want)
 	}
@@ -66,6 +66,11 @@ func TestGameServerHandshake(t *testing.T) {
 	npcs := make([]byte, 14*len(townNPCs))
 	if _, err := io.ReadFull(client, npcs); err != nil || npcs[0] != 0xAC || npcs[12] != 0x0e || npcs[13] != 0x01 || npcs[14] != 0xAC {
 		t.Fatalf("npc assignments = %x %v", npcs, err)
+	}
+	// enterTown announces self on the Party/Roster screen (5B, 0x61 bytes).
+	roster := make([]byte, 0x61)
+	if _, err := io.ReadFull(client, roster); err != nil || roster[0] != 0x5B || binary.LittleEndian.Uint16(roster[1:3]) != 0x61 {
+		t.Fatalf("self roster 5B = %x %v", roster[:16], err)
 	}
 	// a long walk packet must be consumed whole, then talking to an NPC opens its dialog
 	walk := make([]byte, 210)

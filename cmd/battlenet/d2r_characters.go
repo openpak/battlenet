@@ -23,6 +23,7 @@ const (
 	charDelete         = uint32(0xa1d52098)
 	charReadList       = uint32(0x47821811)
 	charUse            = uint32(0x6a706ac6)
+	charConvert        = uint32(0xb0a7dad2)
 	gameManagementHash = uint32(0x110f2741)
 	gameGetSitePings   = uint32(0xbb6dcaa4)
 )
@@ -32,6 +33,11 @@ const (
 // the wire. A classic create sent 0a07 "Hansolo" 10 04 18 00 (no field 4);
 // an expansion create sent 0a07 "Hansolo" 10 04 18 00 20 02 (field 4 = 2).
 // Field 4's name is unsettled; its value is preserved verbatim.
+//
+// Gameplay progression fields (Strength..Waypoints) are persisted in Postgres
+// d2r_characters JSONB alongside the roster metadata; zero values default to
+// classic class starting stats via withDefaults() so existing rows remain
+// backwards-compatible.
 type d2rCharacter struct {
 	Name   string
 	Class  uint64
@@ -39,6 +45,104 @@ type d2rCharacter struct {
 	Field4 uint64
 	ID     uint64
 	Level  uint64
+
+	Strength    uint16   `json:"strength,omitempty"`
+	Dexterity   uint16   `json:"dexterity,omitempty"`
+	Vitality    uint16   `json:"vitality,omitempty"`
+	Energy      uint16   `json:"energy,omitempty"`
+	HP          uint32   `json:"hp,omitempty"`
+	MaxHP       uint32   `json:"max_hp,omitempty"`
+	Mana        uint32   `json:"mana,omitempty"`
+	MaxMana     uint32   `json:"max_mana,omitempty"`
+	Stamina     uint32   `json:"stamina,omitempty"`
+	MaxStamina  uint32   `json:"max_stamina,omitempty"`
+	Gold        uint32   `json:"gold,omitempty"`
+	StashGold   uint32   `json:"stash_gold,omitempty"`
+	XP          uint32   `json:"xp,omitempty"`
+	StatPts     uint16   `json:"stat_pts,omitempty"`
+	SkillPts    uint16   `json:"skill_pts,omitempty"`
+	CurrentAct  byte     `json:"current_act,omitempty"`
+	Progression uint64   `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
+	Quests      [96]byte `json:"quests,omitempty"`
+	Waypoints   [12]byte `json:"waypoints,omitempty"`
+}
+
+// classStartingTable holds classic starting stats: str, dex, vit, energy, life,
+// mana, stamina per class (Amazon, Sorceress, Necromancer, Paladin, Barbarian,
+// Druid, Assassin).
+var classStartingTable = [7][7]uint16{
+	{20, 25, 20, 15, 50, 15, 84},
+	{10, 25, 10, 35, 40, 35, 74},
+	{15, 25, 15, 25, 45, 25, 79},
+	{25, 20, 25, 15, 55, 15, 89},
+	{30, 20, 25, 10, 55, 10, 92},
+	{15, 20, 25, 20, 55, 20, 84},
+	{20, 20, 20, 25, 50, 25, 95},
+}
+
+// withDefaults returns a copy of c with any uninitialized RPG stats populated
+// from the class starting table and town waypoint unlocked.
+func (c d2rCharacter) withDefaults() d2rCharacter {
+	row := classStartingTable[4]
+	if int(c.Class) < len(classStartingTable) {
+		row = classStartingTable[c.Class]
+	}
+	if c.Level == 0 {
+		c.Level = 1
+	}
+	if c.Strength == 0 {
+		c.Strength = row[0]
+	}
+	if c.Dexterity == 0 {
+		c.Dexterity = row[1]
+	}
+	if c.Vitality == 0 {
+		c.Vitality = row[2]
+	}
+	if c.Energy == 0 {
+		c.Energy = row[3]
+	}
+	if c.MaxHP == 0 {
+		c.MaxHP = uint32(row[4])
+	}
+	if c.HP == 0 || c.HP > c.MaxHP {
+		c.HP = c.MaxHP
+	}
+	if c.MaxMana == 0 {
+		c.MaxMana = uint32(row[5])
+	}
+	if c.Mana == 0 || c.Mana > c.MaxMana {
+		c.Mana = c.MaxMana
+	}
+	if c.MaxStamina == 0 {
+		c.MaxStamina = uint32(row[6])
+	}
+	if c.Stamina == 0 || c.Stamina > c.MaxStamina {
+		c.Stamina = c.MaxStamina
+	}
+	if c.Waypoints[0] == 0 && c.Waypoints[1] == 0 {
+		// Classic D2 waypoint menu header (0x02, 0x01) + Rogue Encampment bit.
+		c.Waypoints[0] = 0x02
+		c.Waypoints[1] = 0x01
+		c.Waypoints[2] |= 0x01
+	}
+	return c
+}
+
+// actForLevel returns the 0-based Diablo II Act index (0..4) for a Levels.txt ID.
+func actForLevel(levelID uint16) byte {
+	switch {
+	case levelID >= 109:
+		return 4
+	case levelID >= 103:
+		return 3
+	case levelID >= 75:
+		return 2
+	case levelID >= 40:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // One roster per account, mirrored to disk. It began as process memory with a
@@ -202,6 +306,7 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 	defer charMu.Unlock()
 	c.ID = charNext
 	c.Level = 1 // a fresh character; the title never tells us a level
+	c = c.withDefaults()
 	charNext++
 	charRosters[subject] = append(charRosters[subject], c)
 	saveCharactersLocked()
@@ -209,13 +314,105 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 }
 
 // runtimeFlags are the character flags as the client holds them at runtime:
-// the create request's field 3, plus expansion (0x20) when field 4 is 2. The
-// Game List request carries these (field 4), so lobby filters compare them.
+// the create request's field 3, plus expansion (0x20) when field 4 is 2, plus
+// the 5-bit progression counter in bits 8..12. The Game List request carries
+// these (field 4), so lobby filters compare them.
 func (c d2rCharacter) runtimeFlags() uint64 {
+	flags := c.Flags
 	if c.Field4 == 2 {
-		return c.Flags | 0x20
+		flags |= 0x20
 	}
-	return c.Flags
+	if c.Progression > 0 {
+		p := c.Progression
+		if p > 0x1f {
+			p = 0x1f
+		}
+		flags |= p << 8
+	}
+	return flags
+}
+
+// updateCharacterProgress merges a live engine snapshot (and optional act
+// progression floor) into the account's persisted character row.
+func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minProgression uint64) bool {
+	if subject == "" || id == 0 {
+		return false
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	roster := charRosters[subject]
+	for i := range roster {
+		if roster[i].ID != id {
+			continue
+		}
+		c := roster[i].withDefaults()
+		if snap != nil {
+			if snap.Level > 0 {
+				c.Level = snap.Level
+			}
+			if snap.Strength > 0 {
+				c.Strength = snap.Strength
+			}
+			if snap.Dexterity > 0 {
+				c.Dexterity = snap.Dexterity
+			}
+			if snap.Vitality > 0 {
+				c.Vitality = snap.Vitality
+			}
+			if snap.Energy > 0 {
+				c.Energy = snap.Energy
+			}
+			if snap.MaxHP > 0 {
+				c.MaxHP = snap.MaxHP
+				c.HP = snap.HP
+			}
+			if snap.MaxMana > 0 {
+				c.MaxMana = snap.MaxMana
+				c.Mana = snap.Mana
+			}
+			if snap.MaxStamina > 0 {
+				c.MaxStamina = snap.MaxStamina
+				c.Stamina = snap.Stamina
+			}
+			c.Gold = snap.Gold
+			c.XP = snap.XP
+			c.StatPts = snap.StatPts
+			c.SkillPts = snap.SkillPts
+			if snap.CurrentAct <= 4 {
+				c.CurrentAct = snap.CurrentAct
+			}
+		}
+		if minProgression > c.Progression {
+			c.Progression = minProgression
+		}
+		roster[i] = c
+		charRosters[subject] = roster
+		saveCharactersLocked()
+		return true
+	}
+	return false
+}
+
+// convertCharacterToExpansion flips a Classic character to Expansion (Field4=2)
+// and persists the change.
+func convertCharacterToExpansion(subject string, id uint64) bool {
+	if subject == "" || id == 0 {
+		return false
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	roster := charRosters[subject]
+	for i := range roster {
+		if roster[i].ID != id {
+			continue
+		}
+		roster[i].Field4 = 2
+		roster[i].Flags |= 0x20
+		charRosters[subject] = roster
+		saveCharactersLocked()
+		return true
+	}
+	return false
 }
 
 // removeCharacter deletes a character from its owner's roster only: an ID on
@@ -396,10 +593,20 @@ func characterJSONData(c d2rCharacter, extra map[string]json.RawMessage) []byte 
 func characterLegacyData(c d2rCharacter) []byte {
 	data := make([]byte, 31)
 	data[13] = byte(c.Class + 1)
-	data[25] = byte(c.Level)
+	lvl := c.Level
+	if lvl == 0 {
+		lvl = 1
+	}
+	if lvl > 99 {
+		lvl = 99
+	}
+	data[25] = byte(lvl)
 	flags := c.runtimeFlags()
 	data[26] = byte(flags & 0x7f)
 	data[27] = byte((flags >> 7) & 0x7f)
+	if c.CurrentAct > 0 && c.CurrentAct <= 4 {
+		data[30] = c.CurrentAct
+	}
 	return data
 }
 
@@ -513,6 +720,18 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		}
 		log.Printf("D2RSVC %s: DeleteCharacter id=%d removed=%v (%d on this account's roster)",
 			s.remote, id, removed, count)
+		return []byte{}, true
+	case charConvert:
+		id := parseDeleteCharacter(h.body)
+		converted := false
+		if s.subject != "" {
+			converted = convertCharacterToExpansion(s.subject, id)
+		}
+		log.Printf("D2RSVC %s: ConvertCharacter id=%d converted=%v", s.remote, id, converted)
+		return []byte{}, true
+	case charUse:
+		id := parseDeleteCharacter(h.body)
+		log.Printf("D2RSVC %s: UseCharacter id=%d", s.remote, id)
 		return []byte{}, true
 	}
 	return nil, false

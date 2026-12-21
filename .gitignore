@@ -2,5 +2,7 @@
 next-session.md
 NEXT-SESSION.md
 
-# Keep generated console patches out of the service.
+# Keep generated console patches and Zig build artifacts out of the service.
 *.ips
+engine/.zig-cache/
+engine/zig-out/

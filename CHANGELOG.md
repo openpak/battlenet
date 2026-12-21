@@ -3,6 +3,18 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.0 — 2026-12-21
+
+- **Clean-room 5-act Diablo II engine (`engine/`, `/d2engine`) + D2R Switch v1.0.34.0 wire adapter (`openpak/prds#678`).**
+  - Integrates the clean-room MIT `libd2` simulation core (`d2-core`, `d2-formats`, `d2-drlg`, `d2-world`, `d2-pathfinding`, `d2-item`, `d2-net`, `d2-game`) compiled as a static musl `/d2engine` subprocess with zero Blizzard assets in git or the container image; loads tables and blobs at runtime from `BATTLENET_D2_DATA_DIR`, falling back cleanly to the built-in social Act I town when unset.
+  - Translates 1.14d S2C/C2S engine streams to exact D2R Switch v1.0.34.0 (`DB0507F3...`) packet layouts (`0x59` 71B, `0x1D`/`0x1E`/`0x1F` u16 stats, `0x95` 17B life/mana, `0xAC` neutral-mode NPCs, full-level `0x07` room reveals on join and level/act transitions, `0x01`/`0x03`/`0x42` movement, `0x05`–`0x11` skills, `0x16` pickup, `0x2F` NPC dialog, `0x40` warps, `0x41` objects).
+- **Social town, lobby completeness & Postgres character persistence.**
+  - Added full Party/Roster support (`5B` PlayerInGame, `5C` PlayerLeft, `4F` invite/cancel/accept/leave with `8B`/`8D`), emote wheel shouts (`3D` -> `2C` PlaySound), stat/skill allocation (`3A`/`3B`), active skill echo (`3C` -> `23`), quest log (`3E` -> `28`), resurrect (`3F`), and waypoint menu (`63`).
+  - Replaced static `GameDetail` with live game elapsed time, creator level, level difference, and seated `GameDetailPlayer` entries; implemented `Character.ConvertCharacter`, `Character.UseCharacter`, `GameManagement.GameCreateCancel`, and `GameManagement.GameGetSitePingList`.
+  - Extended Postgres `d2r_characters` JSONB to persist full character progression (level, XP, attributes, HP/mana/stamina, gold, unspent stat/skill points, current act, progression flags, quests, waypoints) and render real level/act/progression on Character Select.
+- **Rewards expansion.**
+  - Emits `d2r_party_sessions`, `d2r_bosses_slain`, `d2r_levels_gained`, and `d2r_acts_cleared` alongside `game_sessions.diablo-ii-resurrected`.
+
 ## v0.9.4 — 2026-12-14
 
 - Keep the process running after startup, restore the region JSON and drain both HTTP listeners. Supersedes v0.9.3.

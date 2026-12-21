@@ -13,8 +13,8 @@ import (
 func joinTestGame(t *testing.T, gameID uint32, name string) net.Conn {
 	t.Helper()
 	gameMu.Lock()
-	rec := &gameRecord{ID: gameID, Seated: map[string]int{}}
-	gamesByKey[name] = rec
+	rec := &gameRecord{ID: gameID, Key: normalizeGameKey(name), DisplayName: name, CreatedAt: time.Now().UTC(), Seated: map[string]int{}}
+	gamesByKey[rec.Key] = rec
 	gameMu.Unlock()
 	pendingMu.Lock()
 	pendingJoins = append(pendingJoins[:0], pendingJoin{name: name, class: 1, edition: 2, gameID: gameID, subject: name, at: time.Now()})
@@ -27,11 +27,15 @@ func joinTestGame(t *testing.T, gameID uint32, name string) net.Conn {
 	if _, err := client.Write(ping); err != nil {
 		t.Fatal(err)
 	}
-	// pong, burst, then one AC per townsperson
+	// pong, burst, then one AC per townsperson, then self 5B roster entry.
 	for {
 		id := readN(t, client, 1)[0]
 		if id == 0xAC {
 			readN(t, client, 14*len(townNPCs)-1)
+			self5B := readN(t, client, 0x61)
+			if self5B[0] != 0x5B {
+				t.Fatalf("expected self 5B roster, got %#x", self5B[0])
+			}
 			return client
 		}
 		readN(t, client, map[byte]int{0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6, 0x1E: 7, 0x1F: 9, 0x04: 1}[id]-1)
@@ -54,9 +58,14 @@ func TestTwoPlayersShareTown(t *testing.T) {
 	a := joinTestGame(t, 4242, "Alpha")
 	b := joinTestGame(t, 4242, "Bravo")
 
-	// B learns about A, A about B: 59 with the other's id and name.
+	// B learns about A (5B roster + 59 unit), A learns about B (5B roster + 59 unit).
+	rosterA := readN(t, b, 0x61)
 	gotA := readN(t, b, 71)
+	rosterB := readN(t, a, 0x61)
 	gotB := readN(t, a, 71)
+	if rosterA[0] != 0x5B || rosterB[0] != 0x5B {
+		t.Fatalf("expected 5B roster entries, got %#x / %#x", rosterA[0], rosterB[0])
+	}
 	if gotA[0] != 0x59 || string(gotA[6:11]) != "Alpha" || binary.LittleEndian.Uint32(gotA[1:5]) != 1 {
 		t.Fatalf("B's view of A = %x", gotA[:12])
 	}
@@ -89,9 +98,12 @@ func TestTwoPlayersShareTown(t *testing.T) {
 		t.Fatalf("walk relay = %x", walk)
 	}
 
-	// A third player sees both where they last were.
+	// A third player sees both where they last were (each gets 5B roster + 59 unit).
 	c := joinTestGame(t, 4242, "Charlie")
 	for i := 0; i < 2; i++ {
+		if r5b := readN(t, c, 0x61); r5b[0] != 0x5B {
+			t.Fatalf("expected 5B for C, got %#x", r5b[0])
+		}
 		got := readN(t, c, 71)
 		switch binary.LittleEndian.Uint32(got[1:5]) {
 		case 1:
@@ -106,15 +118,19 @@ func TestTwoPlayersShareTown(t *testing.T) {
 			t.Fatalf("C got %x", got[:6])
 		}
 	}
-	readN(t, a, 71)
-	readN(t, b, 71)
+	readN(t, a, 0x61+71)
+	readN(t, b, 0x61+71)
 
-	// B leaves: A and C drop unit 2.
+	// B leaves: A and C drop unit 2 (0A) and roster entry (5C).
 	b.Close()
 	for _, peer := range []net.Conn{a, c} {
 		gone := readN(t, peer, 6)
 		if gone[0] != 0x0A || binary.LittleEndian.Uint32(gone[2:6]) != 2 {
 			t.Fatalf("removal = %x", gone)
+		}
+		left := readN(t, peer, 5)
+		if left[0] != 0x5C || binary.LittleEndian.Uint32(left[1:5]) != 2 {
+			t.Fatalf("roster leave 5C = %x", left)
 		}
 	}
 	a.Close()

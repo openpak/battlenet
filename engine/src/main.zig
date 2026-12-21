@@ -1,0 +1,760 @@
+//! d2engine — Clean-room Diablo II game simulation daemon for OpenPak battlenet.
+//!
+//! Loads Diablo II data tables and DS1/DT1 structure blobs at runtime from the
+//! directory given on argv[1] (or BATTLENET_D2_DATA_DIR). Zero proprietary files
+//! are embedded in this binary.
+//!
+//! Speaks length-prefixed binary RPC over stdin (fd 0) and stdout (fd 1):
+//!   frame = [u32 LE body_len][u8 opcode][payload...]
+//!
+//! Requests (Go -> d2engine):
+//!   0x01 CREATE_GAME   : u32 game_id, u32 seed, u8 diff, u8 act
+//!   0x02 DESTROY_GAME  : u32 game_id
+//!   0x03 ADD_CLIENT    : u32 game_id, u32 conn_id, u8 class_id, u8 level,
+//!                        u16 str, u16 dex, u16 vit, u16 ene,
+//!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
+//!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
+//!                        u16 stat_pts, u16 skill_pts, u8 name_len, name[]
+//!   0x04 REMOVE_CLIENT : u32 game_id, u32 conn_id
+//!   0x05 CLIENT_CMD    : u32 game_id, u32 conn_id, raw 1.14d C2S bytes[]
+//!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y
+//!   0x07 CLIENT_STAT   : u32 game_id, u32 conn_id, u16 stat_id, u16 count
+//!   0x08 CLIENT_WARP   : u32 game_id, u32 conn_id, u16 dest_level
+//!   0x09 TICK_ALL      : u32 game_id (0 = all active games)
+//!   0x0A QUERY_SNAP    : u32 game_id, u32 conn_id
+//!   0x0B PING          : (no payload) -> replies 0x8B PONG
+//!
+//! Responses / Events (d2engine -> Go):
+//!   0x81 GAME_CREATED  : u32 game_id, u8 ok
+//!   0x82 OK            : u32 game_id
+//!   0x83 CLIENT_JOINED : u32 game_id, u32 conn_id, u32 player_guid,
+//!                        u8 act, u16 level_id, u32 seed, u16 x, u16 y,
+//!                        u16 room_count, room_count*(u16 tileX, u16 tileY, u8 areaId),
+//!                        u32 burst_len, burst_bytes[]
+//!   0x84 CLIENT_SNAP   : u32 game_id, u32 conn_id, u8 level,
+//!                        u16 str, u16 dex, u16 vit, u16 ene,
+//!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
+//!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
+//!                        u16 stat_pts, u16 skill_pts, u8 current_act
+//!   0x89 TICK_DONE     : u32 game_id
+//!   0x8B PONG          : u32 version
+//!   0x90 S2C_PACKETS   : u32 game_id, u32 conn_id, raw 1.14d S2C bytes[]
+//!   0x91 LEVEL_ROOMS   : u32 game_id, u32 conn_id, u8 act, u16 level_id, u32 seed,
+//!                        u16 x, u16 y, u16 room_count,
+//!                        room_count*(u16 tileX, u16 tileY, u8 areaId)
+//!   0x92 GAME_EVENT    : u32 game_id, u32 conn_id, u8 event_kind, u32 arg1, u32 arg2
+//!                        event_kind: 1=monster_kill(class_id, mlvl),
+//!                                    2=boss_kill(boss_class_id, act_num),
+//!                                    3=level_up(new_level, total_xp),
+//!                                    4=act_clear(act_num, diff)
+
+const std = @import("std");
+
+extern "c" fn open(path: [*:0]const u8, flags: c_int) c_int;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+const O_RDONLY: c_int = 0;
+const SEEK_SET: c_int = 0;
+const SEEK_END: c_int = 2;
+
+const d2data = @import("d2-data");
+const d2core = @import("d2-core");
+const d2formats = @import("d2-formats");
+const d2drlg = @import("d2-drlg");
+const d2game = @import("d2-game");
+const gs = d2game.gameserver;
+
+const OP_CREATE_GAME: u8 = 0x01;
+const OP_DESTROY_GAME: u8 = 0x02;
+const OP_ADD_CLIENT: u8 = 0x03;
+const OP_REMOVE_CLIENT: u8 = 0x04;
+const OP_CLIENT_CMD: u8 = 0x05;
+const OP_CLIENT_POS: u8 = 0x06;
+const OP_CLIENT_STAT: u8 = 0x07;
+const OP_CLIENT_WARP: u8 = 0x08;
+const OP_TICK_ALL: u8 = 0x09;
+const OP_QUERY_SNAP: u8 = 0x0A;
+const OP_PING: u8 = 0x0B;
+
+const REP_GAME_CREATED: u8 = 0x81;
+const REP_OK: u8 = 0x82;
+const REP_CLIENT_JOINED: u8 = 0x83;
+const REP_CLIENT_SNAP: u8 = 0x84;
+const REP_TICK_DONE: u8 = 0x89;
+const REP_PONG: u8 = 0x8B;
+const EVT_S2C_PACKETS: u8 = 0x90;
+const EVT_LEVEL_ROOMS: u8 = 0x91;
+const EVT_GAME_EVENT: u8 = 0x92;
+
+const EVENT_MONSTER_KILL: u8 = 1;
+const EVENT_BOSS_KILL: u8 = 2;
+const EVENT_LEVEL_UP: u8 = 3;
+const EVENT_ACT_CLEAR: u8 = 4;
+
+fn logErr(comptime fmt: []const u8, args: anytype) void {
+    var buf: [512]u8 = undefined;
+    const msg = std.mem.print(&buf, fmt, args) catch return;
+    _ = write(2, msg.ptr, msg.len);
+}
+
+fn fmtPathZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![*:0]const u8 {
+    const s = try std.mem.print(buf[0 .. buf.len - 1], fmt, args);
+    buf[s.len] = 0;
+    return @ptrCast(buf.ptr);
+}
+
+fn readAllFile(gpa: std.mem.Allocator, path_z: [*:0]const u8) ![]u8 {
+    const fd = open(path_z, O_RDONLY);
+    if (fd < 0) return error.FileNotFound;
+    defer _ = close(fd);
+    const end = lseek(fd, 0, SEEK_END);
+    if (end < 0) return error.StatFailed;
+    _ = lseek(fd, 0, SEEK_SET);
+    const size: usize = @intCast(end);
+    const buf = try gpa.alloc(u8, size);
+    errdefer gpa.free(buf);
+    var off: usize = 0;
+    while (off < size) {
+        const n = read(fd, buf[off..].ptr, size - off);
+        if (n <= 0) return error.ShortRead;
+        off += @intCast(n);
+    }
+    return buf;
+}
+
+fn loadDataDir(gpa: std.mem.Allocator, dir: []const u8) !void {
+    var path_buf: [1024]u8 = undefined;
+    var loaded: usize = 0;
+    for (d2data.table_names) |name| {
+        const p = try fmtPathZ(&path_buf, "{s}/excel/{s}.txt", .{ dir, name });
+        const bytes = readAllFile(gpa, p) catch |err| {
+            logErr("d2engine: missing table {s}: {s}\n", .{ p, @errorName(err) });
+            return err;
+        };
+        try d2data.registerTable(name, bytes);
+        loaded += 1;
+    }
+
+    // String tables (optional for server simulation, loaded when present).
+    if (fmtPathZ(&path_buf, "{s}/strings/string.tbl", .{dir})) |p| {
+        if (readAllFile(gpa, p)) |b| d2data.strings.base = b else |_| {}
+    } else |_| {}
+    if (fmtPathZ(&path_buf, "{s}/strings/expansionstring.tbl", .{dir})) |p| {
+        if (readAllFile(gpa, p)) |b| d2data.strings.expansion = b else |_| {}
+    } else |_| {}
+    if (fmtPathZ(&path_buf, "{s}/strings/patchstring.tbl", .{dir})) |p| {
+        if (readAllFile(gpa, p)) |b| d2data.strings.patch = b else |_| {}
+    } else |_| {}
+
+    // Blobs required by DRLG.
+    {
+        const p = try fmtPathZ(&path_buf, "{s}/blobs/ds1_blob.bin", .{dir});
+        const b = try readAllFile(gpa, p);
+        try d2data.registerBlob("ds1_blob.bin", b);
+        d2drlg.ds1_data.bytes = b;
+    }
+    {
+        const p = try fmtPathZ(&path_buf, "{s}/blobs/dt1_blob.bin", .{dir});
+        const b = try readAllFile(gpa, p);
+        try d2data.registerBlob("dt1_blob.bin", b);
+        d2formats.dt1_data.bytes = b;
+    }
+    {
+        const p = try fmtPathZ(&path_buf, "{s}/blobs/PresetObjectTable.bin", .{dir});
+        const b = try readAllFile(gpa, p);
+        try d2data.registerBlob("PresetObjectTable.bin", b);
+    }
+
+    // Populate wire item decoders from loaded Excel tables.
+    try d2core.itemstatcost.install(gpa);
+    try d2core.itemtypes.install(gpa);
+    logErr("d2engine: loaded {d} excel tables + blobs from {s}\n", .{ loaded, dir });
+}
+
+fn readExact(fd: c_int, buf: []u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = read(fd, buf[off..].ptr, buf.len - off);
+        if (n <= 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+fn writeAll(fd: c_int, buf: []const u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = write(fd, buf[off..].ptr, buf.len - off);
+        if (n <= 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+fn writeFrame(opcode: u8, payload: []const u8) void {
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(payload.len + 1), .little);
+    hdr[4] = opcode;
+    _ = writeAll(1, &hdr);
+    if (payload.len > 0) _ = writeAll(1, payload);
+}
+
+fn levelToAct(level_id: u16) u8 {
+    if (level_id <= 39) return 0;
+    if (level_id <= 74) return 1;
+    if (level_id <= 102) return 2;
+    if (level_id <= 108) return 3;
+    return 4;
+}
+
+fn actBossAct(class_id: i32) ?u8 {
+    return switch (class_id) {
+        156 => 1, // Andariel
+        211 => 2, // Duriel
+        242 => 3, // Mephisto
+        243 => 4, // Diablo
+        544 => 5, // Baal
+        else => null,
+    };
+}
+
+/// Cumulative XP thresholds for levels 1..99 (standard D2 table progression).
+fn xpForNextLevel(level: i32) u32 {
+    if (level < 1) return 500;
+    if (level >= 99) return 0xFFFFFFFF;
+    // Smooth classic D2 experience curve (levels 1->2 = 500, 2->3 = 1500, 3->4 = 3750, etc.).
+    const lvl: u64 = @intCast(level);
+    const base: u64 = 500 * lvl * lvl * (lvl + 1) / 2;
+    return @intCast(@min(base, 0xE0000000));
+}
+
+const HostedClient = struct {
+    conn_id: u32,
+    client: *gs.Client,
+    last_level_id: u16,
+    xp: u32 = 0,
+    gold: u32 = 0,
+    stat_pts: u16 = 0,
+    skill_pts: u16 = 0,
+    stamina: u32 = 84,
+    maxstamina: u32 = 84,
+};
+
+const HostedGame = struct {
+    game_id: u32,
+    gi: *gs.GameInstance,
+    clients: std.AutoHashMapUnmanaged(u32, HostedClient) = .empty,
+
+    fn deinit(self: *HostedGame, gpa: std.mem.Allocator) void {
+        self.clients.deinit(gpa);
+        self.gi.deinit();
+        gpa.destroy(self.gi);
+    }
+};
+
+var g_active_game_id: u32 = 0;
+
+fn tickWriteSink(conn: i32, bytes: []const u8) isize {
+    if (bytes.len == 0) return 0;
+    var hdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(bytes.len + 9), .little);
+    hdr[4] = EVT_S2C_PACKETS;
+    std.mem.writeInt(u32, hdr[5..9], g_active_game_id, .little);
+    std.mem.writeInt(u32, hdr[9..13], @intCast(conn), .little);
+    _ = writeAll(1, &hdr);
+    _ = writeAll(1, bytes);
+    return @intCast(bytes.len);
+}
+
+fn isTownLevel(level_id: u16) bool {
+    return level_id == 1 or level_id == 40 or level_id == 75 or level_id == 103 or level_id == 109;
+}
+
+fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, _: i32, _: i32) void {
+    if (isTownLevel(level_id)) return;
+    const hg: *HostedGame = @ptrCast(@alignCast(ctx_opt orelse return));
+    const ls = hg.gi.levels.get(level_id) orelse return;
+    const boss_act = actBossAct(class_id);
+    const xp_gain: u32 = @intCast(@max(25, mlvl * mlvl * 18));
+
+    var it = hg.clients.iterator();
+    while (it.next()) |entry| {
+        var hc = entry.value_ptr;
+        if (hc.client.level_id != level_id) continue;
+        // Emit monster kill event.
+        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), @bitCast(mlvl));
+        if (boss_act) |act_num| {
+            emitEvent(hg.game_id, hc.conn_id, EVENT_BOSS_KILL, @bitCast(class_id), act_num);
+            emitEvent(hg.game_id, hc.conn_id, EVENT_ACT_CLEAR, act_num, @backingInt(hg.gi.difficulty));
+        }
+        // Award XP and check for level up.
+        if (ls.units.getPtr(hc.client.player_guid)) |u| {
+            hc.xp +|= xp_gain;
+            var cur_lvl = u.get(.level);
+            while (cur_lvl < 99 and hc.xp >= xpForNextLevel(cur_lvl)) {
+                cur_lvl += 1;
+                u.set(.level, cur_lvl);
+                hc.stat_pts +|= 5;
+                hc.skill_pts +|= 1;
+                const new_maxhp = u.get(.maxhp) + 2;
+                const new_maxmana = u.get(.maxmana) + 2;
+                u.set(.maxhp, new_maxhp);
+                u.setLife(new_maxhp);
+                u.set(.maxmana, new_maxmana);
+                u.set(.mana, new_maxmana);
+                hc.maxstamina += 1;
+                hc.stamina = hc.maxstamina;
+                emitEvent(hg.game_id, hc.conn_id, EVENT_LEVEL_UP, @intCast(cur_lvl), hc.xp);
+            }
+        }
+    }
+}
+
+fn emitEvent(game_id: u32, conn_id: u32, kind: u8, arg1: u32, arg2: u32) void {
+    var payload: [17]u8 = undefined;
+    std.mem.writeInt(u32, payload[0..4], game_id, .little);
+    std.mem.writeInt(u32, payload[4..8], conn_id, .little);
+    payload[8] = kind;
+    std.mem.writeInt(u32, payload[9..13], arg1, .little);
+    std.mem.writeInt(u32, payload[13..17], arg2, .little);
+    writeFrame(EVT_GAME_EVENT, &payload);
+}
+
+fn collectRooms(gpa: std.mem.Allocator, ls: *gs.LevelState, out: *std.ArrayListUnmanaged(u8)) !u16 {
+    var count: u16 = 0;
+    const area_byte: u8 = @truncate(ls.level_id);
+    if (ls.level) |lvl| {
+        for (lvl.rooms.rooms) |r| {
+            const tx: u16 = @intCast(@max(0, @min(65535, lvl.origin_x + r.x)));
+            const ty: u16 = @intCast(@max(0, @min(65535, lvl.origin_y + r.y)));
+            var entry: [5]u8 = undefined;
+            std.mem.writeInt(u16, entry[0..2], tx, .little);
+            std.mem.writeInt(u16, entry[2..4], ty, .little);
+            entry[4] = area_byte;
+            try out.appendSlice(gpa, &entry);
+            count += 1;
+        }
+    } else {
+        for (ls.summary.rooms.items) |r| {
+            const tx: u16 = @intCast(@max(0, @min(65535, r.x)));
+            const ty: u16 = @intCast(@max(0, @min(65535, r.y)));
+            var entry: [5]u8 = undefined;
+            std.mem.writeInt(u16, entry[0..2], tx, .little);
+            std.mem.writeInt(u16, entry[2..4], ty, .little);
+            entry[4] = area_byte;
+            try out.appendSlice(gpa, &entry);
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) void {
+    const ls = hg.gi.levels.get(hc.client.level_id) orelse return;
+    var room_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer room_bytes.deinit(gpa);
+    const rcount = collectRooms(gpa, ls, &room_bytes) catch return;
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(gpa);
+    var hdr: [21]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], hg.game_id, .little);
+    std.mem.writeInt(u32, hdr[4..8], hc.conn_id, .little);
+    hdr[8] = levelToAct(ls.level_id);
+    std.mem.writeInt(u16, hdr[9..11], ls.level_id, .little);
+    std.mem.writeInt(u32, hdr[11..15], hg.gi.seed, .little);
+    std.mem.writeInt(u16, hdr[15..17], @intCast(@max(0, @min(65535, hc.client.x))), .little);
+    std.mem.writeInt(u16, hdr[17..19], @intCast(@max(0, @min(65535, hc.client.y))), .little);
+    std.mem.writeInt(u16, hdr[19..21], rcount, .little);
+    buf.appendSlice(gpa, &hdr) catch return;
+    buf.appendSlice(gpa, room_bytes.items) catch return;
+    writeFrame(EVT_LEVEL_ROOMS, buf.items);
+}
+
+fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
+    var payload: [54]u8 = @splat(0);
+    std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
+    std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
+    var lvl: u8 = 1;
+    var str: u16 = 20;
+    var dex: u16 = 20;
+    var vit: u16 = 20;
+    var ene: u16 = 20;
+    var hp: u32 = 50;
+    var maxhp: u32 = 50;
+    var mana: u32 = 20;
+    var maxmana: u32 = 20;
+    if (hg.gi.levels.get(hc.client.level_id)) |ls| {
+        if (ls.units.getPtr(hc.client.player_guid)) |u| {
+            lvl = @intCast(@max(1, @min(99, u.get(.level))));
+            str = @intCast(@max(1, @min(65535, u.get(.strength))));
+            dex = @intCast(@max(1, @min(65535, u.get(.dexterity))));
+            vit = @intCast(@max(1, @min(65535, u.get(.vitality))));
+            ene = @intCast(@max(1, @min(65535, u.get(.energy))));
+            hp = @intCast(@max(1, u.life()));
+            maxhp = @intCast(@max(1, u.get(.maxhp)));
+            mana = @intCast(@max(0, u.get(.mana)));
+            maxmana = @intCast(@max(1, u.get(.maxmana)));
+        }
+    }
+    payload[8] = lvl;
+    std.mem.writeInt(u16, payload[9..11], str, .little);
+    std.mem.writeInt(u16, payload[11..13], dex, .little);
+    std.mem.writeInt(u16, payload[13..15], vit, .little);
+    std.mem.writeInt(u16, payload[15..17], ene, .little);
+    std.mem.writeInt(u32, payload[17..21], hp, .little);
+    std.mem.writeInt(u32, payload[21..25], maxhp, .little);
+    std.mem.writeInt(u32, payload[25..29], mana, .little);
+    std.mem.writeInt(u32, payload[29..33], maxmana, .little);
+    std.mem.writeInt(u32, payload[33..37], hc.stamina, .little);
+    std.mem.writeInt(u32, payload[37..41], hc.maxstamina, .little);
+    std.mem.writeInt(u32, payload[41..45], hc.gold, .little);
+    std.mem.writeInt(u32, payload[45..49], hc.xp, .little);
+    std.mem.writeInt(u16, payload[49..51], hc.stat_pts, .little);
+    std.mem.writeInt(u16, payload[51..53], hc.skill_pts, .little);
+    payload[53] = levelToAct(hc.client.level_id);
+    writeFrame(REP_CLIENT_SNAP, &payload);
+}
+
+pub fn main() !void {
+    const gpa = std.heap.c_allocator;
+
+    // Resolve data directory from BATTLENET_D2_DATA_DIR env var.
+    const env_ptr = getenv("BATTLENET_D2_DATA_DIR");
+    if (env_ptr == null) {
+        logErr("d2engine: BATTLENET_D2_DATA_DIR not set\n", .{});
+        std.process.exit(2);
+    }
+    const data_dir = std.mem.span(env_ptr.?);
+    loadDataDir(gpa, data_dir) catch |err| {
+        logErr("d2engine: failed to load data dir {s}: {s}\n", .{ data_dir, @errorName(err) });
+        std.process.exit(3);
+    };
+
+    var games: std.AutoHashMapUnmanaged(u32, *HostedGame) = .empty;
+    defer {
+        var it = games.valueIterator();
+        while (it.next()) |hp| {
+            hp.*.deinit(gpa);
+            gpa.destroy(hp.*);
+        }
+        games.deinit(gpa);
+    }
+
+    var req_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer req_buf.deinit(gpa);
+
+    while (true) {
+        var len_bytes: [4]u8 = undefined;
+        if (!readExact(0, &len_bytes)) break;
+        const frame_len = std.mem.readInt(u32, &len_bytes, .little);
+        if (frame_len == 0 or frame_len > 1024 * 1024) break;
+
+        req_buf.clearRetainingCapacity();
+        try req_buf.resize(gpa, frame_len);
+        if (!readExact(0, req_buf.items)) break;
+
+        const op = req_buf.items[0];
+        const body = req_buf.items[1..];
+
+        switch (op) {
+            OP_PING => {
+                var p: [4]u8 = undefined;
+                std.mem.writeInt(u32, &p, 1, .little);
+                writeFrame(REP_PONG, &p);
+            },
+            OP_CREATE_GAME => {
+                if (body.len < 10) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const seed = std.mem.readInt(u32, body[4..8], .little);
+                const diff_raw = @min(body[8], 2);
+                const act = @min(body[9], 4);
+                const diff: d2game.world.Difficulty = @enumFromInt(diff_raw);
+
+                if (games.fetchRemove(game_id)) |old| {
+                    old.value.deinit(gpa);
+                    gpa.destroy(old.value);
+                }
+
+                const gi = try gpa.create(gs.GameInstance);
+                gi.* = gs.GameInstance.init(gpa, game_id, seed, act, diff);
+                const hg = try gpa.create(HostedGame);
+                hg.* = .{ .game_id = game_id, .gi = gi };
+                gi.on_monster_death = onMonsterDeath;
+                gi.event_ctx = hg;
+
+                var ok: u8 = 1;
+                _ = gi.generateLevel() catch |err| {
+                    logErr("d2engine: generateLevel game={d} seed=0x{x}: {s}\n", .{ game_id, seed, @errorName(err) });
+                    ok = 0;
+                };
+                if (ok == 1) {
+                    try games.put(gpa, game_id, hg);
+                } else {
+                    hg.deinit(gpa);
+                    gpa.destroy(hg);
+                }
+                var rep: [5]u8 = undefined;
+                std.mem.writeInt(u32, rep[0..4], game_id, .little);
+                rep[4] = ok;
+                writeFrame(REP_GAME_CREATED, &rep);
+            },
+            OP_DESTROY_GAME => {
+                if (body.len < 4) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                if (games.fetchRemove(game_id)) |old| {
+                    old.value.deinit(gpa);
+                    gpa.destroy(old.value);
+                }
+                writeFrame(REP_OK, body[0..4]);
+            },
+            OP_ADD_CLIENT => {
+                if (body.len < 55) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                const class_id = @min(body[8], 6);
+                const level = @max(@as(u8, 1), @min(body[9], 99));
+                const str = std.mem.readInt(u16, body[10..12], .little);
+                const dex = std.mem.readInt(u16, body[12..14], .little);
+                const vit = std.mem.readInt(u16, body[14..16], .little);
+                const ene = std.mem.readInt(u16, body[16..18], .little);
+                const hp = std.mem.readInt(u32, body[18..22], .little);
+                const maxhp = std.mem.readInt(u32, body[22..26], .little);
+                const mana = std.mem.readInt(u32, body[26..30], .little);
+                const maxmana = std.mem.readInt(u32, body[30..34], .little);
+                const stamina = std.mem.readInt(u32, body[34..38], .little);
+                const maxstamina = std.mem.readInt(u32, body[38..42], .little);
+                const gold = std.mem.readInt(u32, body[42..46], .little);
+                const xp = std.mem.readInt(u32, body[46..50], .little);
+                const stat_pts = std.mem.readInt(u16, body[50..52], .little);
+                const skill_pts = std.mem.readInt(u16, body[52..54], .little);
+                const name_len = @min(body[54], @as(u8, @intCast(body.len - 55)));
+                const charname = body[55 .. 55 + name_len];
+
+                const hg = games.get(game_id) orelse continue;
+                const cl = hg.gi.addClient(@intCast(conn_id), "", charname) catch |err| {
+                    logErr("d2engine: addClient failed: {s}\n", .{@errorName(err)});
+                    continue;
+                };
+                if (hg.gi.levels.get(cl.level_id)) |ls| {
+                    if (ls.units.getPtr(cl.player_guid)) |u| {
+                        u.class_id = class_id;
+                        u.set(.level, level);
+                        u.set(.strength, str);
+                        u.set(.dexterity, dex);
+                        u.set(.vitality, vit);
+                        u.set(.energy, ene);
+                        u.set(.maxhp, @intCast(@max(1, maxhp)));
+                        u.setLife(@intCast(@max(1, @min(hp, maxhp))));
+                        u.set(.maxmana, @intCast(@max(1, maxmana)));
+                        u.set(.mana, @intCast(@min(mana, maxmana)));
+                    }
+                }
+                const hc = HostedClient{
+                    .conn_id = conn_id,
+                    .client = cl,
+                    .last_level_id = cl.level_id,
+                    .xp = xp,
+                    .gold = gold,
+                    .stat_pts = stat_pts,
+                    .skill_pts = skill_pts,
+                    .stamina = stamina,
+                    .maxstamina = maxstamina,
+                };
+                try hg.clients.put(gpa, conn_id, hc);
+
+                var join_buf: [4096]u8 = undefined;
+                const burst = hg.gi.buildJoinPackets(cl, &join_buf);
+
+                var room_bytes: std.ArrayListUnmanaged(u8) = .empty;
+                defer room_bytes.deinit(gpa);
+                var rcount: u16 = 0;
+                if (hg.gi.levels.get(cl.level_id)) |ls| {
+                    rcount = try collectRooms(gpa, ls, &room_bytes);
+                }
+
+                var rep: std.ArrayListUnmanaged(u8) = .empty;
+                defer rep.deinit(gpa);
+                var hdr: [25]u8 = undefined;
+                std.mem.writeInt(u32, hdr[0..4], game_id, .little);
+                std.mem.writeInt(u32, hdr[4..8], conn_id, .little);
+                std.mem.writeInt(u32, hdr[8..12], cl.player_guid, .little);
+                hdr[12] = levelToAct(cl.level_id);
+                std.mem.writeInt(u16, hdr[13..15], cl.level_id, .little);
+                std.mem.writeInt(u32, hdr[15..19], hg.gi.seed, .little);
+                std.mem.writeInt(u16, hdr[19..21], @intCast(@max(0, @min(65535, cl.x))), .little);
+                std.mem.writeInt(u16, hdr[21..23], @intCast(@max(0, @min(65535, cl.y))), .little);
+                std.mem.writeInt(u16, hdr[23..25], rcount, .little);
+                try rep.appendSlice(gpa, &hdr);
+                try rep.appendSlice(gpa, room_bytes.items);
+                var blen: [4]u8 = undefined;
+                std.mem.writeInt(u32, &blen, @intCast(burst.len), .little);
+                try rep.appendSlice(gpa, &blen);
+                try rep.appendSlice(gpa, burst);
+                writeFrame(REP_CLIENT_JOINED, rep.items);
+            },
+            OP_REMOVE_CLIENT => {
+                if (body.len < 8) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.fetchRemove(conn_id)) |kv| {
+                        var hc = kv.value;
+                        sendSnapshot(hg, &hc);
+                        hg.gi.removeClient(hc.client);
+                    }
+                }
+            },
+            OP_CLIENT_CMD => {
+                if (body.len < 9) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                const cmd_bytes = body[8..];
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        const prev_lvl = hc.client.level_id;
+                        _ = hg.gi.handleCommand(hc.client, cmd_bytes);
+                        if (hc.client.level_id != prev_lvl) {
+                            hc.last_level_id = hc.client.level_id;
+                            emitLevelRooms(gpa, hg, hc);
+                        }
+                    }
+                }
+            },
+            OP_CLIENT_POS => {
+                if (body.len < 12) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                const x = std.mem.readInt(u16, body[8..10], .little);
+                const y = std.mem.readInt(u16, body[10..12], .little);
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        if (hg.gi.levels.get(hc.client.level_id)) |ls| {
+                            if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                u.x = x;
+                                u.y = y;
+                                hc.client.x = x;
+                                hc.client.y = y;
+                                ls.settle(hc.client.player_guid, u);
+                            }
+                            // Check if player walked across an outdoor level seam into an adjacent level.
+                            if (ls.level) |lvl| {
+                                const lx: i32 = @as(i32, x) - lvl.origin_x * 5;
+                                const ly: i32 = @as(i32, y) - lvl.origin_y * 5;
+                                const w_sub: i32 = lvl.w;
+                                const h_sub: i32 = lvl.h;
+                                if (lx < 0 or ly < 0 or lx >= w_sub or ly >= h_sub) {
+                                    // Find nearest seam exit destination and transition seamlessly.
+                                    for (lvl.exits) |ex| {
+                                        if (ex.kind != .seam) continue;
+                                        const dx = lx - ex.x;
+                                        const dy = ly - ex.y;
+                                        if (dx * dx + dy * dy <= 40 * 40) {
+                                            const dest: u16 = @intCast(ex.to_level);
+                                            hg.gi.warpClient(hc.client, dest);
+                                            if (hg.gi.levels.get(dest)) |dls| {
+                                                if (dls.units.getPtr(hc.client.player_guid)) |du| {
+                                                    du.x = x;
+                                                    du.y = y;
+                                                    hc.client.x = x;
+                                                    hc.client.y = y;
+                                                }
+                                            }
+                                            hc.last_level_id = dest;
+                                            emitLevelRooms(gpa, hg, hc);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            OP_CLIENT_STAT => {
+                if (body.len < 12) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                const stat_id = std.mem.readInt(u16, body[8..10], .little);
+                const count = @max(@as(u16, 1), std.mem.readInt(u16, body[10..12], .little));
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        const spend = @min(count, hc.stat_pts);
+                        if (spend > 0) {
+                            if (hg.gi.levels.get(hc.client.level_id)) |ls| {
+                                if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                    switch (stat_id) {
+                                        0 => u.set(.strength, u.get(.strength) + spend),
+                                        1 => {
+                                            u.set(.energy, u.get(.energy) + spend);
+                                            u.set(.maxmana, u.get(.maxmana) + spend * 2);
+                                            u.set(.mana, u.get(.maxmana));
+                                        },
+                                        2 => u.set(.dexterity, u.get(.dexterity) + spend),
+                                        3 => {
+                                            u.set(.vitality, u.get(.vitality) + spend);
+                                            u.set(.maxhp, u.get(.maxhp) + spend * 2);
+                                            u.setLife(u.get(.maxhp));
+                                            hc.maxstamina += spend;
+                                            hc.stamina = hc.maxstamina;
+                                        },
+                                        else => {},
+                                    }
+                                    hc.stat_pts -= spend;
+                                }
+                            }
+                        }
+                        sendSnapshot(hg, hc);
+                    }
+                }
+            },
+            OP_CLIENT_WARP => {
+                if (body.len < 10) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                const dest_level = std.mem.readInt(u16, body[8..10], .little);
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        hg.gi.warpClient(hc.client, dest_level);
+                        hc.last_level_id = hc.client.level_id;
+                        emitLevelRooms(gpa, hg, hc);
+                    }
+                }
+            },
+            OP_TICK_ALL => {
+                const target_game = if (body.len >= 4) std.mem.readInt(u32, body[0..4], .little) else 0;
+                if (target_game != 0) {
+                    if (games.get(target_game)) |hg| {
+                        g_active_game_id = hg.game_id;
+                        hg.gi.tick(tickWriteSink);
+                    }
+                } else {
+                    var git = games.valueIterator();
+                    while (git.next()) |hp| {
+                        const hg = hp.*;
+                        g_active_game_id = hg.game_id;
+                        hg.gi.tick(tickWriteSink);
+                    }
+                }
+                var rep: [4]u8 = undefined;
+                std.mem.writeInt(u32, &rep, target_game, .little);
+                writeFrame(REP_TICK_DONE, &rep);
+            },
+            OP_QUERY_SNAP => {
+                if (body.len < 8) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        sendSnapshot(hg, hc);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}

@@ -1,5 +1,8 @@
 .git
 .env
+battlenet
+engine/.zig-cache
+engine/zig-out
 
 # Keep generated console patches out of the service.
 **/*.ips

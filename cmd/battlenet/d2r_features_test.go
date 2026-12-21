@@ -1,0 +1,339 @@
+package main
+
+import (
+	"encoding/binary"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+func TestTranslateS2C114dToUPD(t *testing.T) {
+	// 1.14d 0x59 AssignPlayer (26B) -> UPD 71B
+	p59 := make([]byte, 26)
+	p59[0] = 0x59
+	binary.LittleEndian.PutUint32(p59[1:5], 7)
+	p59[5] = 4 // Barbarian
+	copy(p59[6:22], "Kord")
+	binary.LittleEndian.PutUint16(p59[22:24], 5653)
+	binary.LittleEndian.PutUint16(p59[24:26], 5523)
+
+	// 1.14d 0x1E SetWordAttr (4B) -> UPD 7B
+	p1e := []byte{0x1E, statLevel, 15, 0}
+
+	// 1.14d 0x1F SetDWordAttr (6B) -> UPD 9B
+	p1f := make([]byte, 6)
+	p1f[0] = 0x1F
+	p1f[1] = statGold
+	binary.LittleEndian.PutUint32(p1f[2:6], 12345)
+
+	// 1.14d 0x95 Life/Mana/Stamina (13B) -> UPD 17B
+	p95 := make([]byte, 13)
+	p95[0] = 0x95
+	p95[1] = 0x55
+
+	// 1.14d 0xAC AssignMonster with 13B (empty stream) -> UPD 14B with mode=1
+	pac := make([]byte, 13)
+	pac[0] = 0xAC
+	binary.LittleEndian.PutUint32(pac[1:5], 0x200)
+	binary.LittleEndian.PutUint16(pac[5:7], 148)
+	pac[11] = 100
+	pac[12] = 0x0D
+
+	// 1.14d invalid-in-UPD 0x12 (26B) must be stripped
+	p12 := make([]byte, 26)
+	p12[0] = 0x12
+
+	// 1.14d local 0x15 ReassignPlayer (11B) must be suppressed when allowLocalReassign=false
+	p15Local := make([]byte, 11)
+	p15Local[0] = 0x15
+	p15Local[1] = 0
+	binary.LittleEndian.PutUint32(p15Local[2:6], 7)
+
+	var in []byte
+	in = append(in, p59...)
+	in = append(in, p1e...)
+	in = append(in, p1f...)
+	in = append(in, p95...)
+	in = append(in, pac...)
+	in = append(in, p12...)
+	in = append(in, p15Local...)
+
+	out := translateS2C114dToUPD(in, 7, false)
+	wantLen := 71 + 7 + 9 + 17 + 14
+	if len(out) != wantLen {
+		t.Fatalf("translated len = %d, want %d", len(out), wantLen)
+	}
+	if out[0] != 0x59 || string(out[6:10]) != "Kord" || binary.LittleEndian.Uint16(out[67:69]) != 5653 {
+		t.Fatalf("translated 0x59 bad: %x", out[:16])
+	}
+	off := 71
+	if out[off] != 0x1E || binary.LittleEndian.Uint16(out[off+1:off+3]) != statLevel || binary.LittleEndian.Uint16(out[off+3:off+5]) != 15 {
+		t.Fatalf("translated 0x1E bad: %x", out[off:off+7])
+	}
+	off += 7
+	if out[off] != 0x1F || binary.LittleEndian.Uint16(out[off+1:off+3]) != statGold || binary.LittleEndian.Uint32(out[off+5:off+9]) != 12345 {
+		t.Fatalf("translated 0x1F bad: %x", out[off:off+9])
+	}
+	off += 9
+	if out[off] != 0x95 || out[off+1] != 0x55 {
+		t.Fatalf("translated 0x95 bad: %x", out[off:off+17])
+	}
+	off += 17
+	if out[off] != 0xAC || out[off+12] != 0x0E || out[off+13] != 0x01 {
+		t.Fatalf("translated 0xAC bad: %x", out[off:off+14])
+	}
+}
+
+func TestTranslateC2SUPDTo114d(t *testing.T) {
+	walk := make([]byte, 210)
+	walk[0] = 0x03
+	binary.LittleEndian.PutUint16(walk[1:3], 5600)
+	binary.LittleEndian.PutUint16(walk[3:5], 5500)
+	got := translateC2SUPDTo114d(walk)
+	if len(got) != 5 || got[0] != 0x03 || binary.LittleEndian.Uint16(got[1:3]) != 5600 {
+		t.Fatalf("run translate = %x", got)
+	}
+
+	talk := []byte{0x2F, 0x01, 0x02, 0x00, 0x00}
+	got = translateC2SUPDTo114d(talk)
+	if len(got) != 9 || got[0] != 0x13 || binary.LittleEndian.Uint32(got[1:5]) != 1 || binary.LittleEndian.Uint32(got[5:9]) != 0x201 {
+		t.Fatalf("talk translate = %x", got)
+	}
+
+	pickup := make([]byte, 17)
+	pickup[0] = 0x16
+	binary.LittleEndian.PutUint32(pickup[1:5], 99)
+	got = translateC2SUPDTo114d(pickup)
+	if len(got) != 13 || got[0] != 0x16 || binary.LittleEndian.Uint32(got[1:5]) != 4 || binary.LittleEndian.Uint32(got[5:9]) != 99 {
+		t.Fatalf("pickup translate = %x", got)
+	}
+}
+
+func TestPartyShoutAndLiveGameDetail(t *testing.T) {
+	resetGameRegistry()
+	a := joinTestGame(t, 5151, "HostHero")
+	b := joinTestGame(t, 5151, "JoinHero")
+	defer a.Close()
+	defer b.Close()
+
+	// Drain initial cross-assignments (5B + 59 each way).
+	readN(t, b, 0x61+71)
+	readN(t, a, 0x61+71)
+
+	// HostHero (id=1) invites JoinHero (id=2) via C2S 4F action=6.
+	inv := []byte{0x4F, 0x06, 2, 0, 0, 0}
+	if _, err := a.Write(inv); err != nil {
+		t.Fatal(err)
+	}
+	bInv := readN(t, b, 6)
+	aInv := readN(t, a, 6)
+	if bInv[0] != 0x8B || bInv[5] != 2 || aInv[0] != 0x8B || aInv[5] != 2 {
+		t.Fatalf("party invite = %x / %x", bInv, aInv)
+	}
+
+	// JoinHero accepts invite from HostHero (action=8).
+	acc := []byte{0x4F, 0x08, 1, 0, 0, 0}
+	if _, err := b.Write(acc); err != nil {
+		t.Fatal(err)
+	}
+	// Each player receives two 8D party assignments + one 8B state=1.
+	aParty := readN(t, a, 7+7+6)
+	bParty := readN(t, b, 7+7+6)
+	if aParty[0] != 0x8D || bParty[0] != 0x8D {
+		t.Fatalf("party accept = %x / %x", aParty[:7], bParty[:7])
+	}
+
+	// HostHero sends emote shout 3D (sound 0x1A): both players get 2C PlaySound.
+	if _, err := a.Write([]byte{0x3D, 0x1A, 0x00}); err != nil {
+		t.Fatal(err)
+	}
+	aSnd := readN(t, a, 8)
+	bSnd := readN(t, b, 8)
+	if aSnd[0] != 0x2C || binary.LittleEndian.Uint16(aSnd[6:8]) != 0x1A || bSnd[0] != 0x2C {
+		t.Fatalf("shout 2C = %x / %x", aSnd, bSnd)
+	}
+
+	// Live GameDetail reports elapsed time and 2 live players.
+	body, tune := gameDetailBody("HostHero")
+	if tune.Players != 2 || len(body) == 0 {
+		t.Fatalf("live GameDetail players=%d len=%d", tune.Players, len(body))
+	}
+}
+
+func TestConvertCharacterAndSitePings(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", filepath.Join(t.TempDir(), "chars.json"))
+	resetCharacters()
+	c, _ := addCharacter("subj-1", d2rCharacter{Name: "ClassicHero", Class: 3})
+	if c.runtimeFlags()&0x20 != 0 {
+		t.Fatalf("fresh classic char should not have expansion flag")
+	}
+	s := &gatewaySession{remote: "test", subject: "subj-1"}
+	_, ok := handleCharacterRPC(s, d2rHeader{method: charConvert, body: pbVarint(1, c.ID)})
+	if !ok {
+		t.Fatalf("ConvertCharacter not handled")
+	}
+	updated, found := findCharacter("subj-1", c.ID)
+	if !found || updated.runtimeFlags()&0x20 == 0 {
+		t.Fatalf("ConvertCharacter did not set expansion flag: %+v", updated)
+	}
+
+	resp, ok := handleGameRPC(s, d2rHeader{method: gameGetSitePings})
+	if !ok || len(resp) == 0 {
+		t.Fatalf("GameGetSitePingList returned empty: ok=%v len=%d", ok, len(resp))
+	}
+	num, typ, _ := protowire.ConsumeTag(resp)
+	if num != 1 || typ != protowire.BytesType {
+		t.Fatalf("unexpected site ping tag: %d/%d", num, typ)
+	}
+}
+
+// TestD2EngineLiveIntegration runs against the real compiled clean-room d2engine
+// binary and runtime data pack when BATTLENET_D2_DATA_DIR is provided in the
+// environment (skipped automatically in clean-room CI without Blizzard tables).
+func TestD2EngineLiveIntegration(t *testing.T) {
+	dataDir := os.Getenv("BATTLENET_D2_DATA_DIR")
+	if dataDir == "" {
+		t.Skip("BATTLENET_D2_DATA_DIR unset; skipping live 5-act engine integration test")
+	}
+	bin := resolveEngineBin()
+	if bin == "" {
+		t.Fatalf("BATTLENET_D2_DATA_DIR set but d2engine binary not found")
+	}
+	proc := &d2EngineProc{binPath: bin, dataDir: dataDir}
+	if err := proc.spawnLocked(); err != nil {
+		t.Fatalf("spawn d2engine: %v", err)
+	}
+	defer proc.close()
+
+	prev := d2Engine
+	d2Engine = proc
+	defer func() { d2Engine = prev }()
+
+	// 1. Create games across Acts I through V and verify full DRLG room generation.
+	for act := byte(0); act < 5; act++ {
+		gid := uint32(100 + act)
+		if !engineCreateGame(gid, 0x01403123+uint32(act), 0, act) {
+			t.Fatalf("engineCreateGame act %d failed", act+1)
+		}
+		jr, ok := engineAddClient(gid, 1, d2rCharacter{Name: "Hero", Class: 1, Level: 1})
+		if !ok {
+			t.Fatalf("engineAddClient act %d failed", act+1)
+		}
+		if len(jr.Rooms) == 0 {
+			t.Fatalf("act %d generated 0 rooms", act+1)
+		}
+		t.Logf("Act %d (level %d): spawn=(%d,%d) rooms=%d burst=%dB", act+1, jr.LevelID, jr.X, jr.Y, len(jr.Rooms), len(jr.Burst114d))
+
+		// Verify a tick produces valid translated UPD S2C packets (NPCs/objects/warps).
+		pkts, _, _ := engineTickAll(gid)
+		if len(pkts) == 0 {
+			t.Fatalf("act %d tick emitted 0 S2C packets", act+1)
+		}
+		upd := translateS2C114dToUPD(pkts[0].Raw114d, jr.PlayerGUID, false)
+		if len(upd) == 0 {
+			t.Fatalf("act %d translated UPD stream empty", act+1)
+		}
+
+		// Warp to Blood Moor (level 2) in Act I and verify wilderness rooms + monsters stream.
+		if act == 0 {
+			engineClientWarp(gid, 1, 2)
+			wPkts, wRooms, _ := engineTickAll(gid)
+			if len(wRooms) == 0 || len(wRooms[0].Rooms) == 0 {
+				t.Fatalf("Blood Moor warp did not stream rooms: %+v", wRooms)
+			}
+			t.Logf("Blood Moor warp: rooms=%d pkts=%d", len(wRooms[0].Rooms), len(wPkts))
+		}
+
+		snap, ok := engineRemoveClient(gid, 1)
+		if !ok || snap.Level < 1 {
+			t.Fatalf("act %d remove client snapshot failed: %+v", act+1, snap)
+		}
+		engineDestroyGame(gid)
+	}
+
+	// 2. Full TCP serveGame round-trip backed by d2engine!
+	resetGameRegistry()
+	t.Setenv("BATTLENET_CHARACTER_STORE", filepath.Join(t.TempDir(), "chars.json"))
+	resetCharacters()
+	ch, _ := addCharacter("eng-subj", d2rCharacter{Name: "EngineHero", Class: 4, Field4: 2})
+	rememberPendingJoin("eng-subj", ch.ID, 777, 0)
+	server, client := net.Pipe()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		serveGame(server)
+	}()
+	readN(t, client, 35) // AF 00 + unrequested 8F
+	ping := make([]byte, 13)
+	ping[0] = 0x6D
+	binary.LittleEndian.PutUint32(ping[1:5], 42)
+	if _, err := client.Write(ping); err != nil {
+		t.Fatal(err)
+	}
+	// Read until 0x04 LoadComplete, verifying real engine room count > 9!
+	roomCount := 0
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		id := readN(t, client, 1)[0]
+		if id == 0x07 {
+			roomCount++
+		}
+		if id == 0x04 {
+			break
+		}
+		n, ok := map[byte]int{0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6, 0x1E: 7, 0x1F: 9}[id]
+		if !ok {
+			t.Fatalf("unexpected opcode %#x in engine join burst", id)
+		}
+		readN(t, client, n-1)
+	}
+	if roomCount < 10 {
+		t.Fatalf("expected full DRLG Act I town rooms (>10), got %d", roomCount)
+	}
+	t.Logf("Engine TCP serveGame join burst succeeded with %d DRLG town rooms!", roomCount)
+	client.Close()
+	<-serveDone
+}
+
+func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
+	// 0x1A EquipItem passthrough (9 bytes)
+	eq := make([]byte, 9)
+	eq[0] = 0x1A
+	binary.LittleEndian.PutUint32(eq[1:5], 0x1234)
+	eq[5] = 4 // RightArm
+	gotEq := translateC2SUPDTo114d(eq)
+	if len(gotEq) != 9 || gotEq[0] != 0x1A || gotEq[5] != 4 {
+		t.Fatalf("0x1A translate got %x", gotEq)
+	}
+
+	// 0x1C UnequipItem (9B UPD -> 3B 1.14d)
+	ue := make([]byte, 9)
+	ue[0] = 0x1C
+	binary.LittleEndian.PutUint16(ue[1:3], 4)
+	gotUe := translateC2SUPDTo114d(ue)
+	if len(gotUe) != 3 || gotUe[0] != 0x1C || binary.LittleEndian.Uint16(gotUe[1:3]) != 4 {
+		t.Fatalf("0x1C translate got %x", gotUe)
+	}
+
+	// 0x63 WaypointMenu passthrough (17B)
+	wp := buildWaypointMenu63(0x55, (d2rCharacter{}).withDefaults().Waypoints)
+	if len(wp) != 17 || wp[5] != 0x02 || wp[6] != 0x01 || wp[7]&0x01 == 0 {
+		t.Fatalf("waypoint menu unexpected: %x", wp)
+	}
+	gotWP := translateS2C114dToUPD(wp, 1, false)
+	if len(gotWP) != 17 || gotWP[0] != 0x63 {
+		t.Fatalf("0x63 passthrough failed: %x", gotWP)
+	}
+
+	// Act mapping across all 5 Acts
+	cases := [][2]uint16{{1, 0}, {39, 0}, {40, 1}, {74, 1}, {75, 2}, {102, 2}, {103, 3}, {108, 3}, {109, 4}, {132, 4}}
+	for _, tc := range cases {
+		if got := actForLevel(tc[0]); got != byte(tc[1]) {
+			t.Fatalf("actForLevel(%d) = %d, want %d", tc[0], got, tc[1])
+		}
+	}
+}

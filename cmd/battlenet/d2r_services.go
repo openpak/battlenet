@@ -55,6 +55,8 @@ func d2rMethodName(service, method uint32) string {
 			return "Character.ReadCharacterList"
 		case charUse:
 			return "Character.UseCharacter"
+		case charConvert:
+			return "Character.ConvertCharacter"
 		}
 	case service == gameManagementHash:
 		switch method {

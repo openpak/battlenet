@@ -133,6 +133,7 @@ const d2rMetric = "game_sessions.diablo-ii-resurrected"
 // startRewards opens the store, reloads the id map and the session clock, and starts the watcher.
 func startRewards(ctx context.Context) {
 	rw := emit.FromEnv("battlenet")
+	rewardsClient = rw
 	s := emit.NewSessions(rw, d2rMetric, 0)
 	if st := rewardsDB; st != nil {
 		m, err := st.loadMap(ctx)
