@@ -862,3 +862,24 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 4. Persistent characters with items: item bitstream, shops, player trade (`2B`/`2C`), stash, gold.
 5. Outdoor levels: server DRLG, monsters, combat, loot. Then the remaining acts, quests, bosses
    and ladder.
+
+## Switch v3.4 (`v1.0.35.0`) wire adapter notes (`v0.10.18`–`v0.10.20`)
+
+- **Controller quick-equip / quick-unequip:** Switch D2R sends `C2S 0x56` (21 B: `itemId@1`,
+  `bodyLoc@17`) for hold-A quick-equip and `C2S 0x58` (21 B: `itemId@1`, `bodyLoc@9` or `@13`)
+  for hold-A quick-unequip instead of legacy `0x1A`/`0x1C`. The server translates them to
+  `1.14d 0x1A`/`0x1C` for `/d2engine` and emits v3.4 `S2C 0x9D` (`action=0x06` equip,
+  `action=0x08` unequip, `action=0x04` container placement). `C2S 0x43` (9 B) is a client
+  entity-refresh probe during `LoadAct` and must be ignored rather than forwarded as `0x13`.
+- **Multi-act Waypoint tabs (`S2C 0x28`):** D2R's Waypoint UI gates Act II–V tabs on quest
+  completion state delivered by `S2C 0x28` (`QuestUpdate`, 103 B) rather than `0x52` alone.
+  Sending `0x28` alongside `0x52` in `engineJoinBurst`, `joinBurst`, and `dispatchEngineLevelRooms`
+  unlocks earned act tabs immediately upon entering a game or changing acts.
+- **Town preset warp skip (`S2C 0x09`):** Multi-room town presets (such as Act II Lut Gholein,
+  `level_id == 40`) slice into 8×8 `pRoom2` entries whose preset center has `pRoom2->pRoomTiles == NULL`.
+  Emitting `S2C 0x09 AssignLevelWarp` on town levels (`1, 40, 75, 103, 109`) triggers an infinite
+  spin in D2R's tile lookup loop (`Game.nss+0xa1a4cc`), so `/d2engine` suppresses `0x09` on town
+  levels while continuing to emit dungeon stair/door warps on non-town levels.
+- **Full `LoadAct` reloads & peer departure:** On waypoint/stair transitions (`fullReload`), the
+  server sends `S2C 0x0A RemoveObject` for the departing player to peers remaining on `prevLevelID`
+  and assigns the arriving player to peers on the destination level.

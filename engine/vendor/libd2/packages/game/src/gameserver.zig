@@ -1090,20 +1090,23 @@ pub const GameInstance = struct {
         }
 
         // Outgoing warps the client hasn't seen -> AssignLevelWarp (UNIT_TILE = 5).
-        // Skip borderless outdoor seams (warp_type == 0), which are walkable level borders
-        // rather than clickable dungeon warp tiles. Emit level warps without tight culling
-        // so dungeon stairs are immediately clickable and visible across the floor.
-        for (ls.warps.items) |*w| {
-            if (w.class_id == 0) continue;
-            if (c.known_warps.contains(w.guid)) continue;
-            pw.add(sc.AssignLevelWarp{
-                .unit_type = 5, // UNIT_TILE
-                .guid = w.guid,
-                .class_id = w.class_id,
-                .x = clampU16(w.x),
-                .y = clampU16(w.y),
-            });
-            c.known_warps.put(self.gpa, w.guid, {}) catch {};
+        // Skip borderless outdoor seams (warp_type == 0) and town presets (multi-room
+        // town presets like Lut Gholein have pRoom2->pRoomTiles == NULL at their preset
+        // center, causing D2R's tile lookup loop at 0xa1a4cc to spin forever).
+        const is_town = ls.level_id == 1 or ls.level_id == 40 or ls.level_id == 75 or ls.level_id == 103 or ls.level_id == 109;
+        if (!is_town) {
+            for (ls.warps.items) |*w| {
+                if (w.class_id == 0) continue;
+                if (c.known_warps.contains(w.guid)) continue;
+                pw.add(sc.AssignLevelWarp{
+                    .unit_type = 5, // UNIT_TILE
+                    .guid = w.guid,
+                    .class_id = w.class_id,
+                    .x = clampU16(w.x),
+                    .y = clampU16(w.y),
+                });
+                c.known_warps.put(self.gpa, w.guid, {}) catch {};
+            }
         }
 
         // Seeded objects in range the client hasn't seen -> CreateObject (static; no

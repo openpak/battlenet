@@ -875,11 +875,16 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	activeCount := len(p.activeRooms)
 	c := p.char
-	var peersOnLevel []*gsPlayer
+	var peersOnLevel, peersOnPrevLevel []*gsPlayer
 	if fullReload && p.world != nil {
 		for _, o := range p.world.players {
-			if o != p && o.ready && o.levelID == lr.LevelID {
+			if o == p || !o.ready {
+				continue
+			}
+			if o.levelID == lr.LevelID {
 				peersOnLevel = append(peersOnLevel, o)
+			} else if o.levelID == prevLevelID && prevLevelID != lr.LevelID {
+				peersOnPrevLevel = append(peersOnPrevLevel, o)
 			}
 		}
 	}
@@ -910,6 +915,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 			}
 		}
 		out = append(out, buildQuestList52(c.Quests)...)
+		out = append(out, buildQuestUpdate28(c.Quests)...)
 		out = append(out, buildQuestAvailability5E()...)
 		out = append(out, 0x04) // LoadDone
 		out = append(out, pong(nil)...)
@@ -924,6 +930,12 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	if fullReload {
 		for _, o := range peersOnLevel {
 			o.send(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y))
+		}
+		if len(peersOnPrevLevel) > 0 {
+			rem := []byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)}
+			for _, o := range peersOnPrevLevel {
+				o.send(rem)
+			}
 		}
 	}
 }
