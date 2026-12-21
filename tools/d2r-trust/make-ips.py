@@ -16,8 +16,10 @@ import struct, sys, os
 BUILDS = {
     # base cartridge/eShop build (3 certs, \r separators)
     "4DE22400C997ED2373F0643E9FE9B079DB0E8D72": (0x1b00033, 4741),
-    # update v2228224 "1.0.34.0" (8 certs, \r\n separators) -- the build consoles and emulators run
+    # update v2228224 "1.0.34.0" (8 certs, \r\n separators)
     "DB0507F36B84200AC05F75D76ED5026F903E6C90": (0x1d6539a, 13093),
+    # update v2293760 "1.0.35.0" (8 certs, \r\n separators)
+    "721F42EA94FE5F6F1AF00BA3836032A88FB576DC": (0x1d6c6ce, 13093),
 }
 
 pem = open(sys.argv[1], "rb").read().replace(b"\r\n", b"\n")

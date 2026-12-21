@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.1 — 2026-12-21
+
+- **Gateway multi-JWT extraction (`openpak/prds#678`):** scan every length-delimited JWT in BGS authenticated `ConnectRequest` payloads (`extractJWTs`) so Switch clients sending a Nintendo Account OIDC token alongside the BAAS `id_token` authenticate cleanly instead of failing on the first non-BAAS JWT.
+- **D2R v1.0.35.0 (`v2293760`) trust patch:** added build ID `721F42EA94FE5F6F1AF00BA3836032A88FB576DC` (`0x1d6c6ce`, 13,093 bytes) to `tools/d2r-trust/make-ips.py`.
+
 ## v0.10.0 — 2026-12-21
 
 - **Clean-room 5-act Diablo II engine (`engine/`, `/d2engine`) + D2R Switch v1.0.34.0 wire adapter (`openpak/prds#678`).**

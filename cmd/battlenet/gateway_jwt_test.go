@@ -24,6 +24,22 @@ func TestExtractFirstJWTStopsAtFieldLength(t *testing.T) {
 	}
 }
 
+func TestExtractJWTsMultipleTokens(t *testing.T) {
+	// Two length-prefixed JWTs in one ConnectRequest (NA OIDC token followed by BAAS id_token).
+	naTok := "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2FjY291bnRzLm5pbnRlbmRvLmNvbSJ9.c2lnMQ"
+	baasTok := "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL20tbHAxLmJhYXMubmludGVuZG8uY29tIiwidHlwIjoiaWRfdG9rZW4ifQ.c2lnMg"
+	both := append([]byte{0x0a}, pbVarintRaw(uint64(len(naTok)))...)
+	both = append(both, naTok...)
+	both = append(both, 0x12)
+	both = append(both, pbVarintRaw(uint64(len(baasTok)))...)
+	both = append(both, baasTok...)
+	both = append(both, 'B', 0x01, 'q')
+	gotBoth := extractJWTs(both)
+	if len(gotBoth) != 2 || gotBoth[0] != naTok || gotBoth[1] != baasTok {
+		t.Fatalf("extractJWTs(two tokens) = %q, want [%q %q]", gotBoth, naTok, baasTok)
+	}
+}
+
 func repeatA(n int) string {
 	b := make([]byte, n)
 	for i := range b {

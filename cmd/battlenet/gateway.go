@@ -33,6 +33,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -430,13 +431,31 @@ func handleNativeRPC(s *gatewaySession, payload []byte) bool {
 	case stageArmed:
 		// The authenticated Connect carries the JWTs in its payload, and in
 		// the captures arrived within a second of the KeepAlive config.
+		// Switch consoles with NA silent authorize send BOTH an OIDC
+		// accounts.nintendo.com id_token and the BAAS id_token in the same
+		// ConnectRequest (~2158 bytes); scan every JWT candidate until a
+		// verified BAAS id_token resolves.
 		if h.serviceID == 0 && h.methodID == 1 && strings.Contains(string(payload), "eyJ") {
-			idToken := extractFirstJWT(payload)
-			subject, err := identities.resolve(context.Background(), idToken)
-			if err != nil {
+			tokens := extractJWTs(payload)
+			var (
+				idToken string
+				subject string
+				lastErr error
+			)
+			for _, tok := range tokens {
+				subj, err := identities.resolve(context.Background(), tok)
+				if err == nil {
+					idToken = tok
+					subject = subj
+					lastErr = nil
+					break
+				}
+				lastErr = err
+			}
+			if lastErr != nil || subject == "" {
 				// The failure shape for an authenticated Connect is not
 				// captured; closing is the one answer that cannot be wrong.
-				log.Printf("GATEWAY %s: identity rejected: %s", s.remote, redact.Err(err))
+				log.Printf("GATEWAY %s: identity rejected (%d JWT candidate(s): %s): %s", s.remote, len(tokens), describeJWTCandidates(tokens), redact.Err(lastErr))
 				return false
 			}
 			s.subject = subject
@@ -807,35 +826,94 @@ func sessionCreated(req []byte, sessionID string) []byte {
 	return append(out, pbBytes(5, []byte(sessionID))...)
 }
 
-// extractFirstJWT pulls the first JWT-looking string out of a frame payload
-// (the authenticated Connect embeds the id_token as a length-delimited field).
+// extractFirstJWT pulls the first JWT-looking string out of a frame payload.
 func extractFirstJWT(payload []byte) string {
-	s := string(payload)
-	i := strings.Index(s, "eyJ")
-	if i < 0 {
+	toks := extractJWTs(payload)
+	if len(toks) == 0 {
 		return ""
 	}
-	// The token is a protobuf string field: its length varint sits right
-	// before it. Scanning for the end instead glues the next field's tag onto
-	// the signature whenever that tag byte is itself base64url ('2', 'B',
-	// 'J', 'R', 'Z', 'b', ...), and the signature check then fails.
-	for k := 1; k <= 3 && k <= i; k++ {
-		l, n := protowire.ConsumeVarint(payload[i-k : i])
-		if n != k || l > uint64(len(s)-i) {
+	return toks[0]
+}
+
+// extractJWTs pulls every JWT-looking string out of a frame payload (the
+// authenticated Connect can embed both a Nintendo Account OIDC id_token and a
+// BAAS id_token as length-delimited protobuf fields).
+func extractJWTs(payload []byte) []string {
+	s := string(payload)
+	var out []string
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], "eyJ")
+		if rel < 0 {
+			break
+		}
+		i := pos + rel
+		tok := ""
+		// The token is a protobuf string field: its length varint sits right
+		// before it. Scanning for the end instead glues the next field's tag onto
+		// the signature whenever that tag byte is itself base64url ('2', 'B',
+		// 'J', 'R', 'Z', 'b', ...), and the signature check then fails.
+		for k := 1; k <= 3 && k <= i; k++ {
+			l, n := protowire.ConsumeVarint(payload[i-k : i])
+			if n != k || l > uint64(len(s)-i) {
+				continue
+			}
+			if cand := s[i : i+int(l)]; isJWT(cand) {
+				if end := i + len(cand); end < len(s) && isJWTChar(s[end]) {
+					log.Printf("GATEWAY: id_token ends at its field length; a scan would have taken the next byte %#x", s[end])
+				}
+				tok = cand
+				break
+			}
+		}
+		if tok == "" {
+			j := i
+			for j < len(s) && isJWTChar(s[j]) {
+				j++
+			}
+			cand := s[i:j]
+			if isJWT(cand) {
+				tok = cand
+			}
+			pos = j
+		} else {
+			pos = i + len(tok)
+		}
+		if tok != "" {
+			out = append(out, tok)
+		} else if pos <= i {
+			pos = i + 3
+		}
+	}
+	return out
+}
+
+// describeJWTCandidates returns a non-secret summary (iss/typ only) of extracted
+// JWTs for auth rejection diagnostics; never logs subjects, tokens, or signatures.
+func describeJWTCandidates(tokens []string) string {
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		segs := strings.Split(tok, ".")
+		if len(segs) != 3 {
+			parts = append(parts, "malformed")
 			continue
 		}
-		if tok := s[i : i+int(l)]; isJWT(tok) {
-			if end := i + len(tok); end < len(s) && isJWTChar(s[end]) {
-				log.Printf("GATEWAY: id_token ends at its field length; a scan would have taken the next byte %#x", s[end])
-			}
-			return tok
+		raw, err := base64.RawURLEncoding.DecodeString(segs[1])
+		if err != nil {
+			parts = append(parts, "bad-b64")
+			continue
 		}
+		var c struct {
+			Iss string `json:"iss"`
+			Typ string `json:"typ"`
+		}
+		if err := json.Unmarshal(raw, &c); err != nil {
+			parts = append(parts, "bad-json")
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("iss=%q,typ=%q", c.Iss, c.Typ))
 	}
-	j := i
-	for j < len(s) && isJWTChar(s[j]) {
-		j++
-	}
-	return s[i:j]
+	return strings.Join(parts, "; ")
 }
 
 func isJWTChar(ch byte) bool {
