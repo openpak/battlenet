@@ -597,6 +597,25 @@ func buildQuestUpdate28(quests [96]byte) []byte {
 	return b
 }
 
+// buildQuestList52 encodes S2C 0x52 (42 bytes, UPD 0x2ea430): initializes the
+// 41-byte client quest-list state at 0x2d4e77d.
+func buildQuestList52() []byte {
+	b := make([]byte, 42)
+	b[0] = 0x52
+	return b
+}
+
+// buildQuestAvailability5E encodes S2C 0x5E (38 bytes, UPD 0x2eaba0):
+// initializes the 37-byte game quest availability table at 0x2d4e7e1 and sets
+// the required initialized flag at 0x2d4e7e0 = 1. Without this packet in the
+// join burst, D2R asserts and calls ExitProcess(-1) 62 frames (~2.5s) after
+// leaving town into any wilderness area (0x3669e0 -> 0x4bf2b0 -> 0x307338).
+func buildQuestAvailability5E() []byte {
+	b := make([]byte, 38)
+	b[0] = 0x5E
+	return b
+}
+
 func buildStatU16(stat, value uint16) []byte {
 	b := make([]byte, 7)
 	b[0] = 0x1E

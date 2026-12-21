@@ -495,6 +495,9 @@ func engineJoinBurst(p *gsPlayer, ej *engineJoinResult, flags []byte) []byte {
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(p.char)...)
 	out = append(out, idle...)
+	out = append(out, buildQuestList52()...)
+	out = append(out, buildQuestAvailability5E()...)
+	out = append(out, idle...)
 	return append(append(out, 0x04), idle...)
 }
 
@@ -523,6 +526,9 @@ func joinBurst(playerID uint32, class byte, name string, c d2rCharacter, flags [
 	out = append(out, local...)
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(c)...)
+	out = append(out, idle...)
+	out = append(out, buildQuestList52()...)
+	out = append(out, buildQuestAvailability5E()...)
 	out = append(out, idle...)
 	return append(append(out, 0x04), idle...)
 }

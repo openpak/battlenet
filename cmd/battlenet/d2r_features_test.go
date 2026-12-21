@@ -465,4 +465,11 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	if got := translateS2C114dToUPDGuarded(oob15, 7, false, p.ensureRoomForSubtileLocked); len(got) != 0 {
 		t.Fatalf("expected out-of-world 0x15 dropped, got %d bytes", len(got))
 	}
+
+	// Quest init packets 0x52 (42B) and 0x5E (38B) must match UPD sizes and appear in joinBurst.
+	q52 := buildQuestList52()
+	q5e := buildQuestAvailability5E()
+	if len(q52) != 42 || q52[0] != 0x52 || len(q5e) != 38 || q5e[0] != 0x5E {
+		t.Fatalf("quest init builders invalid: 52=%dB 5E=%dB", len(q52), len(q5e))
+	}
 }
