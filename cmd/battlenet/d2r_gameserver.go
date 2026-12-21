@@ -198,6 +198,9 @@ func serveGame(conn net.Conn) {
 		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x16, 0x1A, 0x1C, 0x40:
 			if burstSent && engJoin != nil {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
+					if id >= 0x05 && id <= 0x11 {
+						log.Printf("D2GS %s: combat cmd %#x -> 1.14d %#x", remote, id, raw[0])
+					}
 					engineClientCmd(player.world.gameID, player.connID, raw)
 				}
 			}

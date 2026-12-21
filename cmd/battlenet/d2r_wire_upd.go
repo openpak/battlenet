@@ -147,6 +147,15 @@ func s2cPacketLen114d(buf []byte) int {
 // recipient player's unit id; local 0x15 movement echoes are dropped unless
 // allowLocalReassign is true (e.g. level warps/teleports).
 func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign bool) []byte {
+	return translateS2C114dToUPDGuarded(stream, localUnitID, allowLocalReassign, nil)
+}
+
+// translateS2C114dToUPDGuarded is translateS2C114dToUPD with an optional
+// room-coverage guard. When ensureRoom is non-nil, every coordinate-bearing
+// unit packet (0x09, 0x15, 0x51, 0xAC) checks that its target tile lies in an
+// active room on the client, prepending any needed 0x07 AddRoom packet or
+// dropping out-of-world coordinates so S2C 0x15 never asserts on pRoom1 == nil.
+func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalReassign bool, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
 	var out []byte
 	off := 0
 	for off < len(stream) {
@@ -165,6 +174,15 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			continue
 		case 0x09: // AssignLevelWarp: UPD requires unitType == 5 (UNIT_TILE); drop bogus object warps
 			if pkt[1] == 5 {
+				if ensureRoom != nil {
+					wx := binary.LittleEndian.Uint16(pkt[7:9])
+					wy := binary.LittleEndian.Uint16(pkt[9:11])
+					addPkt, ok := ensureRoom(wx, wy)
+					if !ok {
+						continue
+					}
+					out = append(out, addPkt...)
+				}
 				out = append(out, pkt...)
 			}
 		case 0x0A: // RemoveObject: never remove the local player unit (0x0A on self deletes pLocalPlayer and crashes)
@@ -175,11 +193,29 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId outside Objects.txt (1..572)
 			cid := binary.LittleEndian.Uint16(pkt[6:8])
 			if pkt[1] == 2 && cid >= 1 && cid <= 572 {
+				if ensureRoom != nil {
+					ox := binary.LittleEndian.Uint16(pkt[8:10])
+					oy := binary.LittleEndian.Uint16(pkt[10:12])
+					addPkt, ok := ensureRoom(ox, oy)
+					if !ok {
+						continue
+					}
+					out = append(out, addPkt...)
+				}
 				out = append(out, pkt...)
 			}
 		case 0x15: // ReassignPlayer: suppress local player position echo unless teleporting.
 			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
 				continue
+			}
+			if ensureRoom != nil {
+				ux := binary.LittleEndian.Uint16(pkt[6:8])
+				uy := binary.LittleEndian.Uint16(pkt[8:10])
+				addPkt, ok := ensureRoom(ux, uy)
+				if !ok {
+					continue
+				}
+				out = append(out, addPkt...)
 			}
 			out = append(out, pkt...)
 		case 0x18: // Life/Mana/Stamina + regen: 1.14d 15B -> UPD 19B (4 trailing zero bytes)
@@ -258,6 +294,15 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			mcid := int16(binary.LittleEndian.Uint16(pkt[5:7]))
 			if mcid < 0 || mcid > 733 {
 				continue
+			}
+			if ensureRoom != nil {
+				mx := binary.LittleEndian.Uint16(pkt[7:9])
+				my := binary.LittleEndian.Uint16(pkt[9:11])
+				addPkt, ok := ensureRoom(mx, my)
+				if !ok {
+					continue
+				}
+				out = append(out, addPkt...)
 			}
 			if len(pkt) == 13 {
 				b := make([]byte, 14)

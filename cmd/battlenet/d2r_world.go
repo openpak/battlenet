@@ -638,27 +638,61 @@ func lookupWorldPlayer(gameID, connID uint32) *gsPlayer {
 }
 
 // roomAddRadiusTiles / roomRemoveRadiusTiles bound the client's active 0x07
-// room pool (~16-25 rooms around the player, matching real Battle.net and
+// room pool (~20-36 rooms around the player, matching real Battle.net and
 // avoiding D2R's client room-pool overflow when sending whole-act room lists).
+// Distances are measured to each 8x8 room rectangle so every tile within
+// VIEW_RADIUS (90 subtiles = 18 tiles) is guaranteed to have an active room.
 const (
-	roomAddRadiusTiles    = 22
-	roomRemoveRadiusTiles = 30
+	roomTileSpan          = 8
+	roomAddRadiusTiles    = 20
+	roomRemoveRadiusTiles = 32
 )
 
-func roomChebyshevTiles(rm engineRoom, px, py uint16) int {
+func roomContainsTile(rm engineRoom, tx, ty int) bool {
+	return tx >= int(rm.TileX) && tx < int(rm.TileX)+roomTileSpan &&
+		ty >= int(rm.TileY) && ty < int(rm.TileY)+roomTileSpan
+}
+
+func roomRectDistTiles(rm engineRoom, px, py uint16) int {
 	ptx, pty := int(px)/5, int(py)/5
-	dx := int(rm.TileX) - ptx
-	if dx < 0 {
-		dx = -dx
+	minX, maxX := int(rm.TileX), int(rm.TileX)+roomTileSpan-1
+	minY, maxY := int(rm.TileY), int(rm.TileY)+roomTileSpan-1
+	var dx, dy int
+	if ptx < minX {
+		dx = minX - ptx
+	} else if ptx > maxX {
+		dx = ptx - maxX
 	}
-	dy := int(rm.TileY) - pty
-	if dy < 0 {
-		dy = -dy
+	if pty < minY {
+		dy = minY - pty
+	} else if pty > maxY {
+		dy = pty - maxY
 	}
 	if dx > dy {
 		return dx
 	}
 	return dy
+}
+
+// ensureRoomForSubtileLocked guarantees that the client has an active 0x07
+// room covering subtile (x, y). Returns (addPkt, true) if already active or
+// newly added from knownRooms, or (nil, false) if (x, y) is outside all known
+// rooms (in which case the caller drops the coordinate packet to avoid a
+// client pRoom1 == NULL assertion in S2C 0x15).
+func (p *gsPlayer) ensureRoomForSubtileLocked(x, y uint16) ([]byte, bool) {
+	tx, ty := int(x)/5, int(y)/5
+	for rm := range p.activeRooms {
+		if roomContainsTile(rm, tx, ty) {
+			return nil, true
+		}
+	}
+	for rm := range p.knownRooms {
+		if roomContainsTile(rm, tx, ty) {
+			p.activeRooms[rm] = true
+			return buildAddRoom07(rm.TileX, rm.TileY, rm.Area), true
+		}
+	}
+	return nil, false
 }
 
 // selectInitialRooms returns the rooms within roomAddRadiusTiles of (px, py)
@@ -670,7 +704,7 @@ func (p *gsPlayer) selectInitialRooms(rooms []engineRoom, px, py uint16) []engin
 	var picked []engineRoom
 	for _, rm := range rooms {
 		p.knownRooms[rm] = true
-		if roomChebyshevTiles(rm, px, py) <= roomAddRadiusTiles && !p.activeRooms[rm] {
+		if roomRectDistTiles(rm, px, py) <= roomAddRadiusTiles && !p.activeRooms[rm] {
 			p.activeRooms[rm] = true
 			picked = append(picked, rm)
 		}
@@ -696,13 +730,13 @@ func (p *gsPlayer) selectInitialRooms(rooms []engineRoom, px, py uint16) []engin
 func (p *gsPlayer) syncRoomWindowLocked(px, py uint16) []byte {
 	var out []byte
 	for rm := range p.activeRooms {
-		if roomChebyshevTiles(rm, px, py) > roomRemoveRadiusTiles {
+		if roomRectDistTiles(rm, px, py) > roomRemoveRadiusTiles {
 			out = append(out, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
 			delete(p.activeRooms, rm)
 		}
 	}
 	for rm := range p.knownRooms {
-		if !p.activeRooms[rm] && roomChebyshevTiles(rm, px, py) <= roomAddRadiusTiles {
+		if !p.activeRooms[rm] && roomRectDistTiles(rm, px, py) <= roomAddRadiusTiles {
 			out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
 			p.activeRooms[rm] = true
 		}
@@ -713,8 +747,18 @@ func (p *gsPlayer) syncRoomWindowLocked(px, py uint16) []byte {
 func (p *gsPlayer) syncRoomWindow(px, py uint16) {
 	worldsMu.Lock()
 	diff := p.syncRoomWindowLocked(px, py)
+	active := len(p.activeRooms)
 	worldsMu.Unlock()
 	if len(diff) > 0 {
+		var adds, rems int
+		for i := 0; i+6 <= len(diff); i += 6 {
+			if diff[i] == 0x07 {
+				adds++
+			} else if diff[i] == 0x08 {
+				rems++
+			}
+		}
+		log.Printf("D2GS: room window player=%d pos=(%d,%d) +%d -%d active=%d", p.id, px, py, adds, rems, active)
 		p.sendOrQueueEngine(diff)
 	}
 }
@@ -805,7 +849,23 @@ func dispatchEngineS2C(msg engineS2C) {
 	if p == nil {
 		return
 	}
-	upd := translateS2C114dToUPD(msg.Raw114d, p.id, false)
+	var addedRooms, droppedUnits int
+	worldsMu.Lock()
+	upd := translateS2C114dToUPDGuarded(msg.Raw114d, p.id, false, func(x, y uint16) ([]byte, bool) {
+		addPkt, ok := p.ensureRoomForSubtileLocked(x, y)
+		if !ok {
+			droppedUnits++
+			return nil, false
+		}
+		if len(addPkt) > 0 {
+			addedRooms++
+		}
+		return addPkt, true
+	})
+	worldsMu.Unlock()
+	if addedRooms > 0 || droppedUnits > 0 {
+		log.Printf("D2GS: room guard player=%d auto_added=%d dropped_oob=%d", p.id, addedRooms, droppedUnits)
+	}
 	if len(upd) > 0 {
 		p.sendOrQueueEngine(upd)
 	}

@@ -428,11 +428,11 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		}
 	}
 	initPicked := p.selectInitialRooms(all, 1024*5, 1024*5)
-	if len(initPicked) == 0 || len(initPicked) > 36 {
-		t.Fatalf("selectInitialRooms picked %d of %d rooms, want 1..36", len(initPicked), len(all))
+	if len(initPicked) == 0 || len(initPicked) > 49 {
+		t.Fatalf("selectInitialRooms picked %d of %d rooms, want 1..49", len(initPicked), len(all))
 	}
 	// Walk south across into area 2: should emit 0x08 removes and 0x07 adds, keeping active bounded.
-	diff := p.syncRoomWindowLocked(1024*5, 1080*5)
+	diff := p.syncRoomWindowLocked(1024*5, 1088*5)
 	hasRem, hasAdd := false, false
 	for i := 0; i+6 <= len(diff); i += 6 {
 		if diff[i] == 0x08 {
@@ -442,7 +442,27 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 			hasAdd = true
 		}
 	}
-	if !hasRem || !hasAdd || len(p.activeRooms) > 36 {
+	if !hasRem || !hasAdd || len(p.activeRooms) > 49 {
 		t.Fatalf("room window walk diff: hasRem=%v hasAdd=%v active=%d", hasRem, hasAdd, len(p.activeRooms))
+	}
+
+	// Room-coverage guard on S2C 0x15 / 0xAC: auto-prepends 0x07 for known-but-inactive rooms
+	// and drops coordinates outside all known rooms so D2R never hits pRoom1 == NULL.
+	mon15 := make([]byte, 11)
+	mon15[0] = 0x15
+	mon15[1] = 1
+	binary.LittleEndian.PutUint32(mon15[2:6], 68)
+	binary.LittleEndian.PutUint16(mon15[6:8], 1002*5) // in known room (1000,1000), not currently active
+	binary.LittleEndian.PutUint16(mon15[8:10], 1002*5)
+	mon15[10] = 1
+	guarded := translateS2C114dToUPDGuarded(mon15, 7, false, p.ensureRoomForSubtileLocked)
+	if len(guarded) != 17 || guarded[0] != 0x07 || guarded[6] != 0x15 {
+		t.Fatalf("expected prepended 0x07 + 0x15 (17B), got %d bytes: %x", len(guarded), guarded)
+	}
+	oob15 := append([]byte(nil), mon15...)
+	binary.LittleEndian.PutUint16(oob15[6:8], 200*5) // outside all known rooms
+	binary.LittleEndian.PutUint16(oob15[8:10], 200*5)
+	if got := translateS2C114dToUPDGuarded(oob15, 7, false, p.ensureRoomForSubtileLocked); len(got) != 0 {
+		t.Fatalf("expected out-of-world 0x15 dropped, got %d bytes", len(got))
 	}
 }

@@ -501,7 +501,7 @@ pub const GameInstance = struct {
         u.set(.maxmana, d.max_mana);
         u.set(.mana, d.max_mana); // start at full mana (no mana regen model yet — see castSkill/tryTeleport)
         u.setLife(d.max_life);
-        u.weapon = .{ .min_damage = 1, .max_damage = 3 };
+        u.weapon = .{ .min_damage = 4, .max_damage = 9 };
         // Real character: override the synthetic derived stats with the actual .d2s attributes
         // (level + str/dex/vit/energy + the geared max life/mana D2 persists post-gear). Resistances/
         // defense/+skills still need the save-format gear decoder; life is faithful from here.
@@ -582,11 +582,10 @@ pub const GameInstance = struct {
             .y = start.entry_y,
             .quests = quests,
             .build = build,
-            // Arm the left-click with Ice Bolt so the bot's 0x06 attack casts the cold bolt, and
-            // the right-click with Teleport so the bot's 0x0C right-skill-on-location casts the
-            // reposition. (SelectSkill 0x3C overrides either once the client sends one.)
-            .left_skill = SKILL_ICE_BOLT,
-            .right_skill = SKILL_TELEPORT,
+            // Default both hands to Normal Attack (skill 0) until SelectSkill (0x3C)
+            // equips a class skill, so fresh characters swing their weapon cleanly.
+            .left_skill = DEFAULT_SKILL,
+            .right_skill = DEFAULT_SKILL,
             .outbuf = try self.gpa.alloc(u8, OUT_BUF),
         };
         errdefer self.gpa.free(c.outbuf);
@@ -1280,7 +1279,33 @@ pub const GameInstance = struct {
                 const x = std.mem.readInt(u16, buf[1..3], .little);
                 const y = std.mem.readInt(u16, buf[3..5], .little);
                 const skill_id = if (op == .left_skill_on_location) c.left_skill else c.right_skill;
-                self.castSkill(c, ls, skill_id, .{ .x = x, .y = y });
+                var target_guid: u32 = 0;
+                // Controller normal-attack swings often send a ground coordinate near the
+                // enemy rather than a hard entity id: auto-lock the nearest hostile within
+                // melee reach so gamepad combat connects reliably.
+                if (skill_id == DEFAULT_SKILL) {
+                    const caster = ls.units.getPtr(c.player_guid);
+                    const cx: i32 = if (caster) |pu| pu.x else @as(i32, x);
+                    const cy: i32 = if (caster) |pu| pu.y else @as(i32, y);
+                    var best_d2: i32 = 14 * 14;
+                    var uit = ls.units.iterator();
+                    while (uit.next()) |entry| {
+                        const mu = entry.value_ptr;
+                        if (!sim.select.isHostileMonster(mu)) continue;
+                        const dx1 = mu.x - @as(i32, x);
+                        const dy1 = mu.y - @as(i32, y);
+                        const d2_tgt = dx1 * dx1 + dy1 * dy1;
+                        const dx2 = mu.x - cx;
+                        const dy2 = mu.y - cy;
+                        const d2_self = dx2 * dx2 + dy2 * dy2;
+                        const d2 = @min(d2_tgt, d2_self);
+                        if (d2 <= best_d2) {
+                            best_d2 = d2;
+                            target_guid = entry.key_ptr.*;
+                        }
+                    }
+                }
+                self.castSkill(c, ls, skill_id, .{ .x = x, .y = y, .guid = target_guid });
             },
             .interact_with_entity => {
                 // A warp interaction transitions the player to the warp's destination
