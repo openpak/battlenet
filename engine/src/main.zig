@@ -552,6 +552,8 @@ pub fn main() !void {
                         u.setLife(@intCast(@max(1, @min(hp, maxhp))));
                         u.set(.maxmana, @intCast(@max(1, maxmana)));
                         u.set(.mana, @intCast(@min(mana, maxmana)));
+                        u.set(.maxstamina, @intCast(@max(1, maxstamina)));
+                        u.set(.stamina, @intCast(@max(1, @min(stamina, maxstamina))));
                     }
                 }
                 const hc = HostedClient{

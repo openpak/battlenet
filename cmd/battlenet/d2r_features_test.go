@@ -336,4 +336,19 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 			t.Fatalf("actForLevel(%d) = %d, want %d", tc[0], got, tc[1])
 		}
 	}
+
+	// 0x18 Life/Mana/Stamina + regen: 15B (1.14d) -> 19B (UPD)
+	l18 := make([]byte, 15)
+	l18[0] = 0x18
+	l18[1] = 0x32
+	got18 := translateS2C114dToUPD(l18, 1, false)
+	if len(got18) != 19 || got18[0] != 0x18 || got18[1] != 0x32 {
+		t.Fatalf("0x18 translate got %d bytes: %x", len(got18), got18)
+	}
+
+	// 0xAF / 0xB0 / 0xB4 invalid in UPD must be stripped
+	bad := []byte{0xAF, 0x01, 0xB0, 0xB4, 0x01, 0x02, 0x03, 0x04}
+	if got := translateS2C114dToUPD(bad, 1, false); len(got) != 0 {
+		t.Fatalf("expected invalid 0xAF/0xB0/0xB4 stripped, got %x", got)
+	}
 }

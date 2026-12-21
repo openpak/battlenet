@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.2 — 2026-12-21
+
+- **D2R Switch UPD S2C wire parity (`openpak/prds#678`):** translate `0x18` Life/Mana/Stamina+regen (15B → 19B), `0x20` PlayerAttribute (10B → 13B), and `0x9E`–`0xA2`/`0xA7`/`0xA9` widened stat/state packets, and strip invalid UPD opcodes (`0x57`, `0x60`, `0x80`–`0x83`, `0xAF`, `0xB0`, `0xB4`) so tick-1 packets never stall the client S2C reassembler.
+- **Central town spawn & stamina preservation (`d2engine`):** spawn players in the central hub (near Stash/Waypoint/midpoint) across all 5 Acts instead of outer border Room 0, and preserve real stamina in `0x18` Life updates so running remains active.
+
 ## v0.10.1 — 2026-12-21
 
 - **Gateway multi-JWT extraction (`openpak/prds#678`):** scan every length-delimited JWT in BGS authenticated `ConnectRequest` payloads (`extractJWTs`) so Switch clients sending a Nintendo Account OIDC token alongside the BAAS `id_token` authenticate cleanly instead of failing on the first non-BAAS JWT.

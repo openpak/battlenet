@@ -1177,11 +1177,12 @@ pub const GameInstance = struct {
         if (ls.units.getPtr(c.player_guid)) |pu| {
             if (pu.life() != c.last_hp) {
                 c.last_hp = pu.life();
+                const stam = pu.get(.stamina);
                 pw.add(sc.Life{
                     .opcode = sc.Life.OP_LIFE,
                     .hp = @intCast(@max(0, pu.life())),
                     .mp = @intCast(@max(0, pu.get(.mana))),
-                    .stamina = 0,
+                    .stamina = @intCast(if (stam > 0) stam else 84),
                     .x = clampU16(pu.x),
                     .y = clampU16(pu.y),
                 });

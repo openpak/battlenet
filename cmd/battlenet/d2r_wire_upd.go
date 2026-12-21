@@ -158,14 +158,18 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 		off += n
 		op := pkt[0]
 		switch op {
-		case 0x12, 0x13, 0x14, 0x24, 0x25, 0x70:
-			// Invalid or incompatible in UPD; drop so the client never aborts.
+		case 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x60, 0x70, 0x80, 0x81, 0x82, 0x83, 0xAF, 0xB0, 0xB4:
+			// Invalid or incompatible in UPD; drop so the client never desyncs or aborts.
 			continue
 		case 0x15: // ReassignPlayer: suppress local player position echo unless teleporting.
 			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
 				continue
 			}
 			out = append(out, pkt...)
+		case 0x18: // Life/Mana/Stamina + regen: 1.14d 15B -> UPD 19B (4 trailing zero bytes)
+			b := make([]byte, 19)
+			copy(b[:15], pkt)
+			out = append(out, b...)
 		case 0x1D: // SetByteAttr: 1.14d [1D|stat:u8|val:u8] -> UPD [1D|val:u8|stat:u16|param:u16]
 			b := make([]byte, 6)
 			b[0] = 0x1D
@@ -183,6 +187,27 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			b[0] = 0x1F
 			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
 			binary.LittleEndian.PutUint32(b[5:9], binary.LittleEndian.Uint32(pkt[2:6]))
+			out = append(out, b...)
+		case 0x20: // PlayerAttribute: 1.14d 10B [20|uid:u32|stat:u8|val:u32] -> UPD 13B [20|uid:u32|stat:u16|param:u16|val:u32]
+			b := make([]byte, 13)
+			b[0] = 0x20
+			copy(b[1:5], pkt[1:5])
+			binary.LittleEndian.PutUint16(b[5:7], uint16(pkt[5]))
+			copy(b[9:13], pkt[6:10])
+			out = append(out, b...)
+		case 0x9E, 0x9F, 0xA0, 0xA1, 0xA2, 0xA7, 0xA9:
+			// Unit attribute / state packets widened by 1 byte in UPD (u8 stat/state -> u16).
+			b := make([]byte, len(pkt)+1)
+			b[0] = op
+			if op == 0xA7 || op == 0xA9 {
+				// [op|unitType:u8|unitId:u32|state:u8] -> [op|unitType:u8|unitId:u32|state:u16]
+				copy(b[1:6], pkt[1:6])
+				binary.LittleEndian.PutUint16(b[6:8], uint16(pkt[6]))
+			} else {
+				// [op|stat:u8|unitId:u32|val...] -> [op|stat:u16|unitId:u32|val...]
+				binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
+				copy(b[3:], pkt[2:])
+			}
 			out = append(out, b...)
 		case 0x59: // AssignPlayer: 1.14d 26B -> UPD 71B
 			id := binary.LittleEndian.Uint32(pkt[1:5])

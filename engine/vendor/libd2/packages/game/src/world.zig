@@ -671,6 +671,26 @@ pub const World = struct {
         if (pop.level) |lv| {
             pop.summary.collision_cells = @intCast(@max(0, lv.w) * @max(0, lv.h));
             if (!outdoor) pop.rebase(lv.origin_x, lv.origin_y);
+            // Town levels (Acts I-V: 1, 40, 75, 103, 109): room 0 is often an outer border
+            // room (e.g. riverbank outside Rogue Encampment's palisade wall). Anchor the
+            // spawn near the Stash, Waypoint, Rogue Bonfire, or the level midpoint so
+            // nearestFree places the player right in the central town hub.
+            const is_town = level_id == 1 or level_id == 40 or level_id == 75 or level_id == 103 or level_id == 109;
+            if (is_town) {
+                var found_hub = false;
+                for (pop.objects) |o| {
+                    if (o.class_id == 267 or o.class_id == 39 or o.operate_fn == 23) {
+                        pop.entry_x = o.x + 2;
+                        pop.entry_y = o.y + 2;
+                        found_hub = true;
+                        break;
+                    }
+                }
+                if (!found_hub) {
+                    pop.entry_x = lv.origin_x * SUBTILES_PER_TILE + @divTrunc(lv.w, 2);
+                    pop.entry_y = lv.origin_y * SUBTILES_PER_TILE + @divTrunc(lv.h, 2);
+                }
+            }
             // The entry point is the centre of the first room, which in a cave or a dungeon is as
             // likely to be rock as floor. The engine never places a unit on a raw coordinate — it
             // asks GetFreeCoordinates — so resolve it here rather than dropping the player inside a
