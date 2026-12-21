@@ -410,6 +410,16 @@ func buildAddRoom07(tileX, tileY uint16, area byte) []byte {
 	return r
 }
 
+// buildRemoveRoom08 encodes S2C 0x08 RemoveRoom (6 bytes, UPD 0x2e7a70).
+func buildRemoveRoom08(tileX, tileY uint16, area byte) []byte {
+	r := make([]byte, 6)
+	r[0] = 0x08
+	binary.LittleEndian.PutUint16(r[1:3], tileX)
+	binary.LittleEndian.PutUint16(r[3:5], tileY)
+	r[5] = area
+	return r
+}
+
 // buildPlayerInGame5B encodes UPD S2C 0x5B PlayerInGame:
 //
 //	5B | u16 len | u64 accountish @3 | u32 unitId @0xb | u8 class @0xf |

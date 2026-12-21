@@ -47,10 +47,11 @@ type gsPlayer struct {
 	levelID    uint16
 	x, y       uint16
 	partyID       uint16
-	invitedBy     map[uint32]bool // sender unit ids that invited this player
-	sentLevels    map[uint8]bool  // areas whose 0x07 AddRoom set was already sent in this act
-	ready         bool            // join burst queued: may receive and be seen
-	pendingEngine [][]byte        // engine S2C/room frames queued before enterTown()
+	invitedBy     map[uint32]bool     // sender unit ids that invited this player
+	knownRooms    map[engineRoom]bool // rooms received from d2engine for current act
+	activeRooms   map[engineRoom]bool // rooms currently loaded on client via 0x07/0x08
+	ready         bool                // join burst queued: may receive and be seen
+	pendingEngine [][]byte            // engine S2C/room frames queued before enterTown()
 	out           chan []byte
 	conn       net.Conn
 	world      *gsWorld
@@ -164,12 +165,13 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		levelID:   townArea,
 		x:         spawnX,
 		y:         spawnY,
-		partyID:    noPartyID,
-		invitedBy:  map[uint32]bool{},
-		sentLevels: map[uint8]bool{},
-		out:        make(chan []byte, 512),
-		conn:       conn,
-		world:      w,
+		partyID:     noPartyID,
+		invitedBy:   map[uint32]bool{},
+		knownRooms:  map[engineRoom]bool{},
+		activeRooms: map[engineRoom]bool{},
+		out:         make(chan []byte, 512),
+		conn:        conn,
+		world:       w,
 	}
 	if engJoin != nil {
 		p.id = engJoin.PlayerGUID
@@ -178,7 +180,7 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		p.x = engJoin.X
 		p.y = engJoin.Y
 		for _, rm := range engJoin.Rooms {
-			p.sentLevels[rm.Area] = true
+			p.knownRooms[rm] = true
 		}
 	}
 
@@ -343,6 +345,7 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	p.setPos(x, y)
 	if eng {
 		engineClientPos(p.world.gameID, p.connID, x, y)
+		p.syncRoomWindow(x, y)
 	}
 	out := make([]byte, 13)
 	out[0] = 0x24
@@ -368,6 +371,7 @@ func (p *gsPlayer) walkTo(pkt []byte) {
 		if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 			engineClientCmd(p.world.gameID, p.connID, raw)
 		}
+		p.syncRoomWindow(cx, cy)
 	}
 	mode := byte(0x01) // walk
 	if pkt[0] == 0x03 {
@@ -633,8 +637,90 @@ func lookupWorldPlayer(gameID, connID uint32) *gsPlayer {
 	return w.byConn[connID]
 }
 
-// dispatchEngineLevelRooms streams LoadAct + every 0x07 AddRoom + ReassignPlayer
-// when a player transitions to a new area or act in d2engine.
+// roomAddRadiusTiles / roomRemoveRadiusTiles bound the client's active 0x07
+// room pool (~16-25 rooms around the player, matching real Battle.net and
+// avoiding D2R's client room-pool overflow when sending whole-act room lists).
+const (
+	roomAddRadiusTiles    = 20
+	roomRemoveRadiusTiles = 28
+)
+
+func roomChebyshevTiles(rm engineRoom, px, py uint16) int {
+	ptx, pty := int(px)/5, int(py)/5
+	dx := int(rm.TileX) - ptx
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := int(rm.TileY) - pty
+	if dy < 0 {
+		dy = -dy
+	}
+	if dx > dy {
+		return dx
+	}
+	return dy
+}
+
+// selectInitialRooms returns the rooms within roomAddRadiusTiles of (px, py)
+// for engineJoinBurst and records them in p.activeRooms.
+func (p *gsPlayer) selectInitialRooms(rooms []engineRoom, px, py uint16) []engineRoom {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	clear(p.activeRooms)
+	var picked []engineRoom
+	for _, rm := range rooms {
+		p.knownRooms[rm] = true
+		if roomChebyshevTiles(rm, px, py) <= roomAddRadiusTiles && !p.activeRooms[rm] {
+			p.activeRooms[rm] = true
+			picked = append(picked, rm)
+		}
+	}
+	// Fallback: if no room was within 20 tiles, include up to 16 nearest rooms.
+	if len(picked) == 0 && len(rooms) > 0 {
+		limit := len(rooms)
+		if limit > 16 {
+			limit = 16
+		}
+		for _, rm := range rooms[:limit] {
+			if !p.activeRooms[rm] {
+				p.activeRooms[rm] = true
+				picked = append(picked, rm)
+			}
+		}
+	}
+	return picked
+}
+
+// syncRoomWindowLocked diffs p.activeRooms against p.knownRooms around (px, py),
+// emitting 0x08 RemoveRoom for far rooms first and 0x07 AddRoom for newly-nearby rooms.
+func (p *gsPlayer) syncRoomWindowLocked(px, py uint16) []byte {
+	var out []byte
+	for rm := range p.activeRooms {
+		if roomChebyshevTiles(rm, px, py) > roomRemoveRadiusTiles {
+			out = append(out, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
+			delete(p.activeRooms, rm)
+		}
+	}
+	for rm := range p.knownRooms {
+		if !p.activeRooms[rm] && roomChebyshevTiles(rm, px, py) <= roomAddRadiusTiles {
+			out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
+			p.activeRooms[rm] = true
+		}
+	}
+	return out
+}
+
+func (p *gsPlayer) syncRoomWindow(px, py uint16) {
+	worldsMu.Lock()
+	diff := p.syncRoomWindowLocked(px, py)
+	worldsMu.Unlock()
+	if len(diff) > 0 {
+		p.sendOrQueueEngine(diff)
+	}
+}
+
+// dispatchEngineLevelRooms streams LoadAct + windowed 0x08/0x07 room diffs +
+// ReassignPlayer when a player transitions to a new area or act in d2engine.
 func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	p := lookupWorldPlayer(lr.GameID, lr.ConnID)
 	if p == nil {
@@ -648,23 +734,18 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	p.x = lr.X
 	p.y = lr.Y
 	if lr.Act != prevAct {
-		clear(p.sentLevels)
+		clear(p.knownRooms)
+		clear(p.activeRooms)
 	}
-	var newRooms []engineRoom
-	newAreas := make(map[uint8]bool)
 	for _, rm := range lr.Rooms {
-		if !p.sentLevels[rm.Area] {
-			newRooms = append(newRooms, rm)
-			newAreas[rm.Area] = true
-		}
+		p.knownRooms[rm] = true
 	}
-	for area := range newAreas {
-		p.sentLevels[area] = true
-	}
+	roomDiff := p.syncRoomWindowLocked(lr.X, lr.Y)
+	activeCount := len(p.activeRooms)
 	worldsMu.Unlock()
 
-	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d new_rooms=%d/%d pos=(%d,%d)",
-		p.id, prevAct, lr.Act, lr.LevelID, len(newRooms), len(lr.Rooms), lr.X, lr.Y)
+	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d active=%d diff_bytes=%d pos=(%d,%d)",
+		p.id, prevAct, lr.Act, lr.LevelID, activeCount, len(roomDiff), lr.X, lr.Y)
 
 	var out []byte
 	if lr.Act != prevAct {
@@ -676,9 +757,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		binary.LittleEndian.PutUint32(actPkt[8:12], townSeed2)
 		out = append(out, actPkt...)
 	}
-	for _, rm := range newRooms {
-		out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
-	}
+	out = append(out, roomDiff...)
 	if lr.Act != prevAct {
 		out = append(out, assignPlayer(p.id, p.class, p.name, lr.X, lr.Y)...)
 		out = append(out, 0x04) // LoadDone

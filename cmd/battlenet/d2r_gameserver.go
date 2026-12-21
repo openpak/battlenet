@@ -479,7 +479,7 @@ func engineJoinBurst(p *gsPlayer, ej *engineJoinResult, flags []byte) []byte {
 	binary.LittleEndian.PutUint32(act[8:12], townSeed2)
 	out = append(out, act...)
 	out = append(out, idle...)
-	for _, rm := range ej.Rooms {
+	for _, rm := range p.selectInitialRooms(ej.Rooms, ej.X, ej.Y) {
 		out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
 	}
 	out = append(out, idle...)

@@ -378,4 +378,35 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	if got := translateS2C114dToUPD(bad, 1, false); len(got) != 0 {
 		t.Fatalf("expected invalid 0x03/0xAF/0xB0/0xB4 stripped, got %x", got)
 	}
+
+	// Sliding room window keeps client active room pool bounded (<30) and emits 0x08/0x07 diffs.
+	p := &gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+	var all []engineRoom
+	for tx := uint16(1000); tx <= 1120; tx += 8 {
+		for ty := uint16(1000); ty <= 1120; ty += 8 {
+			area := byte(1)
+			if ty >= 1056 {
+				area = 2
+			}
+			all = append(all, engineRoom{TileX: tx, TileY: ty, Area: area})
+		}
+	}
+	initPicked := p.selectInitialRooms(all, 1024*5, 1024*5)
+	if len(initPicked) == 0 || len(initPicked) > 36 {
+		t.Fatalf("selectInitialRooms picked %d of %d rooms, want 1..36", len(initPicked), len(all))
+	}
+	// Walk south across into area 2: should emit 0x08 removes and 0x07 adds, keeping active bounded.
+	diff := p.syncRoomWindowLocked(1024*5, 1080*5)
+	hasRem, hasAdd := false, false
+	for i := 0; i+6 <= len(diff); i += 6 {
+		if diff[i] == 0x08 {
+			hasRem = true
+		}
+		if diff[i] == 0x07 {
+			hasAdd = true
+		}
+	}
+	if !hasRem || !hasAdd || len(p.activeRooms) > 36 {
+		t.Fatalf("room window walk diff: hasRem=%v hasAdd=%v active=%d", hasRem, hasAdd, len(p.activeRooms))
+	}
 }
