@@ -379,6 +379,20 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("expected invalid 0x03/0xAF/0xB0/0xB4 stripped, got %x", got)
 	}
 
+	// 0x51 CreateObject out-of-bounds classId (e.g. DS1 preset 580 > Objects.txt 572) must be stripped
+	badObj := make([]byte, 14)
+	badObj[0] = 0x51
+	badObj[1] = 2
+	binary.LittleEndian.PutUint16(badObj[6:8], 580)
+	if got := translateS2C114dToUPD(badObj, 1, false); len(got) != 0 {
+		t.Fatalf("expected out-of-bounds 0x51 cls=580 stripped, got %x", got)
+	}
+	goodObj := append([]byte(nil), badObj...)
+	binary.LittleEndian.PutUint16(goodObj[6:8], 267)
+	if got := translateS2C114dToUPD(goodObj, 1, false); len(got) != 14 {
+		t.Fatalf("expected valid 0x51 cls=267 preserved, got %x", got)
+	}
+
 	// Sliding room window keeps client active room pool bounded (<30) and emits 0x08/0x07 diffs.
 	p := &gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
 	var all []engineRoom

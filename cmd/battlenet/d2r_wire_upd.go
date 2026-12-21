@@ -167,8 +167,9 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			if pkt[1] == 5 {
 				out = append(out, pkt...)
 			}
-		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId == 0
-			if pkt[1] == 2 && binary.LittleEndian.Uint16(pkt[6:8]) != 0 {
+		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId outside Objects.txt (1..572)
+			cid := binary.LittleEndian.Uint16(pkt[6:8])
+			if pkt[1] == 2 && cid >= 1 && cid <= 572 {
 				out = append(out, pkt...)
 			}
 		case 0x15: // ReassignPlayer: suppress local player position echo unless teleporting.
@@ -245,7 +246,11 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			b := make([]byte, 17)
 			copy(b[:13], pkt)
 			out = append(out, b...)
-		case 0xAC: // AssignMonster: ensure neutral mode byte (0x01) when bit stream is empty
+		case 0xAC: // AssignMonster: validate MonStats id (0..733) and ensure neutral mode byte (0x01)
+			mcid := int16(binary.LittleEndian.Uint16(pkt[5:7]))
+			if mcid < 0 || mcid > 733 {
+				continue
+			}
 			if len(pkt) == 13 {
 				b := make([]byte, 14)
 				copy(b[:13], pkt)

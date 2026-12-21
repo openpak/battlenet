@@ -90,7 +90,7 @@ const OPFN_WELL: i32 = 22;
 
 /// Simple visibility radius (world subtiles). Placeholder: large enough that a joining
 /// client sees the level's monsters even with room-center placeholder positions.
-pub const VIEW_RADIUS: i32 = 4096;
+pub const VIEW_RADIUS: i32 = 90;
 
 /// Straight-line movement step per tick (world subtiles). Placeholder pacing.
 const MOVE_STEP: i32 = 6;
@@ -1089,7 +1089,9 @@ pub const GameInstance = struct {
 
         // Seeded objects in range the client hasn't seen -> CreateObject (static; no
         // per-object exit yet — like warps, objects persist for the level's lifetime).
+        // Skip out-of-range DS1 special preset IDs (> 572, outside Objects.txt 0..572).
         for (ls.objects.items) |*o| {
+            if (o.class_id < 1 or o.class_id > 572) continue;
             if (!inRange(px, py, o.x, o.y)) continue;
             if (c.known_objects.contains(o.guid)) continue;
             pw.add(sc.CreateObject{

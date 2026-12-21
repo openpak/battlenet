@@ -641,8 +641,8 @@ func lookupWorldPlayer(gameID, connID uint32) *gsPlayer {
 // room pool (~16-25 rooms around the player, matching real Battle.net and
 // avoiding D2R's client room-pool overflow when sending whole-act room lists).
 const (
-	roomAddRadiusTiles    = 20
-	roomRemoveRadiusTiles = 28
+	roomAddRadiusTiles    = 22
+	roomRemoveRadiusTiles = 30
 )
 
 func roomChebyshevTiles(rm engineRoom, px, py uint16) int {
