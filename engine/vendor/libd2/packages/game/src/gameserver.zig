@@ -1038,6 +1038,7 @@ pub const GameInstance = struct {
         var kit = c.known.keyIterator();
         while (kit.next()) |kp| {
             const guid = kp.*;
+            if (guid == c.player_guid) continue; // never RemoveObject the local player on death
             const u = ls.units.getPtr(guid);
             const gone = u == null or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
             if (gone) {

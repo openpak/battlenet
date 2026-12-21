@@ -167,6 +167,11 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			if pkt[1] == 5 {
 				out = append(out, pkt...)
 			}
+		case 0x0A: // RemoveObject: never remove the local player unit (0x0A on self deletes pLocalPlayer and crashes)
+			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
+				continue
+			}
+			out = append(out, pkt...)
 		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId outside Objects.txt (1..572)
 			cid := binary.LittleEndian.Uint16(pkt[6:8])
 			if pkt[1] == 2 && cid >= 1 && cid <= 572 {

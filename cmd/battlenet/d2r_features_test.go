@@ -393,6 +393,16 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("expected valid 0x51 cls=267 preserved, got %x", got)
 	}
 
+	// 0x0A RemoveObject on the local player must be stripped so death never deletes pLocalPlayer.
+	remSelf := []byte{0x0A, 0x00, 7, 0, 0, 0}
+	if got := translateS2C114dToUPD(remSelf, 7, false); len(got) != 0 {
+		t.Fatalf("expected 0x0A RemoveObject on local player stripped, got %x", got)
+	}
+	remMon := []byte{0x0A, 0x01, 7, 0, 0, 0}
+	if got := translateS2C114dToUPD(remMon, 7, false); len(got) != 6 {
+		t.Fatalf("expected 0x0A RemoveObject on monster preserved, got %x", got)
+	}
+
 	// Sliding room window keeps client active room pool bounded (<30) and emits 0x08/0x07 diffs.
 	p := &gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
 	var all []engineRoom
