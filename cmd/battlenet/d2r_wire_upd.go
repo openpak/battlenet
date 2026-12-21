@@ -225,8 +225,11 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 				copy(b[3:], pkt[2:])
 			}
 			out = append(out, b...)
-		case 0x59: // AssignPlayer: 1.14d 26B -> UPD 71B
+		case 0x59: // AssignPlayer: 1.14d 26B -> UPD 71B; never re-assign local player (wipes MaxHP/MaxMana & corrupts pLocalPlayer)
 			id := binary.LittleEndian.Uint32(pkt[1:5])
+			if id == localUnitID {
+				continue
+			}
 			class := pkt[5]
 			nameBytes := pkt[6:22]
 			nameEnd := 0

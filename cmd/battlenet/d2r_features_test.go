@@ -12,10 +12,10 @@ import (
 )
 
 func TestTranslateS2C114dToUPD(t *testing.T) {
-	// 1.14d 0x59 AssignPlayer (26B) -> UPD 71B
+	// 1.14d 0x59 AssignPlayer (26B) for remote player -> UPD 71B
 	p59 := make([]byte, 26)
 	p59[0] = 0x59
-	binary.LittleEndian.PutUint32(p59[1:5], 7)
+	binary.LittleEndian.PutUint32(p59[1:5], 8)
 	p59[5] = 4 // Barbarian
 	copy(p59[6:22], "Kord")
 	binary.LittleEndian.PutUint16(p59[22:24], 5653)
@@ -401,6 +401,18 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	remMon := []byte{0x0A, 0x01, 7, 0, 0, 0}
 	if got := translateS2C114dToUPD(remMon, 7, false); len(got) != 6 {
 		t.Fatalf("expected 0x0A RemoveObject on monster preserved, got %x", got)
+	}
+
+	// 0x59 AssignPlayer for the local player must be stripped so level transitions never wipe local stats.
+	self59 := make([]byte, 26)
+	self59[0] = 0x59
+	binary.LittleEndian.PutUint32(self59[1:5], 7)
+	copy(self59[6:], "Kord")
+	if got := translateS2C114dToUPD(self59, 7, false); len(got) != 0 {
+		t.Fatalf("expected 0x59 AssignPlayer on local player stripped, got %d bytes", len(got))
+	}
+	if got := translateS2C114dToUPD(self59, 8, false); len(got) != 71 {
+		t.Fatalf("expected 0x59 AssignPlayer for remote player translated to 71B, got %d", len(got))
 	}
 
 	// Sliding room window keeps client active room pool bounded (<30) and emits 0x08/0x07 diffs.
