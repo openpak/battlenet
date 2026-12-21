@@ -205,12 +205,12 @@ func serveGame(conn net.Conn) {
 			if burstSent {
 				player.walkTo(pkt)
 			}
-		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x16, 0x1A, 0x1C, 0x40, 0x43:
+		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x16, 0x1A, 0x1C, 0x40, 0x56, 0x58:
 			if burstSent && engJoin != nil {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 					if id >= 0x05 && id <= 0x11 {
 						log.Printf("D2GS %s: combat cmd %#x -> 1.14d %#x", remote, id, raw[0])
-					} else if id == 0x16 || id == 0x1A || id == 0x1C || id == 0x40 || id == 0x43 {
+					} else if id == 0x16 || id == 0x1A || id == 0x1C || id == 0x40 || id == 0x56 || id == 0x58 {
 						log.Printf("D2GS %s: item/interact cmd %#x -> 1.14d %#x (%x)", remote, id, raw[0], raw)
 					}
 					engineClientCmd(player.world.gameID, player.connID, raw)
@@ -324,8 +324,8 @@ func serveGame(conn net.Conn) {
 			if burstSent {
 				player.handlePartyAction(pkt)
 			}
-		case 0x49, 0x4A, 0x4C, 0x4D, 0x6F:
-			// Run toggle, unit release, quest log view, NPC target, frame marker: no reply required.
+		case 0x49, 0x4A, 0x43, 0x4C, 0x4D, 0x6F:
+			// Run toggle, unit release/entity request, quest log view, NPC target, frame marker: no reply required.
 		default:
 			if traceBodies {
 				log.Printf("D2GS %s: client packet %#x %x", remote, id, pkt[1:])

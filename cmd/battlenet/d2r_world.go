@@ -845,7 +845,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		p.knownRooms[rm] = true
 	}
 	var addBuf, remBuf []byte
-	if fullReload && len(lr.Rooms) <= 32 {
+	if fullReload && (len(lr.Rooms) <= 32 || (!isOutdoorLevel(lr.LevelID) && len(lr.Rooms) <= 64)) {
 		// Load entire indoor dungeon floor or compact zone in one burst so no
 		// room/unit on the floor can ever be OOB.
 		for _, rm := range lr.Rooms {

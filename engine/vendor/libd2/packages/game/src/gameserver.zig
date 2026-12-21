@@ -411,15 +411,25 @@ pub const GameInstance = struct {
             }
         }
 
-        // Instantiate outgoing warps near the entry point (real warp coords are a residual;
-        // the destination-level adjacency is faithful — from the Vis/Warp graph).
+        // Instantiate outgoing warps at their real DRLG exit room centres when present
+        // in ls.level.exits, falling back to an entry offset otherwise.
         for (pop.warps, 0..) |wt, i| {
-            const off: i32 = @intCast((i + 1) * 24);
+            var wx = ls.entry_x + @as(i32, @intCast((i + 1) * 24));
+            var wy = ls.entry_y;
+            if (ls.level) |lvl| {
+                for (lvl.exits) |ex| {
+                    if (ex.kind == .warp and ex.to_level == wt.dest_level) {
+                        wx = lvl.origin_x * 5 + ex.x;
+                        wy = lvl.origin_y * 5 + ex.y;
+                        break;
+                    }
+                }
+            }
             try ls.warps.append(self.gpa, .{
                 .guid = self.allocGuid(),
                 .class_id = wt.warp_type,
-                .x = ls.entry_x + off,
-                .y = ls.entry_y,
+                .x = wx,
+                .y = wy,
                 .dest_level = wt.dest_level,
             });
         }
@@ -1079,12 +1089,12 @@ pub const GameInstance = struct {
             }
         }
 
-        // Outgoing warps in range the client hasn't seen -> AssignLevelWarp (UNIT_TILE = 5).
+        // Outgoing warps the client hasn't seen -> AssignLevelWarp (UNIT_TILE = 5).
         // Skip borderless outdoor seams (warp_type == 0), which are walkable level borders
-        // rather than clickable dungeon warp tiles.
+        // rather than clickable dungeon warp tiles. Emit level warps without tight culling
+        // so dungeon stairs are immediately clickable and visible across the floor.
         for (ls.warps.items) |*w| {
             if (w.class_id == 0) continue;
-            if (!inRange(px, py, w.x, w.y)) continue;
             if (c.known_warps.contains(w.guid)) continue;
             pw.add(sc.AssignLevelWarp{
                 .unit_type = 5, // UNIT_TILE

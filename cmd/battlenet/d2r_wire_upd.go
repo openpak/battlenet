@@ -488,6 +488,32 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt[:9]...)
+	case 0x56: // Controller Quick-Equip (21B UPD: [56 | u32 itemId@1 | u32 src@5 | u32 page@9 | u32 xy@13 | u32 bodyLoc@17] -> 9B 1.14d 0x1A)
+		if len(pkt) < 21 {
+			return nil
+		}
+		bodyLoc := pkt[17]
+		if bodyLoc == 0 || bodyLoc > 12 {
+			return nil
+		}
+		out := make([]byte, 9)
+		out[0] = 0x1A
+		copy(out[1:5], pkt[1:5]) // itemId
+		out[5] = bodyLoc
+		return out
+	case 0x58: // Controller Quick-Unequip (21B UPD: [58 | u32 itemId@1 | u32 dst@5 | u32 f9@9 | u32 f13@13 | u32 xy@17] -> 3B 1.14d 0x1C)
+		if len(pkt) < 21 {
+			return nil
+		}
+		var bodyLoc byte
+		if b := binary.LittleEndian.Uint32(pkt[9:13]); b >= 1 && b <= 12 {
+			bodyLoc = byte(b)
+		} else if b := binary.LittleEndian.Uint32(pkt[13:17]); b >= 1 && b <= 12 {
+			bodyLoc = byte(b)
+		} else {
+			return nil
+		}
+		return []byte{0x1C, bodyLoc, 0}
 	case 0x1C: // UnequipItem (9B UPD: [1C | u32 itemId@1 | u32 bodyLoc@5] -> 3B 1.14d: [1C | u16 bodyLoc])
 		if len(pkt) >= 7 {
 			return []byte{0x1C, pkt[5], pkt[6]}
