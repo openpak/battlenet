@@ -313,7 +313,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			} else {
 				out = append(out, pkt...)
 			}
-		case 0x9C: // ItemAction (ground/world): D2R network bitstream uses classic 32-bit ASCII codes (0x57a43c)
+		case 0x9C: // ItemAction (ground/world): D2R v3.4 (saveVersion 0x69) wire bitstream
 			if len(pkt) < 18 || len(pkt) > 0xFC {
 				continue
 			}
@@ -327,7 +327,16 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 				out = append(out, addPkt...)
 			}
-			out = append(out, pkt...)
+			// D2R 0x9C action=1 (0x46a090) only accepts dest=4 (cursor); inventory pickup (dest=0)
+			// must use action=0x0B (PutInContainer -> 0x4706e0).
+			if pkt[1] == 1 && dest == 0 {
+				b := make([]byte, len(pkt))
+				copy(b, pkt)
+				b[1] = 0x0B
+				out = append(out, b...)
+			} else {
+				out = append(out, pkt...)
+			}
 		case 0x9D: // ItemAction (owned)
 			if len(pkt) >= 0x15 && len(pkt) <= 0xFC {
 				out = append(out, pkt...)

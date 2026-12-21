@@ -119,6 +119,10 @@ pub const Item = struct {
     ear_level: u8 = 0,
     /// Bits the record occupies in the stream, from the start of the parse (including `JM` for a save).
     bit_len: u32 = 0,
+    /// When true, writeItem emits D2R v3.4 (saveVersion 0x69) extra bitfields:
+    /// unconditional 1-bit hasQuantity before the 9-bit stack quantity on non-compact items,
+    /// and a trailing 1-bit Chronicles/extra flag (0) on every item.
+    d2r_v105: bool = false,
     stats: [MAX_STATS]Stat = undefined,
     n_stats: u8 = 0,
     /// The stat list being decoded (see `Stat.list`); decoder state, meaningless afterwards.
@@ -462,6 +466,7 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
                 w.write(qty, 12);
             }
         }
+        if (it.d2r_v105) w.write(0, 1);
         return;
     }
 
@@ -474,6 +479,16 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
     const ident = it.identified();
     switch (@backingInt(it.quality)) {
         1, 3 => w.write(0, 3), // low/superior file index (not ident-gated)
+        2 => {
+            if (isCharm(it.codeSlice())) {
+                if (ident) {
+                    w.write(0, 1);
+                    w.write(0, 11);
+                }
+            } else if (isScrollBook(it.codeSlice())) {
+                w.write(0, 5);
+            }
+        },
         4 => if (ident) {
             w.write(it.prefix, 11);
             w.write(it.suffix, 11);
@@ -508,6 +523,7 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
     // then durability; weapons write durability; a stackable base writes a 9-bit quantity (discarded on
     // read). These live OUTSIDE the mod stat list and are skipped there. A host item without base stats
     // in its list writes their default (0), which round-trips as a valid 0-value base.
+    var stackable = false;
     if (types.lookup(it.codeSlice())) |t| {
         switch (t.cat) {
             .armor => {
@@ -517,7 +533,17 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
             .weapon => writeDurability(w, it),
             .misc => {},
         }
-        if (t.stackable) w.write(0, 9);
+        stackable = t.stackable;
+    }
+    if (it.d2r_v105) {
+        if (stackable) {
+            w.write(1, 1);
+            w.write(if (it.quantity > 0) it.quantity else 1, 9);
+        } else {
+            w.write(0, 1);
+        }
+    } else if (stackable) {
+        w.write(0, 9);
     }
 
     if (it.flags & flag.SOCKETED != 0) {
@@ -525,7 +551,10 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
         w.write(it.sockets, @intCast(sb));
     }
 
-    if (!ident) return;
+    if (!ident) {
+        if (it.d2r_v105) w.write(0, 1);
+        return;
+    }
 
     if (stream_version > 0x54 and it.quality == .set) w.write(0, 5); // set partial-list mask (no partials)
 
@@ -537,6 +566,7 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
     }
     w.write(isc.STAT_LIST_TERMINATOR, 9); // base list terminator
     if (extended) w.write(isc.STAT_LIST_TERMINATOR, 9); // empty runeword extended list
+    if (it.d2r_v105) w.write(0, 1);
 }
 
 /// The value of stat `id` on the item, or 0 when absent.

@@ -175,15 +175,25 @@ func serveGame(conn net.Conn) {
 		case 0x69:
 			log.Printf("D2GS %s: client left the game", remote)
 			return
-		case 0x2F: // reached an NPC: open its dialog
+		case 0x2F: // reached an NPC: open its dialog and heal in town
 			npc := binary.LittleEndian.Uint32(pkt[1:5])
 			log.Printf("D2GS %s: talk to npc %d", remote, npc)
-			if engJoin != nil {
-				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
-					engineClientCmd(player.world.gameID, player.connID, raw)
+			if burstSent {
+				worldsMu.Lock()
+				player.char.HP = player.char.MaxHP
+				player.char.Mana = player.char.MaxMana
+				player.char.Stamina = player.char.MaxStamina
+				c := player.char
+				worldsMu.Unlock()
+				if engJoin != nil {
+					engineClientHeal(player.world.gameID, player.connID)
+					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
+						engineClientCmd(player.world.gameID, player.connID, raw)
+					}
+				} else {
+					player.send(npcDialog(npc, player.char.Quests))
 				}
-			} else {
-				player.send(npcDialog(npc, player.char.Quests))
+				player.send(buildCharacterStats(c))
 			}
 		case 0x30:
 			log.Printf("D2GS %s: closed dialog with npc %d", remote, binary.LittleEndian.Uint32(pkt[1:5]))

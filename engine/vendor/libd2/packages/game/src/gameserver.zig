@@ -1144,6 +1144,7 @@ pub const GameInstance = struct {
                     .code = gi.code,
                     .compact = true,
                     .quantity = @intCast(@max(1, @min(65535, gi.quantity))),
+                    .d2r_v105 = true,
                 };
                 var cl: u8 = 0;
                 while (cl < 4 and gi.code[cl] != 0 and gi.code[cl] != ' ') cl += 1;
@@ -1379,8 +1380,19 @@ pub const GameInstance = struct {
         src.unsettle(c.player_guid);
 
         var u = removed.value;
-        u.x = dst.entry_x;
-        u.y = dst.entry_y;
+        var dest_x = dst.entry_x;
+        var dest_y = dst.entry_y;
+        // Prefer spawning adjacent to the destination level's Waypoint object (operate_fn == 23)
+        // so waypoint travel lands on the waypoint pad instead of a room border.
+        for (dst.objects.items) |o| {
+            if (o.operate_fn == 23) {
+                dest_x = o.x;
+                dest_y = o.y + 2;
+                break;
+            }
+        }
+        u.x = dest_x;
+        u.y = dest_y;
         if (!u.isAlive()) u.setLife(u.get(.maxhp));
         dst.units.put(self.gpa, c.player_guid, u) catch {
             // Put it back on failure so the player isn't lost.
@@ -1391,8 +1403,8 @@ pub const GameInstance = struct {
         dst.settle(c.player_guid, dst.units.getPtr(c.player_guid).?);
 
         c.level_id = dest_level;
-        c.x = dst.entry_x;
-        c.y = dst.entry_y;
+        c.x = dest_x;
+        c.y = dest_y;
         c.last_hp = -1; // force a fresh Life packet
         c.pending_loadact = true;
         _ = c.known.remove(c.player_guid); // re-emit CreatePlayer after LoadAct
@@ -1474,6 +1486,7 @@ pub const GameInstance = struct {
                     .page_raw = 1, // Inventory
                     .code = gi.code,
                     .compact = true,
+                    .d2r_v105 = true,
                 };
                 var cl: u8 = 0;
                 while (cl < 4 and gi.code[cl] != 0 and gi.code[cl] != ' ') cl += 1;
@@ -3900,10 +3913,10 @@ pub const GameInstance = struct {
     /// equipped / 0 stored); `a`,`b` are x,y for a ground item or (body_loc, 0) equipped. `out` must be
     /// zero-initialized (the bit writer ORs into it).
     fn serializeItem(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16) usize {
-        var it = items.wire.Item{ .flags = items.wire.flag.IDENTIFIED, .version = 0x60, .dest = dest };
+        var it = items.wire.Item{ .flags = items.wire.flag.IDENTIFIED, .version = 0x60, .dest = dest, .d2r_v105 = true };
         it.code = si.code;
         var cl: u8 = 0;
-        while (cl < 4 and si.code[cl] != 0) cl += 1;
+        while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
         it.code_len = cl;
         it.ilvl = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
         it.quality = @fromBackingInt(@backingInt(si.drop.quality));
