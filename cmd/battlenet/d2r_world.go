@@ -776,6 +776,38 @@ func (p *gsPlayer) syncRoomWindow(px, py uint16) {
 	}
 }
 
+// townLevelForAct returns the canonical D2 town area ID for a 0-based act (0..4).
+// S2C 0x03 LoadAct always expects wTownLevelId here, even when loading into an indoor level.
+func townLevelForAct(act byte) uint16 {
+	switch act {
+	case 0:
+		return 1 // Rogue Encampment
+	case 1:
+		return 40 // Lut Gholein
+	case 2:
+		return 75 // Kurast Docks
+	case 3:
+		return 103 // Pandemonium Fortress
+	default:
+		return 109 // Harrogath
+	}
+}
+
+// isOutdoorLevel reports whether levelID is an outdoor walkable area that can
+// transition seamlessly across a shared border without a 0x03 LoadAct reload.
+func isOutdoorLevel(levelID uint16) bool {
+	switch levelID {
+	case 1, 2, 3, 4, 5, 6, 7, 17, 26, 27, 32, // Act I outdoor
+		40, 41, 42, 43, 44, 45, 46, // Act II outdoor
+		75, 76, 77, 78, 79, 80, 81, 82, 83, // Act III outdoor
+		103, 104, 105, 106, // Act IV outdoor
+		109, 110, 111, 112, 117: // Act V outdoor
+		return true
+	default:
+		return false
+	}
+}
+
 // dispatchEngineLevelRooms streams LoadAct + windowed 0x08/0x07 room diffs +
 // ReassignPlayer when a player transitions to a new area or act in d2engine.
 func dispatchEngineLevelRooms(lr engineLevelRooms) {
@@ -785,51 +817,84 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	worldsMu.Lock()
 	prevAct := p.act
+	prevLevelID := p.levelID
 	prevX, prevY := p.x, p.y
+	dx := int(lr.X) - int(prevX)
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := int(lr.Y) - int(prevY)
+	if dy < 0 {
+		dy = -dy
+	}
+	// Seamless room streaming only works when walking across a shared outdoor border
+	// within the same act. Waypoint warps, indoor dungeon transitions, and act changes
+	// must perform a full 0x03 LoadAct reload so pLocalPlayer->pRoom1 binds cleanly.
+	seamless := lr.Act == prevAct && dx <= 32 && dy <= 32 && isOutdoorLevel(prevLevelID) && isOutdoorLevel(lr.LevelID)
+	fullReload := !seamless
+
 	p.act = lr.Act
 	p.levelID = lr.LevelID
 	p.x = lr.X
 	p.y = lr.Y
-	if lr.Act != prevAct {
+	if fullReload {
 		clear(p.knownRooms)
 		clear(p.activeRooms)
 	}
 	for _, rm := range lr.Rooms {
 		p.knownRooms[rm] = true
 	}
-	// Separate adds and removes so on non-seamless warps (waypoints/stairs)
-	// we add the destination rooms + ensure (lr.X, lr.Y) is covered BEFORE
-	// ReassignPlayer (0x15), then drop old far rooms afterwards.
 	var addBuf, remBuf []byte
-	for rm := range p.knownRooms {
-		if !p.activeRooms[rm] && roomRectDistTiles(rm, lr.X, lr.Y) <= roomAddRadiusTiles {
-			addBuf = append(addBuf, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
-			p.activeRooms[rm] = true
+	if fullReload && len(lr.Rooms) <= 32 {
+		// Load entire indoor dungeon floor or compact zone in one burst so no
+		// room/unit on the floor can ever be OOB.
+		for _, rm := range lr.Rooms {
+			if !p.activeRooms[rm] {
+				addBuf = append(addBuf, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
+				p.activeRooms[rm] = true
+			}
 		}
-	}
-	if destAdd, ok := p.ensureRoomForSubtileLocked(lr.X, lr.Y); ok && len(destAdd) > 0 {
-		addBuf = append(addBuf, destAdd...)
-	}
-	for rm := range p.activeRooms {
-		if roomRectDistTiles(rm, lr.X, lr.Y) > roomRemoveRadiusTiles {
-			remBuf = append(remBuf, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
-			delete(p.activeRooms, rm)
+	} else {
+		for rm := range p.knownRooms {
+			if !p.activeRooms[rm] && roomRectDistTiles(rm, lr.X, lr.Y) <= roomAddRadiusTiles {
+				addBuf = append(addBuf, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
+				p.activeRooms[rm] = true
+			}
+		}
+		if destAdd, ok := p.ensureRoomForSubtileLocked(lr.X, lr.Y); ok && len(destAdd) > 0 {
+			addBuf = append(addBuf, destAdd...)
+		}
+		if !fullReload {
+			for rm := range p.activeRooms {
+				if roomRectDistTiles(rm, lr.X, lr.Y) > roomRemoveRadiusTiles {
+					remBuf = append(remBuf, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
+					delete(p.activeRooms, rm)
+				}
+			}
 		}
 	}
 	activeCount := len(p.activeRooms)
 	c := p.char
+	var peersOnLevel []*gsPlayer
+	if fullReload && p.world != nil {
+		for _, o := range p.world.players {
+			if o != p && o.ready && o.levelID == lr.LevelID {
+				peersOnLevel = append(peersOnLevel, o)
+			}
+		}
+	}
 	worldsMu.Unlock()
 
-	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d active=%d add=%d rem=%d pos=(%d,%d)",
-		p.id, prevAct, lr.Act, lr.LevelID, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
+	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d->%d reload=%v active=%d add=%d rem=%d pos=(%d,%d)",
+		p.id, prevAct, lr.Act, prevLevelID, lr.LevelID, fullReload, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
 
 	var out []byte
-	if lr.Act != prevAct {
+	if fullReload {
 		actPkt := make([]byte, 12)
 		actPkt[0] = 0x03
 		actPkt[1] = lr.Act
 		binary.LittleEndian.PutUint32(actPkt[2:6], lr.Seed)
-		binary.LittleEndian.PutUint16(actPkt[6:8], lr.LevelID)
+		binary.LittleEndian.PutUint16(actPkt[6:8], townLevelForAct(lr.Act))
 		binary.LittleEndian.PutUint32(actPkt[8:12], townSeed2)
 		out = append(out, actPkt...)
 		out = append(out, addBuf...)
@@ -838,37 +903,29 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		local[0] = 0x0B
 		binary.LittleEndian.PutUint32(local[2:6], p.id)
 		out = append(out, local...)
+		out = append(out, buildCharacterStats(c)...)
+		for skillID, lvl := range c.Skills {
+			if lvl > 0 {
+				out = append(out, buildUpdateSkill21(p.id, skillID, lvl)...)
+			}
+		}
 		out = append(out, buildQuestList52(c.Quests)...)
 		out = append(out, buildQuestAvailability5E()...)
 		out = append(out, 0x04) // LoadDone
 		out = append(out, pong(nil)...)
+		for _, o := range peersOnLevel {
+			out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
+		}
 	} else {
-		// Send new rooms before ReassignPlayer so pRoom1 is never nil on the client.
 		out = append(out, addBuf...)
-		dx := int(lr.X) - int(prevX)
-		if dx < 0 {
-			dx = -dx
-		}
-		dy := int(lr.Y) - int(prevY)
-		if dy < 0 {
-			dy = -dy
-		}
-		if dx > 16 || dy > 16 {
-			re := make([]byte, 11)
-			re[0] = 0x15
-			re[1] = 0 // player
-			binary.LittleEndian.PutUint32(re[2:6], p.id)
-			binary.LittleEndian.PutUint16(re[6:8], lr.X)
-			binary.LittleEndian.PutUint16(re[8:10], lr.Y)
-			re[10] = 1
-			out = append(out, re...)
-			out = append(out, remBuf...)
-			out = append(out, pong(nil)...)
-		} else {
-			out = append(out, remBuf...)
-		}
+		out = append(out, remBuf...)
 	}
 	p.sendOrQueueEngine(out)
+	if fullReload {
+		for _, o := range peersOnLevel {
+			o.send(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y))
+		}
+	}
 }
 
 func (p *gsPlayer) sendOrQueueEngine(b []byte) {

@@ -958,6 +958,36 @@ pub const ItemAction = struct {
     }
 };
 
+/// 0x9D owned item action (put-in-container / equip / unequip).
+/// Header (13 bytes): `[0x9D][action u8][pktLen u8][cat u8][itemGUID u32][ownerType u8][ownerGUID u32]`
+/// followed by the item's Fog::BitBuffer bitstream.
+pub const ItemActionOwned = struct {
+    pub const OPCODE: u8 = 0x9d;
+    pub const HEADER: usize = 13;
+    action: u8 = 0, // 4=put-in-container, 6=equip, 8=unequip
+    guid: u32 = 0,
+    owner_type: u8 = 0, // 0=player
+    owner_guid: u32 = 0,
+    body: []const u8 = "",
+
+    pub fn wireLen(self: ItemActionOwned) usize {
+        return HEADER + self.body.len;
+    }
+    pub fn encode(self: ItemActionOwned, out: []u8) []u8 {
+        const n = self.wireLen();
+        std.debug.assert(out.len >= n and n <= 255);
+        out[0] = OPCODE;
+        out[1] = self.action;
+        out[2] = @intCast(n);
+        out[3] = 0;
+        std.mem.writeInt(u32, out[4..8], self.guid, .little);
+        out[8] = self.owner_type;
+        std.mem.writeInt(u32, out[9..13], self.owner_guid, .little);
+        @memcpy(out[HEADER..n], self.body);
+        return out[0..n];
+    }
+};
+
 /// 0x26 ChatMessage (event/chat) — cross-checked against D2GSPacketSrv0x26. Fixed 10-byte header
 /// `[id][msgType u8][unk2 u8][subType u8][unitGUID u32][unk8 u8][color u8]` then the sender name
 /// (NUL-terminated, max 16) then the message text (NUL-terminated, max 256). Wire size is variable.

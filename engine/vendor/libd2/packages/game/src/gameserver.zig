@@ -1026,6 +1026,15 @@ pub const GameInstance = struct {
             c.known_missiles.clearRetainingCapacity();
             c.known_warps.clearRetainingCapacity();
             c.known_objects.clearRetainingCapacity();
+            // Re-announce owned inventory and equipped items so the client's unit table
+            // retains carried gear across LoadAct level/act transitions.
+            for (c.inventory.items) |*si| {
+                self.emitOwnedItem(c, 0x04, si, 0, si.x, si.y);
+            }
+            var eq_it = c.equipped.iterator();
+            while (eq_it.next()) |eq| {
+                self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
+            }
         }
 
         const px = if (ls.units.getPtr(c.player_guid)) |pu| pu.x else c.x;
@@ -1415,7 +1424,7 @@ pub const GameInstance = struct {
     /// <0x33 gate just means "walk toward it first" (that path-then-pick chain is TODO —
     /// we apply immediately when already within 5). Our distance is Euclidean over
     /// subtiles, an approximation of the engine's metric.
-    const PICKUP_RANGE: i32 = 5;
+    const PICKUP_RANGE: i32 = 12;
 
     /// C->S 0x16 (SCMD_0x16_InteractWithEntityEx @0x54aad0 -> SERVER_InteractOrPick):
     /// an ITEM target picks the ground item up (bSetting 0 = to-inventory, else cursor).
@@ -3904,7 +3913,44 @@ pub const GameInstance = struct {
             return false;
         };
         if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
+        self.emitOwnedItem(c, 0x06, &si, 1, slot, 0);
         return true;
+    }
+
+    fn emitOwnedItem(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16) void {
+        var body: [128]u8 = @splat(0);
+        var n: usize = 0;
+        if (si.drop.quality != .invalid) {
+            n = self.serializeItem(&body, si, dest, a, b);
+        } else {
+            var it = items.wire.Item{
+                .flags = items.wire.flag.COMPACT,
+                .version = 0x60,
+                .dest = dest,
+                .code = si.code,
+                .compact = true,
+                .d2r_v105 = true,
+            };
+            if (dest == 0) {
+                it.x = a;
+                it.y = b;
+                it.page_raw = 1;
+            } else if (dest == 1) {
+                it.body_loc = @intCast(a);
+            }
+            var cl: u8 = 0;
+            while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
+            it.code_len = cl;
+            n = items.wire.writeItemInto(&body, &it);
+        }
+        var abuf: [148]u8 = undefined;
+        self.queueToClient(c, (sc.ItemActionOwned{
+            .action = action,
+            .guid = si.guid,
+            .owner_type = 0,
+            .owner_guid = c.player_guid,
+            .body = body[0..n],
+        }).encode(&abuf));
     }
 
     /// Serialize a stored/equipped item to the S->C wire bit-stream (items.wire.writeItem) into `out`,
@@ -3956,6 +4002,8 @@ pub const GameInstance = struct {
         si.y = spot[1];
         c.inventory.append(self.gpa, si) catch return false;
         _ = c.equipped.remove(slot);
+        self.emitOwnedItem(c, 0x08, &si, 1, slot, 0);
+        self.emitOwnedItem(c, 0x04, &si, 0, spot[0], spot[1]);
         return true;
     }
 };

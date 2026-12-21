@@ -327,18 +327,24 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 				out = append(out, addPkt...)
 			}
-			// D2R 0x9C action=1 (0x46a090) only accepts dest=4 (cursor); inventory pickup (dest=0)
-			// must use action=0x0B (PutInContainer -> 0x4706e0).
-			if pkt[1] == 1 && dest == 0 {
-				b := make([]byte, len(pkt))
-				copy(b, pkt)
-				b[1] = 0x0B
+			// D2R 0x9C action=1 (0x46a090) only accepts dest=4 (cursor). Inventory pickup
+			// (dest=0) must use 0x9D action=0x04 (PutInContainer -> 0x46aed0) owned by localUnitID.
+			if pkt[1] == 1 && dest == 0 && len(pkt)+5 <= 0xFC {
+				b := make([]byte, len(pkt)+5)
+				b[0] = 0x9D
+				b[1] = 0x04
+				b[2] = byte(len(b))
+				b[3] = pkt[3]
+				copy(b[4:8], pkt[4:8]) // itemGuid
+				b[8] = 0               // ownerType = UNIT_PLAYER
+				binary.LittleEndian.PutUint32(b[9:13], localUnitID)
+				copy(b[13:], pkt[8:])
 				out = append(out, b...)
 			} else {
 				out = append(out, pkt...)
 			}
-		case 0x9D: // ItemAction (owned)
-			if len(pkt) >= 0x15 && len(pkt) <= 0xFC {
+		case 0x9D: // ItemAction (owned): 13-byte header + bitstream (0x2ef950 checks len >= 13)
+			if len(pkt) >= 13 && len(pkt) <= 0xFC {
 				out = append(out, pkt...)
 			}
 		default:
@@ -428,7 +434,27 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		out := make([]byte, 13)
 		out[0] = 0x16
 		binary.LittleEndian.PutUint32(out[1:5], 4) // unit type = item
-		copy(out[5:9], pkt[1:5])                   // itemId
+		if len(pkt) >= 9 && binary.LittleEndian.Uint32(pkt[1:5]) == 4 {
+			copy(out[5:9], pkt[5:9])
+		} else {
+			copy(out[5:9], pkt[1:5])
+		}
+		return out
+	case 0x43: // Controller target interact / ground pickup (9B UPD: [43 | u32 unitType@1 | u32 unitId@5])
+		if len(pkt) < 9 {
+			return nil
+		}
+		unitType := binary.LittleEndian.Uint32(pkt[1:5])
+		if unitType == 4 { // UNIT_ITEM -> 1.14d 0x16 PickUpItem to inventory
+			out := make([]byte, 13)
+			out[0] = 0x16
+			binary.LittleEndian.PutUint32(out[1:5], 4)
+			copy(out[5:9], pkt[5:9])
+			return out
+		}
+		out := make([]byte, 9)
+		out[0] = 0x13
+		copy(out[1:9], pkt[1:9])
 		return out
 	case 0x2F: // Talk to NPC (5B -> 9B InteractWithEntity type=1)
 		if len(pkt) < 5 {
@@ -462,7 +488,10 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt[:9]...)
-	case 0x1C: // UnequipItem (9B UPD -> 3B 1.14d: [1C | u16 bodyLoc])
+	case 0x1C: // UnequipItem (9B UPD: [1C | u32 itemId@1 | u32 bodyLoc@5] -> 3B 1.14d: [1C | u16 bodyLoc])
+		if len(pkt) >= 7 {
+			return []byte{0x1C, pkt[5], pkt[6]}
+		}
 		if len(pkt) < 3 {
 			return nil
 		}

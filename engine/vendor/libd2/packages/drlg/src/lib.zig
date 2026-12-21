@@ -250,7 +250,7 @@ pub fn generateAct(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     // Level ids belonging to this act (Levels.txt Act column == act_no).
     var ids: std.ArrayListUnmanaged(i32) = .empty;
@@ -637,7 +637,7 @@ pub fn generateActFull(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -878,7 +878,7 @@ pub fn generateLevelFull(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -1696,7 +1696,7 @@ pub fn generateActCollisionAll(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -2193,7 +2193,7 @@ pub fn generateActRoomCollision(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -2829,7 +2829,7 @@ pub fn generateLevelShrines(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -2910,7 +2910,7 @@ pub fn generateLevelPresets(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -3041,7 +3041,7 @@ pub fn generateLevelAdjacents(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);
@@ -3676,7 +3676,7 @@ pub fn generateActObjects(
     defer act.deinit(ctx.gpa);
 
     var pDrlg: abi.D2DrlgStrc = undefined;
-    _ = drlg.allocDrlgActMisc(&pDrlg, 1, seed, .None, 0, @backingInt(diff));
+    _ = drlg.allocDrlgActMisc(&pDrlg, @intCast(act_no), seed, .None, 0, @backingInt(diff));
 
     var ids: std.ArrayListUnmanaged(i32) = .empty;
     defer ids.deinit(out_alloc);

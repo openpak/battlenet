@@ -328,13 +328,44 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("0x1A translate got %x", gotEq)
 	}
 
-	// 0x1C UnequipItem (9B UPD -> 3B 1.14d)
+	// 0x1C UnequipItem (9B UPD: [1C | u32 itemId@1 | u32 bodyLoc@5] -> 3B 1.14d: [1C | u16 bodyLoc])
 	ue := make([]byte, 9)
 	ue[0] = 0x1C
-	binary.LittleEndian.PutUint16(ue[1:3], 4)
+	binary.LittleEndian.PutUint32(ue[1:5], 0x1234)
+	binary.LittleEndian.PutUint32(ue[5:9], 4)
 	gotUe := translateC2SUPDTo114d(ue)
 	if len(gotUe) != 3 || gotUe[0] != 0x1C || binary.LittleEndian.Uint16(gotUe[1:3]) != 4 {
 		t.Fatalf("0x1C translate got %x", gotUe)
+	}
+
+	// 0x43 Controller target pickup (unitType=4 -> 13B 1.14d 0x16) and interact (unitType=2 -> 9B 0x13)
+	c43Item := make([]byte, 9)
+	c43Item[0] = 0x43
+	binary.LittleEndian.PutUint32(c43Item[1:5], 4)
+	binary.LittleEndian.PutUint32(c43Item[5:9], 0x4567)
+	got43Item := translateC2SUPDTo114d(c43Item)
+	if len(got43Item) != 13 || got43Item[0] != 0x16 || binary.LittleEndian.Uint32(got43Item[1:5]) != 4 || binary.LittleEndian.Uint32(got43Item[5:9]) != 0x4567 {
+		t.Fatalf("0x43 item pickup translate got %x", got43Item)
+	}
+	c43Obj := make([]byte, 9)
+	c43Obj[0] = 0x43
+	binary.LittleEndian.PutUint32(c43Obj[1:5], 2)
+	binary.LittleEndian.PutUint32(c43Obj[5:9], 0x89)
+	got43Obj := translateC2SUPDTo114d(c43Obj)
+	if len(got43Obj) != 9 || got43Obj[0] != 0x13 || binary.LittleEndian.Uint32(got43Obj[1:5]) != 2 || binary.LittleEndian.Uint32(got43Obj[5:9]) != 0x89 {
+		t.Fatalf("0x43 object interact translate got %x", got43Obj)
+	}
+
+	// 0x9C action=1 dest=0 (inventory pickup) rewrites into 0x9D action=4 owned by localUnitID
+	p9c := make([]byte, 20)
+	p9c[0] = 0x9C
+	p9c[1] = 0x01
+	p9c[2] = 20
+	binary.LittleEndian.PutUint32(p9c[4:8], 0x2222)
+	got9d := translateS2C114dToUPD(p9c, 77, false)
+	if len(got9d) != 25 || got9d[0] != 0x9D || got9d[1] != 0x04 || got9d[2] != 25 ||
+		binary.LittleEndian.Uint32(got9d[4:8]) != 0x2222 || got9d[8] != 0 || binary.LittleEndian.Uint32(got9d[9:13]) != 77 {
+		t.Fatalf("0x9C->0x9D pickup rewrite got %x", got9d)
 	}
 
 	// 0x63 WaypointMenu UPD layout (17B: 63 | 02 01 | bitmask)
@@ -353,12 +384,20 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("0x63 translate failed: %x", gotWP)
 	}
 
-	// Act mapping across all 5 Acts
+	// Act mapping & town level helpers across all 5 Acts
 	cases := [][2]uint16{{1, 0}, {39, 0}, {40, 1}, {74, 1}, {75, 2}, {102, 2}, {103, 3}, {108, 3}, {109, 4}, {132, 4}}
 	for _, tc := range cases {
 		if got := actForLevel(tc[0]); got != byte(tc[1]) {
 			t.Fatalf("actForLevel(%d) = %d, want %d", tc[0], got, tc[1])
 		}
+	}
+	for act, wantTown := range []uint16{1, 40, 75, 103, 109} {
+		if got := townLevelForAct(byte(act)); got != wantTown {
+			t.Fatalf("townLevelForAct(%d) = %d, want %d", act, got, wantTown)
+		}
+	}
+	if !isOutdoorLevel(1) || !isOutdoorLevel(3) || isOutdoorLevel(29) || isOutdoorLevel(35) || isOutdoorLevel(37) {
+		t.Fatalf("isOutdoorLevel mismatch")
 	}
 
 	// 0x18 Life/Mana/Stamina + regen: 15B (1.14d) -> 19B (UPD)
