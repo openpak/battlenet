@@ -228,6 +228,17 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 			x := binary.LittleEndian.Uint16(pkt[22:24])
 			y := binary.LittleEndian.Uint16(pkt[24:26])
 			out = append(out, assignPlayer(id, class, string(nameBytes[:nameEnd]), x, y)...)
+		case 0x63: // WaypointMenu: 1.14d [63|u32 objId|02 01|10B mask] -> UPD [63|02 01|10B mask|0 0 0 0] (0x40c670 checks u16@1 == 0x0102)
+			b := make([]byte, 17)
+			b[0] = 0x63
+			if pkt[5] == 0x02 && pkt[6] == 0x01 {
+				copy(b[1:13], pkt[5:17])
+			} else {
+				b[1] = 0x02
+				b[2] = 0x01
+				copy(b[3:13], pkt[7:17])
+			}
+			out = append(out, b...)
 		case 0x95: // Life/Mana/Stamina: 1.14d 13B -> UPD 17B (4 trailing zero bytes)
 			b := make([]byte, 17)
 			copy(b[:13], pkt)
@@ -490,14 +501,20 @@ func buildActiveSkill23(unitID uint32, hand byte, skillID uint16) []byte {
 	return b
 }
 
-// buildWaypointMenu63 encodes S2C 0x63 WaypointMenu (17 bytes, UPD 0x2e9da0):
+// buildWaypointMenu63 encodes UPD S2C 0x63 WaypointMenu (17 bytes, UPD 0x2eada0 -> 0x40c670):
 //
-//	63 | u32 objectId | 12-byte waypoint bitmask
+//	63 | u16 version(0x0102 = 02 01) | 14-byte waypoint bitmask
 func buildWaypointMenu63(objID uint32, mask [12]byte) []byte {
+	_ = objID
 	b := make([]byte, 17)
 	b[0] = 0x63
-	binary.LittleEndian.PutUint32(b[1:5], objID)
-	copy(b[5:17], mask[:])
+	if mask[0] == 0x02 && mask[1] == 0x01 {
+		copy(b[1:13], mask[:])
+	} else {
+		b[1] = 0x02
+		b[2] = 0x01
+		copy(b[3:13], mask[2:])
+	}
 	return b
 }
 

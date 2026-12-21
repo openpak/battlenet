@@ -319,14 +319,20 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("0x1C translate got %x", gotUe)
 	}
 
-	// 0x63 WaypointMenu passthrough (17B)
+	// 0x63 WaypointMenu UPD layout (17B: 63 | 02 01 | bitmask)
 	wp := buildWaypointMenu63(0x55, (d2rCharacter{}).withDefaults().Waypoints)
-	if len(wp) != 17 || wp[5] != 0x02 || wp[6] != 0x01 || wp[7]&0x01 == 0 {
+	if len(wp) != 17 || wp[1] != 0x02 || wp[2] != 0x01 || wp[3]&0x01 == 0 {
 		t.Fatalf("waypoint menu unexpected: %x", wp)
 	}
-	gotWP := translateS2C114dToUPD(wp, 1, false)
-	if len(gotWP) != 17 || gotWP[0] != 0x63 {
-		t.Fatalf("0x63 passthrough failed: %x", gotWP)
+	wp114 := make([]byte, 17)
+	wp114[0] = 0x63
+	binary.LittleEndian.PutUint32(wp114[1:5], 0x55)
+	wp114[5] = 0x02
+	wp114[6] = 0x01
+	wp114[7] = 0xFF
+	gotWP := translateS2C114dToUPD(wp114, 1, false)
+	if len(gotWP) != 17 || gotWP[0] != 0x63 || gotWP[1] != 0x02 || gotWP[2] != 0x01 || gotWP[3] != 0xFF {
+		t.Fatalf("0x63 translate failed: %x", gotWP)
 	}
 
 	// Act mapping across all 5 Acts

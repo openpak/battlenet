@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.10.5 — 2026-12-21
+
+- **D2R UPD `S2C 0x63 WaypointMenu` wire layout (`openpak/prds#678`):** translate 1.14d `[63 | u32 objId | 02 01 | 10B mask]` to UPD `[63 | 02 01 | 10B mask | 00 00 00 00]` (matching D2R `v1.0.35.0` `0x40c670`, which validates `u16@1 == 0x0102` and aborts otherwise).
+
 ## v0.10.4 — 2026-12-21
 
 - **Prevent D2R UPD client abort on `0x09`/`0x51` (`openpak/prds#678`):**
