@@ -648,15 +648,28 @@ const (
 	roomRemoveRadiusTiles = 32
 )
 
+func roomTileBounds(rm engineRoom) (w, h int) {
+	w, h = int(rm.TileW), int(rm.TileH)
+	if w <= 0 {
+		w = roomTileSpan
+	}
+	if h <= 0 {
+		h = roomTileSpan
+	}
+	return w, h
+}
+
 func roomContainsTile(rm engineRoom, tx, ty int) bool {
-	return tx >= int(rm.TileX) && tx < int(rm.TileX)+roomTileSpan &&
-		ty >= int(rm.TileY) && ty < int(rm.TileY)+roomTileSpan
+	w, h := roomTileBounds(rm)
+	return tx >= int(rm.TileX) && tx < int(rm.TileX)+w &&
+		ty >= int(rm.TileY) && ty < int(rm.TileY)+h
 }
 
 func roomRectDistTiles(rm engineRoom, px, py uint16) int {
 	ptx, pty := int(px)/5, int(py)/5
-	minX, maxX := int(rm.TileX), int(rm.TileX)+roomTileSpan-1
-	minY, maxY := int(rm.TileY), int(rm.TileY)+roomTileSpan-1
+	w, h := roomTileBounds(rm)
+	minX, maxX := int(rm.TileX), int(rm.TileX)+w-1
+	minY, maxY := int(rm.TileY), int(rm.TileY)+h-1
 	var dx, dy int
 	if ptx < minX {
 		dx = minX - ptx
@@ -784,12 +797,31 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	for _, rm := range lr.Rooms {
 		p.knownRooms[rm] = true
 	}
-	roomDiff := p.syncRoomWindowLocked(lr.X, lr.Y)
+	// Separate adds and removes so on non-seamless warps (waypoints/stairs)
+	// we add the destination rooms + ensure (lr.X, lr.Y) is covered BEFORE
+	// ReassignPlayer (0x15), then drop old far rooms afterwards.
+	var addBuf, remBuf []byte
+	for rm := range p.knownRooms {
+		if !p.activeRooms[rm] && roomRectDistTiles(rm, lr.X, lr.Y) <= roomAddRadiusTiles {
+			addBuf = append(addBuf, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
+			p.activeRooms[rm] = true
+		}
+	}
+	if destAdd, ok := p.ensureRoomForSubtileLocked(lr.X, lr.Y); ok && len(destAdd) > 0 {
+		addBuf = append(addBuf, destAdd...)
+	}
+	for rm := range p.activeRooms {
+		if roomRectDistTiles(rm, lr.X, lr.Y) > roomRemoveRadiusTiles {
+			remBuf = append(remBuf, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
+			delete(p.activeRooms, rm)
+		}
+	}
 	activeCount := len(p.activeRooms)
+	c := p.char
 	worldsMu.Unlock()
 
-	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d active=%d diff_bytes=%d pos=(%d,%d)",
-		p.id, prevAct, lr.Act, lr.LevelID, activeCount, len(roomDiff), lr.X, lr.Y)
+	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d active=%d add=%d rem=%d pos=(%d,%d)",
+		p.id, prevAct, lr.Act, lr.LevelID, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
 
 	var out []byte
 	if lr.Act != prevAct {
@@ -800,31 +832,41 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		binary.LittleEndian.PutUint16(actPkt[6:8], lr.LevelID)
 		binary.LittleEndian.PutUint32(actPkt[8:12], townSeed2)
 		out = append(out, actPkt...)
-	}
-	out = append(out, roomDiff...)
-	if lr.Act != prevAct {
+		out = append(out, addBuf...)
 		out = append(out, assignPlayer(p.id, p.class, p.name, lr.X, lr.Y)...)
+		local := make([]byte, 6)
+		local[0] = 0x0B
+		binary.LittleEndian.PutUint32(local[2:6], p.id)
+		out = append(out, local...)
+		out = append(out, buildQuestList52(c.Quests)...)
+		out = append(out, buildQuestAvailability5E()...)
 		out = append(out, 0x04) // LoadDone
-	}
-	// Send ReassignPlayer (0x15) on act changes or non-seamless warps (waypoints/stairs);
-	// skip during continuous outdoor seam walks so the client doesn't rubber-band.
-	dx := int(lr.X) - int(prevX)
-	if dx < 0 {
-		dx = -dx
-	}
-	dy := int(lr.Y) - int(prevY)
-	if dy < 0 {
-		dy = -dy
-	}
-	if lr.Act != prevAct || dx > 16 || dy > 16 {
-		re := make([]byte, 11)
-		re[0] = 0x15
-		re[1] = 0 // player
-		binary.LittleEndian.PutUint32(re[2:6], p.id)
-		binary.LittleEndian.PutUint16(re[6:8], lr.X)
-		binary.LittleEndian.PutUint16(re[8:10], lr.Y)
-		re[10] = 1
-		out = append(out, re...)
+		out = append(out, pong(nil)...)
+	} else {
+		// Send new rooms before ReassignPlayer so pRoom1 is never nil on the client.
+		out = append(out, addBuf...)
+		dx := int(lr.X) - int(prevX)
+		if dx < 0 {
+			dx = -dx
+		}
+		dy := int(lr.Y) - int(prevY)
+		if dy < 0 {
+			dy = -dy
+		}
+		if dx > 16 || dy > 16 {
+			re := make([]byte, 11)
+			re[0] = 0x15
+			re[1] = 0 // player
+			binary.LittleEndian.PutUint32(re[2:6], p.id)
+			binary.LittleEndian.PutUint16(re[6:8], lr.X)
+			binary.LittleEndian.PutUint16(re[8:10], lr.Y)
+			re[10] = 1
+			out = append(out, re...)
+			out = append(out, remBuf...)
+			out = append(out, pong(nil)...)
+		} else {
+			out = append(out, remBuf...)
+		}
 	}
 	p.sendOrQueueEngine(out)
 }
@@ -934,13 +976,23 @@ func dispatchEngineEvent(ev engineEvent) {
 	case engEventActClear:
 		actNum := ev.Arg1
 		diff := ev.Arg2
-		// Update character progression (4 acts/diff classic, 5 acts/diff expansion).
+		// Update character progression (4 acts/diff classic, 5 acts/diff expansion)
+		// and quest completion bits so the next Act's Waypoint & Quest tabs unlock.
+		worldsMu.Lock()
 		step := uint64(4)
 		if p.char.Field4 == 2 || p.char.Flags&0x20 != 0 {
 			step = 5
 		}
 		prog := uint64(diff)*step + uint64(actNum)
-		updateCharacterProgress(p.subject, p.charID, nil, prog)
+		markActClearedQuests(&p.char.Quests, actNum)
+		if prog > p.char.Progression {
+			p.char.Progression = prog
+		}
+		q := p.char.Quests
+		worldsMu.Unlock()
+		updateCharacterQuests(p.subject, p.charID, q, prog)
+		p.send(buildQuestList52(q))
+		p.send(buildQuestUpdate28(q))
 		emitD2RActClear(p.subject, actNum, diff)
 	}
 }

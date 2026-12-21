@@ -185,8 +185,8 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 				out = append(out, pkt...)
 			}
-		case 0x0A: // RemoveObject: never remove local player (crashes pLocalPlayer) or unspawned 1.14d items (unitType 4)
-			if (pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID) || pkt[1] == 4 {
+		case 0x0A: // RemoveObject: never remove local player (crashes pLocalPlayer)
+			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
 				continue
 			}
 			out = append(out, pkt...)
@@ -313,12 +313,25 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			} else {
 				out = append(out, pkt...)
 			}
-		case 0x9C, 0x9D:
-			// 1.14d/stub item bitstreams are incompatible with D2R v1.0.35.0
-			// (0x4707dc expects D2R Huffman item encoding and asserts on 1.14d
-			// payloads when monsters drop ground loot). Strip until a D2R
-			// bitstream encoder is implemented.
-			continue
+		case 0x9C: // ItemAction (ground/world): D2R network bitstream uses classic 32-bit ASCII codes (0x57a43c)
+			if len(pkt) < 18 || len(pkt) > 0xFC {
+				continue
+			}
+			dest := readBitsLE(pkt[8:], 42, 3)
+			if (dest == 3 || dest == 5) && ensureRoom != nil {
+				ix := uint16(readBitsLE(pkt[8:], 45, 16))
+				iy := uint16(readBitsLE(pkt[8:], 61, 16))
+				addPkt, ok := ensureRoom(ix, iy)
+				if !ok {
+					continue
+				}
+				out = append(out, addPkt...)
+			}
+			out = append(out, pkt...)
+		case 0x9D: // ItemAction (owned)
+			if len(pkt) >= 0x15 && len(pkt) <= 0xFC {
+				out = append(out, pkt...)
+			}
 		default:
 			// Pass through verified UPD-identical packets.
 			out = append(out, pkt...)
@@ -595,11 +608,42 @@ func buildQuestUpdate28(quests [96]byte) []byte {
 	return b
 }
 
+// readBitsLE reads n bits (1..32) starting at LSB bitOff from buf.
+func readBitsLE(buf []byte, bitOff, n int) uint32 {
+	var v uint32
+	for i := 0; i < n; i++ {
+		idx := (bitOff + i) >> 3
+		if idx >= len(buf) {
+			break
+		}
+		if (buf[idx]>>uint((bitOff+i)&7))&1 != 0 {
+			v |= 1 << uint(i)
+		}
+	}
+	return v
+}
+
+// buildUpdateSkill21 encodes S2C 0x21 UpdateSkills (12 bytes, verified at
+// UPD 0x2e8bec): [21 | u8 unitType(0) | u8 bonus(0) | u32 unitId | u16 skillId | u8 level | u8 0 | u8 0].
+func buildUpdateSkill21(unitID uint32, skillID uint16, level byte) []byte {
+	b := make([]byte, 12)
+	b[0] = 0x21
+	b[1] = 0 // player
+	b[2] = 0 // base skill
+	binary.LittleEndian.PutUint32(b[3:7], unitID)
+	binary.LittleEndian.PutUint16(b[7:9], skillID)
+	b[9] = level
+	return b
+}
+
 // buildQuestList52 encodes S2C 0x52 (42 bytes, UPD 0x2ea430): initializes the
-// 41-byte client quest-list state at 0x2d4e77d.
-func buildQuestList52() []byte {
+// 41-byte client quest-list state at 0x2d4e77d from the 96-byte quest buffer.
+func buildQuestList52(quests [96]byte) []byte {
 	b := make([]byte, 42)
 	b[0] = 0x52
+	for i := 0; i < 41 && i*2 < len(quests); i++ {
+		b[1+i] = quests[i*2]
+	}
 	return b
 }
 

@@ -39,6 +39,7 @@ const (
 	engOpTickAll      = 0x09
 	engOpQuerySnap    = 0x0A
 	engOpPing         = 0x0B
+	engOpClientHeal   = 0x0C
 
 	engRepGameCreated  = 0x81
 	engRepOK           = 0x82
@@ -60,6 +61,8 @@ type engineRoom struct {
 	TileX uint16
 	TileY uint16
 	Area  byte
+	TileW uint8
+	TileH uint8
 }
 
 type engineJoinResult struct {
@@ -282,13 +285,23 @@ func (p *d2EngineProc) readFrameLocked() (byte, []byte, error) {
 func parseRooms(body []byte, count int) ([]engineRoom, int) {
 	rooms := make([]engineRoom, 0, count)
 	off := 0
-	for i := 0; i < count && off+5 <= len(body); i++ {
+	for i := 0; i < count && off+7 <= len(body); i++ {
+		tw := body[off+5]
+		th := body[off+6]
+		if tw == 0 {
+			tw = 8
+		}
+		if th == 0 {
+			th = 8
+		}
 		rooms = append(rooms, engineRoom{
 			TileX: binary.LittleEndian.Uint16(body[off : off+2]),
 			TileY: binary.LittleEndian.Uint16(body[off+2 : off+4]),
 			Area:  body[off+4],
+			TileW: tw,
+			TileH: th,
 		})
-		off += 5
+		off += 7
 	}
 	return rooms, off
 }
@@ -536,6 +549,21 @@ func engineClientWarp(gameID, connID uint32, destLevel uint16) {
 	binary.LittleEndian.PutUint32(body[4:8], connID)
 	binary.LittleEndian.PutUint16(body[8:10], destLevel)
 	_ = d2Engine.writeFrameLocked(engOpClientWarp, body[:])
+}
+
+func engineClientHeal(gameID, connID uint32) {
+	if d2Engine == nil {
+		return
+	}
+	d2Engine.mu.Lock()
+	defer d2Engine.mu.Unlock()
+	if !d2Engine.alive {
+		return
+	}
+	var body [8]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	_ = d2Engine.writeFrameLocked(engOpClientHeal, body[:])
 }
 
 func engineTickAll(gameID uint32) ([]engineS2C, []engineLevelRooms, []engineEvent) {

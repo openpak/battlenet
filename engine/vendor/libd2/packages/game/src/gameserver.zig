@@ -1129,14 +1129,26 @@ pub const GameInstance = struct {
             if (!inRange(px, py, gi.x, gi.y)) continue;
             if (c.known_items.contains(gi.guid)) continue;
             var body: [128]u8 = @splat(0);
-            var n: usize = 8;
+            var n: usize = 0;
             if (!gi.is_gold and gi.drop.quality != .invalid) {
                 const si = StoredItem{ .guid = gi.guid, .code = gi.code, .drop = gi.drop, .item_seed = gi.drop.item_seed, .x = 0, .y = 0, .w = 1, .h = 1 };
                 n = self.serializeItem(&body, &si, 3, clampU16(gi.x), clampU16(gi.y)); // dest 3 = on ground
             } else {
-                std.mem.writeInt(u16, body[0..2], clampU16(gi.x), .little);
-                std.mem.writeInt(u16, body[2..4], clampU16(gi.y), .little);
-                @memcpy(body[4..8], &gi.code);
+                var it = items.wire.Item{
+                    .flags = items.wire.flag.COMPACT,
+                    .version = 0x60,
+                    .dest = 3,
+                    .on_ground = true,
+                    .x = clampU16(gi.x),
+                    .y = clampU16(gi.y),
+                    .code = gi.code,
+                    .compact = true,
+                    .quantity = @intCast(@max(1, @min(65535, gi.quantity))),
+                };
+                var cl: u8 = 0;
+                while (cl < 4 and gi.code[cl] != 0 and gi.code[cl] != ' ') cl += 1;
+                it.code_len = cl;
+                n = items.wire.writeItemInto(&body, &it);
             }
             pw.add(sc.ItemAction{ .action = 0, .guid = gi.guid, .body = body[0..n] });
             c.known_items.put(self.gpa, gi.guid, {}) catch {};
@@ -1447,12 +1459,29 @@ pub const GameInstance = struct {
                 .item_seed = gi.drop.item_seed,
             }) catch return;
 
-            var body: [8]u8 = undefined;
-            std.mem.writeInt(u16, body[0..2], clampU16(gi.x), .little);
-            std.mem.writeInt(u16, body[2..4], clampU16(gi.y), .little);
-            @memcpy(body[4..8], &gi.code);
-            var abuf: [24]u8 = undefined;
-            self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = gi.guid, .body = body[0..8] }).encode(&abuf));
+            var body: [128]u8 = @splat(0);
+            var n: usize = 0;
+            if (gi.drop.quality != .invalid) {
+                const si = StoredItem{ .guid = gi.guid, .code = gi.code, .drop = gi.drop, .item_seed = gi.drop.item_seed, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1] };
+                n = self.serializeItem(&body, &si, 0, slot[0], slot[1]); // dest 0 = stored in inventory
+            } else {
+                var it = items.wire.Item{
+                    .flags = items.wire.flag.COMPACT,
+                    .version = 0x60,
+                    .dest = 0,
+                    .x = slot[0],
+                    .y = slot[1],
+                    .page_raw = 1, // Inventory
+                    .code = gi.code,
+                    .compact = true,
+                };
+                var cl: u8 = 0;
+                while (cl < 4 and gi.code[cl] != 0 and gi.code[cl] != ' ') cl += 1;
+                it.code_len = cl;
+                n = items.wire.writeItemInto(&body, &it);
+            }
+            var abuf: [144]u8 = undefined;
+            self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = gi.guid, .body = body[0..n] }).encode(&abuf));
             // The ItemAction moves it off the ground client-side; drop it from the picker's known set so
             // the exit pass doesn't also RemoveObject.
             _ = c.known_items.remove(gi.guid);
@@ -3886,6 +3915,10 @@ pub const GameInstance = struct {
             it.on_ground = true;
             it.x = a;
             it.y = b;
+        } else if (dest == 0) {
+            it.x = a;
+            it.y = b;
+            it.page_raw = 1; // Inventory
         } else {
             it.body_loc = @intCast(a);
         }

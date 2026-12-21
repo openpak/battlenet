@@ -444,14 +444,26 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
         w.write(it.y, 16);
     } else {
         w.write(it.body_loc, 4);
-        w.write(0, 4); // grid col
-        w.write(0, 4); // grid row
-        w.write(0, 3); // inventory page
+        w.write(it.x & 0xF, 4); // grid col
+        w.write(it.y & 0xF, 4); // grid row
+        w.write(it.page_raw & 0x7, 3); // inventory page
     }
     var i: usize = 0;
     while (i < 4) : (i += 1) w.write(if (i < it.code_len) it.code[i] else ' ', 8);
 
-    if (it.compact or it.crude) return;
+    if (it.compact or it.crude) {
+        if (std.mem.eql(u8, it.codeSlice(), "gld")) {
+            const qty: u32 = if (it.quantity > 0) it.quantity else 1;
+            if (qty >= 4096) {
+                w.write(1, 1);
+                w.write(qty, 32);
+            } else {
+                w.write(0, 1);
+                w.write(qty, 12);
+            }
+        }
+        return;
+    }
 
     w.write(0, 3); // param field
     w.write(it.ilvl, 7);

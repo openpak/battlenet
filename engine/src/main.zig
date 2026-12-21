@@ -79,6 +79,7 @@ const OP_CLIENT_WARP: u8 = 0x08;
 const OP_TICK_ALL: u8 = 0x09;
 const OP_QUERY_SNAP: u8 = 0x0A;
 const OP_PING: u8 = 0x0B;
+const OP_CLIENT_HEAL: u8 = 0x0C;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
@@ -331,10 +332,14 @@ fn collectRooms(gpa: std.mem.Allocator, ls: *gs.LevelState, out: *std.ArrayListU
         for (lvl.rooms.rooms) |r| {
             const tx: u16 = @intCast(@max(0, @min(65535, lvl.origin_x + r.x)));
             const ty: u16 = @intCast(@max(0, @min(65535, lvl.origin_y + r.y)));
-            var entry: [5]u8 = undefined;
+            const tw: u8 = @intCast(@max(1, @min(255, r.w)));
+            const th: u8 = @intCast(@max(1, @min(255, r.h)));
+            var entry: [7]u8 = undefined;
             std.mem.writeInt(u16, entry[0..2], tx, .little);
             std.mem.writeInt(u16, entry[2..4], ty, .little);
             entry[4] = area_byte;
+            entry[5] = tw;
+            entry[6] = th;
             try out.appendSlice(gpa, &entry);
             count += 1;
         }
@@ -342,10 +347,14 @@ fn collectRooms(gpa: std.mem.Allocator, ls: *gs.LevelState, out: *std.ArrayListU
         for (ls.summary.rooms.items) |r| {
             const tx: u16 = @intCast(@max(0, @min(65535, r.x)));
             const ty: u16 = @intCast(@max(0, @min(65535, r.y)));
-            var entry: [5]u8 = undefined;
+            const tw: u8 = @intCast(@max(1, @min(255, r.w)));
+            const th: u8 = @intCast(@max(1, @min(255, r.h)));
+            var entry: [7]u8 = undefined;
             std.mem.writeInt(u16, entry[0..2], tx, .little);
             std.mem.writeInt(u16, entry[2..4], ty, .little);
             entry[4] = area_byte;
+            entry[5] = tw;
+            entry[6] = th;
             try out.appendSlice(gpa, &entry);
             count += 1;
         }
@@ -787,8 +796,35 @@ pub fn main() !void {
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         hg.gi.warpClient(hc.client, dest_level);
+                        if (isTownLevel(dest_level)) {
+                            if (hg.gi.levels.get(hc.client.level_id)) |ls| {
+                                if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                    u.setLife(u.get(.maxhp));
+                                    u.set(.mana, u.get(.maxmana));
+                                    hc.stamina = hc.maxstamina;
+                                    hc.client.last_hp = -1;
+                                }
+                            }
+                        }
                         hc.last_level_id = hc.client.level_id;
                         emitLevelRooms(gpa, hg, hc);
+                    }
+                }
+            },
+            OP_CLIENT_HEAL => {
+                if (body.len < 8) continue;
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        if (hg.gi.levels.get(hc.client.level_id)) |ls| {
+                            if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                u.setLife(u.get(.maxhp));
+                                u.set(.mana, u.get(.maxmana));
+                                hc.stamina = hc.maxstamina;
+                                hc.client.last_hp = -1;
+                            }
+                        }
                     }
                 }
             },

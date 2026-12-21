@@ -466,22 +466,33 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("expected out-of-world 0x15 dropped, got %d bytes", len(got))
 	}
 
-	// Quest init packets 0x52 (42B) and 0x5E (38B) must match UPD sizes and appear in joinBurst.
-	q52 := buildQuestList52()
+	// Quest init packets 0x52 (42B) and 0x5E (38B) must match UPD sizes and carry cleared act bits.
+	var q [96]byte
+	markActClearedQuests(&q, 2)
+	q52 := buildQuestList52(q)
 	q5e := buildQuestAvailability5E()
-	if len(q52) != 42 || q52[0] != 0x52 || len(q5e) != 38 || q5e[0] != 0x5E {
+	if len(q52) != 42 || q52[0] != 0x52 || q52[1+6]&1 == 0 || q52[1+7]&1 == 0 || q52[1+15]&1 == 0 || len(q5e) != 38 || q5e[0] != 0x5E {
 		t.Fatalf("quest init builders invalid: 52=%dB 5E=%dB", len(q52), len(q5e))
 	}
 
-	// 1.14d ground/owned ItemAction (0x9C/0x9D) and item RemoveObject (0x0A type 4)
-	// must be stripped so D2R v1.0.35.0 does not assert on 1.14d item bitstreams,
-	// while monster RemoveObject (0x0A type 1) passes through intact.
-	item9c := []byte{0x9C, 0x00, 0x10, 0x10, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 'g', 'l', 'd', ' '}
-	item0a := []byte{0x0A, 0x04, 0x01, 0x00, 0x00, 0x00}
+	// UpdateSkills (0x21, 12B) must match UPD 0x2e8bec offsets (unitID@3, skillID@7, level@9).
+	sk21 := buildUpdateSkill21(42, 8, 3)
+	if len(sk21) != 12 || sk21[0] != 0x21 || binary.LittleEndian.Uint32(sk21[3:7]) != 42 || binary.LittleEndian.Uint16(sk21[7:9]) != 8 || sk21[9] != 3 {
+		t.Fatalf("buildUpdateSkill21 mismatch: %x", sk21)
+	}
+
+	// Non-8x8 dungeon room (e.g. 24x24 Catacombs room) must cover interior tiles beyond +8.
+	catRoom := engineRoom{TileX: 4540, TileY: 1300, Area: 35, TileW: 24, TileH: 24}
+	if !roomContainsTile(catRoom, 4555, 1315) || roomRectDistTiles(catRoom, 4555*5, 1315*5) != 0 {
+		t.Fatalf("24x24 dungeon room did not contain interior tile")
+	}
+
+	// Ground 0x9C stub (<18B) is dropped while a full bitstream (len>=18B) passes with room guard.
+	short9c := []byte{0x9C, 0x00, 0x10, 0x10, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 'g', 'l', 'd', ' '}
 	mon0a := []byte{0x0A, 0x01, 0x09, 0x00, 0x00, 0x00}
-	stream := append(append(append([]byte(nil), item9c...), item0a...), mon0a...)
+	stream := append(append([]byte(nil), short9c...), mon0a...)
 	gotDeath := translateS2C114dToUPDGuarded(stream, 7, false, nil)
 	if len(gotDeath) != len(mon0a) || gotDeath[0] != 0x0A || gotDeath[1] != 0x01 {
-		t.Fatalf("expected only monster 0x0A preserved, got %x", gotDeath)
+		t.Fatalf("expected short stub 0x9C dropped and monster 0x0A preserved, got %x", gotDeath)
 	}
 }

@@ -62,9 +62,10 @@ type d2rCharacter struct {
 	StatPts     uint16   `json:"stat_pts,omitempty"`
 	SkillPts    uint16   `json:"skill_pts,omitempty"`
 	CurrentAct  byte     `json:"current_act,omitempty"`
-	Progression uint64   `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
-	Quests      [96]byte `json:"quests,omitempty"`
-	Waypoints   [12]byte `json:"waypoints,omitempty"`
+	Progression uint64           `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
+	Quests      [96]byte         `json:"quests,omitempty"`
+	Waypoints   [12]byte         `json:"waypoints,omitempty"`
+	Skills      map[uint16]uint8 `json:"skills,omitempty"`
 }
 
 // classStartingTable holds classic starting stats: str, dex, vit, energy, life,
@@ -382,6 +383,84 @@ func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minP
 				c.CurrentAct = snap.CurrentAct
 			}
 		}
+		if minProgression > c.Progression {
+			c.Progression = minProgression
+		}
+		roster[i] = c
+		charRosters[subject] = roster
+		saveCharactersLocked()
+		return true
+	}
+	return false
+}
+
+// markActClearedQuests sets the classic Diablo II Act-boss completion and
+// next-Act travel bits in a 96-byte quest buffer so Waypoint & Quest Log tabs
+// for unlocked Acts II-V appear on the client.
+func markActClearedQuests(q *[96]byte, actCleared uint32) {
+	// 48 u16 quest slots; low bit 0x01 marks completed / travelled.
+	switch {
+	case actCleared >= 1:
+		q[6*2] |= 0x01 // Act I Q6 (Andariel)
+		q[7*2] |= 0x01 // Able to go to Act II
+	}
+	if actCleared >= 2 {
+		q[14*2] |= 0x01 // Act II Q6 (Duriel)
+		q[15*2] |= 0x01 // Able to go to Act III
+	}
+	if actCleared >= 3 {
+		q[22*2] |= 0x01 // Act III Q6 (Mephisto)
+		q[23*2] |= 0x01 // Able to go to Act IV
+	}
+	if actCleared >= 4 {
+		q[27*2] |= 0x01 // Act IV Q3 (Diablo)
+		q[28*2] |= 0x01 // Able to go to Act V
+	}
+	if actCleared >= 5 {
+		q[40*2] |= 0x01 // Act V Q6 (Baal)
+	}
+}
+
+// setCharacterSkill persists an allocated skill rank and remaining skill points.
+func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, skillPts uint16) bool {
+	if subject == "" || id == 0 {
+		return false
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	roster := charRosters[subject]
+	for i := range roster {
+		if roster[i].ID != id {
+			continue
+		}
+		c := roster[i].withDefaults()
+		if c.Skills == nil {
+			c.Skills = map[uint16]uint8{}
+		}
+		c.Skills[skillID] = level
+		c.SkillPts = skillPts
+		roster[i] = c
+		charRosters[subject] = roster
+		saveCharactersLocked()
+		return true
+	}
+	return false
+}
+
+// updateCharacterQuests persists updated quest flags alongside optional act progression.
+func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgression uint64) bool {
+	if subject == "" || id == 0 {
+		return false
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	roster := charRosters[subject]
+	for i := range roster {
+		if roster[i].ID != id {
+			continue
+		}
+		c := roster[i].withDefaults()
+		c.Quests = quests
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}

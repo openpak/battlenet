@@ -212,6 +212,9 @@ func serveGame(conn net.Conn) {
 				player.char.Stamina = player.char.MaxStamina
 				c := player.char
 				worldsMu.Unlock()
+				if engJoin != nil {
+					engineClientHeal(player.world.gameID, player.connID)
+				}
 				player.send(buildCharacterStats(c))
 			}
 		case 0x4B: // Waypoint travel (4B | u32 destLevel)
@@ -249,14 +252,28 @@ func serveGame(conn net.Conn) {
 			if burstSent {
 				player.handleStatAlloc(pkt)
 			}
-		case 0x3B: // allocate skill point
-			if burstSent {
+		case 0x3B: // allocate skill point (3B | u16 skillId | u16 pad)
+			if burstSent && len(pkt) >= 3 {
+				skillID := binary.LittleEndian.Uint16(pkt[1:3])
+				var newLvl byte
+				var updated bool
 				worldsMu.Lock()
 				if player.char.SkillPts > 0 {
 					player.char.SkillPts--
+					if player.char.Skills == nil {
+						player.char.Skills = map[uint16]uint8{}
+					}
+					player.char.Skills[skillID]++
+					newLvl = player.char.Skills[skillID]
+					updated = true
 				}
 				c := player.char
 				worldsMu.Unlock()
+				if updated {
+					setCharacterSkill(player.subject, player.charID, skillID, newLvl, c.SkillPts)
+					player.send(buildUpdateSkill21(player.id, skillID, newLvl))
+					log.Printf("D2GS %s: learned skill %d -> lvl %d (%d pts left)", remote, skillID, newLvl, c.SkillPts)
+				}
 				player.send(buildCharacterStats(c))
 			}
 		case 0x3C: // select active skill
@@ -287,6 +304,7 @@ func serveGame(conn net.Conn) {
 				worldsMu.Unlock()
 				player.send(buildCharacterStats(c))
 				if engJoin != nil {
+					engineClientHeal(player.world.gameID, player.connID)
 					engineClientWarp(player.world.gameID, player.connID, townArea)
 				}
 			}
@@ -494,8 +512,13 @@ func engineJoinBurst(p *gsPlayer, ej *engineJoinResult, flags []byte) []byte {
 	out = append(out, local...)
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(p.char)...)
+	for skillID, lvl := range p.char.Skills {
+		if lvl > 0 {
+			out = append(out, buildUpdateSkill21(p.id, skillID, lvl)...)
+		}
+	}
 	out = append(out, idle...)
-	out = append(out, buildQuestList52()...)
+	out = append(out, buildQuestList52(p.char.Quests)...)
 	out = append(out, buildQuestAvailability5E()...)
 	out = append(out, idle...)
 	return append(append(out, 0x04), idle...)
@@ -526,8 +549,13 @@ func joinBurst(playerID uint32, class byte, name string, c d2rCharacter, flags [
 	out = append(out, local...)
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(c)...)
+	for skillID, lvl := range c.Skills {
+		if lvl > 0 {
+			out = append(out, buildUpdateSkill21(playerID, skillID, lvl)...)
+		}
+	}
 	out = append(out, idle...)
-	out = append(out, buildQuestList52()...)
+	out = append(out, buildQuestList52(c.Quests)...)
 	out = append(out, buildQuestAvailability5E()...)
 	out = append(out, idle...)
 	return append(append(out, 0x04), idle...)
