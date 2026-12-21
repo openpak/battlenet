@@ -158,8 +158,10 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 		off += n
 		op := pkt[0]
 		switch op {
-		case 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x60, 0x70, 0x80, 0x81, 0x82, 0x83, 0xAF, 0xB0, 0xB4:
-			// Invalid or incompatible in UPD; drop so the client never desyncs or aborts.
+		case 0x03, 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x60, 0x70, 0x80, 0x81, 0x82, 0x83, 0xAF, 0xB0, 0xB4:
+			// Invalid/incompatible in UPD, or 0x03 LoadAct owned exclusively by
+			// Go's join burst / cross-act dispatchEngineLevelRooms (a stray 0x03
+			// mid-act without 0x04 LoadDone tears down the client world).
 			continue
 		case 0x09: // AssignLevelWarp: UPD requires unitType == 5 (UNIT_TILE); drop bogus object warps
 			if pkt[1] == 5 {

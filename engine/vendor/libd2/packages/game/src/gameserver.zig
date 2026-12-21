@@ -1071,11 +1071,10 @@ pub const GameInstance = struct {
         }
 
         // Outgoing warps in range the client hasn't seen -> AssignLevelWarp (UNIT_TILE = 5).
-        // Skip synthetic outdoor seams (warp_type == 0 in town levels) which are walkable
-        // level seams rather than clickable dungeon warp tiles.
-        const in_town = ls.level_id == 1 or ls.level_id == 40 or ls.level_id == 75 or ls.level_id == 103 or ls.level_id == 109;
+        // Skip borderless outdoor seams (warp_type == 0), which are walkable level borders
+        // rather than clickable dungeon warp tiles.
         for (ls.warps.items) |*w| {
-            if (in_town and w.class_id == 0) continue;
+            if (w.class_id == 0) continue;
             if (!inRange(px, py, w.x, w.y)) continue;
             if (c.known_warps.contains(w.guid)) continue;
             pw.add(sc.AssignLevelWarp{

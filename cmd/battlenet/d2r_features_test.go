@@ -124,19 +124,19 @@ func TestPartyShoutAndLiveGameDetail(t *testing.T) {
 	readN(t, b, 0x61+71)
 	readN(t, a, 0x61+71)
 
-	// HostHero (id=1) invites JoinHero (id=2) via C2S 4F action=6.
-	inv := []byte{0x4F, 0x06, 2, 0, 0, 0}
+	// HostHero (id=1) invites JoinHero (id=2) via D2R UPD C2S 4F action=4.
+	inv := []byte{0x4F, 0x04, 2, 0, 0, 0}
 	if _, err := a.Write(inv); err != nil {
 		t.Fatal(err)
 	}
 	bInv := readN(t, b, 6)
 	aInv := readN(t, a, 6)
-	if bInv[0] != 0x8B || bInv[5] != 2 || aInv[0] != 0x8B || aInv[5] != 2 {
-		t.Fatalf("party invite = %x / %x", bInv, aInv)
+	if bInv[0] != 0x8B || bInv[5] != 2 || aInv[0] != 0x8B || aInv[5] != 4 {
+		t.Fatalf("party invite = %x / %x (want state 2 / 4)", bInv, aInv)
 	}
 
-	// JoinHero accepts invite from HostHero (action=8).
-	acc := []byte{0x4F, 0x08, 1, 0, 0, 0}
+	// JoinHero accepts invite from HostHero (D2R UPD action=6).
+	acc := []byte{0x4F, 0x06, 1, 0, 0, 0}
 	if _, err := b.Write(acc); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +145,16 @@ func TestPartyShoutAndLiveGameDetail(t *testing.T) {
 	bParty := readN(t, b, 7+7+6)
 	if aParty[0] != 0x8D || bParty[0] != 0x8D {
 		t.Fatalf("party accept = %x / %x", aParty[:7], bParty[:7])
+	}
+
+	// JoinHero leaves party (D2R UPD action=7 with own id=2).
+	if _, err := b.Write([]byte{0x4F, 0x07, 2, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	aLeave := readN(t, a, 7+6)
+	bLeave := readN(t, b, 7+6)
+	if aLeave[0] != 0x8D || binary.LittleEndian.Uint16(aLeave[5:7]) != noPartyID || bLeave[0] != 0x8D {
+		t.Fatalf("party leave = %x / %x", aLeave, bLeave)
 	}
 
 	// HostHero sends emote shout 3D (sound 0x1A): both players get 2C PlaySound.
@@ -360,9 +370,12 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("0x18 translate got %d bytes: %x", len(got18), got18)
 	}
 
-	// 0xAF / 0xB0 / 0xB4 invalid in UPD must be stripped
-	bad := []byte{0xAF, 0x01, 0xB0, 0xB4, 0x01, 0x02, 0x03, 0x04}
+	// 0x03 LoadAct / 0xAF / 0xB0 / 0xB4 invalid or mid-act destabilizing in UPD must be stripped
+	bad := []byte{
+		0x03, 0x00, 1, 2, 3, 4, 2, 0, 0xff, 0xff, 0xff, 0xff,
+		0xAF, 0x01, 0xB0, 0xB4, 0x01, 0x02, 0x03, 0x04,
+	}
 	if got := translateS2C114dToUPD(bad, 1, false); len(got) != 0 {
-		t.Fatalf("expected invalid 0xAF/0xB0/0xB4 stripped, got %x", got)
+		t.Fatalf("expected invalid 0x03/0xAF/0xB0/0xB4 stripped, got %x", got)
 	}
 }

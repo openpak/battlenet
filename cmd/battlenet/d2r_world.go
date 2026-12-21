@@ -388,11 +388,12 @@ func (p *gsPlayer) handleShout(pkt []byte) {
 	p.broadcastGame(buildPlaySound2C(0, p.id, soundID), true)
 }
 
-// handlePartyAction handles c2s 4F `4F | u8 action | u32 targetPlayerId`:
-//   - 0x06: invite player to party
-//   - 0x07: cancel invite
-//   - 0x08: accept invite (forms or joins party; emits d2r_party_sessions Reward!)
-//   - 0x09: leave party
+// handlePartyAction handles D2R UPD c2s 4F `4F | u8 action | u32 targetPlayerId`
+// (verified against D2R Switch v1.0.35.0 0x2e1cc0 + 0x2e1de0):
+//   - 0x04: invite player to party (8B state=2 "ACCEPT" to target, state=4 "CANCEL" to inviter)
+//   - 0x05: cancel invite (8B state=0 to both)
+//   - 0x06: accept invite (forms or joins party; 8D + 8B state=1; emits d2r_party_sessions Reward!)
+//   - 0x07: leave party (8D noPartyID + 8B state=0)
 func (p *gsPlayer) handlePartyAction(pkt []byte) {
 	if len(pkt) < 6 {
 		return
@@ -411,19 +412,19 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 	target := w.players[targetID]
 
 	switch action {
-	case 0x06: // invite
+	case 0x04: // invite
 		if target != nil && target != p && target.ready {
 			target.invitedBy[p.id] = true
-			target.send(buildPartyRelation8B(p.id, 2)) // invited
-			p.send(buildPartyRelation8B(target.id, 2))
+			target.send(buildPartyRelation8B(p.id, 2))      // 2 = they invited you (ACCEPT)
+			p.send(buildPartyRelation8B(target.id, 4))      // 4 = you invited them (CANCEL)
 		}
-	case 0x07: // cancel invite
+	case 0x05: // cancel invite
 		if target != nil && target != p {
 			delete(target.invitedBy, p.id)
 			target.send(buildPartyRelation8B(p.id, 0))
 			p.send(buildPartyRelation8B(target.id, 0))
 		}
-	case 0x08: // accept invite from target
+	case 0x06: // accept invite from target
 		if target != nil && target != p && target.ready && p.invitedBy[target.id] {
 			delete(p.invitedBy, target.id)
 			pid := target.partyID
@@ -458,7 +459,7 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 				partyEmit = append(partyEmit, target.subject)
 			}
 		}
-	case 0x09: // leave party
+	case 0x07: // leave party (client sends targetID == p.id or another member)
 		if p.partyID != noPartyID {
 			oldParty := p.partyID
 			p.partyID = noPartyID
@@ -467,10 +468,13 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 					continue
 				}
 				o.send(buildAssignToParty8D(p.id, noPartyID))
-				if o.partyID == oldParty {
-					o.send(buildPartyRelation8B(p.id, 0))
-					p.send(buildPartyRelation8B(o.id, 0))
+			}
+			for _, o := range w.players {
+				if !o.ready || o.partyID != oldParty {
+					continue
 				}
+				o.send(buildPartyRelation8B(p.id, 0))
+				p.send(buildPartyRelation8B(o.id, 0))
 			}
 		}
 	}
@@ -651,6 +655,10 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	for _, rm := range lr.Rooms {
 		out = append(out, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
+	}
+	if lr.Act != prevAct {
+		out = append(out, assignPlayer(p.id, p.class, p.name, lr.X, lr.Y)...)
+		out = append(out, 0x04) // LoadDone
 	}
 	// ReassignPlayer (0x15) places the player in the new level.
 	re := make([]byte, 11)
