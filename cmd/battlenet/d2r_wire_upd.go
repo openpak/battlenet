@@ -765,3 +765,23 @@ func buildCharacterStats(c d2rCharacter) []byte {
 	out = append(out, buildStatU32(statStamina, c.Stamina<<8)...)
 	return out
 }
+
+// buildPlayerAlignmentA8 builds a D2R UPD S2C 0xA8 SetState packet (12B) setting
+// STATE_ALIGNMENT (0x69 = 105) with STAT_ALIGNMENT (172 = 0xAC, 2 Send Bits) = 2
+// (UNIT_ALIGN_GOOD) on playerID. Without this, D2R's UNITS_AreUnitsAligned
+// (0x5bf2c0) treats the local player as alignment 0 (EVIL), matching UNIT_TILE
+// (pStatListEx == nil -> 0) and causing TargetCheck (0x465b40 -> 0x4663c0) to
+// reject dungeon stairs and suppress their [A] interact prompt.
+func buildPlayerAlignmentA8(playerID uint32) []byte {
+	b := make([]byte, 12)
+	b[0] = 0xA8
+	b[1] = 0x00 // UNIT_PLAYER
+	b[2] = 12   // UPD totalLen at byte 2 (0x2f02b8)
+	binary.LittleEndian.PutUint16(b[3:5], 0x0069) // STATE_ALIGNMENT = 105
+	binary.LittleEndian.PutUint32(b[5:9], playerID)
+	// 24-bit LSB-first bitstream: statId=172 (9b) | val=2 (2b) | end=0x1FF (9b) = 0x0FFCAC
+	b[9] = 0xAC
+	b[10] = 0xFC
+	b[11] = 0x0F
+	return b
+}

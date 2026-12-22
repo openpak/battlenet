@@ -524,6 +524,7 @@ func engineJoinBurst(p *gsPlayer, ej *engineJoinResult, flags []byte) []byte {
 	out = append(out, local...)
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(p.char)...)
+	out = append(out, buildPlayerAlignmentA8(p.id)...)
 	for skillID, lvl := range p.char.Skills {
 		if lvl > 0 {
 			out = append(out, buildUpdateSkill21(p.id, skillID, lvl)...)
@@ -562,6 +563,7 @@ func joinBurst(playerID uint32, class byte, name string, c d2rCharacter, flags [
 	out = append(out, local...)
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(c)...)
+	out = append(out, buildPlayerAlignmentA8(playerID)...)
 	for skillID, lvl := range c.Skills {
 		if lvl > 0 {
 			out = append(out, buildUpdateSkill21(playerID, skillID, lvl)...)

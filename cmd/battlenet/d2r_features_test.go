@@ -120,9 +120,9 @@ func TestPartyShoutAndLiveGameDetail(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 
-	// Drain initial cross-assignments (5B + 59 each way).
-	readN(t, b, 0x61+71)
-	readN(t, a, 0x61+71)
+	// Drain initial cross-assignments (5B + 59 + A8 each way).
+	readN(t, b, 0x61+71+12)
+	readN(t, a, 0x61+71+12)
 
 	// HostHero (id=1) invites JoinHero (id=2) via D2R UPD C2S 4F action=4.
 	inv := []byte{0x4F, 0x04, 2, 0, 0, 0}
@@ -302,6 +302,14 @@ func TestD2EngineLiveIntegration(t *testing.T) {
 		}
 		if id == 0x04 {
 			break
+		}
+		if id == 0xA8 {
+			hdr := readN(t, client, 2) // [unitType, totalLen]
+			if hdr[1] < 3 {
+				t.Fatalf("invalid 0xA8 length %d", hdr[1])
+			}
+			readN(t, client, int(hdr[1])-3)
+			continue
 		}
 		n, ok := map[byte]int{
 			0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6,
@@ -553,6 +561,14 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	sk21 := buildUpdateSkill21(42, 8, 3)
 	if len(sk21) != 12 || sk21[0] != 0x21 || binary.LittleEndian.Uint32(sk21[3:7]) != 42 || binary.LittleEndian.Uint16(sk21[7:9]) != 8 || sk21[9] != 3 {
 		t.Fatalf("buildUpdateSkill21 mismatch: %x", sk21)
+	}
+
+	// SetState 0xA8 player alignment (STATE_ALIGNMENT=0x69, STAT_ALIGNMENT=172, val=2 GOOD).
+	al := buildPlayerAlignmentA8(44)
+	if len(al) != 12 || al[0] != 0xA8 || al[1] != 0 || al[2] != 12 ||
+		binary.LittleEndian.Uint16(al[3:5]) != 0x0069 || binary.LittleEndian.Uint32(al[5:9]) != 44 ||
+		al[9] != 0xAC || al[10] != 0xFC || al[11] != 0x0F {
+		t.Fatalf("buildPlayerAlignmentA8 mismatch: %x", al)
 	}
 
 	// Non-8x8 dungeon room (e.g. 24x24 Catacombs room) must cover interior tiles beyond +8.

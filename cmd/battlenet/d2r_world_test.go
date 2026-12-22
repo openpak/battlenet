@@ -38,7 +38,7 @@ func joinTestGame(t *testing.T, gameID uint32, name string) net.Conn {
 			}
 			return client
 		}
-		readN(t, client, map[byte]int{0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6, 0x1E: 7, 0x1F: 9, 0x28: 103, 0x52: 42, 0x5E: 38, 0x04: 1}[id]-1)
+		readN(t, client, map[byte]int{0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6, 0x1E: 7, 0x1F: 9, 0x28: 103, 0x52: 42, 0x5E: 38, 0xA8: 12, 0x04: 1}[id]-1)
 	}
 }
 
@@ -58,11 +58,13 @@ func TestTwoPlayersShareTown(t *testing.T) {
 	a := joinTestGame(t, 4242, "Alpha")
 	b := joinTestGame(t, 4242, "Bravo")
 
-	// B learns about A (5B roster + 59 unit), A learns about B (5B roster + 59 unit).
+	// B learns about A (5B roster + 59 unit + A8 alignment), A learns about B.
 	rosterA := readN(t, b, 0x61)
 	gotA := readN(t, b, 71)
+	readN(t, b, 12) // 0xA8 alignment
 	rosterB := readN(t, a, 0x61)
 	gotB := readN(t, a, 71)
+	readN(t, a, 12) // 0xA8 alignment
 	if rosterA[0] != 0x5B || rosterB[0] != 0x5B {
 		t.Fatalf("expected 5B roster entries, got %#x / %#x", rosterA[0], rosterB[0])
 	}
@@ -105,6 +107,7 @@ func TestTwoPlayersShareTown(t *testing.T) {
 			t.Fatalf("expected 5B for C, got %#x", r5b[0])
 		}
 		got := readN(t, c, 71)
+		readN(t, c, 12) // 0xA8 alignment
 		switch binary.LittleEndian.Uint32(got[1:5]) {
 		case 1:
 			if binary.LittleEndian.Uint16(got[67:69]) != 0x1616 {
@@ -118,8 +121,8 @@ func TestTwoPlayersShareTown(t *testing.T) {
 			t.Fatalf("C got %x", got[:6])
 		}
 	}
-	readN(t, a, 0x61+71)
-	readN(t, b, 0x61+71)
+	readN(t, a, 0x61+71+12)
+	readN(t, b, 0x61+71+12)
 
 	// B leaves: A and C drop unit 2 (0A) and roster entry (5C).
 	b.Close()

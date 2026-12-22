@@ -242,8 +242,8 @@ func (p *gsPlayer) enterTown() {
 		o.send(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID))
 		// Physical unit assignment when in the same level.
 		if o.levelID == p.levelID {
-			p.send(assignPlayer(o.id, o.class, o.name, o.x, o.y))
-			o.send(assignPlayer(p.id, p.class, p.name, p.x, p.y))
+			p.send(append(assignPlayer(o.id, o.class, o.name, o.x, o.y), buildPlayerAlignmentA8(o.id)...))
+			o.send(append(assignPlayer(p.id, p.class, p.name, p.x, p.y), buildPlayerAlignmentA8(p.id)...))
 		}
 	}
 }
@@ -914,6 +914,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		binary.LittleEndian.PutUint32(local[2:6], p.id)
 		out = append(out, local...)
 		out = append(out, buildCharacterStats(c)...)
+		out = append(out, buildPlayerAlignmentA8(p.id)...)
 		for skillID, lvl := range c.Skills {
 			if lvl > 0 {
 				out = append(out, buildUpdateSkill21(p.id, skillID, lvl)...)
@@ -926,6 +927,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		out = append(out, pong(nil)...)
 		for _, o := range peersOnLevel {
 			out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
+			out = append(out, buildPlayerAlignmentA8(o.id)...)
 		}
 	} else {
 		out = append(out, addBuf...)
@@ -934,7 +936,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	p.sendOrQueueEngine(out)
 	if fullReload {
 		for _, o := range peersOnLevel {
-			o.send(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y))
+			o.send(append(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y), buildPlayerAlignmentA8(p.id)...))
 		}
 		if len(peersOnPrevLevel) > 0 {
 			rem := []byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)}
