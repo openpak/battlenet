@@ -893,3 +893,6 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
   `o.y + 2` offset (which clipped into the Waypoint brazier on Catacombs Level 2), and
   `syncRoomWindowLocked` keeps small indoor dungeon floors (`<= 64` rooms) fully active instead
   of evicting rooms on the first move.
+- **Monster melee standoff (`v0.10.23`):** `moveUnitToward` stops chasing monsters 4 subtiles
+  short of their target instead of snapping onto the player's exact `(x, y)` subtile, preventing
+  large `3×3` monsters (Spiders, Tainted) from trapping the client inside `COLLIDE_MONSTER`.

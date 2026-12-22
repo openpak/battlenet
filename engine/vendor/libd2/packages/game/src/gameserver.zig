@@ -3704,8 +3704,23 @@ pub const GameInstance = struct {
         if (ls.chilled.get(guid)) |end| {
             if (self.tick_count < end) step = @max(1, @divTrunc(step_in, 2)) else _ = ls.chilled.remove(guid);
         }
+        // Keep chasing monsters at melee standoff (4 subtiles) instead of snapping onto the
+        // target's exact subtile, which traps the client inside the monster's COLLIDE_MONSTER box.
+        var goal_x = tx;
+        var goal_y = ty;
+        if (!is_player) {
+            const ddx = tx - u.x;
+            const ddy = ty - u.y;
+            const d2 = ddx * ddx + ddy * ddy;
+            if (d2 <= 16) return true; // already at melee standoff (<= 4 subtiles)
+            const dist: i32 = @intCast(std.math.sqrt(@as(u32, @intCast(d2))));
+            if (dist > 4) {
+                goal_x = tx - @divTrunc(ddx * 4, dist);
+                goal_y = ty - @divTrunc(ddy * 4, dist);
+            }
+        }
         var used_path = false;
-        if (self.pathStep(ls, u, guid, tx, ty, is_player, step)) |dest| {
+        if (self.pathStep(ls, u, guid, goal_x, goal_y, is_player, step)) |dest| {
             if (dest.x != u.x or dest.y != u.y) {
                 u.x = dest.x;
                 u.y = dest.y;
@@ -3716,15 +3731,15 @@ pub const GameInstance = struct {
         if (used_path) {
             // The path advanced the unit; snap to the final target when within one step of it so
             // the caller can retire the move.
-            const dx = tx - u.x;
-            const dy = ty - u.y;
+            const dx = goal_x - u.x;
+            const dy = goal_y - u.y;
             if (dx * dx + dy * dy <= step * step) {
-                u.x = tx;
-                u.y = ty;
+                u.x = goal_x;
+                u.y = goal_y;
                 reached = true;
             }
         } else {
-            reached = u.stepToward(tx, ty, step);
+            reached = u.stepToward(goal_x, goal_y, step);
         }
         ls.settle(guid, u);
         ls.moved.put(self.gpa, guid, {}) catch {};
