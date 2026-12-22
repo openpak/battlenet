@@ -1405,12 +1405,18 @@ pub const GameInstance = struct {
         var u = removed.value;
         var dest_x = dst.entry_x;
         var dest_y = dst.entry_y;
-        // Prefer spawning adjacent to the destination level's Waypoint object (operate_fn == 23)
-        // so waypoint travel lands on the waypoint pad instead of a room border.
+        // Prefer spawning on a verified walkable tile at/near the destination level's
+        // Waypoint object (operate_fn == 23) so waypoint travel lands on the pad without
+        // clipping into brazier/pillar collision (e.g. Catacombs Level 2).
         for (dst.objects.items) |o| {
             if (o.operate_fn == 23) {
-                dest_x = o.x;
-                dest_y = o.y + 2;
+                if (dst.freeNear(o.x, o.y, PLAYER_MASK, 12)) |free| {
+                    dest_x = free.x;
+                    dest_y = free.y;
+                } else {
+                    dest_x = o.x;
+                    dest_y = o.y;
+                }
                 break;
             }
         }

@@ -888,3 +888,8 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
   row drift after row 250 that shifted Act IV/V waypoints `398`/`429` onto wrong `OperateFn`
   entries), and `/d2engine` spawns/activates Waypoints in `state = 2` (`Selectable2 = 1`, blue
   flames lit).
+- **Walkable Waypoint landing & indoor dungeon room retention (`v0.10.22`):** `warpClient`
+  resolves Waypoint destinations via `dst.freeNear(o.x, o.y, player_path, 12)` instead of a raw
+  `o.y + 2` offset (which clipped into the Waypoint brazier on Catacombs Level 2), and
+  `syncRoomWindowLocked` keeps small indoor dungeon floors (`<= 64` rooms) fully active instead
+  of evicting rooms on the first move.

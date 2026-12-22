@@ -740,7 +740,12 @@ func (p *gsPlayer) selectInitialRooms(rooms []engineRoom, px, py uint16) []engin
 
 // syncRoomWindowLocked diffs p.activeRooms against p.knownRooms around (px, py),
 // emitting 0x08 RemoveRoom for far rooms first and 0x07 AddRoom for newly-nearby rooms.
+// Small indoor dungeon levels (<= 64 rooms) stay fully loaded so floor-wide warps and
+// monsters never fall out of active client rooms.
 func (p *gsPlayer) syncRoomWindowLocked(px, py uint16) []byte {
+	if !isOutdoorLevel(p.levelID) && len(p.knownRooms) <= 64 {
+		return nil
+	}
 	var out []byte
 	for rm := range p.activeRooms {
 		if roomRectDistTiles(rm, px, py) > roomRemoveRadiusTiles {
