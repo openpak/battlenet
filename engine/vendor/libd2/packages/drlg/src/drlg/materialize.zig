@@ -529,10 +529,14 @@ fn setupWarpTile(pRoom: [*c]s.D2RoomExStrc, nX: i32, nY: i32, nFlags: i32, nOthe
     const nOrientation: u8 = @truncate(@as(u32, @bitCast(nFlags)) >> 8);
     if (nOrientation == 0 or nOrientation == 4) {
         const dir: u8 = if (nOtherFlags != 0x0b) 0x6c else 0x72;
-        if (DrlgRoom.getWarpsIdIfExistsAndSetup(pRoom.*.pLevel, nWarpIdx, dir) == 0) return;
+        const warp_idx = DrlgRoom.getWarpsIdIfExistsAndSetup(pRoom.*.pLevel, nWarpIdx, dir);
+        if (warp_idx == 0) return;
         const rx = nX - pRoom.*.sCoords.WorldPosition.x;
         const ry = nY - pRoom.*.sCoords.WorldPosition.y;
         if (rx == pRoom.*.sCoords.WorldSize.x or ry == pRoom.*.sCoords.WorldSize.y) return;
+        if (tables.lvlWarpRowAt(warp_idx)) |wrow| {
+            _ = DrlgRoom.AllocPresetUnit(pRoom, null, 5, wrow.Id, 0, rx * SUBTILES + wrow.OffsetX, ry * SUBTILES + wrow.OffsetY);
+        }
     }
 
     setWarpTileDirection(node, nOtherFlags);
@@ -649,15 +653,16 @@ fn processTile(nFlags_in: i32, pRoom: [*c]s.D2RoomExStrc, nX: i32, nY: i32, nPar
             },
             CELLFLAGS_0x08 | CELLFLAGS_0x02, CELLFLAGS_0x08 | CELLFLAGS_0x02 | CELLFLAGS_0x01 => {
                 if (7 < nMainIndex) return;
-                // Record exact DS1 UNIT_TILE (type 5) preset position so S2C 0x09
-                // AssignLevelWarp lands on the staircase tile rather than the room centre.
-                const pWarpIds = DrlgRoom.getWarpsIdIfExists(pRoom.*.pLevel.?.pDrlg, pRoom.*.pLevel.?.eD2LevelId);
-                const nDestId = pWarpIds[nMainIndex];
-                if (nDestId >= 0) {
-                    const rx = (nX - pRoom.*.sCoords.WorldPosition.x) * SUBTILES;
-                    const ry = (nY - pRoom.*.sCoords.WorldPosition.y) * SUBTILES;
-                    if (rx >= 0 and ry >= 0 and rx < pRoom.*.sCoords.WorldSize.x * SUBTILES and ry < pRoom.*.sCoords.WorldSize.y * SUBTILES) {
-                        _ = DrlgRoom.AllocPresetUnit(pRoom, null, 5, nDestId, 0, rx, ry);
+                // Record exact DS1 UNIT_TILE (type 5) preset position with LvlWarp.txt
+                // OffsetX/OffsetY (matching CreateExitWarp 0x555f44) so S2C 0x09 lands
+                // on the walkable staircase entrance rather than inside the wall tile.
+                const dir: u8 = if (nOtherFlags != 0x0b) 0x6c else 0x72;
+                const warp_idx = DrlgRoom.getWarpsIdIfExistsAndSetup(pRoom.*.pLevel, @intCast(nMainIndex), dir);
+                if (tables.lvlWarpRowAt(warp_idx)) |wrow| {
+                    const rx_tile = nX - pRoom.*.sCoords.WorldPosition.x;
+                    const ry_tile = nY - pRoom.*.sCoords.WorldPosition.y;
+                    if (rx_tile != pRoom.*.sCoords.WorldSize.x and ry_tile != pRoom.*.sCoords.WorldSize.y) {
+                        _ = DrlgRoom.AllocPresetUnit(pRoom, null, 5, wrow.Id, 0, rx_tile * SUBTILES + wrow.OffsetX, ry_tile * SUBTILES + wrow.OffsetY);
                     }
                 }
                 g_ctx.markSpecial(nX, nY);

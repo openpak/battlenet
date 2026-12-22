@@ -570,3 +570,69 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("expected short stub 0x9C dropped and monster 0x0A preserved, got %x", gotDeath)
 	}
 }
+
+func TestD2EngineCatacombsWarpOffsets(t *testing.T) {
+	dataDir := os.Getenv("BATTLENET_D2_DATA_DIR")
+	if dataDir == "" {
+		t.Skip("BATTLENET_D2_DATA_DIR not set")
+	}
+	bin := filepath.Join("..", "..", "engine", "zig-out", "bin", "d2engine")
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("d2engine binary missing at %s: %v", bin, err)
+	}
+	proc := &d2EngineProc{binPath: bin, dataDir: dataDir}
+	if err := proc.spawnLocked(); err != nil {
+		t.Fatalf("spawn d2engine: %v", err)
+	}
+	defer proc.close()
+
+	prev := d2Engine
+	d2Engine = proc
+	defer func() { d2Engine = prev }()
+
+	const gid = uint32(777)
+	if !engineCreateGame(gid, 0x1fec7dbd, 0, 0) {
+		t.Fatalf("engineCreateGame failed")
+	}
+	defer engineDestroyGame(gid)
+	if _, ok := engineAddClient(gid, 1, d2rCharacter{Name: "WarpTest", Class: 1, Level: 30}); !ok {
+		t.Fatalf("engineAddClient failed")
+	}
+	engineClientWarp(gid, 1, 35)
+	engineTickAll(gid)
+
+	warps := map[byte][2]uint16{}
+	for _, pos := range [][2]uint16{{22655, 6715}, {22835, 6650}} {
+		engineClientPos(gid, 1, pos[0], pos[1])
+		pkts, _, _ := engineTickAll(gid)
+		for _, p := range pkts {
+			raw := p.Raw114d
+			for off := 0; off < len(raw); {
+				n := s2cPacketLen114d(raw[off:])
+				if n <= 0 || off+n > len(raw) {
+					break
+				}
+				pkt := raw[off : off+n]
+				off += n
+				if pkt[0] == 0x09 && pkt[1] == 5 {
+					warps[pkt[6]] = [2]uint16{
+						binary.LittleEndian.Uint16(pkt[7:9]),
+						binary.LittleEndian.Uint16(pkt[9:11]),
+					}
+				}
+			}
+		}
+	}
+	up, okUp := warps[17]
+	dn, okDn := warps[18]
+	if !okUp || !okDn {
+		t.Fatalf("expected both Catacombs 2 warps (cid 17 & 18), got %+v", warps)
+	}
+	// Verify LvlWarp.txt OffsetX/OffsetY (+5,+1 for cid 17; -1,+3 for cid 18) moved warps off tile-aligned walls.
+	if up != [2]uint16{22660, 6716} {
+		t.Fatalf("Catacombs 2 stairs UP pos = %v, want [22660 6716]", up)
+	}
+	if dn != [2]uint16{22834, 6653} {
+		t.Fatalf("Catacombs 2 stairs DOWN pos = %v, want [22834 6653]", dn)
+	}
+}
