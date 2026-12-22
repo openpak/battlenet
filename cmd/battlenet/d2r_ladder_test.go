@@ -89,6 +89,15 @@ func TestUPDWireTranslationsStashPortalMerc(t *testing.T) {
 	if len(out20) != 13 || out20[0] != 0x20 || binary.LittleEndian.Uint32(out20[1:5]) != 777 {
 		t.Fatalf("0x20->0x20 mismatch: %x", out20)
 	}
+
+	// C2S 0x26 Controller UseItem (36B UPD) -> 13B 1.14d 0x20 (itemId at offset 10)
+	c2s26 := make([]byte, 36)
+	c2s26[0] = 0x26
+	binary.LittleEndian.PutUint32(c2s26[10:14], 888)
+	out26 := translateC2SUPDTo114d(c2s26)
+	if len(out26) != 13 || out26[0] != 0x20 || binary.LittleEndian.Uint32(out26[1:5]) != 888 {
+		t.Fatalf("0x26->0x20 mismatch: %x", out26)
+	}
 }
 
 func TestLadderServicesAndBGSLeaderboard(t *testing.T) {

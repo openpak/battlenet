@@ -51,15 +51,15 @@ func handleD2RLeaderboardRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 	case d2rLeaderboardServerTime:
 		return pbVarint(1, uint64(now().Unix())), true
 	case d2rLeaderboardGetIds:
-		// LeaderboardId { 1: uint64 id, 2: uint64 flags/type }
+		// GetLeaderboardIdsResponse { 1: repeated SeasonInfo { 1: uint64 id, 2: string name } }.
+		// The client parses each string for "seasonid-N" and the prefix before '~',
+		// storing non-class entries as overall prefix and "class-" entries as per-class prefix.
 		var out []byte
-		for _, entry := range [][2]uint64{
-			{1, 0}, // Softcore Expansion
-			{2, 1}, // Hardcore Expansion
-			{3, 2}, // Softcore Classic
-			{4, 3}, // Hardcore Classic
+		for i, name := range []string{
+			"d2r~gamemode-expansion.platform-nintendo.seasonid-1",
+			"d2r~class-amazon.gamemode-expansion.platform-nintendo.seasonid-1",
 		} {
-			idMsg := append(pbVarint(1, entry[0]), pbVarint(2, entry[1])...)
+			idMsg := append(pbVarint(1, uint64(i+1)), pbBytes(2, []byte(name))...)
 			out = append(out, pbBytes(1, idMsg)...)
 		}
 		return out, true
@@ -125,21 +125,23 @@ func parseLeaderboardFilter(leaderboardID string) ladderFilter {
 		}
 	}
 
-	// Hardcore vs Softcore mode tokens (e.g. gamemode-hcl, gamemode-scl, hardcore, softcore).
+	// Hardcore vs Softcore mode tokens (e.g. gamemode-expansion, gamemode-expansionhardcore,
+	// gamemode-standard, gamemode-standardhardcore, gamemode-modern, gamemode-modernhardcore, scl/hcl).
 	hcTrue, hcFalse := true, false
 	switch {
 	case strings.Contains(low, "hardcore") || strings.Contains(low, "gamemode-hc") || strings.Contains(low, "hcl"):
 		f.hardcore = &hcTrue
-	case strings.Contains(low, "softcore") || strings.Contains(low, "gamemode-sc") || strings.Contains(low, "scl"):
+	case strings.Contains(low, "softcore") || strings.Contains(low, "gamemode-sc") || strings.Contains(low, "scl") ||
+		strings.Contains(low, "gamemode-expansion.") || strings.Contains(low, "gamemode-standard.") || strings.Contains(low, "gamemode-modern."):
 		f.hardcore = &hcFalse
 	}
 
-	// Classic vs Expansion tokens (only filter when explicitly present).
+	// Classic ("standard") vs Expansion ("expansion"/"modern") tokens.
 	expTrue, expFalse := true, false
 	switch {
-	case strings.Contains(low, "classic") && !strings.Contains(low, "exp"):
+	case (strings.Contains(low, "classic") || strings.Contains(low, "gamemode-standard")) && !strings.Contains(low, "exp"):
 		f.expansion = &expFalse
-	case strings.Contains(low, "expansion") || strings.Contains(low, "gamemode-exp") || strings.Contains(low, "lod"):
+	case strings.Contains(low, "expansion") || strings.Contains(low, "gamemode-exp") || strings.Contains(low, "gamemode-modern") || strings.Contains(low, "lod"):
 		f.expansion = &expTrue
 	}
 	return f
@@ -337,6 +339,7 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 
 	entries := rankedLadderEntries(leaderboardID)
 	total := uint64(len(entries))
+	log.Printf("LEADERBOARD BGS method=%d id=%q total=%d", method, leaderboardID, total)
 
 	switch method {
 	case 11: // GetRanks -> { 1: total_count, 2: continuation, 3: repeated Rank }

@@ -4685,7 +4685,7 @@ pub const GameInstance = struct {
         const plvl: u8 = if (ls.units.getPtr(c.player_guid)) |p| @intCast(@max(1, @min(99, p.get(.level)))) else 1;
         c.merc_kind = kind;
         c.merc_hire_id = @truncate(hire_id);
-        c.merc_name_id = @truncate(1 + (hire_id % 32));
+        c.merc_name_id = @truncate(hire_id);
         c.merc_seed = self.seed ^ (hire_id *% 2654435761) ^ c.player_guid;
         c.merc_level = plvl;
         c.merc_xp = 0;
@@ -4823,10 +4823,10 @@ fn mercKindForNpc(class_id: i32) ?u16 {
 
 fn mercHireBaseForNpc(class_id: i32) ?u16 {
     return switch (class_id) {
-        150 => 1, // Act 1 Rogue Scout hireling ids
-        198 => 20, // Act 2 Desert Guard hireling ids
-        252 => 40, // Act 3 Iron Wolf hireling ids
-        515 => 60, // Act 5 Barbarian hireling ids
+        150 => 3411, // Act 1 Rogue Scout NameFirst ("merc01" = Aliza)
+        198 => 1019, // Act 2 Desert Guard NameFirst ("merca201" = Hazade)
+        252 => 1040, // Act 3 Iron Wolf NameFirst ("merca222" = Jelani)
+        515 => 22751, // Act 5 Barbarian NameFirst ("MercX101" = Vardhaka)
         else => null,
     };
 }

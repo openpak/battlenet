@@ -494,6 +494,14 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		out[0] = 0x20
 		copy(out[1:5], pkt[1:5])
 		return out
+	case 0x26: // Controller UseItem from inventory (36B UPD, 0x2cecf0: u32 itemId@10 -> 13B 1.14d 0x20)
+		if len(pkt) < 14 {
+			return nil
+		}
+		out := make([]byte, 13)
+		out[0] = 0x20
+		copy(out[1:5], pkt[10:14])
+		return out
 	case 0x36: // HireMerc (17B UPD: [36 | u32 npcId@1 | u16 mercId@5 | ...] -> 9B 1.14d: [36 | u32 npcId@1 | u32 mercId@5])
 		if len(pkt) < 7 {
 			return nil
