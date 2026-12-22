@@ -411,17 +411,30 @@ pub const GameInstance = struct {
             }
         }
 
-        // Instantiate outgoing warps at their real DRLG exit room centres when present
-        // in ls.level.exits, falling back to an entry offset otherwise.
+        // Instantiate outgoing warps at their exact DS1 UNIT_TILE preset tile when present,
+        // falling back to DRLG exit room centres and finally an entry offset.
         for (pop.warps, 0..) |wt, i| {
             var wx = ls.entry_x + @as(i32, @intCast((i + 1) * 24));
             var wy = ls.entry_y;
             if (ls.level) |lvl| {
-                for (lvl.exits) |ex| {
-                    if (ex.kind == .warp and ex.to_level == wt.dest_level) {
-                        wx = lvl.origin_x * 5 + ex.x;
-                        wy = lvl.origin_y * 5 + ex.y;
-                        break;
+                var matched_preset = false;
+                if (wt.warp_type > 0) {
+                    for (lvl.presets) |pu| {
+                        if (pu.etype == 5 and pu.txt_file_no == wt.warp_type) {
+                            wx = lvl.origin_x * 5 + pu.x;
+                            wy = lvl.origin_y * 5 + pu.y;
+                            matched_preset = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched_preset) {
+                    for (lvl.exits) |ex| {
+                        if (ex.kind == .warp and ex.to_level == wt.dest_level) {
+                            wx = lvl.origin_x * 5 + ex.x;
+                            wy = lvl.origin_y * 5 + ex.y;
+                            break;
+                        }
                     }
                 }
             }
@@ -1097,6 +1110,9 @@ pub const GameInstance = struct {
         if (!is_town) {
             for (ls.warps.items) |*w| {
                 if (w.class_id == 0) continue;
+                const wdx = px - w.x;
+                const wdy = py - w.y;
+                if (wdx * wdx + wdy * wdy > 45 * 45) continue;
                 if (c.known_warps.contains(w.guid)) continue;
                 pw.add(sc.AssignLevelWarp{
                     .unit_type = 5, // UNIT_TILE
@@ -1408,8 +1424,10 @@ pub const GameInstance = struct {
         // Prefer spawning on a verified walkable tile at/near the destination level's
         // Waypoint object (operate_fn == 23) so waypoint travel lands on the pad without
         // clipping into brazier/pillar collision (e.g. Catacombs Level 2).
+        var found_wp = false;
         for (dst.objects.items) |o| {
             if (o.operate_fn == 23) {
+                found_wp = true;
                 if (dst.freeNear(o.x, o.y, PLAYER_MASK, 12)) |free| {
                     dest_x = free.x;
                     dest_y = free.y;
@@ -1418,6 +1436,12 @@ pub const GameInstance = struct {
                     dest_y = o.y;
                 }
                 break;
+            }
+        }
+        if (!found_wp) {
+            if (dst.freeNear(dest_x, dest_y, PLAYER_MASK, 12)) |free| {
+                dest_x = free.x;
+                dest_y = free.y;
             }
         }
         u.x = dest_x;

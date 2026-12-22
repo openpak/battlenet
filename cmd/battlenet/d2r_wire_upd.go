@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"log"
 )
 
 // D2R Switch v1.0.34.0 (update build DB0507F3...) in-game wire adapter.
@@ -174,15 +175,17 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			continue
 		case 0x09: // AssignLevelWarp: UPD requires unitType == 5 (UNIT_TILE); drop bogus object warps
 			if pkt[1] == 5 {
+				wx := binary.LittleEndian.Uint16(pkt[7:9])
+				wy := binary.LittleEndian.Uint16(pkt[9:11])
 				if ensureRoom != nil {
-					wx := binary.LittleEndian.Uint16(pkt[7:9])
-					wy := binary.LittleEndian.Uint16(pkt[9:11])
 					addPkt, ok := ensureRoom(wx, wy)
 					if !ok {
 						continue
 					}
 					out = append(out, addPkt...)
 				}
+				log.Printf("D2GS: S2C 0x09 warp player=%d guid=%d cid=%d pos=(%d,%d)",
+					localUnitID, binary.LittleEndian.Uint32(pkt[2:6]), pkt[6], wx, wy)
 				out = append(out, pkt...)
 			}
 		case 0x0A: // RemoveObject: never remove local player (crashes pLocalPlayer)
@@ -469,6 +472,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		if len(pkt) < 5 {
 			return nil
 		}
+		log.Printf("D2GS: C2S 0x40 take warp guid=%d", binary.LittleEndian.Uint32(pkt[1:5]))
 		out := make([]byte, 9)
 		out[0] = 0x13
 		binary.LittleEndian.PutUint32(out[1:5], 2) // warp / object

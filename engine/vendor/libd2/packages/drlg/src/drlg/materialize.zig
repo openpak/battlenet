@@ -649,9 +649,17 @@ fn processTile(nFlags_in: i32, pRoom: [*c]s.D2RoomExStrc, nX: i32, nY: i32, nPar
             },
             CELLFLAGS_0x08 | CELLFLAGS_0x02, CELLFLAGS_0x08 | CELLFLAGS_0x02 | CELLFLAGS_0x01 => {
                 if (7 < nMainIndex) return;
-                // createExitWarp spawns the UNIT_WARP preset unit only (no tiles,
-                // no rolls) — skipped. initWarpCacheTiles creates the 4 warp floor
-                // tiles (collision + rolls) — ported.
+                // Record exact DS1 UNIT_TILE (type 5) preset position so S2C 0x09
+                // AssignLevelWarp lands on the staircase tile rather than the room centre.
+                const pWarpIds = DrlgRoom.getWarpsIdIfExists(pRoom.*.pLevel.?.pDrlg, pRoom.*.pLevel.?.eD2LevelId);
+                const nDestId = pWarpIds[nMainIndex];
+                if (nDestId >= 0) {
+                    const rx = (nX - pRoom.*.sCoords.WorldPosition.x) * SUBTILES;
+                    const ry = (nY - pRoom.*.sCoords.WorldPosition.y) * SUBTILES;
+                    if (rx >= 0 and ry >= 0 and rx < pRoom.*.sCoords.WorldSize.x * SUBTILES and ry < pRoom.*.sCoords.WorldSize.y * SUBTILES) {
+                        _ = DrlgRoom.AllocPresetUnit(pRoom, null, 5, nDestId, 0, rx, ry);
+                    }
+                }
                 g_ctx.markSpecial(nX, nY);
                 initWarpCacheTiles(pRoom, nFlags, nX, nY, nOtherFlags);
                 return;

@@ -303,7 +303,10 @@ func TestD2EngineLiveIntegration(t *testing.T) {
 		if id == 0x04 {
 			break
 		}
-		n, ok := map[byte]int{0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6, 0x1E: 7, 0x1F: 9}[id]
+		n, ok := map[byte]int{
+			0x8F: 33, 0x01: 8, 0x00: 1, 0x03: 12, 0x07: 6, 0x59: 71, 0x0B: 6,
+			0x1E: 7, 0x1F: 9, 0x21: 12, 0x28: 103, 0x52: 42, 0x5E: 38,
+		}[id]
 		if !ok {
 			t.Fatalf("unexpected opcode %#x in engine join burst", id)
 		}

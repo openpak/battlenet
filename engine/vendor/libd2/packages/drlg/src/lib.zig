@@ -2989,7 +2989,7 @@ fn collectLevelPresets(out_alloc: std.mem.Allocator, pLevel: *abi.D2DrlgLevelStr
         var pu: ?*abi.D2PresetUnitStrc = p.pPresetUnit;
         while (pu) |u| : (pu = u.pPresetUnitNext) {
             const et: i32 = u.eType;
-            if (et != 1 and et != 2) continue;
+            if (et != 1 and et != 2 and et != 5) continue;
             const code: i32 = if (et == 1 and u.nDbmCode >= 0) u.nDbmCode else u.nClassId;
             try Emit.add(out_alloc, &out, &seen, et, code, rx + u.nPosX, ry + u.nPosY, bw, bh);
         }
