@@ -399,7 +399,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	hire := make([]byte, 9)
 	hire[0] = 0x36
 	binary.LittleEndian.PutUint32(hire[1:5], kashyaGUID)
-	binary.LittleEndian.PutUint32(hire[5:9], 2)
+	binary.LittleEndian.PutUint32(hire[5:9], 3411) // Aliza (Act I Rogue Scout NameFirst)
 	engineClientCmd(gameID, 1, hire)
 	pkts, _, _ = engineTickAll(gameID)
 	var saw81 bool
@@ -410,6 +410,14 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 				break
 			}
 			if p.Raw114d[off] == 0x81 {
+				pkt := p.Raw114d[off : off+n]
+				if pkt[1] != 7 {
+					t.Fatalf("expected S2C 0x81 subtype=7 (PETTYPE_HIRELING), got %d", pkt[1])
+				}
+				upd := translateS2C114dToUPD(pkt, 0, false)
+				if len(upd) != 24 || upd[1] != 7 || binary.LittleEndian.Uint32(upd[12:16]) != 0 || binary.LittleEndian.Uint32(upd[20:24]) != 3411 {
+					t.Fatalf("unexpected 0x81 UPD translation: %x", upd)
+				}
 				saw81 = true
 			}
 			off += n

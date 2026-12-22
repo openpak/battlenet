@@ -1369,7 +1369,7 @@ pub const GameInstance = struct {
                 for (self.clients.items) |cl| {
                     if (cl.merc_guid == guid and cl.merc_alive and cl.merc_kind != 0) {
                         pw.add(sc.AssignMerc{
-                            .subtype = 0,
+                            .subtype = 7, // PETTYPE_HIRELING (0x2e2940 -> 0x4a4a50)
                             .merc_kind = cl.merc_kind,
                             .owner_id = cl.player_guid,
                             .merc_guid = guid,
@@ -4629,18 +4629,6 @@ pub const GameInstance = struct {
                 _ = ls.moved.remove(old_guid);
                 ls.unsettle(old_guid);
             }
-        }
-        var rm_buf: [sc.AssignMerc.SIZE]u8 = undefined;
-        const wire = (sc.AssignMerc{
-            .subtype = 7,
-            .merc_kind = c.merc_kind,
-            .owner_id = c.player_guid,
-            .merc_guid = old_guid,
-            .name_id = c.merc_name_id,
-            .seed = c.merc_seed,
-        }).encode(&rm_buf);
-        for (self.clients.items) |cl| {
-            if (cl.level_id == c.level_id) self.queueToClient(cl, wire);
         }
         c.merc_guid = 0;
     }

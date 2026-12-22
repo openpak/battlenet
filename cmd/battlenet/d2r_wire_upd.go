@@ -177,9 +177,25 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			b := make([]byte, 12)
 			copy(b[:7], pkt[:7])
 			out = append(out, b...)
-		case 0x81: // AssignMerc: 1.14d 20B -> UPD 24B (0x2ec100, trailing u32 exp)
+		case 0x81: // AssignMerc: 1.14d 20B -> UPD 24B (0x2ec100 -> 0x2e2940 -> 0x4a4a50)
+			// UPD layout: [81][subtype=7][mercKind:u16][ownerId:u32][mercGuid:u32][hireDescId:u32][seed:u32][nameId:u32]
 			b := make([]byte, 24)
-			copy(b[:20], pkt[:20])
+			copy(b[:12], pkt[:12])
+			mercKind := binary.LittleEndian.Uint16(pkt[2:4])
+			var hireDescID uint32
+			switch mercKind {
+			case 338: // Act II Desert Guard
+				hireDescID = 6
+			case 359: // Act III Iron Wolf
+				hireDescID = 15
+			case 561: // Act V Barbarian
+				hireDescID = 24
+			default: // Act I Rogue Scout (271)
+				hireDescID = 0
+			}
+			binary.LittleEndian.PutUint32(b[12:16], hireDescID)
+			copy(b[16:20], pkt[16:20]) // seed
+			copy(b[20:24], pkt[12:16]) // name_id (Hireling.txt NameFirst..NameLast)
 			out = append(out, b...)
 		case 0x82: // PortalOwnership: 1.14d 29B -> UPD 80B (0x2ec150, ownerName[61])
 			b := make([]byte, 80)
