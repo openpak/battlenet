@@ -181,7 +181,17 @@ func rankedLadderEntries(leaderboardID string) []d2rLadderChar {
 	return out
 }
 
-// encodeLeaderboardRank encodes bgs.protocol.leaderboard.v1.Rank:
+var classIDToName = [7]string{
+	"amazon",
+	"sorceress",
+	"necromancer",
+	"paladin",
+	"barbarian",
+	"druid",
+	"assassin",
+}
+
+// encodeLeaderboardRank encodes bgs.protocol.leaderboard.v1.client.Rank:
 //
 //	1: Identity user (AccountId + GameAccountHandle)
 //	2: string leaderboard_id
@@ -190,7 +200,7 @@ func rankedLadderEntries(leaderboardID string) []d2rLadderChar {
 //	5: uint64 creation_time_ms
 //	6: uint64 position (1-based)
 //	7: Score { 1: string type ("experience"), 2: double value }
-//	8: bytes payload (classic.protocol.v1.leaderboard.LeaderboardPayload)
+//	8: bytes payload (D2R rank payload 0x2114ac0: {1: name, 2: battleTag, 3: className, 4: xp, 5: hexId})
 //	9: uint64 version
 func encodeLeaderboardRank(leaderboardID string, pos uint64, entry d2rLadderChar) []byte {
 	c := entry.Char
@@ -200,26 +210,38 @@ func encodeLeaderboardRank(leaderboardID string, pos uint64, entry d2rLadderChar
 		battleTag = fmt.Sprintf("OpenPak#%04d", acctNum%10000)
 	}
 
-	// bgs.protocol.account.v1.Identity { 1: AccountId{1: fixed32 id}, 2: GameAccountHandle }
+	// bgs.protocol.account.v2.Identity { 1: AccountId{1: fixed32 id}, 2: GameAccountHandle }
 	acctID := pbFixed32U32(1, uint32(acctNum))
 	gaHandle := pbFixed32U32(1, uint32(acctNum))
 	gaHandle = append(gaHandle, pbFixed32U32(2, d2rProgram)...)
 	gaHandle = append(gaHandle, pbVarint(3, 1)...)
 	identity := append(pbBytes(1, acctID), pbBytes(2, gaHandle)...)
 
-	// Score { 1: string type, 2: double value (wire type 1 fixed64 IEEE754) }
-	scoreVal := float64(c.XP)
-	if scoreVal == 0 && c.Level > 1 {
-		scoreVal = float64(c.Level) * 1000
+	xp := uint64(c.XP)
+	if xp == 0 && c.Level > 1 {
+		lvl := c.Level - 1
+		xp = 500 * lvl * lvl * (lvl + 1) / 2
 	}
-	score := pbBytes(1, []byte("experience"))
-	score = append(score, pbFixed64Value(2, math.Float64bits(scoreVal))...)
 
-	// classic.protocol.v1.leaderboard.LeaderboardPayload { 1: class, 2: level, 3: flags, 4: charName }
-	payload := pbVarint(1, c.Class)
-	payload = append(payload, pbVarint(2, c.Level)...)
-	payload = append(payload, pbVarint(3, c.runtimeFlags())...)
-	payload = append(payload, pbBytes(4, []byte(c.Name))...)
+	// Score { 1: string type, 2: double value (wire type 1 fixed64 IEEE754) }
+	score := pbBytes(1, []byte("experience"))
+	score = append(score, pbFixed64Value(2, math.Float64bits(float64(xp)))...)
+
+	// D2R client rank payload (vtable 0x2114ac0, decoded at 0x1f6ad8):
+	//   1: string charName
+	//   2: string battleTag
+	//   3: string className ("amazon", "sorceress", "necromancer", "paladin", "barbarian", "druid", "assassin")
+	//   4: uint64 experience (client derives level via Experience.txt)
+	//   5: string hexId
+	className := classIDToName[0]
+	if int(c.Class) < len(classIDToName) {
+		className = classIDToName[c.Class]
+	}
+	payload := pbBytes(1, []byte(c.Name))
+	payload = append(payload, pbBytes(2, []byte(battleTag))...)
+	payload = append(payload, pbBytes(3, []byte(className))...)
+	payload = append(payload, pbVarint(4, xp)...)
+	payload = append(payload, pbBytes(5, []byte(strconv.FormatUint(c.ID, 16)))...)
 
 	rank := pbBytes(1, identity)
 	rank = append(rank, pbBytes(2, []byte(leaderboardID))...)

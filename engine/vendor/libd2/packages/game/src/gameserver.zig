@@ -4567,8 +4567,8 @@ pub const GameInstance = struct {
             fx = player.x;
             fy = player.y;
         }
-        var tx = town_ls.entry_x + 4;
-        var ty = town_ls.entry_y + 4;
+        var tx = town_ls.entry_x - 3;
+        var ty = town_ls.entry_y - 3;
         if (town_ls.freeNear(tx, ty, PLAYER_MASK, 12)) |free| {
             tx = free.x;
             ty = free.y;

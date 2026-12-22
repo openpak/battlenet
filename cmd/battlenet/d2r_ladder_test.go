@@ -180,11 +180,11 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 		t.Fatalf("expected 2 softcore ladder ranks, got total=%d ranks=%d", totalCount, len(rankBlobs))
 	}
 
-	// Verify #1 is BarbTop (lvl 25, xp 420000) with valid IEEE754 double score + LeaderboardPayload.
+	// Verify #1 is BarbTop (lvl 25, xp 420000) with valid IEEE754 double score + 0x2114ac0 rank payload.
 	var pos uint64
 	var scoreVal float64
-	var charName string
-	var charLevel uint64
+	var charName, className string
+	var payloadXP uint64
 	for b := rankBlobs[0]; len(b) > 0; {
 		num, typ, n := protowire.ConsumeTag(b)
 		b = b[n:]
@@ -213,14 +213,18 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 			for pb := v; len(pb) > 0; {
 				pn, pt, pnn := protowire.ConsumeTag(pb)
 				pb = pb[pnn:]
-				if pn == 2 && pt == protowire.VarintType {
-					lv, lm := protowire.ConsumeVarint(pb)
-					charLevel = lv
-					pb = pb[lm:]
-				} else if pn == 4 && pt == protowire.BytesType {
+				if pn == 1 && pt == protowire.BytesType {
 					nv, nm := protowire.ConsumeBytes(pb)
 					charName = string(nv)
 					pb = pb[nm:]
+				} else if pn == 3 && pt == protowire.BytesType {
+					cv, cm := protowire.ConsumeBytes(pb)
+					className = string(cv)
+					pb = pb[cm:]
+				} else if pn == 4 && pt == protowire.VarintType {
+					xv, xm := protowire.ConsumeVarint(pb)
+					payloadXP = xv
+					pb = pb[xm:]
 				} else {
 					pb = pb[protowire.ConsumeFieldValue(pn, pt, pb):]
 				}
@@ -229,8 +233,8 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 			b = b[protowire.ConsumeFieldValue(num, typ, b):]
 		}
 	}
-	if pos != 1 || charName != "BarbTop" || charLevel != 25 || scoreVal != 420000 {
-		t.Fatalf("rank #1 mismatch: pos=%d name=%q lvl=%d score=%v", pos, charName, charLevel, scoreVal)
+	if pos != 1 || charName != "BarbTop" || className != "barbarian" || payloadXP != 420000 || scoreVal != 420000 {
+		t.Fatalf("rank #1 mismatch: pos=%d name=%q class=%q xp=%d score=%v", pos, charName, className, payloadXP, scoreVal)
 	}
 
 	// Verify Hardcore filter returns only HardcorePal.
