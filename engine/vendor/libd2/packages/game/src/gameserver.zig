@@ -1084,7 +1084,7 @@ pub const GameInstance = struct {
                     .guid = guid,
                     .x = clampU16(u.x),
                     .y = clampU16(u.y),
-                    .move_flag = 1,
+                    .move_flag = if (u.unit_type == .player and guid == c.player_guid) 0 else 1,
                 });
             }
         }

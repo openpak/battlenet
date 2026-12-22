@@ -978,6 +978,23 @@ func dispatchEngineS2C(msg engineS2C) {
 		}
 		return addPkt, true
 	})
+	// Sync server-tracked player position when a Teleport/Reposition 0x15 passes.
+	for off := 0; off < len(msg.Raw114d); {
+		n := s2cPacketLen114d(msg.Raw114d[off:])
+		if n <= 0 || off+n > len(msg.Raw114d) {
+			break
+		}
+		pkt := msg.Raw114d[off : off+n]
+		if pkt[0] == 0x15 && n >= 11 && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == p.id && pkt[10] != 0 {
+			ux := binary.LittleEndian.Uint16(pkt[6:8])
+			uy := binary.LittleEndian.Uint16(pkt[8:10])
+			if _, ok := p.ensureRoomForSubtileLocked(ux, uy); ok {
+				p.x = ux
+				p.y = uy
+			}
+		}
+		off += n
+	}
 	worldsMu.Unlock()
 	if addedRooms > 0 || droppedUnits > 0 {
 		log.Printf("D2GS: room guard player=%d auto_added=%d dropped_oob=%d", p.id, addedRooms, droppedUnits)

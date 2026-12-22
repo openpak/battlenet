@@ -204,8 +204,8 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 				out = append(out, pkt...)
 			}
-		case 0x15: // ReassignPlayer: suppress local player position echo unless teleporting.
-			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
+		case 0x15: // ReassignPlayer: suppress local walk echoes (flag==0), pass Teleport/Reposition snaps (flag==1).
+			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID && pkt[10] == 0 {
 				continue
 			}
 			if ensureRoom != nil {

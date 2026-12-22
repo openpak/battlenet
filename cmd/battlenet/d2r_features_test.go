@@ -522,6 +522,20 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	if got := translateS2C114dToUPDGuarded(oob15, 7, false, p.ensureRoomForSubtileLocked); len(got) != 0 {
 		t.Fatalf("expected out-of-world 0x15 dropped, got %d bytes", len(got))
 	}
+	// Local Teleport/Reposition 0x15 (flag==1) passes through with room guard,
+	// while local walk echo 0x15 (flag==0) stays suppressed.
+	tp15 := make([]byte, 11)
+	tp15[0] = 0x15
+	tp15[1] = 0
+	binary.LittleEndian.PutUint32(tp15[2:6], 7)
+	binary.LittleEndian.PutUint16(tp15[6:8], 1002*5)
+	binary.LittleEndian.PutUint16(tp15[8:10], 1002*5)
+	tp15[10] = 1
+	walk15 := append([]byte(nil), tp15...)
+	walk15[10] = 0
+	if got := translateS2C114dToUPDGuarded(append(walk15, tp15...), 7, false, p.ensureRoomForSubtileLocked); len(got) != 11 || got[0] != 0x15 || got[10] != 1 {
+		t.Fatalf("expected walk 0x15 suppressed and teleport 0x15 passed (11B), got %d bytes: %x", len(got), got)
+	}
 
 	// Quest init packets 0x52 (42B) and 0x5E (38B) must match UPD sizes and carry cleared act bits.
 	var q [96]byte
