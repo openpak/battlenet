@@ -652,3 +652,32 @@ func TestD2EngineCatacombsWarpOffsets(t *testing.T) {
 		t.Fatalf("Catacombs 2 stairs DOWN pos = %v, want [22834 6653]", dn)
 	}
 }
+
+func TestCreateObject51SanitizesModeAndPlaceholders(t *testing.T) {
+	make51 := func(uid uint32, cid uint16, mode byte) []byte {
+		b := make([]byte, 14)
+		b[0] = 0x51
+		b[1] = 2
+		binary.LittleEndian.PutUint32(b[2:6], uid)
+		binary.LittleEndian.PutUint16(b[6:8], cid)
+		binary.LittleEndian.PutUint16(b[8:10], 22540)
+		binary.LittleEndian.PutUint16(b[10:12], 9566)
+		b[12] = mode
+		return b
+	}
+	var raw []byte
+	raw = append(raw, make51(214, 160, 0)...) // fire small (Mode0==0 -> mode 2)
+	raw = append(raw, make51(289, 269, 0)...) // gold placeholder (Draw==0 -> dropped)
+	raw = append(raw, make51(300, 6, 0)...)   // chest (Mode0==1 -> preserved mode 0)
+
+	got := translateS2C114dToUPD(raw, 45, false)
+	if len(got) != 28 {
+		t.Fatalf("expected 2 packets (28 bytes), got %d bytes (%x)", len(got), got)
+	}
+	if binary.LittleEndian.Uint16(got[6:8]) != 160 || got[12] != 2 {
+		t.Fatalf("fire small not promoted to mode 2: %x", got[:14])
+	}
+	if binary.LittleEndian.Uint16(got[20:22]) != 6 || got[26] != 0 {
+		t.Fatalf("chest packet mangled: %x", got[14:28])
+	}
+}

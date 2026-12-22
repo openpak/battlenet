@@ -195,7 +195,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			out = append(out, pkt...)
 		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId outside Objects.txt (1..572)
 			cid := binary.LittleEndian.Uint16(pkt[6:8])
-			if pkt[1] == 2 && cid >= 1 && cid <= 572 {
+			if pkt[1] == 2 && cid >= 1 && cid <= 572 && !isServerOnlyObject(cid) {
 				if ensureRoom != nil {
 					ox := binary.LittleEndian.Uint16(pkt[8:10])
 					oy := binary.LittleEndian.Uint16(pkt[10:12])
@@ -205,7 +205,13 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 					}
 					out = append(out, addPkt...)
 				}
-				out = append(out, pkt...)
+				if pkt[12] == 0 && objectRequiresNonZeroMode(cid) {
+					b := append([]byte(nil), pkt...)
+					b[12] = 2 // OBJMODE_OPENED (Objects.txt Mode0 == 0; mode 0 aborts client)
+					out = append(out, b...)
+				} else {
+					out = append(out, pkt...)
+				}
 			}
 		case 0x15: // ReassignPlayer: suppress local walk echoes (flag==0), pass Teleport/Reposition snaps (flag==1).
 			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID && pkt[10] == 0 {
@@ -533,6 +539,31 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		return append([]byte(nil), pkt[:9]...)
 	}
 	return nil
+}
+
+// isServerOnlyObject reports whether an Objects.txt class ID has Draw=0
+// (server-only placeholder/dummy such as 269 gold placeholder) and must not be
+// sent to the D2R client via S2C 0x51.
+func isServerOnlyObject(cid uint16) bool {
+	switch cid {
+	case 45, 61, 65, 66, 71, 72, 76, 78, 255, 269, 321,
+		351, 352, 353, 369, 385, 410, 474, 543, 544, 558, 562, 563, 568:
+		return true
+	default:
+		return false
+	}
+}
+
+// objectRequiresNonZeroMode reports whether an Objects.txt class ID has
+// Mode0=0 (e.g. fires 160..162, portals 59..60) so sending mode 0 via S2C 0x51
+// triggers a client assertion; these start in mode 2 (OBJMODE_OPENED).
+func objectRequiresNonZeroMode(cid uint16) bool {
+	switch cid {
+	case 59, 60, 131, 160, 161, 162, 189, 566, 567:
+		return true
+	default:
+		return false
+	}
 }
 
 // --- D2R Switch v1.0.34.0 (UPD) S2C Packet Builders ---
