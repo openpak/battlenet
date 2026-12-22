@@ -68,6 +68,7 @@ type d2rCharacter struct {
 	Skills      map[uint16]uint8 `json:"skills,omitempty"`
 	Items       []d2rSavedItem   `json:"items,omitempty"`
 	Merc        *d2rMerc         `json:"merc,omitempty"`
+	NSAID       string           `json:"nsa_id,omitempty"`
 }
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
@@ -343,11 +344,51 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 	defer charMu.Unlock()
 	c.ID = charNext
 	c.Level = 1 // a fresh character; the title never tells us a level
+	if c.NSAID == "" {
+		c.NSAID = subjectNSAIDs[subject]
+	}
 	c = c.withDefaults()
 	charNext++
 	charRosters[subject] = append(charRosters[subject], c)
 	saveCharactersLocked()
 	return c, len(charRosters[subject])
+}
+
+var subjectNSAIDs = map[string]string{} // battlenet subject -> 64-bit hex Nintendo BAAS/NSA id
+
+// recordSubjectNSAID extracts the Switch BAAS hex subject ("sub") from a
+// verified id_token, caches it for the battlenet subject, and backfills any
+// existing characters on that roster so the Ladder UI resolves the real
+// platform display name.
+func recordSubjectNSAID(subject, idToken string) {
+	if subject == "" || idToken == "" {
+		return
+	}
+	nsaID, err := switchSubjectFromToken(idToken)
+	if err != nil || nsaID == "" {
+		return
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	subjectNSAIDs[subject] = nsaID
+	roster := charRosters[subject]
+	changed := false
+	for i := range roster {
+		if roster[i].NSAID != nsaID {
+			roster[i].NSAID = nsaID
+			changed = true
+		}
+	}
+	if changed {
+		charRosters[subject] = roster
+		saveCharactersLocked()
+	}
+}
+
+func lookupSubjectNSAID(subject string) string {
+	charMu.Lock()
+	defer charMu.Unlock()
+	return subjectNSAIDs[subject]
 }
 
 // runtimeFlags are the character flags as the client holds them at runtime:

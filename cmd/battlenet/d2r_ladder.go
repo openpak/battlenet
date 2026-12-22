@@ -232,16 +232,23 @@ func encodeLeaderboardRank(leaderboardID string, pos uint64, entry d2rLadderChar
 	//   2: string battleTag
 	//   3: string className ("amazon", "sorceress", "necromancer", "paladin", "barbarian", "druid", "assassin")
 	//   4: uint64 experience (client derives level via Experience.txt)
-	//   5: string hexId
+	//   5: string hexId (Switch 64-bit hex NSA ID resolved by 0xe17390 -> platform display name)
 	className := classIDToName[0]
 	if int(c.Class) < len(classIDToName) {
 		className = classIDToName[c.Class]
+	}
+	hexID := c.NSAID
+	if hexID == "" {
+		hexID = lookupSubjectNSAID(entry.Subject)
+	}
+	if hexID == "" {
+		hexID = strconv.FormatUint(c.ID, 16)
 	}
 	payload := pbBytes(1, []byte(c.Name))
 	payload = append(payload, pbBytes(2, []byte(battleTag))...)
 	payload = append(payload, pbBytes(3, []byte(className))...)
 	payload = append(payload, pbVarint(4, xp)...)
-	payload = append(payload, pbBytes(5, []byte(strconv.FormatUint(c.ID, 16)))...)
+	payload = append(payload, pbBytes(5, []byte(hexID))...)
 
 	rank := pbBytes(1, identity)
 	rank = append(rank, pbBytes(2, []byte(leaderboardID))...)
@@ -382,30 +389,27 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 			out = append(out, pbVarint(2, uint64(end))...)
 		}
 		for i := start; i < end; i++ {
-			out = append(out, pbBytes(3, encodeLeaderboardRank(leaderboardID, uint64(i+1), entries[i]))...)
+			out = append(out, pbBytes(3, encodeLeaderboardRank(leaderboardID, uint64(i), entries[i]))...)
 		}
 		return out
 
-	case 12: // GetRanksByPosition -> { 1: repeated Rank }
+	case 12: // GetRanksByPosition -> { 1: repeated Rank } (0-based positions)
 		var out []byte
 		for _, pos := range positions {
-			if pos >= 1 && int(pos) <= len(entries) {
-				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, pos, entries[pos-1]))...)
+			if int(pos) < len(entries) {
+				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, pos, entries[pos]))...)
 			}
 		}
 		return out
 
-	case 13: // GetRanksByPositionRange -> { 1: total_count, 2: repeated Rank }
-		if startPos == 0 {
-			startPos = 1
-		}
-		if endPos == 0 || endPos < startPos {
+	case 13: // GetRanksByPositionRange -> { 1: total_count, 2: repeated Rank } (0-based range)
+		if endPos < startPos {
 			endPos = startPos + 99
 		}
 		var out []byte
 		out = append(out, pbVarint(1, total)...)
-		for pos := startPos; pos <= endPos && int(pos) <= len(entries); pos++ {
-			out = append(out, pbBytes(2, encodeLeaderboardRank(leaderboardID, pos, entries[pos-1]))...)
+		for pos := startPos; pos <= endPos && int(pos) < len(entries); pos++ {
+			out = append(out, pbBytes(2, encodeLeaderboardRank(leaderboardID, pos, entries[pos]))...)
 		}
 		return out
 
@@ -430,7 +434,7 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 		}
 		var out []byte
 		for i := lo; i <= hi; i++ {
-			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i+1), entries[i]))...)
+			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i), entries[i]))...)
 		}
 		return out
 
@@ -443,7 +447,7 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 		for i, e := range entries {
 			idStr := strconv.FormatUint(e.Char.ID, 10)
 			if wanted[idStr] || wanted[e.Char.Name] {
-				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i+1), e))...)
+				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i), e))...)
 			}
 		}
 		return out
@@ -454,7 +458,7 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 			if i >= 100 {
 				break
 			}
-			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i+1), e))...)
+			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i), e))...)
 		}
 		return out
 	}

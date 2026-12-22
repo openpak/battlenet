@@ -459,6 +459,7 @@ func handleNativeRPC(s *gatewaySession, payload []byte) bool {
 				return false
 			}
 			s.subject = subject
+			recordSubjectNSAID(subject, idToken)
 			go recordLoginVersion(s.remote, subject, idToken)
 			// The captured burst, in captured order: the method-12
 			// ConnectResponse, the status-OK for the client's request,

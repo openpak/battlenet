@@ -4513,7 +4513,7 @@ pub const GameInstance = struct {
             .x = clampU16(o.x),
             .y = clampU16(o.y),
             .state = 2, // OBJMODE_OPENED
-            .interaction = 1,
+            .interaction = @truncate(o.portal_dest_level),
         });
         pw.add(sc.TownPortalState{
             .state = 0,
@@ -4567,8 +4567,8 @@ pub const GameInstance = struct {
             fx = player.x;
             fy = player.y;
         }
-        var tx = town_ls.entry_x - 3;
-        var ty = town_ls.entry_y - 3;
+        var tx = town_ls.entry_x + 5;
+        var ty = town_ls.entry_y + 2;
         if (town_ls.freeNear(tx, ty, PLAYER_MASK, 12)) |free| {
             tx = free.x;
             ty = free.y;

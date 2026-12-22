@@ -233,7 +233,7 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 			b = b[protowire.ConsumeFieldValue(num, typ, b):]
 		}
 	}
-	if pos != 1 || charName != "BarbTop" || className != "barbarian" || payloadXP != 420000 || scoreVal != 420000 {
+	if pos != 0 || charName != "BarbTop" || className != "barbarian" || payloadXP != 420000 || scoreVal != 420000 {
 		t.Fatalf("rank #1 mismatch: pos=%d name=%q class=%q xp=%d score=%v", pos, charName, className, payloadXP, scoreVal)
 	}
 
@@ -460,14 +460,13 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 		t.Fatalf("expected Blue Portal 0x51(59)+0x60+0x82 in Blood Moor, got guid=%d 60=%v 82=%v", portalGUID, saw60, saw82)
 	}
 
-	// Click Blue Portal -> warps back to Rogue Encampment (level 1)!
+	// Click Blue Portal -> warps back to Rogue Encampment (level 1) and exposes return portal to Blood Moor (level 2)!
 	clickPortal := make([]byte, 9)
 	clickPortal[0] = 0x13
 	binary.LittleEndian.PutUint32(clickPortal[1:5], 2)
 	binary.LittleEndian.PutUint32(clickPortal[5:9], portalGUID)
 	engineClientCmd(gameID, 1, clickPortal)
-	_, rooms, _ := engineTickAll(gameID)
-	// Also drain via query state to confirm merc survived and followed back to Town.
+	townPkts, rooms, _ := engineTickAll(gameID)
 	var warpedToTown bool
 	for _, lr := range rooms {
 		if lr.LevelID == 1 {
@@ -476,6 +475,41 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	}
 	if !warpedToTown {
 		t.Fatalf("expected Blue Portal click to warp back to level 1 (got rooms=%+v, joinLevel=%d)", rooms, joinRes.LevelID)
+	}
+	var returnPortalGUID uint32
+	var returnPortalDest byte
+	for _, p := range townPkts {
+		for off := 0; off < len(p.Raw114d); {
+			n := s2cPacketLen114d(p.Raw114d[off:])
+			if n <= 0 || off+n > len(p.Raw114d) {
+				break
+			}
+			pkt := p.Raw114d[off : off+n]
+			if pkt[0] == 0x51 && binary.LittleEndian.Uint16(pkt[6:8]) == 59 {
+				returnPortalGUID = binary.LittleEndian.Uint32(pkt[2:6])
+				returnPortalDest = pkt[13]
+			}
+			off += n
+		}
+	}
+	if returnPortalGUID == 0 || returnPortalDest != 2 {
+		t.Fatalf("expected return Blue Portal in Town pointing to Blood Moor (2), got guid=%d dest=%d", returnPortalGUID, returnPortalDest)
+	}
+	// Click return Blue Portal in Town -> warps back to Blood Moor (level 2)!
+	clickReturn := make([]byte, 9)
+	clickReturn[0] = 0x13
+	binary.LittleEndian.PutUint32(clickReturn[1:5], 2)
+	binary.LittleEndian.PutUint32(clickReturn[5:9], returnPortalGUID)
+	engineClientCmd(gameID, 1, clickReturn)
+	_, backRooms, _ := engineTickAll(gameID)
+	var warpedBackToField bool
+	for _, lr := range backRooms {
+		if lr.LevelID == 2 {
+			warpedBackToField = true
+		}
+	}
+	if !warpedBackToField {
+		t.Fatalf("expected return Blue Portal click to warp back to level 2, got rooms=%+v", backRooms)
 	}
 	_, mercAfter, _ := engineQueryState(gameID, 1)
 	if mercAfter == nil || !mercAfter.Alive {
