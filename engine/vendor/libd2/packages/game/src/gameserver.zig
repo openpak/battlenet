@@ -52,10 +52,13 @@ const MonsterAI = sim.ai.MonsterAI;
 /// The main inventory grid (Inventory.txt "inventory" panel): 10 cells wide x 4 tall.
 const INV_W: u8 = 10;
 const INV_H: u8 = 4;
+/// Personal stash grid (D2R expanded 10x10 panel).
+const STASH_W: u8 = 10;
+const STASH_H: u8 = 10;
 
-/// One item held in a player's server-side inventory: its base code + stack, the top-left grid cell it
+/// One item held in a player's server-side inventory or stash: its base code + stack, the top-left grid cell it
 /// occupies, and its footprint (invwidth x invheight). Replaces "picked items cease to exist".
-const StoredItem = struct {
+pub const StoredItem = struct {
     guid: u32,
     code: [4]u8,
     quantity: i32 = 1,
@@ -174,9 +177,25 @@ pub const Client = struct {
     /// Server-side main inventory (the INV_W x INV_H grid). A picked-up item lands here and occupies its
     /// footprint until moved/dropped, instead of vanishing.
     inventory: std.ArrayListUnmanaged(StoredItem) = .empty,
+    /// Server-side personal stash (the STASH_W x STASH_H 10x10 grid), persisted across sessions.
+    stash: std.ArrayListUnmanaged(StoredItem) = .empty,
     /// Worn gear keyed by BodyLocs slot id (head 1, torso 3, r-arm/weapon 4, …). An equipped item's
     /// rolled mods are added to the player unit's stats on equip and removed on unequip.
     equipped: std.AutoHashMapUnmanaged(u8, StoredItem) = .empty,
+    /// Active Town Portal pair owned by this player (field <-> Act town).
+    tp_field_level: u16 = 0,
+    tp_field_guid: u32 = 0,
+    tp_town_level: u16 = 0,
+    tp_town_guid: u32 = 0,
+    /// Active or dead hired Mercenary state, persisted across sessions.
+    merc_guid: u32 = 0,
+    merc_kind: u16 = 0,
+    merc_hire_id: u16 = 0,
+    merc_name_id: u16 = 0,
+    merc_seed: u32 = 0,
+    merc_alive: bool = false,
+    merc_level: u8 = 0,
+    merc_xp: u32 = 0,
     outbuf: []u8,
     /// Event packets queued by command handlers between frames (pickup confirmations
     /// etc.), flushed ahead of the visibility diff each tick. Mirrors the engine's
@@ -206,6 +225,7 @@ pub const Client = struct {
         self.known_warps.deinit(gpa);
         self.known_objects.deinit(gpa);
         self.inventory.deinit(gpa);
+        self.stash.deinit(gpa);
         self.equipped.deinit(gpa);
         self.pending.deinit(gpa);
         gpa.free(self.outbuf);
@@ -233,6 +253,56 @@ pub const Client = struct {
                     var dx: u8 = 0;
                     while (dx < w) : (dx += 1) {
                         if (self.invCellOccupied(x + dx, y + dy)) continue :cell;
+                    }
+                }
+                return .{ x, y };
+            }
+        }
+        return null;
+    }
+
+    fn stashCellOccupied(self: *const Client, cx: u8, cy: u8) bool {
+        for (self.stash.items) |it| {
+            if (cx >= it.x and cx < it.x + it.w and cy >= it.y and cy < it.y + it.h) return true;
+        }
+        return false;
+    }
+
+    fn stashFitsAt(self: *const Client, x: u8, y: u8, w: u8, h: u8) bool {
+        if (w == 0 or h == 0 or x + w > STASH_W or y + h > STASH_H) return false;
+        var dy: u8 = 0;
+        while (dy < h) : (dy += 1) {
+            var dx: u8 = 0;
+            while (dx < w) : (dx += 1) {
+                if (self.stashCellOccupied(x + dx, y + dy)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn invFitsAt(self: *const Client, x: u8, y: u8, w: u8, h: u8) bool {
+        if (w == 0 or h == 0 or x + w > INV_W or y + h > INV_H) return false;
+        var dy: u8 = 0;
+        while (dy < h) : (dy += 1) {
+            var dx: u8 = 0;
+            while (dx < w) : (dx += 1) {
+                if (self.invCellOccupied(x + dx, y + dy)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn stashFindSlot(self: *const Client, w: u8, h: u8) ?[2]u8 {
+        if (w == 0 or h == 0 or w > STASH_W or h > STASH_H) return null;
+        var y: u8 = 0;
+        while (y + h <= STASH_H) : (y += 1) {
+            var x: u8 = 0;
+            cell: while (x + w <= STASH_W) : (x += 1) {
+                var dy: u8 = 0;
+                while (dy < h) : (dy += 1) {
+                    var dx: u8 = 0;
+                    while (dx < w) : (dx += 1) {
+                        if (self.stashCellOccupied(x + dx, y + dy)) continue :cell;
                     }
                 }
                 return .{ x, y };
@@ -1049,10 +1119,13 @@ pub const GameInstance = struct {
             c.known_missiles.clearRetainingCapacity();
             c.known_warps.clearRetainingCapacity();
             c.known_objects.clearRetainingCapacity();
-            // Re-announce owned inventory and equipped items so the client's unit table
+            // Re-announce owned inventory, stash, and equipped items so the client's unit table
             // retains carried gear across LoadAct level/act transitions.
             for (c.inventory.items) |*si| {
-                self.emitOwnedItem(c, 0x04, si, 0, si.x, si.y);
+                self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 1);
+            }
+            for (c.stash.items) |*si| {
+                self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 5);
             }
             var eq_it = c.equipped.iterator();
             while (eq_it.next()) |eq| {
@@ -1125,21 +1198,40 @@ pub const GameInstance = struct {
             }
         }
 
-        // Seeded objects in range the client hasn't seen -> CreateObject (static; no
-        // per-object exit yet — like warps, objects persist for the level's lifetime).
+        // Object exits: remove dynamic objects (such as replaced Town Portals) that are no longer present.
+        var obj_remove: std.ArrayListUnmanaged(u32) = .empty;
+        defer obj_remove.deinit(self.gpa);
+        var okit = c.known_objects.keyIterator();
+        while (okit.next()) |kp| {
+            const guid = kp.*;
+            const present = for (ls.objects.items) |*o| {
+                if (o.guid == guid) break true;
+            } else false;
+            if (!present) {
+                pw.add(sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.object), .guid = guid });
+                obj_remove.append(self.gpa, guid) catch {};
+            }
+        }
+        for (obj_remove.items) |guid| _ = c.known_objects.remove(guid);
+
+        // Seeded objects in range the client hasn't seen -> CreateObject.
         // Skip out-of-range DS1 special preset IDs (> 572, outside Objects.txt 0..572).
         for (ls.objects.items) |*o| {
             if (o.class_id < 1 or o.class_id > 572) continue;
             if (!inRange(px, py, o.x, o.y)) continue;
             if (c.known_objects.contains(o.guid)) continue;
-            pw.add(sc.CreateObject{
-                .unit_type = @backingInt(sim.UnitType.object),
-                .guid = o.guid,
-                .class_id = @truncate(@as(u32, @bitCast(o.class_id))),
-                .x = clampU16(o.x),
-                .y = clampU16(o.y),
-                .state = if (o.operate_fn == 23) 2 else o.anim_mode,
-            });
+            if (o.class_id == 59 and o.portal_dest_level != 0) {
+                self.emitPortalPackets(pw, o);
+            } else {
+                pw.add(sc.CreateObject{
+                    .unit_type = @backingInt(sim.UnitType.object),
+                    .guid = o.guid,
+                    .class_id = @truncate(@as(u32, @bitCast(o.class_id))),
+                    .x = clampU16(o.x),
+                    .y = clampU16(o.y),
+                    .state = if (o.operate_fn == 23) 2 else o.anim_mode,
+                });
+            }
             c.known_objects.put(self.gpa, o.guid, {}) catch {};
         }
 
@@ -1274,6 +1366,19 @@ pub const GameInstance = struct {
                     .y = clampU16(u.y),
                     .hp_pct = 128,
                 });
+                for (self.clients.items) |cl| {
+                    if (cl.merc_guid == guid and cl.merc_alive and cl.merc_kind != 0) {
+                        pw.add(sc.AssignMerc{
+                            .subtype = 0,
+                            .merc_kind = cl.merc_kind,
+                            .owner_id = cl.player_guid,
+                            .merc_guid = guid,
+                            .name_id = cl.merc_name_id,
+                            .seed = cl.merc_seed,
+                        });
+                        break;
+                    }
+                }
             },
             else => {
                 pw.add(sc.CreateObject{
@@ -1385,6 +1490,31 @@ pub const GameInstance = struct {
                 const cmd = cs.PickUpItem.decode(buf) catch return n;
                 self.pickUpItem(c, ls, cmd);
             },
+            .item_to_buffer => {
+                if (buf.len >= 17) {
+                    const item_guid = std.mem.readInt(u32, buf[1..5], .little);
+                    const dst_x: u8 = @truncate(std.mem.readInt(u32, buf[5..9], .little));
+                    const dst_y: u8 = @truncate(std.mem.readInt(u32, buf[9..13], .little));
+                    const container = std.mem.readInt(u32, buf[13..17], .little);
+                    _ = self.moveItemToBuffer(c, ls, item_guid, dst_x, dst_y, container);
+                }
+            },
+            .use_item => {
+                if (buf.len >= 5) {
+                    const item_guid = std.mem.readInt(u32, buf[1..5], .little);
+                    self.useItem(c, ls, item_guid);
+                }
+            },
+            .hire_merc => {
+                if (buf.len >= 9) {
+                    const npc_guid = std.mem.readInt(u32, buf[1..5], .little);
+                    const hire_id = std.mem.readInt(u32, buf[5..9], .little);
+                    self.hireMerc(c, ls, npc_guid, hire_id);
+                }
+            },
+            .resurrect_merc => {
+                self.resurrectMerc(c, ls);
+            },
             .equip_item => {
                 // ItemToBody @0x54ad90: move the inventory item into its body slot + apply its mods.
                 const cmd = cs.EquipItem.decode(buf) catch return n;
@@ -1409,6 +1539,10 @@ pub const GameInstance = struct {
     /// player unit into it at its entry point, and flag the client for a fresh LoadAct so
     /// the next diff re-populates its surroundings (and drops the old level's visibility).
     pub fn warpClient(self: *GameInstance, c: *Client, dest_level: u16) void {
+        self.warpClientTo(c, dest_level, null, null);
+    }
+
+    pub fn warpClientTo(self: *GameInstance, c: *Client, dest_level: u16, target_x: ?i32, target_y: ?i32) void {
         const src = self.levels.get(c.level_id) orelse return;
         const dst = self.ensureLevel(dest_level) catch return;
         if (dst == src) return;
@@ -1419,29 +1553,36 @@ pub const GameInstance = struct {
         src.unsettle(c.player_guid);
 
         var u = removed.value;
-        var dest_x = dst.entry_x;
-        var dest_y = dst.entry_y;
-        // Prefer spawning on a verified walkable tile at/near the destination level's
-        // Waypoint object (operate_fn == 23) so waypoint travel lands on the pad without
-        // clipping into brazier/pillar collision (e.g. Catacombs Level 2).
-        var found_wp = false;
-        for (dst.objects.items) |o| {
-            if (o.operate_fn == 23) {
-                found_wp = true;
-                if (dst.freeNear(o.x, o.y, PLAYER_MASK, 12)) |free| {
-                    dest_x = free.x;
-                    dest_y = free.y;
-                } else {
-                    dest_x = o.x;
-                    dest_y = o.y;
-                }
-                break;
-            }
-        }
-        if (!found_wp) {
-            if (dst.freeNear(dest_x, dest_y, PLAYER_MASK, 12)) |free| {
+        var dest_x = target_x orelse dst.entry_x;
+        var dest_y = target_y orelse dst.entry_y;
+        if (target_x != null and target_y != null) {
+            if (dst.freeNear(dest_x, dest_y, PLAYER_MASK, 10)) |free| {
                 dest_x = free.x;
                 dest_y = free.y;
+            }
+        } else {
+            // Prefer spawning on a verified walkable tile at/near the destination level's
+            // Waypoint object (operate_fn == 23) so waypoint travel lands on the pad without
+            // clipping into brazier/pillar collision (e.g. Catacombs Level 2).
+            var found_wp = false;
+            for (dst.objects.items) |o| {
+                if (o.operate_fn == 23) {
+                    found_wp = true;
+                    if (dst.freeNear(o.x, o.y, PLAYER_MASK, 12)) |free| {
+                        dest_x = free.x;
+                        dest_y = free.y;
+                    } else {
+                        dest_x = o.x;
+                        dest_y = o.y;
+                    }
+                    break;
+                }
+            }
+            if (!found_wp) {
+                if (dst.freeNear(dest_x, dest_y, PLAYER_MASK, 12)) |free| {
+                    dest_x = free.x;
+                    dest_y = free.y;
+                }
             }
         }
         u.x = dest_x;
@@ -1454,6 +1595,35 @@ pub const GameInstance = struct {
             return;
         };
         dst.settle(c.player_guid, dst.units.getPtr(c.player_guid).?);
+
+        // Move the player's living mercenary into the destination level alongside them.
+        if (c.merc_guid != 0 and c.merc_alive) {
+            if (src.units.fetchRemove(c.merc_guid)) |mrem| {
+                _ = src.ai.remove(c.merc_guid);
+                _ = src.targets.remove(c.merc_guid);
+                _ = src.moved.remove(c.merc_guid);
+                src.unsettle(c.merc_guid);
+                var mu = mrem.value;
+                var mx = dest_x + 2;
+                var my = dest_y + 2;
+                if (dst.freeNear(mx, my, PLAYER_MASK, 10)) |free| {
+                    mx = free.x;
+                    my = free.y;
+                } else {
+                    mx = dest_x;
+                    my = dest_y;
+                }
+                mu.x = mx;
+                mu.y = my;
+                if (dst.units.put(self.gpa, c.merc_guid, mu)) |_| {
+                    dst.settle(c.merc_guid, dst.units.getPtr(c.merc_guid).?);
+                    dst.ai.put(self.gpa, c.merc_guid, .{}) catch {};
+                    dst.timers.trigger(self.gpa, c.merc_guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
+                    dst.timers.trigger(self.gpa, c.merc_guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
+                    _ = c.known.remove(c.merc_guid);
+                } else |_| {}
+            }
+        }
 
         c.level_id = dest_level;
         c.x = dest_x;
@@ -1615,6 +1785,13 @@ pub const GameInstance = struct {
         const dx = player.x - o.x;
         const dy = player.y - o.y;
         if (dx * dx + dy * dy > OBJECT_INTERACT_RANGE * OBJECT_INTERACT_RANGE) return;
+
+        // Blue Town Portal (class_id 59): travel bidirectionally to its linked destination.
+        if (o.class_id == 59 and o.portal_dest_level != 0) {
+            self.warpClientTo(c, o.portal_dest_level, o.portal_dest_x, o.portal_dest_y);
+            return;
+        }
+
         // SERVER_InteractOrPick @0x548b00 also requires line of sight (IsObjectInInteractRange): a
         // wall between the player and the object rejects the interact. Our path grid tracks walkability
         // (walls block sight too), so we ray-cast walkability between the two — a faithful approximation.
@@ -2029,12 +2206,41 @@ pub const GameInstance = struct {
     /// follow-up menu-selection commands (0x2F/0x30/0x38 C->S) are later slices.
     fn openNpcInteraction(self: *GameInstance, c: *Client, npc_guid: u32) void {
         // NPC_BeginInteraction @0x572c10 sequence: 0x27 NpcInfo OPENS the dialog on the client, then
-        // 0x28 PlayerQuestInfo carries the quest state. (The 0x4E merc list + 0x29 quest-log prep and
-        // the gossip/dialogue entries are follow-ups.)
+        // 0x28 PlayerQuestInfo carries the quest state. For mercenary captains, also populate the
+        // hireling list (0x4F ClearMercList + 0x4E MercForHireList) and dead-merc revive cost (0x9B).
         var b0: [sc.NpcInfo.SIZE]u8 = undefined;
         self.queueToClient(c, (sc.NpcInfo{ .npc_guid = npc_guid }).encode(&b0));
         var b1: [sc.NpcInteract.SIZE]u8 = undefined;
         self.queueToClient(c, (sc.NpcInteract{ .npc_guid = npc_guid }).encode(&b1));
+        if (self.levels.get(c.level_id)) |ls| {
+            if (ls.units.getPtr(npc_guid)) |npc| {
+                const cid: i32 = @intCast(npc.class_id);
+                if (isMercCaptain(cid)) {
+                    var clr: [sc.ClearMercList.SIZE]u8 = undefined;
+                    self.queueToClient(c, (sc.ClearMercList{}).encode(&clr));
+                    if (mercHireBaseForNpc(cid)) |base_id| {
+                        var i: u16 = 0;
+                        while (i < 6) : (i += 1) {
+                            var mb: [sc.MercForHireList.SIZE]u8 = undefined;
+                            const mid: u16 = base_id + i;
+                            const mseed: u32 = self.seed ^ (@as(u32, mid) *% 2654435761) ^ c.player_guid;
+                            self.queueToClient(c, (sc.MercForHireList{
+                                .merc_id = mid,
+                                .seed = mseed,
+                            }).encode(&mb));
+                        }
+                    }
+                    if (c.merc_kind != 0 and !c.merc_alive) {
+                        var rb: [sc.MercReviveCost.SIZE]u8 = undefined;
+                        const cost: u32 = @max(@as(u32, 100), @as(u32, c.merc_level) * 150);
+                        self.queueToClient(c, (sc.MercReviveCost{
+                            .name_id = c.merc_name_id,
+                            .cost = cost,
+                        }).encode(&rb));
+                    }
+                }
+            }
+        }
     }
 
     /// OBJECTEVENT callback — a due object timer. The shrine RESET event (type 5) re-enables a
@@ -2155,14 +2361,12 @@ pub const GameInstance = struct {
             }
         }
 
-        // Utility scrolls (srvdofunc 113): Town Portal warps the caster to the act's town (a minimal
-        // resolution of "open a portal to town" — the clickable portal object is a client/world feature);
-        // Identify is a pure inventory reveal with no server-side combat/world state, recognized + consumed.
+        // Utility scrolls (srvdofunc 113): Town Portal spawns a linked field <-> Act town Blue Portal pair.
         if (self.skills.?.byId(skill_id)) |sdd113| {
             if (sdd113.doFunc() == .use_scroll_or_book) {
                 if (self.skills.?.rowById(skill_id)) |row| {
                     if (std.mem.indexOf(u8, self.skills.?.table.get(row, "skill"), "Townportal") != null) {
-                        self.applyEffect(c, ls, .warp_town);
+                        self.openTownPortal(c, ls);
                     }
                 }
                 return;
@@ -3788,10 +3992,27 @@ pub const GameInstance = struct {
             }
         }
         for (newly.items) |guid| {
+            var was_merc = false;
+            for (self.clients.items) |cl| {
+                if (cl.merc_guid == guid) {
+                    cl.merc_alive = false;
+                    cl.merc_guid = 0;
+                    was_merc = true;
+                    var rb: [sc.MercReviveCost.SIZE]u8 = undefined;
+                    const cost: u32 = @max(@as(u32, 100), @as(u32, cl.merc_level) * 150);
+                    self.queueToClient(cl, (sc.MercReviveCost{
+                        .name_id = cl.merc_name_id,
+                        .cost = cost,
+                    }).encode(&rb));
+                    break;
+                }
+            }
             if (ls.units.getPtr(guid)) |u| {
-                self.rollMonsterDrops(ls, u.*);
-                if (self.on_monster_death) |cb| {
-                    cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y);
+                if (!was_merc) {
+                    self.rollMonsterDrops(ls, u.*);
+                    if (self.on_monster_death) |cb| {
+                        cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y);
+                    }
                 }
                 // A corpse still marks where it lies so Corpse Explosion / Revive can find it, but
                 // it stops claiming the ground — the living walk over the dead.
@@ -3977,10 +4198,14 @@ pub const GameInstance = struct {
     }
 
     fn emitOwnedItem(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16) void {
+        self.emitOwnedItemPage(c, action, si, dest, a, b, 1);
+    }
+
+    fn emitOwnedItemPage(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) void {
         var body: [128]u8 = @splat(0);
         var n: usize = 0;
         if (si.drop.quality != .invalid) {
-            n = self.serializeItem(&body, si, dest, a, b);
+            n = self.serializeItemPage(&body, si, dest, a, b, page_raw);
         } else {
             var it = items.wire.Item{
                 .flags = items.wire.flag.COMPACT,
@@ -3988,12 +4213,13 @@ pub const GameInstance = struct {
                 .dest = dest,
                 .code = si.code,
                 .compact = true,
+                .quantity = @intCast(@max(1, @min(65535, si.quantity))),
                 .d2r_v105 = true,
             };
             if (dest == 0) {
                 it.x = a;
                 it.y = b;
-                it.page_raw = 1;
+                it.page_raw = page_raw;
             } else if (dest == 1) {
                 it.body_loc = @intCast(a);
             }
@@ -4012,18 +4238,22 @@ pub const GameInstance = struct {
         }).encode(&abuf));
     }
 
+    fn serializeItem(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16) usize {
+        return self.serializeItemPage(out, si, dest, a, b, 1);
+    }
+
     /// Serialize a stored/equipped item to the S->C wire bit-stream (items.wire.writeItem) into `out`,
     /// returning the byte length. Builds the wire Item from the StoredItem's Drop identity + its rolled
     /// mod stats, so the client renders it with its real affixes. `dest` is eItemLoc (3 ground / 1
-    /// equipped / 0 stored); `a`,`b` are x,y for a ground item or (body_loc, 0) equipped. `out` must be
-    /// zero-initialized (the bit writer ORs into it).
-    fn serializeItem(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16) usize {
+    /// equipped / 0 stored); `a`,`b` are x,y for a ground/stored item or (body_loc, 0) equipped.
+    fn serializeItemPage(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) usize {
         var it = items.wire.Item{ .flags = items.wire.flag.IDENTIFIED, .version = 0x60, .dest = dest, .d2r_v105 = true };
         it.code = si.code;
         var cl: u8 = 0;
         while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
         it.code_len = cl;
         it.ilvl = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
+        it.quantity = @intCast(@max(1, @min(65535, si.quantity)));
         it.quality = @fromBackingInt(@backingInt(si.drop.quality));
         it.prefix = si.drop.prefix_id;
         it.suffix = si.drop.suffix_id;
@@ -4040,7 +4270,7 @@ pub const GameInstance = struct {
         } else if (dest == 0) {
             it.x = a;
             it.y = b;
-            it.page_raw = 1; // Inventory
+            it.page_raw = page_raw; // 1 = Inventory, 5 = Personal Stash
         } else {
             it.body_loc = @intCast(a);
         }
@@ -4057,6 +4287,455 @@ pub const GameInstance = struct {
             it.n_stats += 1;
         }
         return items.wire.writeItemInto(out, &it);
+    }
+
+    /// Move an owned item between Inventory (`container=0`, `page_raw=1`) and Personal Stash
+    /// (`container=4`, `page_raw=5`), or reposition it inside the same grid (C2S 0x18 / 0x54).
+    pub fn moveItemToBuffer(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, req_x: u8, req_y: u8, container: u32) bool {
+        var found: ?StoredItem = null;
+        var src_kind: u8 = 0; // 0=inv, 4=stash, 1=equipped
+        var src_slot: u8 = 0;
+        var src_page: u8 = 1;
+
+        for (c.inventory.items, 0..) |it, i| {
+            if (it.guid == guid) {
+                found = c.inventory.orderedRemove(i);
+                src_kind = 0;
+                src_page = 1;
+                break;
+            }
+        }
+        if (found == null) {
+            for (c.stash.items, 0..) |it, i| {
+                if (it.guid == guid) {
+                    found = c.stash.orderedRemove(i);
+                    src_kind = 4;
+                    src_page = 5;
+                    break;
+                }
+            }
+        }
+        if (found == null) {
+            var eq_it = c.equipped.iterator();
+            while (eq_it.next()) |e| {
+                if (e.value_ptr.guid == guid) {
+                    found = e.value_ptr.*;
+                    src_slot = e.key_ptr.*;
+                    src_kind = 1;
+                    break;
+                }
+            }
+            if (found != null) {
+                _ = c.equipped.remove(src_slot);
+                if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &found.?, false);
+            }
+        }
+        var si = found orelse return false;
+        const orig_x = si.x;
+        const orig_y = si.y;
+
+        const dst_is_stash = (container == 4);
+        const placed: ?[2]u8 = if (dst_is_stash) blk: {
+            if (c.stashFitsAt(req_x, req_y, si.w, si.h)) break :blk .{ req_x, req_y };
+            break :blk c.stashFindSlot(si.w, si.h);
+        } else blk: {
+            if (c.invFitsAt(req_x, req_y, si.w, si.h)) break :blk .{ req_x, req_y };
+            break :blk c.invFindSlot(si.w, si.h);
+        };
+
+        if (placed) |pos| {
+            if (src_kind == 1) {
+                self.emitOwnedItem(c, 0x08, &si, 1, src_slot, 0);
+            } else {
+                self.emitOwnedItemPage(c, 0x05, &si, 0, orig_x, orig_y, src_page);
+            }
+            si.x = pos[0];
+            si.y = pos[1];
+            if (dst_is_stash) {
+                c.stash.append(self.gpa, si) catch return false;
+                self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 5);
+            } else {
+                c.inventory.append(self.gpa, si) catch return false;
+                self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
+            }
+            return true;
+        }
+
+        // Destination full: restore item to its source container.
+        if (src_kind == 4) {
+            c.stash.append(self.gpa, si) catch {};
+        } else if (src_kind == 1) {
+            c.equipped.put(self.gpa, src_slot, si) catch {};
+            if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
+        } else {
+            c.inventory.append(self.gpa, si) catch {};
+        }
+        return false;
+    }
+
+    /// Restore a persisted item (from Postgres via Go IPC) into Inventory (0), Equipped (1),
+    /// or Personal Stash (4) and queue the corresponding S2C 0x9D packet for the client.
+    pub fn loadPersistedItem(
+        self: *GameInstance,
+        c: *Client,
+        container: u8,
+        body_loc: u8,
+        x: u8,
+        y: u8,
+        code: [4]u8,
+        quantity: i32,
+        quality_raw: u8,
+        ilvl: u8,
+        prefix_id: u16,
+        suffix_id: u16,
+        unique_id: u16,
+        set_id: u16,
+        item_seed: u32,
+    ) void {
+        self.ensureItemTables() catch {};
+        const code_slice = std.mem.sliceTo(&code, 0);
+        const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
+        const q: items.Quality = if (quality_raw <= 8) @fromBackingInt(quality_raw) else .invalid;
+        var drop = items.Drop{};
+        if (q != .invalid) {
+            drop = .{
+                .kind = .item,
+                .item_code = code,
+                .item_level = ilvl,
+                .quality = q,
+                .prefix_id = prefix_id,
+                .suffix_id = suffix_id,
+                .unique_id = unique_id,
+                .set_id = set_id,
+                .quantity = @max(1, quantity),
+                .item_seed = item_seed,
+            };
+        }
+        var si = StoredItem{
+            .guid = self.allocGuid(),
+            .code = code,
+            .quantity = @max(1, quantity),
+            .x = x,
+            .y = y,
+            .w = dims[0],
+            .h = dims[1],
+            .drop = drop,
+            .item_seed = item_seed,
+        };
+        if (container == 1 and body_loc >= 1 and body_loc <= 12) {
+            c.equipped.put(self.gpa, body_loc, si) catch return;
+            if (self.levels.get(c.level_id)) |ls| {
+                if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
+            }
+            self.emitOwnedItem(c, 0x06, &si, 1, body_loc, 0);
+        } else if (container == 4) {
+            if (!c.stashFitsAt(si.x, si.y, si.w, si.h)) {
+                const slot = c.stashFindSlot(si.w, si.h) orelse return;
+                si.x = slot[0];
+                si.y = slot[1];
+            }
+            c.stash.append(self.gpa, si) catch return;
+            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 5);
+        } else {
+            if (!c.invFitsAt(si.x, si.y, si.w, si.h)) {
+                const slot = c.invFindSlot(si.w, si.h) orelse return;
+                si.x = slot[0];
+                si.y = slot[1];
+            }
+            c.inventory.append(self.gpa, si) catch return;
+            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
+        }
+    }
+
+    /// Ensure every joining player carries a Tome of Town Portal (`tbk`, 20 scrolls) if they
+    /// don't already have a tome or scroll in inventory or stash.
+    pub fn ensureStarterPortalTome(self: *GameInstance, c: *Client) void {
+        for (c.inventory.items) |it| {
+            const s = std.mem.sliceTo(&it.code, 0);
+            if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
+        }
+        for (c.stash.items) |it| {
+            const s = std.mem.sliceTo(&it.code, 0);
+            if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
+        }
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0);
+    }
+
+    /// C2S 0x20 UseItem: use a Town Portal scroll/tome (`tsc`/`tbk`) or healing/mana potion.
+    fn useItem(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32) void {
+        var idx: ?usize = null;
+        for (c.inventory.items, 0..) |it, i| {
+            if (it.guid == guid) {
+                idx = i;
+                break;
+            }
+        }
+        const i = idx orelse return;
+        const si = c.inventory.items[i];
+        const code = std.mem.sliceTo(&si.code, 0);
+        if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "tsc")) {
+            if (isTownLevelId(ls.level_id)) return;
+            self.openTownPortal(c, ls);
+            if (std.mem.eql(u8, code, "tsc")) {
+                const removed = c.inventory.orderedRemove(i);
+                self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+            }
+            return;
+        }
+        // Potions: hp1..hp5, mp1..mp5, rvs/rvl.
+        if (code.len >= 3) {
+            if (ls.units.getPtr(c.player_guid)) |p| {
+                var consumed = false;
+                if (code[0] == 'h' and code[1] == 'p') {
+                    p.setLife(p.get(.maxhp));
+                    consumed = true;
+                } else if (code[0] == 'm' and code[1] == 'p') {
+                    p.set(.mana, p.get(.maxmana));
+                    consumed = true;
+                } else if (code[0] == 'r' and code[1] == 'v') {
+                    p.setLife(p.get(.maxhp));
+                    p.set(.mana, p.get(.maxmana));
+                    consumed = true;
+                }
+                if (consumed) {
+                    const removed = c.inventory.orderedRemove(i);
+                    self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+                }
+            }
+        }
+    }
+
+    fn emitPortalPackets(self: *GameInstance, pw: *sc.PacketWriter, o: *const WorldObject) void {
+        pw.add(sc.CreateObject{
+            .unit_type = @backingInt(sim.UnitType.object),
+            .guid = o.guid,
+            .class_id = 59,
+            .x = clampU16(o.x),
+            .y = clampU16(o.y),
+            .state = 2, // OBJMODE_OPENED
+            .interaction = 1,
+        });
+        pw.add(sc.TownPortalState{
+            .state = 0,
+            .area = @truncate(o.portal_dest_level),
+            .portal_guid = o.guid,
+        });
+        var own = sc.PortalOwnership{
+            .owner_guid = o.portal_owner_guid,
+            .local_id = o.guid,
+            .remote_id = if (o.portal_link_guid != 0) o.portal_link_guid else 0xFFFFFFFF,
+        };
+        var pname: []const u8 = "Player";
+        for (self.clients.items) |cl| {
+            if (cl.player_guid == o.portal_owner_guid and cl.charname_len > 0) {
+                pname = cl.charname();
+                break;
+            }
+        }
+        own.setOwnerName(pname);
+        pw.add(own);
+    }
+
+    fn removePortalObject(self: *GameInstance, level_id: u16, guid: u32) void {
+        if (level_id == 0 or guid == 0) return;
+        const ls = self.levels.get(level_id) orelse return;
+        for (ls.objects.items, 0..) |o, i| {
+            if (o.guid == guid) {
+                _ = ls.objects.swapRemove(i);
+                break;
+            }
+        }
+    }
+
+    /// Spawn a linked Blue Town Portal pair between `c`'s current field location and the Act's town.
+    pub fn openTownPortal(self: *GameInstance, c: *Client, ls: *LevelState) void {
+        if (isTownLevelId(ls.level_id)) return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        const town_lvl = townLevelForAct(actForLevelId(ls.level_id));
+        const town_ls = self.ensureLevel(town_lvl) catch return;
+
+        // Replace any previous portal pair owned by this player.
+        self.removePortalObject(c.tp_field_level, c.tp_field_guid);
+        self.removePortalObject(c.tp_town_level, c.tp_town_guid);
+
+        var fx = player.x + 3;
+        var fy = player.y + 2;
+        if (ls.freeNear(fx, fy, PLAYER_MASK, 8)) |free| {
+            fx = free.x;
+            fy = free.y;
+        } else {
+            fx = player.x;
+            fy = player.y;
+        }
+        var tx = town_ls.entry_x + 4;
+        var ty = town_ls.entry_y + 4;
+        if (town_ls.freeNear(tx, ty, PLAYER_MASK, 12)) |free| {
+            tx = free.x;
+            ty = free.y;
+        } else {
+            tx = town_ls.entry_x;
+            ty = town_ls.entry_y;
+        }
+
+        const field_guid = self.allocGuid();
+        const town_guid = self.allocGuid();
+
+        ls.objects.append(self.gpa, .{
+            .guid = field_guid,
+            .class_id = 59,
+            .x = fx,
+            .y = fy,
+            .operate_fn = 24,
+            .anim_mode = 2,
+            .portal_dest_level = town_lvl,
+            .portal_owner_guid = c.player_guid,
+            .portal_dest_x = tx,
+            .portal_dest_y = ty,
+            .portal_link_guid = town_guid,
+        }) catch return;
+
+        town_ls.objects.append(self.gpa, .{
+            .guid = town_guid,
+            .class_id = 59,
+            .x = tx,
+            .y = ty,
+            .operate_fn = 24,
+            .anim_mode = 2,
+            .portal_dest_level = ls.level_id,
+            .portal_owner_guid = c.player_guid,
+            .portal_dest_x = fx,
+            .portal_dest_y = fy,
+            .portal_link_guid = field_guid,
+        }) catch {
+            self.removePortalObject(ls.level_id, field_guid);
+            return;
+        };
+
+        c.tp_field_level = ls.level_id;
+        c.tp_field_guid = field_guid;
+        c.tp_town_level = town_lvl;
+        c.tp_town_guid = town_guid;
+    }
+
+    fn despawnMerc(self: *GameInstance, c: *Client) void {
+        if (c.merc_guid == 0) return;
+        const old_guid = c.merc_guid;
+        var lit = self.levels.valueIterator();
+        while (lit.next()) |lp| {
+            const ls = lp.*;
+            if (ls.units.remove(old_guid)) {
+                _ = ls.ai.remove(old_guid);
+                _ = ls.targets.remove(old_guid);
+                _ = ls.moved.remove(old_guid);
+                ls.unsettle(old_guid);
+            }
+        }
+        var rm_buf: [sc.AssignMerc.SIZE]u8 = undefined;
+        const wire = (sc.AssignMerc{
+            .subtype = 7,
+            .merc_kind = c.merc_kind,
+            .owner_id = c.player_guid,
+            .merc_guid = old_guid,
+            .name_id = c.merc_name_id,
+            .seed = c.merc_seed,
+        }).encode(&rm_buf);
+        for (self.clients.items) |cl| {
+            if (cl.level_id == c.level_id) self.queueToClient(cl, wire);
+        }
+        c.merc_guid = 0;
+    }
+
+    /// Spawn `c`'s active mercenary unit in `ls` beside the player and bind it via S2C 0x81.
+    pub fn spawnMercUnit(self: *GameInstance, c: *Client, ls: *LevelState) void {
+        if (c.merc_kind == 0) return;
+        self.despawnMerc(c);
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        var mx = player.x + 2;
+        var my = player.y + 2;
+        if (ls.freeNear(mx, my, PLAYER_MASK, 10)) |free| {
+            mx = free.x;
+            my = free.y;
+        } else {
+            mx = player.x;
+            my = player.y;
+        }
+        const guid = self.spawnPet(ls, ls.level_id, @intCast(c.merc_kind), mx, my, c.player_guid) catch return;
+        if (ls.units.getPtr(guid)) |mu| {
+            const mlvl: i32 = @max(1, @as(i32, c.merc_level));
+            mu.set(.level, mlvl);
+            const mhp: i32 = @max(80, mlvl * 25);
+            mu.set(.maxhp, mhp);
+            mu.setLife(mhp);
+            mu.set(.mindamage, @max(6, mlvl * 3));
+            mu.set(.maxdamage, @max(12, mlvl * 5));
+            mu.set(.tohit, @max(150, mlvl * 35));
+            mu.set(.hpregen, @max(16, @divTrunc(mhp, 8)));
+            ls.settle(guid, mu);
+        }
+        c.merc_guid = guid;
+        c.merc_alive = true;
+    }
+
+    /// C2S 0x36 HireMerc: hire a new mercenary from an Act captain NPC.
+    fn hireMerc(self: *GameInstance, c: *Client, ls: *LevelState, npc_guid: u32, hire_id: u32) void {
+        var kind: u16 = mercKindForAct(actForLevelId(ls.level_id));
+        if (ls.units.getPtr(npc_guid)) |npc| {
+            if (mercKindForNpc(@intCast(npc.class_id))) |k| kind = k;
+        }
+        const plvl: u8 = if (ls.units.getPtr(c.player_guid)) |p| @intCast(@max(1, @min(99, p.get(.level)))) else 1;
+        c.merc_kind = kind;
+        c.merc_hire_id = @truncate(hire_id);
+        c.merc_name_id = @truncate(1 + (hire_id % 32));
+        c.merc_seed = self.seed ^ (hire_id *% 2654435761) ^ c.player_guid;
+        c.merc_level = plvl;
+        c.merc_xp = 0;
+        c.merc_alive = true;
+        self.spawnMercUnit(c, ls);
+    }
+
+    /// C2S 0x62 ResurrectMerc: revive a dead mercenary at any mercenary captain.
+    pub fn resurrectMerc(self: *GameInstance, c: *Client, ls: *LevelState) void {
+        if (c.merc_kind == 0 or c.merc_alive) return;
+        const cost: i32 = @intCast(@max(@as(u32, 100), @as(u32, c.merc_level) * 150));
+        if (ls.units.getPtr(c.player_guid)) |p| {
+            const g = p.get(.gold);
+            if (g >= cost) {
+                p.set(.gold, g - cost);
+                var sb: [sc.SetDWordAttr.SIZE]u8 = undefined;
+                self.queueToClient(c, (sc.SetDWordAttr{
+                    .attr = @intCast(@backingInt(sim.Stat.gold)),
+                    .value = @intCast(@max(0, g - cost)),
+                }).encode(&sb));
+            }
+        }
+        c.merc_alive = true;
+        self.spawnMercUnit(c, ls);
+    }
+
+    /// Restore a persisted mercenary on client join; spawns immediately if alive.
+    pub fn loadPersistedMerc(
+        self: *GameInstance,
+        c: *Client,
+        kind: u16,
+        hire_id: u16,
+        name_id: u16,
+        seed: u32,
+        level: u8,
+        xp: u32,
+        alive: bool,
+    ) void {
+        c.merc_kind = kind;
+        c.merc_hire_id = hire_id;
+        c.merc_name_id = name_id;
+        c.merc_seed = seed;
+        c.merc_level = @max(1, level);
+        c.merc_xp = xp;
+        c.merc_alive = alive;
+        if (kind != 0 and alive) {
+            if (self.levels.get(c.level_id)) |ls| {
+                self.spawnMercUnit(c, ls);
+            }
+        }
     }
 
     /// Unequip the item in BodyLocs `slot` back into the inventory grid, removing its mods. Returns false
@@ -4113,6 +4792,51 @@ fn townLevelForAct(act: u8) u16 {
         2 => 75, // Kurast Docks
         3 => 103, // Pandemonium Fortress
         else => 109, // Harrogath
+    };
+}
+
+fn isTownLevelId(level_id: u16) bool {
+    return level_id == 1 or level_id == 40 or level_id == 75 or level_id == 103 or level_id == 109;
+}
+
+fn actForLevelId(level_id: u16) u8 {
+    if (level_id <= 39) return 0;
+    if (level_id <= 74) return 1;
+    if (level_id <= 102) return 2;
+    if (level_id <= 108) return 3;
+    return 4;
+}
+
+fn isMercCaptain(class_id: i32) bool {
+    return class_id == 150 or class_id == 198 or class_id == 252 or class_id == 367 or class_id == 515;
+}
+
+fn mercKindForNpc(class_id: i32) ?u16 {
+    return switch (class_id) {
+        150 => 271, // Kashya -> Rogue Scout
+        198 => 338, // Greiz -> Desert Guard
+        252 => 359, // Asheara -> Iron Wolf
+        515 => 561, // Qual-Kehk -> Barbarian
+        else => null,
+    };
+}
+
+fn mercHireBaseForNpc(class_id: i32) ?u16 {
+    return switch (class_id) {
+        150 => 1, // Act 1 Rogue Scout hireling ids
+        198 => 20, // Act 2 Desert Guard hireling ids
+        252 => 40, // Act 3 Iron Wolf hireling ids
+        515 => 60, // Act 5 Barbarian hireling ids
+        else => null,
+    };
+}
+
+fn mercKindForAct(act: u8) u16 {
+    return switch (act) {
+        0 => 271,
+        1 => 338,
+        2 => 359,
+        else => 561,
     };
 }
 

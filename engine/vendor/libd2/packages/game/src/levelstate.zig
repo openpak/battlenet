@@ -73,6 +73,13 @@ pub const WorldObject = struct {
     /// Last game frame this object was operated — the door anti-spam debounce reads it (the engine
     /// gates OBJOP_ToggleDoor on GetTickCount, 500ms; we track the frame equivalent).
     last_op_frame: u64 = 0,
+    /// Town Portal link metadata (class_id == 59 / 60): destination level & coordinates,
+    /// owner player GUID, and partner portal object GUID in the destination level.
+    portal_dest_level: u16 = 0,
+    portal_owner_guid: u32 = 0,
+    portal_dest_x: i32 = 0,
+    portal_dest_y: i32 = 0,
+    portal_link_guid: u32 = 0,
 };
 
 /// Per-frame sub-missile emitter (Frozen Orb / Blizzard / Hydra), keyed by the parent missile's guid.

@@ -148,6 +148,7 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		if useEng {
 			if res, ok := engineAddClient(w.gameID, connID, c); ok {
 				engJoin = res
+				engineLoadState(w.gameID, connID, c.Items, c.Merc)
 			}
 		}
 	}
@@ -274,6 +275,9 @@ func (p *gsPlayer) leave() {
 	worldsMu.Unlock()
 
 	if engineBacked {
+		if items, merc, ok := engineQueryState(gameID, connID); ok {
+			updateCharacterState(p.subject, p.charID, items, merc)
+		}
 		if snap, ok := engineRemoveClient(gameID, connID); ok {
 			updateCharacterProgress(p.subject, p.charID, snap, 0)
 		}

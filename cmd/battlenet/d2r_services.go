@@ -73,6 +73,15 @@ func d2rMethodName(service, method uint32) string {
 		case gameGetSitePings:
 			return "GameManagement.GameGetSitePingList"
 		}
+	case service == d2rLeaderboardHash:
+		switch method {
+		case d2rLeaderboardServerTime:
+			return "Leaderboard.GetServerTime"
+		case d2rLeaderboardGetIds:
+			return "Leaderboard.GetLeaderboardIds"
+		case d2rLeaderboardSetSeason:
+			return "Leaderboard.SetSeasonInfo"
+		}
 	}
 	return ""
 }
@@ -198,6 +207,8 @@ func pushSessionState(s *gatewaySession, sessionID string) {
 
 	s.send(d2rPush(d2rServicesHash, d2rServerPing, 3, pbVarint(1, 0)))
 	log.Printf("D2RSVC %s: pushed ServerPing", s.remote)
+
+	pushSeasonInfo(s)
 }
 
 // handleD2RServices answers every request with status 0 (omitted). AuthSession
@@ -254,6 +265,11 @@ func handleD2RServices(s *gatewaySession, payload []byte) bool {
 	}
 	if h.service == gameManagementHash {
 		if b, ok := handleGameRPC(s, h); ok {
+			body = b
+		}
+	}
+	if h.service == d2rLeaderboardHash {
+		if b, ok := handleD2RLeaderboardRPC(s, h); ok {
 			body = b
 		}
 	}

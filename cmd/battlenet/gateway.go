@@ -683,6 +683,13 @@ func (s *gatewaySession) answerLoggedOn(h rpcHeader) bool {
 			return false
 		}
 		resp = state
+	case bgsKey{bgsLeaderboardHash, 11},
+		bgsKey{bgsLeaderboardHash, 12},
+		bgsKey{bgsLeaderboardHash, 13},
+		bgsKey{bgsLeaderboardHash, 14},
+		bgsKey{bgsLeaderboardHash, 15},
+		bgsKey{bgsLeaderboardHash, 16}:
+		resp = handleBGSLeaderboardRPC(h.methodID, h.body)
 	}
 	s.send(buildRPCResponse(h.requestID, resp))
 	log.Printf("GATEWAY %s: %s answered (req%d, %d-byte body)", s.remote, name, h.requestID, len(resp))

@@ -80,11 +80,14 @@ const OP_TICK_ALL: u8 = 0x09;
 const OP_QUERY_SNAP: u8 = 0x0A;
 const OP_PING: u8 = 0x0B;
 const OP_CLIENT_HEAL: u8 = 0x0C;
+const OP_LOAD_STATE: u8 = 0x0D;
+const OP_QUERY_STATE: u8 = 0x0E;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
 const REP_CLIENT_JOINED: u8 = 0x83;
 const REP_CLIENT_SNAP: u8 = 0x84;
+const REP_CLIENT_STATE: u8 = 0x85;
 const REP_TICK_DONE: u8 = 0x89;
 const REP_PONG: u8 = 0x8B;
 const EVT_S2C_PACKETS: u8 = 0x90;
@@ -411,6 +414,61 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
     buf.appendSlice(gpa, &hdr) catch return;
     buf.appendSlice(gpa, room_bytes.items) catch return;
     writeFrame(EVT_LEVEL_ROOMS, buf.items);
+}
+
+fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
+    var rec: [26]u8 = @splat(0);
+    rec[0] = container;
+    rec[1] = body_loc;
+    rec[2] = si.x;
+    rec[3] = si.y;
+    @memcpy(rec[4..8], &si.code);
+    std.mem.writeInt(i32, rec[8..12], si.quantity, .little);
+    rec[12] = @backingInt(si.drop.quality);
+    rec[13] = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
+    std.mem.writeInt(u16, rec[14..16], si.drop.prefix_id, .little);
+    std.mem.writeInt(u16, rec[16..18], si.drop.suffix_id, .little);
+    std.mem.writeInt(u16, rec[18..20], si.drop.unique_id, .little);
+    std.mem.writeInt(u16, rec[20..22], si.drop.set_id, .little);
+    std.mem.writeInt(u32, rec[22..26], si.item_seed, .little);
+    try out.appendSlice(gpa, &rec);
+}
+
+fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) void {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    var hdr: [9]u8 = @splat(0);
+    std.mem.writeInt(u32, hdr[0..4], hg.game_id, .little);
+    std.mem.writeInt(u32, hdr[4..8], hc.conn_id, .little);
+    const has_merc: u8 = if (hc.client.merc_kind != 0) 1 else 0;
+    hdr[8] = has_merc;
+    out.appendSlice(gpa, &hdr) catch return;
+    if (has_merc != 0) {
+        var mb: [16]u8 = @splat(0);
+        std.mem.writeInt(u16, mb[0..2], hc.client.merc_kind, .little);
+        std.mem.writeInt(u16, mb[2..4], hc.client.merc_hire_id, .little);
+        std.mem.writeInt(u16, mb[4..6], hc.client.merc_name_id, .little);
+        std.mem.writeInt(u32, mb[6..10], hc.client.merc_seed, .little);
+        mb[10] = hc.client.merc_level;
+        std.mem.writeInt(u32, mb[11..15], hc.client.merc_xp, .little);
+        mb[15] = if (hc.client.merc_alive) 1 else 0;
+        out.appendSlice(gpa, &mb) catch return;
+    }
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.stash.items.len + hc.client.equipped.count()));
+    var cnt: [2]u8 = undefined;
+    std.mem.writeInt(u16, &cnt, total_items, .little);
+    out.appendSlice(gpa, &cnt) catch return;
+    for (hc.client.inventory.items) |*si| {
+        appendSerializedItem(gpa, &out, 0, 0, si) catch return;
+    }
+    for (hc.client.stash.items) |*si| {
+        appendSerializedItem(gpa, &out, 4, 0, si) catch return;
+    }
+    var eq_it = hc.client.equipped.iterator();
+    while (eq_it.next()) |e| {
+        appendSerializedItem(gpa, &out, 1, e.key_ptr.*, e.value_ptr) catch return;
+    }
+    writeFrame(REP_CLIENT_STATE, out.items);
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
@@ -858,6 +916,77 @@ pub fn main() !void {
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         sendSnapshot(hg, hc);
+                        replied = true;
+                    }
+                }
+                if (!replied) writeFrame(REP_OK, body[0..4]);
+            },
+            OP_LOAD_STATE => {
+                if (body.len < 11) {
+                    writeFrame(REP_OK, &.{ 0, 0, 0, 0 });
+                    continue;
+                }
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        var off: usize = 8;
+                        const has_merc = body[off];
+                        off += 1;
+                        if (has_merc != 0 and off + 16 <= body.len) {
+                            const kind = std.mem.readInt(u16, body[off..][0..2], .little);
+                            const hire_id = std.mem.readInt(u16, body[off + 2 ..][0..2], .little);
+                            const name_id = std.mem.readInt(u16, body[off + 4 ..][0..2], .little);
+                            const mseed = std.mem.readInt(u32, body[off + 6 ..][0..4], .little);
+                            const mlvl = body[off + 10];
+                            const mxp = std.mem.readInt(u32, body[off + 11 ..][0..4], .little);
+                            const malive = body[off + 15] != 0;
+                            off += 16;
+                            hg.gi.loadPersistedMerc(hc.client, kind, hire_id, name_id, mseed, mlvl, mxp, malive);
+                        }
+                        if (off + 2 <= body.len) {
+                            const count = std.mem.readInt(u16, body[off..][0..2], .little);
+                            off += 2;
+                            var i: u16 = 0;
+                            while (i < count and off + 26 <= body.len) : (i += 1) {
+                                const rec = body[off .. off + 26];
+                                off += 26;
+                                var code: [4]u8 = undefined;
+                                @memcpy(&code, rec[4..8]);
+                                hg.gi.loadPersistedItem(
+                                    hc.client,
+                                    rec[0],
+                                    rec[1],
+                                    rec[2],
+                                    rec[3],
+                                    code,
+                                    std.mem.readInt(i32, rec[8..12], .little),
+                                    rec[12],
+                                    rec[13],
+                                    std.mem.readInt(u16, rec[14..16], .little),
+                                    std.mem.readInt(u16, rec[16..18], .little),
+                                    std.mem.readInt(u16, rec[18..20], .little),
+                                    std.mem.readInt(u16, rec[20..22], .little),
+                                    std.mem.readInt(u32, rec[22..26], .little),
+                                );
+                            }
+                        }
+                        hg.gi.ensureStarterPortalTome(hc.client);
+                    }
+                }
+                writeFrame(REP_OK, body[0..4]);
+            },
+            OP_QUERY_STATE => {
+                if (body.len < 8) {
+                    writeFrame(REP_OK, &.{ 0, 0, 0, 0 });
+                    continue;
+                }
+                const game_id = std.mem.readInt(u32, body[0..4], .little);
+                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                var replied = false;
+                if (games.get(game_id)) |hg| {
+                    if (hg.clients.getPtr(conn_id)) |hc| {
+                        sendClientState(gpa, hg, hc);
                         replied = true;
                     }
                 }

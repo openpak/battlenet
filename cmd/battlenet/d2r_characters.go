@@ -66,6 +66,42 @@ type d2rCharacter struct {
 	Quests      [96]byte         `json:"quests,omitempty"`
 	Waypoints   [12]byte         `json:"waypoints,omitempty"`
 	Skills      map[uint16]uint8 `json:"skills,omitempty"`
+	Items       []d2rSavedItem   `json:"items,omitempty"`
+	Merc        *d2rMerc         `json:"merc,omitempty"`
+}
+
+// d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
+// (Container=1, BodyLoc=1..12), or Personal Stash (Container=4, 10x10 grid).
+type d2rSavedItem struct {
+	Container uint8  `json:"container"`
+	BodyLoc   uint8  `json:"body_loc,omitempty"`
+	X         uint8  `json:"x"`
+	Y         uint8  `json:"y"`
+	Code      string `json:"code"`
+	Quantity  int32  `json:"quantity,omitempty"`
+	Quality   uint8  `json:"quality,omitempty"`
+	ItemLevel uint8  `json:"ilvl,omitempty"`
+	PrefixID  uint16 `json:"prefix_id,omitempty"`
+	SuffixID  uint16 `json:"suffix_id,omitempty"`
+	UniqueID  uint16 `json:"unique_id,omitempty"`
+	SetID     uint16 `json:"set_id,omitempty"`
+	ItemSeed  uint32 `json:"item_seed,omitempty"`
+}
+
+// d2rMerc persists a character's hired mercenary across sessions.
+type d2rMerc struct {
+	Kind   uint16 `json:"kind"`
+	HireID uint16 `json:"hire_id"`
+	NameID uint16 `json:"name_id"`
+	Seed   uint32 `json:"seed"`
+	Level  uint8  `json:"level"`
+	XP     uint32 `json:"xp,omitempty"`
+	Alive  bool   `json:"alive"`
+}
+
+type d2rLadderChar struct {
+	Subject string
+	Char    d2rCharacter
 }
 
 // classStartingTable holds classic starting stats: str, dex, vit, energy, life,
@@ -445,6 +481,51 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 		return true
 	}
 	return false
+}
+
+// updateCharacterState persists a character's owned items (inventory, equipped,
+// personal stash) and hired mercenary into Postgres / JSON store.
+func updateCharacterState(subject string, id uint64, items []d2rSavedItem, merc *d2rMerc) bool {
+	if subject == "" || id == 0 {
+		return false
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	roster := charRosters[subject]
+	for i := range roster {
+		if roster[i].ID != id {
+			continue
+		}
+		c := roster[i].withDefaults()
+		c.Items = append([]d2rSavedItem(nil), items...)
+		if merc != nil && merc.Kind != 0 {
+			cp := *merc
+			c.Merc = &cp
+		} else {
+			c.Merc = nil
+		}
+		roster[i] = c
+		charRosters[subject] = roster
+		saveCharactersLocked()
+		return true
+	}
+	return false
+}
+
+// listAllLadderCharacters returns every character across all accounts that has
+// the Ladder flag (0x40) set.
+func listAllLadderCharacters() []d2rLadderChar {
+	charMu.Lock()
+	defer charMu.Unlock()
+	var out []d2rLadderChar
+	for subj, roster := range charRosters {
+		for _, c := range roster {
+			if c.Flags&0x40 != 0 {
+				out = append(out, d2rLadderChar{Subject: subj, Char: c.withDefaults()})
+			}
+		}
+	}
+	return out
 }
 
 // updateCharacterQuests persists updated quest flags alongside optional act progression.

@@ -40,11 +40,14 @@ const (
 	engOpQuerySnap    = 0x0A
 	engOpPing         = 0x0B
 	engOpClientHeal   = 0x0C
+	engOpLoadState    = 0x0D
+	engOpQueryState   = 0x0E
 
 	engRepGameCreated  = 0x81
 	engRepOK           = 0x82
 	engRepClientJoined = 0x83
 	engRepClientSnap   = 0x84
+	engRepClientState  = 0x85
 	engRepTickDone     = 0x89
 	engRepPong         = 0x8B
 	engEvtS2CPackets   = 0x90
@@ -280,6 +283,27 @@ func (p *d2EngineProc) readFrameLocked() (byte, []byte, error) {
 		return 0, nil, err
 	}
 	return buf[0], buf[1:], nil
+}
+
+// readReplyLocked reads frames until a non-event reply arrives, collecting any
+// interleaved EVT_LEVEL_ROOMS frames emitted by prior fire-and-forget commands
+// (e.g. OP_CLIENT_CMD warping via a portal or stair) so the caller can dispatch
+// them without desyncing the IPC pipe.
+func (p *d2EngineProc) readReplyLocked() (byte, []byte, []engineLevelRooms, error) {
+	var rooms []engineLevelRooms
+	for {
+		op, rep, err := p.readFrameLocked()
+		if err != nil {
+			return 0, nil, rooms, err
+		}
+		if op == engEvtLevelRooms {
+			if lr, ok := parseLevelRoomsFrame(rep); ok {
+				rooms = append(rooms, lr)
+			}
+			continue
+		}
+		return op, rep, rooms, nil
+	}
 }
 
 func parseRooms(body []byte, count int) ([]engineRoom, int) {
@@ -564,6 +588,154 @@ func engineClientHeal(gameID, connID uint32) {
 	binary.LittleEndian.PutUint32(body[0:4], gameID)
 	binary.LittleEndian.PutUint32(body[4:8], connID)
 	_ = d2Engine.writeFrameLocked(engOpClientHeal, body[:])
+}
+
+func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc) bool {
+	if d2Engine == nil {
+		return false
+	}
+	hasMerc := byte(0)
+	mercBytes := 0
+	if merc != nil && merc.Kind != 0 {
+		hasMerc = 1
+		mercBytes = 16
+	}
+	count := len(items)
+	if count > 512 {
+		count = 512
+	}
+	body := make([]byte, 9+mercBytes+2+count*26)
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	body[8] = hasMerc
+	off := 9
+	if hasMerc != 0 {
+		binary.LittleEndian.PutUint16(body[off:off+2], merc.Kind)
+		binary.LittleEndian.PutUint16(body[off+2:off+4], merc.HireID)
+		binary.LittleEndian.PutUint16(body[off+4:off+6], merc.NameID)
+		binary.LittleEndian.PutUint32(body[off+6:off+10], merc.Seed)
+		body[off+10] = merc.Level
+		binary.LittleEndian.PutUint32(body[off+11:off+15], merc.XP)
+		if merc.Alive {
+			body[off+15] = 1
+		}
+		off += 16
+	}
+	binary.LittleEndian.PutUint16(body[off:off+2], uint16(count))
+	off += 2
+	for i := 0; i < count; i++ {
+		it := items[i]
+		rec := body[off : off+26]
+		rec[0] = it.Container
+		rec[1] = it.BodyLoc
+		rec[2] = it.X
+		rec[3] = it.Y
+		copy(rec[4:8], it.Code)
+		qty := it.Quantity
+		if qty <= 0 {
+			qty = 1
+		}
+		binary.LittleEndian.PutUint32(rec[8:12], uint32(qty))
+		rec[12] = it.Quality
+		rec[13] = it.ItemLevel
+		binary.LittleEndian.PutUint16(rec[14:16], it.PrefixID)
+		binary.LittleEndian.PutUint16(rec[16:18], it.SuffixID)
+		binary.LittleEndian.PutUint16(rec[18:20], it.UniqueID)
+		binary.LittleEndian.PutUint16(rec[20:22], it.SetID)
+		binary.LittleEndian.PutUint32(rec[22:26], it.ItemSeed)
+		off += 26
+	}
+
+	d2Engine.mu.Lock()
+	if !d2Engine.alive {
+		d2Engine.mu.Unlock()
+		return false
+	}
+	if err := d2Engine.writeFrameLocked(engOpLoadState, body); err != nil {
+		d2Engine.mu.Unlock()
+		return false
+	}
+	op, _, pendingRooms, err := d2Engine.readReplyLocked()
+	d2Engine.mu.Unlock()
+	for _, lr := range pendingRooms {
+		dispatchEngineLevelRooms(lr)
+	}
+	return err == nil && op == engRepOK
+}
+
+func engineQueryState(gameID, connID uint32) ([]d2rSavedItem, *d2rMerc, bool) {
+	if d2Engine == nil {
+		return nil, nil, false
+	}
+	d2Engine.mu.Lock()
+	if !d2Engine.alive {
+		d2Engine.mu.Unlock()
+		return nil, nil, false
+	}
+	var body [8]byte
+	binary.LittleEndian.PutUint32(body[0:4], gameID)
+	binary.LittleEndian.PutUint32(body[4:8], connID)
+	if err := d2Engine.writeFrameLocked(engOpQueryState, body[:]); err != nil {
+		d2Engine.mu.Unlock()
+		return nil, nil, false
+	}
+	op, rep, pendingRooms, err := d2Engine.readReplyLocked()
+	d2Engine.mu.Unlock()
+	for _, lr := range pendingRooms {
+		dispatchEngineLevelRooms(lr)
+	}
+	if err != nil || op != engRepClientState || len(rep) < 11 {
+		return nil, nil, false
+	}
+	off := 8
+	hasMerc := rep[off]
+	off++
+	var merc *d2rMerc
+	if hasMerc != 0 {
+		if off+16 > len(rep) {
+			return nil, nil, false
+		}
+		merc = &d2rMerc{
+			Kind:   binary.LittleEndian.Uint16(rep[off : off+2]),
+			HireID: binary.LittleEndian.Uint16(rep[off+2 : off+4]),
+			NameID: binary.LittleEndian.Uint16(rep[off+4 : off+6]),
+			Seed:   binary.LittleEndian.Uint32(rep[off+6 : off+10]),
+			Level:  rep[off+10],
+			XP:     binary.LittleEndian.Uint32(rep[off+11 : off+15]),
+			Alive:  rep[off+15] != 0,
+		}
+		off += 16
+	}
+	if off+2 > len(rep) {
+		return nil, merc, true
+	}
+	count := int(binary.LittleEndian.Uint16(rep[off : off+2]))
+	off += 2
+	items := make([]d2rSavedItem, 0, count)
+	for i := 0; i < count && off+26 <= len(rep); i++ {
+		rec := rep[off : off+26]
+		off += 26
+		end := 4
+		for end > 0 && (rec[4+end-1] == 0 || rec[4+end-1] == ' ') {
+			end--
+		}
+		items = append(items, d2rSavedItem{
+			Container: rec[0],
+			BodyLoc:   rec[1],
+			X:         rec[2],
+			Y:         rec[3],
+			Code:      string(rec[4 : 4+end]),
+			Quantity:  int32(binary.LittleEndian.Uint32(rec[8:12])),
+			Quality:   rec[12],
+			ItemLevel: rec[13],
+			PrefixID:  binary.LittleEndian.Uint16(rec[14:16]),
+			SuffixID:  binary.LittleEndian.Uint16(rec[16:18]),
+			UniqueID:  binary.LittleEndian.Uint16(rec[18:20]),
+			SetID:     binary.LittleEndian.Uint16(rec[20:22]),
+			ItemSeed:  binary.LittleEndian.Uint32(rec[22:26]),
+		})
+	}
+	return items, merc, true
 }
 
 func engineTickAll(gameID uint32) ([]engineS2C, []engineLevelRooms, []engineEvent) {

@@ -988,6 +988,128 @@ pub const ItemActionOwned = struct {
     }
 };
 
+/// 0x4F ClearMercList — 1-byte packet clearing the hireling UI list before 0x4E entries.
+pub const ClearMercList = struct {
+    pub const OPCODE: u8 = 0x4F;
+    pub const SIZE: usize = 1;
+
+    pub fn encode(_: ClearMercList, out: []u8) []u8 {
+        std.debug.assert(out.len >= SIZE);
+        out[0] = OPCODE;
+        return out[0..SIZE];
+    }
+};
+
+/// 0x4E MercForHireList — 7-byte packet adding one hireable mercenary entry.
+/// `[0x4E][merc_id u16][seed u32]` (matches SC_SIZE[0x4E] = 7).
+pub const MercForHireList = struct {
+    pub const OPCODE: u8 = 0x4E;
+    pub const SIZE: usize = 7;
+
+    merc_id: u16 = 0,
+    seed: u32 = 0,
+
+    pub fn encode(self: MercForHireList, out: []u8) []u8 {
+        std.debug.assert(out.len >= SIZE);
+        out[0] = OPCODE;
+        std.mem.writeInt(u16, out[1..3], self.merc_id, .little);
+        std.mem.writeInt(u32, out[3..7], self.seed, .little);
+        return out[0..SIZE];
+    }
+};
+
+/// 0x9B MercReviveCost — 7-byte packet reporting a dead mercenary's revive fee.
+/// `[0x9B][name_id u16][cost u32]` (matches SC_SIZE[0x9B] = 7).
+pub const MercReviveCost = struct {
+    pub const OPCODE: u8 = 0x9B;
+    pub const SIZE: usize = 7;
+
+    name_id: u16 = 0,
+    cost: u32 = 0,
+
+    pub fn encode(self: MercReviveCost, out: []u8) []u8 {
+        std.debug.assert(out.len >= SIZE);
+        out[0] = OPCODE;
+        std.mem.writeInt(u16, out[1..3], self.name_id, .little);
+        std.mem.writeInt(u32, out[3..7], self.cost, .little);
+        return out[0..SIZE];
+    }
+};
+
+/// 0x81 AssignMerc — 20-byte 1.14d packet binding a mercenary monster to its owner.
+/// `[0x81][subtype u8][merc_kind u16][owner_id u32][merc_guid u32][name_id u32][seed u32]`.
+pub const AssignMerc = struct {
+    pub const OPCODE: u8 = 0x81;
+    pub const SIZE: usize = 20;
+
+    subtype: u8 = 0, // 0=assign, 7=remove
+    merc_kind: u16 = 0,
+    owner_id: u32 = 0,
+    merc_guid: u32 = 0,
+    name_id: u32 = 0,
+    seed: u32 = 0,
+
+    pub fn encode(self: AssignMerc, out: []u8) []u8 {
+        std.debug.assert(out.len >= SIZE);
+        out[0] = OPCODE;
+        out[1] = self.subtype;
+        std.mem.writeInt(u16, out[2..4], self.merc_kind, .little);
+        std.mem.writeInt(u32, out[4..8], self.owner_id, .little);
+        std.mem.writeInt(u32, out[8..12], self.merc_guid, .little);
+        std.mem.writeInt(u32, out[12..16], self.name_id, .little);
+        std.mem.writeInt(u32, out[16..20], self.seed, .little);
+        return out[0..SIZE];
+    }
+};
+
+/// 0x60 TownPortalState — 7-byte 1.14d packet setting portal destination area.
+/// `[0x60][state u8][area u8][portal_guid u32]` (translated to 12B UPD by wire adapter).
+pub const TownPortalState = struct {
+    pub const OPCODE: u8 = 0x60;
+    pub const SIZE: usize = 7;
+
+    state: u8 = 0,
+    area: u8 = 0,
+    portal_guid: u32 = 0,
+
+    pub fn encode(self: TownPortalState, out: []u8) []u8 {
+        std.debug.assert(out.len >= SIZE);
+        out[0] = OPCODE;
+        out[1] = self.state;
+        out[2] = self.area;
+        std.mem.writeInt(u32, out[3..7], self.portal_guid, .little);
+        return out[0..SIZE];
+    }
+};
+
+/// 0x82 PortalOwnership — 29-byte 1.14d packet assigning a Town Portal's owner and partner.
+/// `[0x82][owner_guid u32][owner_name[16]][local_id u32][remote_id u32]`.
+pub const PortalOwnership = struct {
+    pub const OPCODE: u8 = 0x82;
+    pub const SIZE: usize = 29;
+
+    owner_guid: u32 = 0,
+    owner_name: [16]u8 = @splat(0),
+    local_id: u32 = 0,
+    remote_id: u32 = 0xFFFFFFFF,
+
+    pub fn setOwnerName(self: *PortalOwnership, s: []const u8) void {
+        self.owner_name = @splat(0);
+        const n = @min(s.len, 15);
+        @memcpy(self.owner_name[0..n], s[0..n]);
+    }
+
+    pub fn encode(self: PortalOwnership, out: []u8) []u8 {
+        std.debug.assert(out.len >= SIZE);
+        out[0] = OPCODE;
+        std.mem.writeInt(u32, out[1..5], self.owner_guid, .little);
+        @memcpy(out[5..21], &self.owner_name);
+        std.mem.writeInt(u32, out[21..25], self.local_id, .little);
+        std.mem.writeInt(u32, out[25..29], self.remote_id, .little);
+        return out[0..SIZE];
+    }
+};
+
 /// 0x26 ChatMessage (event/chat) — cross-checked against D2GSPacketSrv0x26. Fixed 10-byte header
 /// `[id][msgType u8][unk2 u8][subType u8][unitGUID u32][unk8 u8][color u8]` then the sender name
 /// (NUL-terminated, max 16) then the message text (NUL-terminated, max 256). Wire size is variable.

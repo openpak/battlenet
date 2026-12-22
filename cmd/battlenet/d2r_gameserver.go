@@ -205,18 +205,28 @@ func serveGame(conn net.Conn) {
 			if burstSent {
 				player.walkTo(pkt)
 			}
-		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x16, 0x1A, 0x1C, 0x40, 0x56, 0x58:
+		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
+			0x16, 0x18, 0x1A, 0x1C, 0x20, 0x36, 0x40, 0x43, 0x54, 0x56, 0x58, 0x62:
 			if burstSent && engJoin != nil {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 					if id >= 0x05 && id <= 0x11 {
 						log.Printf("D2GS %s: combat cmd %#x -> 1.14d %#x", remote, id, raw[0])
-					} else if id == 0x16 || id == 0x1A || id == 0x1C || id == 0x40 || id == 0x56 || id == 0x58 {
-						log.Printf("D2GS %s: item/interact cmd %#x -> 1.14d %#x (%x)", remote, id, raw[0], raw)
+					} else if id == 0x16 || id == 0x18 || id == 0x1A || id == 0x1C || id == 0x20 || id == 0x36 || id == 0x40 || id == 0x43 || id == 0x54 || id == 0x56 || id == 0x58 || id == 0x62 {
+						log.Printf("D2GS %s: item/merc/interact cmd %#x -> 1.14d %#x (%x)", remote, id, raw[0], raw)
 					}
 					engineClientCmd(player.world.gameID, player.connID, raw)
+					if id == 0x16 || id == 0x18 || id == 0x1A || id == 0x1C || id == 0x20 || id == 0x36 || id == 0x43 || id == 0x54 || id == 0x56 || id == 0x58 || id == 0x62 {
+						if items, merc, ok := engineQueryState(player.world.gameID, player.connID); ok {
+							worldsMu.Lock()
+							player.char.Items = items
+							player.char.Merc = merc
+							worldsMu.Unlock()
+							updateCharacterState(player.subject, player.charID, items, merc)
+						}
+					}
 				}
 			}
-		case 0x38: // NPC menu action (trade, heal, gamble, repair)
+		case 0x38: // NPC menu action (trade, heal, gamble, repair, resurrect merc)
 			if burstSent {
 				worldsMu.Lock()
 				player.char.HP = player.char.MaxHP
@@ -226,6 +236,19 @@ func serveGame(conn net.Conn) {
 				worldsMu.Unlock()
 				if engJoin != nil {
 					engineClientHeal(player.world.gameID, player.connID)
+					if len(pkt) >= 9 {
+						npcID := binary.LittleEndian.Uint32(pkt[5:9])
+						// Resurrect dead merc if the player triggered a merc-captain menu action.
+						revive := []byte{0x62, byte(npcID), byte(npcID >> 8), byte(npcID >> 16), byte(npcID >> 24)}
+						engineClientCmd(player.world.gameID, player.connID, revive)
+						if items, merc, ok := engineQueryState(player.world.gameID, player.connID); ok {
+							worldsMu.Lock()
+							player.char.Items = items
+							player.char.Merc = merc
+							worldsMu.Unlock()
+							updateCharacterState(player.subject, player.charID, items, merc)
+						}
+					}
 				}
 				player.send(buildCharacterStats(c))
 			}
@@ -324,8 +347,8 @@ func serveGame(conn net.Conn) {
 			if burstSent {
 				player.handlePartyAction(pkt)
 			}
-		case 0x49, 0x4A, 0x43, 0x4C, 0x4D, 0x6F:
-			// Run toggle, unit release/entity request, quest log view, NPC target, frame marker: no reply required.
+		case 0x49, 0x4A, 0x4C, 0x4D, 0x6F:
+			// Run toggle, unit release, quest log view, NPC target, frame marker: no reply required.
 		default:
 			if traceBodies {
 				log.Printf("D2GS %s: client packet %#x %x", remote, id, pkt[1:])
@@ -347,7 +370,7 @@ var clientPacketSizes = map[byte]int{
 	0x37: 9, 0x38: 9, 0x39: 5, 0x3A: 5, 0x3B: 5, 0x3C: 9, 0x3D: 3, 0x3E: 1, 0x3F: 1, 0x40: 5,
 	0x41: 13, 0x42: 7, 0x43: 9, 0x44: 5, 0x47: 9, 0x49: 1, 0x4A: 1, 0x4B: 5, 0x4C: 3, 0x4D: 5,
 	0x4F: 6, 0x50: 30, 0x51: 17, 0x52: 13, 0x53: 21, 0x54: 21, 0x55: 29, 0x56: 21, 0x57: 29,
-	0x58: 21, 0x5A: 37, 0x5B: 25, 0x5C: 17, 0x5D: 98, 0x5E: 33, 0x5F: 25, 0x63: 25, 0x65: 13,
+	0x58: 21, 0x5A: 37, 0x5B: 25, 0x5C: 17, 0x5D: 98, 0x5E: 33, 0x5F: 25, 0x62: 5, 0x63: 25, 0x65: 13,
 	0x68: 45, 0x69: 1, 0x6B: 1, 0x6D: 13, 0x6F: 5,
 }
 

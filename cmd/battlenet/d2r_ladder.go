@@ -1,0 +1,437 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// Diablo II: Resurrected Ladder Seasons & Leaderboards.
+//
+// Two RPC surfaces work together:
+//   1. D2R-services (`classic.protocol.v1.leaderboard.Leaderboard`, hash 0x0b62a8a1):
+//      - GetServerTime (0x4b1c3b85) -> current unix timestamp
+//      - GetLeaderboardIds (0x7b9daa7c) -> active Season 1 leaderboard IDs
+//      - SetSeasonInfo (0xa723d9ac, server push after AuthSession) -> Season 1 metadata
+//   2. BGS Gateway (`bgs.protocol.leaderboard.v1.client.LeaderboardService`, hash 0x90f1f83d):
+//      - Methods 11..16 (GetRanks, GetRanksByPosition, GetRanksByPositionRange,
+//        GetRanksByEntityRange, GetRanksByEntityIds, GetRanksByClubId)
+//      serving live ranked Ladder characters (Flags & 0x40 != 0) from d2r_characters.
+
+const (
+	d2rLeaderboardHash       = uint32(0x0b62a8a1) // classic.protocol.v1.leaderboard.Leaderboard
+	d2rLeaderboardServerTime = uint32(0x4b1c3b85) // GetServerTime
+	d2rLeaderboardGetIds     = uint32(0x7b9daa7c) // GetLeaderboardIds
+	d2rLeaderboardSetSeason  = uint32(0xa723d9ac) // SetSeasonInfo (server push)
+
+	bgsLeaderboardHash = uint32(0x90f1f83d) // bgs.protocol.leaderboard.v1.client.LeaderboardService
+
+	currentLadderSeason = uint64(1)
+)
+
+// pushSeasonInfo pushes classic.protocol.v1.leaderboard.SetSeasonInfoRequest to
+// inform the client of the active Ladder season (Season 1).
+func pushSeasonInfo(s *gatewaySession) {
+	// SeasonInfo { 1: uint64 seasonId, 2: string name }
+	season1 := append(pbVarint(1, currentLadderSeason), pbBytes(2, []byte("Season 1"))...)
+	// SetSeasonInfoRequest { 1: repeated SeasonInfo, 2: uint64 currentSeason }
+	req := append(pbBytes(1, season1), pbVarint(2, currentLadderSeason)...)
+	s.send(d2rPush(d2rLeaderboardHash, d2rLeaderboardSetSeason, 4, req))
+	log.Printf("D2RSVC %s: pushed SetSeasonInfo (season=%d)", s.remote, currentLadderSeason)
+}
+
+// handleD2RLeaderboardRPC answers classic.protocol.v1.leaderboard.Leaderboard RPCs.
+func handleD2RLeaderboardRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
+	switch h.method {
+	case d2rLeaderboardServerTime:
+		return pbVarint(1, uint64(now().Unix())), true
+	case d2rLeaderboardGetIds:
+		// LeaderboardId { 1: uint64 id, 2: uint64 flags/type }
+		var out []byte
+		for _, entry := range [][2]uint64{
+			{1, 0}, // Softcore Expansion
+			{2, 1}, // Hardcore Expansion
+			{3, 2}, // Softcore Classic
+			{4, 3}, // Hardcore Classic
+		} {
+			idMsg := append(pbVarint(1, entry[0]), pbVarint(2, entry[1])...)
+			out = append(out, pbBytes(1, idMsg)...)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+type ladderFilter struct {
+	season      uint64
+	hasSeason   bool
+	hardcore    *bool
+	expansion   *bool
+	classFilter int // -1 = overall (all classes), 0..6 = specific class
+}
+
+var classNameToID = map[string]int{
+	"amazon":      0,
+	"ama":         0,
+	"sorceress":   1,
+	"sor":         1,
+	"necromancer": 2,
+	"nec":         2,
+	"paladin":     3,
+	"pal":         3,
+	"barbarian":   4,
+	"bar":         4,
+	"druid":       5,
+	"dru":         5,
+	"assassin":    6,
+	"ass":         6,
+}
+
+func parseLeaderboardFilter(leaderboardID string) ladderFilter {
+	f := ladderFilter{classFilter: -1}
+	low := strings.ToLower(leaderboardID)
+
+	if idx := strings.Index(low, "seasonid-"); idx >= 0 {
+		rest := low[idx+len("seasonid-"):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end > 0 {
+			if v, err := strconv.ParseUint(rest[:end], 10, 64); err == nil {
+				f.season = v
+				f.hasSeason = true
+			}
+		}
+	}
+
+	if idx := strings.Index(low, "class-"); idx >= 0 {
+		rest := low[idx+len("class-"):]
+		end := strings.IndexAny(rest, ".~_/ ")
+		tok := rest
+		if end >= 0 {
+			tok = rest[:end]
+		}
+		if id, ok := classNameToID[tok]; ok {
+			f.classFilter = id
+		} else if n, err := strconv.Atoi(tok); err == nil && n >= 0 && n <= 6 {
+			f.classFilter = n
+		}
+	}
+
+	// Hardcore vs Softcore mode tokens (e.g. gamemode-hcl, gamemode-scl, hardcore, softcore).
+	hcTrue, hcFalse := true, false
+	switch {
+	case strings.Contains(low, "hardcore") || strings.Contains(low, "gamemode-hc") || strings.Contains(low, "hcl"):
+		f.hardcore = &hcTrue
+	case strings.Contains(low, "softcore") || strings.Contains(low, "gamemode-sc") || strings.Contains(low, "scl"):
+		f.hardcore = &hcFalse
+	}
+
+	// Classic vs Expansion tokens (only filter when explicitly present).
+	expTrue, expFalse := true, false
+	switch {
+	case strings.Contains(low, "classic") && !strings.Contains(low, "exp"):
+		f.expansion = &expFalse
+	case strings.Contains(low, "expansion") || strings.Contains(low, "gamemode-exp") || strings.Contains(low, "lod"):
+		f.expansion = &expTrue
+	}
+	return f
+}
+
+func rankedLadderEntries(leaderboardID string) []d2rLadderChar {
+	f := parseLeaderboardFilter(leaderboardID)
+	if f.hasSeason && f.season != currentLadderSeason {
+		return nil
+	}
+	all := listAllLadderCharacters()
+	out := make([]d2rLadderChar, 0, len(all))
+	for _, entry := range all {
+		c := entry.Char
+		if f.classFilter >= 0 && int(c.Class) != f.classFilter {
+			continue
+		}
+		isHC := c.Flags&0x04 != 0
+		if f.hardcore != nil && isHC != *f.hardcore {
+			continue
+		}
+		isExp := c.Field4 == 2 || c.Flags&0x20 != 0
+		if f.expansion != nil && isExp != *f.expansion {
+			continue
+		}
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Char.Level != out[j].Char.Level {
+			return out[i].Char.Level > out[j].Char.Level
+		}
+		if out[i].Char.XP != out[j].Char.XP {
+			return out[i].Char.XP > out[j].Char.XP
+		}
+		return out[i].Char.ID < out[j].Char.ID
+	})
+	return out
+}
+
+// encodeLeaderboardRank encodes bgs.protocol.leaderboard.v1.Rank:
+//
+//	1: Identity user (AccountId + GameAccountHandle)
+//	2: string leaderboard_id
+//	3: string entity_id
+//	4: string battle_tag
+//	5: uint64 creation_time_ms
+//	6: uint64 position (1-based)
+//	7: Score { 1: string type ("experience"), 2: double value }
+//	8: bytes payload (classic.protocol.v1.leaderboard.LeaderboardPayload)
+//	9: uint64 version
+func encodeLeaderboardRank(leaderboardID string, pos uint64, entry d2rLadderChar) []byte {
+	c := entry.Char
+	acctNum, _ := strconv.ParseUint(entry.Subject, 10, 64)
+	battleTag := "OpenPak#0001"
+	if acctNum > 0 {
+		battleTag = fmt.Sprintf("OpenPak#%04d", acctNum%10000)
+	}
+
+	// bgs.protocol.account.v1.Identity { 1: AccountId{1: fixed32 id}, 2: GameAccountHandle }
+	acctID := pbFixed32U32(1, uint32(acctNum))
+	gaHandle := pbFixed32U32(1, uint32(acctNum))
+	gaHandle = append(gaHandle, pbFixed32U32(2, d2rProgram)...)
+	gaHandle = append(gaHandle, pbVarint(3, 1)...)
+	identity := append(pbBytes(1, acctID), pbBytes(2, gaHandle)...)
+
+	// Score { 1: string type, 2: double value (wire type 1 fixed64 IEEE754) }
+	scoreVal := float64(c.XP)
+	if scoreVal == 0 && c.Level > 1 {
+		scoreVal = float64(c.Level) * 1000
+	}
+	score := pbBytes(1, []byte("experience"))
+	score = append(score, pbFixed64Value(2, math.Float64bits(scoreVal))...)
+
+	// classic.protocol.v1.leaderboard.LeaderboardPayload { 1: class, 2: level, 3: flags, 4: charName }
+	payload := pbVarint(1, c.Class)
+	payload = append(payload, pbVarint(2, c.Level)...)
+	payload = append(payload, pbVarint(3, c.runtimeFlags())...)
+	payload = append(payload, pbBytes(4, []byte(c.Name))...)
+
+	rank := pbBytes(1, identity)
+	rank = append(rank, pbBytes(2, []byte(leaderboardID))...)
+	rank = append(rank, pbBytes(3, []byte(strconv.FormatUint(c.ID, 10)))...)
+	rank = append(rank, pbBytes(4, []byte(battleTag))...)
+	rank = append(rank, pbVarint(5, uint64(now().UnixMilli()))...)
+	rank = append(rank, pbVarint(6, pos)...)
+	rank = append(rank, pbBytes(7, score)...)
+	rank = append(rank, pbBytes(8, payload)...)
+	rank = append(rank, pbVarint(9, 1)...)
+	return rank
+}
+
+// handleBGSLeaderboardRPC serves bgs.protocol.leaderboard.v1.client.LeaderboardService
+// (hash 0x90f1f83d, methods 11..16).
+func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
+	var (
+		leaderboardID string
+		continuation  uint64
+		count         uint64
+		startPos      uint64
+		endPos        uint64
+		entityID      string
+		ranksAbove    uint64
+		ranksBelow    uint64
+		positions     []uint64
+		entityIDs     []string
+	)
+	for b := req; len(b) > 0; {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			break
+		}
+		b = b[n:]
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				b = nil
+				continue
+			}
+			leaderboardID = string(v)
+			b = b[m:]
+		case num == 2 && typ == protowire.VarintType:
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				b = nil
+				continue
+			}
+			switch method {
+			case 11, 16:
+				continuation = v
+			case 12:
+				positions = append(positions, v)
+			case 13:
+				startPos = v
+			}
+			b = b[m:]
+		case num == 2 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				b = nil
+				continue
+			}
+			switch method {
+			case 12: // packed repeated uint64 positions
+				for pb := v; len(pb) > 0; {
+					pv, pm := protowire.ConsumeVarint(pb)
+					if pm < 0 {
+						break
+					}
+					positions = append(positions, pv)
+					pb = pb[pm:]
+				}
+			case 14:
+				entityID = string(v)
+			case 15:
+				entityIDs = append(entityIDs, string(v))
+			}
+			b = b[m:]
+		case num == 3 && typ == protowire.VarintType:
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				b = nil
+				continue
+			}
+			switch method {
+			case 11:
+				count = v
+			case 13:
+				endPos = v
+			case 14:
+				ranksAbove = v
+			case 16:
+				continuation = v
+			}
+			b = b[m:]
+		case num == 4 && typ == protowire.VarintType:
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				b = nil
+				continue
+			}
+			if method == 14 {
+				ranksBelow = v
+			}
+			b = b[m:]
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				b = nil
+				continue
+			}
+			b = b[m:]
+		}
+	}
+
+	entries := rankedLadderEntries(leaderboardID)
+	total := uint64(len(entries))
+
+	switch method {
+	case 11: // GetRanks -> { 1: total_count, 2: continuation, 3: repeated Rank }
+		if count == 0 || count > 200 {
+			count = 100
+		}
+		start := int(continuation)
+		if start < 0 || start > len(entries) {
+			start = len(entries)
+		}
+		end := start + int(count)
+		if end > len(entries) {
+			end = len(entries)
+		}
+		var out []byte
+		out = append(out, pbVarint(1, total)...)
+		if end < len(entries) {
+			out = append(out, pbVarint(2, uint64(end))...)
+		}
+		for i := start; i < end; i++ {
+			out = append(out, pbBytes(3, encodeLeaderboardRank(leaderboardID, uint64(i+1), entries[i]))...)
+		}
+		return out
+
+	case 12: // GetRanksByPosition -> { 1: repeated Rank }
+		var out []byte
+		for _, pos := range positions {
+			if pos >= 1 && int(pos) <= len(entries) {
+				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, pos, entries[pos-1]))...)
+			}
+		}
+		return out
+
+	case 13: // GetRanksByPositionRange -> { 1: total_count, 2: repeated Rank }
+		if startPos == 0 {
+			startPos = 1
+		}
+		if endPos == 0 || endPos < startPos {
+			endPos = startPos + 99
+		}
+		var out []byte
+		out = append(out, pbVarint(1, total)...)
+		for pos := startPos; pos <= endPos && int(pos) <= len(entries); pos++ {
+			out = append(out, pbBytes(2, encodeLeaderboardRank(leaderboardID, pos, entries[pos-1]))...)
+		}
+		return out
+
+	case 14: // GetRanksByEntityRange -> { 1: repeated Rank }
+		targetIdx := -1
+		for i, e := range entries {
+			if strconv.FormatUint(e.Char.ID, 10) == entityID || e.Char.Name == entityID {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			return nil
+		}
+		lo := targetIdx - int(ranksAbove)
+		if lo < 0 {
+			lo = 0
+		}
+		hi := targetIdx + int(ranksBelow)
+		if hi >= len(entries) {
+			hi = len(entries) - 1
+		}
+		var out []byte
+		for i := lo; i <= hi; i++ {
+			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i+1), entries[i]))...)
+		}
+		return out
+
+	case 15: // GetRanksByEntityIds -> { 1: repeated Rank }
+		wanted := map[string]bool{}
+		for _, id := range entityIDs {
+			wanted[id] = true
+		}
+		var out []byte
+		for i, e := range entries {
+			idStr := strconv.FormatUint(e.Char.ID, 10)
+			if wanted[idStr] || wanted[e.Char.Name] {
+				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i+1), e))...)
+			}
+		}
+		return out
+
+	case 16: // GetRanksByClubId -> { 1: repeated Rank, 2: continuation }
+		var out []byte
+		for i, e := range entries {
+			if i >= 100 {
+				break
+			}
+			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i+1), e))...)
+		}
+		return out
+	}
+	return nil
+}

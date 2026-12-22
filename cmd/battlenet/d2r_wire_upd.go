@@ -168,11 +168,27 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 		off += n
 		op := pkt[0]
 		switch op {
-		case 0x03, 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x60, 0x70, 0x80, 0x81, 0x82, 0x83, 0xAF, 0xB0, 0xB4:
+		case 0x03, 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x70, 0x80, 0x83, 0xAF, 0xB0, 0xB4:
 			// Invalid/incompatible in UPD, or 0x03 LoadAct owned exclusively by
 			// Go's join burst / cross-act dispatchEngineLevelRooms (a stray 0x03
 			// mid-act without 0x04 LoadDone tears down the client world).
 			continue
+		case 0x60: // TownPortalState: 1.14d 7B -> UPD 12B (0x2e9c50 -> 0x4a6f70)
+			b := make([]byte, 12)
+			copy(b[:7], pkt[:7])
+			out = append(out, b...)
+		case 0x81: // AssignMerc: 1.14d 20B -> UPD 24B (0x2ec100, trailing u32 exp)
+			b := make([]byte, 24)
+			copy(b[:20], pkt[:20])
+			out = append(out, b...)
+		case 0x82: // PortalOwnership: 1.14d 29B -> UPD 80B (0x2ec150, ownerName[61])
+			b := make([]byte, 80)
+			b[0] = 0x82
+			copy(b[1:5], pkt[1:5])   // ownerUnitId
+			copy(b[5:21], pkt[5:21]) // ownerName (NUL-padded in 61-byte field)
+			copy(b[0x42:0x46], pkt[21:25])
+			copy(b[0x46:0x4A], pkt[25:29])
+			out = append(out, b...)
 		case 0x09: // AssignLevelWarp: UPD requires unitType == 5 (UNIT_TILE); drop bogus object warps
 			if pkt[1] == 5 {
 				wx := binary.LittleEndian.Uint16(pkt[7:9])
@@ -449,6 +465,49 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			copy(out[5:9], pkt[1:5])
 		}
 		return out
+	case 0x18: // PutItemInBuffer (17B UPD = 17B 1.14d: [18 | u32 itemId | u32 x | u32 y | u32 container])
+		if len(pkt) < 17 {
+			return nil
+		}
+		return append([]byte(nil), pkt[:17]...)
+	case 0x54: // Controller Quick-Move (21B UPD: [54 | u32 itemId@1 | u32 src@5 | u32 srcPage@9 | u32 dst@13 | u16 x@17 | u16 y@19] -> 17B 1.14d 0x18)
+		if len(pkt) < 21 {
+			return nil
+		}
+		out := make([]byte, 17)
+		out[0] = 0x18
+		copy(out[1:5], pkt[1:5]) // itemId
+		binary.LittleEndian.PutUint32(out[5:9], uint32(binary.LittleEndian.Uint16(pkt[17:19])))
+		binary.LittleEndian.PutUint32(out[9:13], uint32(binary.LittleEndian.Uint16(pkt[19:21])))
+		dstContainer := binary.LittleEndian.Uint32(pkt[13:17])
+		// Client quick-move container ids: 0=inventory, 3=cube, 4=personal stash (also accept page_raw 5 -> 4).
+		if dstContainer == 5 {
+			dstContainer = 4
+		}
+		binary.LittleEndian.PutUint32(out[13:17], dstContainer)
+		return out
+	case 0x20: // UseItem (variable UPD: [20 | u32 itemId@1 | ...] -> 13B 1.14d: [20 | u32 itemId@1 | u32 x@5 | u32 y@9])
+		if len(pkt) < 5 {
+			return nil
+		}
+		out := make([]byte, 13)
+		out[0] = 0x20
+		copy(out[1:5], pkt[1:5])
+		return out
+	case 0x36: // HireMerc (17B UPD: [36 | u32 npcId@1 | u16 mercId@5 | ...] -> 9B 1.14d: [36 | u32 npcId@1 | u32 mercId@5])
+		if len(pkt) < 7 {
+			return nil
+		}
+		out := make([]byte, 9)
+		out[0] = 0x36
+		copy(out[1:5], pkt[1:5])
+		binary.LittleEndian.PutUint32(out[5:9], uint32(binary.LittleEndian.Uint16(pkt[5:7])))
+		return out
+	case 0x62: // ResurrectMerc (5B -> 5B: [62 | u32 npcId@1])
+		if len(pkt) < 5 {
+			return nil
+		}
+		return append([]byte(nil), pkt[:5]...)
 	case 0x43: // Controller target interact / ground pickup (9B UPD: [43 | u32 unitType@1 | u32 unitId@5])
 		if len(pkt) < 9 {
 			return nil
