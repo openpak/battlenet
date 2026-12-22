@@ -139,3 +139,70 @@ func TestTwoPlayersShareTown(t *testing.T) {
 	a.Close()
 	c.Close()
 }
+
+func TestDispatchEngineLevelRoomsSameActWarp(t *testing.T) {
+	w := &gsWorld{
+		gameID:  9901,
+		players: make(map[uint32]*gsPlayer),
+		byConn:  make(map[uint32]*gsPlayer),
+	}
+	oldRoom := engineRoom{TileX: 4512, TileY: 1312, Area: 35, TileW: 12, TileH: 12}
+	newRoom := engineRoom{TileX: 4524, TileY: 1624, Area: 36, TileW: 12, TileH: 12}
+	p := &gsPlayer{
+		id:          43,
+		connID:      1,
+		world:       w,
+		out:         make(chan []byte, 4),
+		act:         0,
+		levelID:     35,
+		x:           22579,
+		y:           6583,
+		ready:       true,
+		char:        d2rCharacter{Name: "Destinova", Class: 1, Level: 30}.withDefaults(),
+		knownRooms:  map[engineRoom]bool{oldRoom: true},
+		activeRooms: map[engineRoom]bool{oldRoom: true},
+	}
+	w.players[p.id] = p
+	w.byConn[p.connID] = p
+
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() {
+		worldsMu.Lock()
+		delete(worlds, w.gameID)
+		worldsMu.Unlock()
+	}()
+
+	dispatchEngineLevelRooms(engineLevelRooms{
+		GameID:  w.gameID,
+		ConnID:  p.connID,
+		Act:     0,
+		LevelID: 36,
+		Seed:    0x76290d12,
+		X:       22644,
+		Y:       8144,
+		Rooms:   []engineRoom{newRoom},
+	})
+
+	wire := <-p.out
+	if len(wire) < 6+11+6 {
+		t.Fatalf("same-act warp payload too short: %d bytes (%x)", len(wire), wire)
+	}
+	// Must NOT emit S2C 0x03 LoadAct; must emit 0x07 AddRoom -> 0x15 ReassignPlayer(flag=1) -> 0x08 RemoveRoom.
+	if wire[0] != 0x07 || wire[5] != 36 {
+		t.Fatalf("expected leading 0x07 AddRoom(area=36), got %x", wire[:6])
+	}
+	r15 := wire[6:17]
+	if r15[0] != 0x15 || r15[1] != 0x00 ||
+		binary.LittleEndian.Uint32(r15[2:6]) != 43 ||
+		binary.LittleEndian.Uint16(r15[6:8]) != 22644 ||
+		binary.LittleEndian.Uint16(r15[8:10]) != 8144 ||
+		r15[10] != 0x01 {
+		t.Fatalf("unexpected 0x15 ReassignPlayer: %x", r15)
+	}
+	r08 := wire[17:23]
+	if r08[0] != 0x08 || r08[5] != 35 {
+		t.Fatalf("expected 0x08 RemoveRoom(area=35) after 0x15, got %x", r08)
+	}
+}

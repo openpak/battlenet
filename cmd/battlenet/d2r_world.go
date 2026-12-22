@@ -832,11 +832,16 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	if dy < 0 {
 		dy = -dy
 	}
-	// Seamless room streaming only works when walking across a shared outdoor border
-	// within the same act. Waypoint warps, indoor dungeon transitions, and act changes
-	// must perform a full 0x03 LoadAct reload so pLocalPlayer->pRoom1 binds cleanly.
+	// Seamless room streaming applies when walking across a shared outdoor border
+	// within the same act. Same-act warps (waypoints, dungeon stairs) stay inside
+	// the live act using 0x07 AddRoom -> 0x15 ReassignPlayer(flag=1) -> 0x08
+	// RemoveRoom (matching Blizzard's client warp state machine in S2C 0x15;
+	// sending 0x03 LoadAct mid-act tears down pAct while pLocalPlayer still
+	// references its previous room/warp). Cross-act transitions perform a full
+	// 0x03 LoadAct reload.
 	seamless := lr.Act == prevAct && dx <= 32 && dy <= 32 && isOutdoorLevel(prevLevelID) && isOutdoorLevel(lr.LevelID)
-	fullReload := !seamless
+	fullReload := lr.Act != prevAct
+	sameActWarp := lr.Act == prevAct && !seamless
 
 	p.act = lr.Act
 	p.levelID = lr.LevelID
@@ -845,18 +850,28 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	if fullReload {
 		clear(p.knownRooms)
 		clear(p.activeRooms)
+	} else if sameActWarp {
+		clear(p.knownRooms)
 	}
 	for _, rm := range lr.Rooms {
 		p.knownRooms[rm] = true
 	}
 	var addBuf, remBuf []byte
-	if fullReload && (len(lr.Rooms) <= 32 || (!isOutdoorLevel(lr.LevelID) && len(lr.Rooms) <= 64)) {
+	if (fullReload || sameActWarp) && (len(lr.Rooms) <= 32 || (!isOutdoorLevel(lr.LevelID) && len(lr.Rooms) <= 64)) {
 		// Load entire indoor dungeon floor or compact zone in one burst so no
 		// room/unit on the floor can ever be OOB.
 		for _, rm := range lr.Rooms {
 			if !p.activeRooms[rm] {
 				addBuf = append(addBuf, buildAddRoom07(rm.TileX, rm.TileY, rm.Area)...)
 				p.activeRooms[rm] = true
+			}
+		}
+		if sameActWarp {
+			for rm := range p.activeRooms {
+				if !p.knownRooms[rm] {
+					remBuf = append(remBuf, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
+					delete(p.activeRooms, rm)
+				}
 			}
 		}
 	} else {
@@ -869,7 +884,14 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		if destAdd, ok := p.ensureRoomForSubtileLocked(lr.X, lr.Y); ok && len(destAdd) > 0 {
 			addBuf = append(addBuf, destAdd...)
 		}
-		if !fullReload {
+		if sameActWarp {
+			for rm := range p.activeRooms {
+				if !p.knownRooms[rm] || roomRectDistTiles(rm, lr.X, lr.Y) > roomRemoveRadiusTiles {
+					remBuf = append(remBuf, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
+					delete(p.activeRooms, rm)
+				}
+			}
+		} else if !fullReload {
 			for rm := range p.activeRooms {
 				if roomRectDistTiles(rm, lr.X, lr.Y) > roomRemoveRadiusTiles {
 					remBuf = append(remBuf, buildRemoveRoom08(rm.TileX, rm.TileY, rm.Area)...)
@@ -881,7 +903,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	activeCount := len(p.activeRooms)
 	c := p.char
 	var peersOnLevel, peersOnPrevLevel []*gsPlayer
-	if fullReload && p.world != nil {
+	if (fullReload || sameActWarp) && p.world != nil {
 		for _, o := range p.world.players {
 			if o == p || !o.ready {
 				continue
@@ -895,8 +917,8 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	worldsMu.Unlock()
 
-	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d->%d reload=%v active=%d add=%d rem=%d pos=(%d,%d)",
-		p.id, prevAct, lr.Act, prevLevelID, lr.LevelID, fullReload, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
+	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d->%d reload=%v warp=%v active=%d add=%d rem=%d pos=(%d,%d)",
+		p.id, prevAct, lr.Act, prevLevelID, lr.LevelID, fullReload, sameActWarp, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
 
 	var out []byte
 	if fullReload {
@@ -929,12 +951,30 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 			out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
 			out = append(out, buildPlayerAlignmentA8(o.id)...)
 		}
+	} else if sameActWarp {
+		// Add destination rooms first so pRoom1 exists for S2C 0x15, then
+		// reassign local player (flag=1), then unload previous level's rooms.
+		out = append(out, addBuf...)
+		reassign := make([]byte, 11)
+		reassign[0] = 0x15
+		reassign[1] = 0x00 // UNIT_PLAYER
+		binary.LittleEndian.PutUint32(reassign[2:6], p.id)
+		binary.LittleEndian.PutUint16(reassign[6:8], lr.X)
+		binary.LittleEndian.PutUint16(reassign[8:10], lr.Y)
+		reassign[10] = 0x01 // warp / teleport snap
+		out = append(out, reassign...)
+		out = append(out, remBuf...)
+		out = append(out, buildCharacterStats(c)...)
+		for _, o := range peersOnLevel {
+			out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
+			out = append(out, buildPlayerAlignmentA8(o.id)...)
+		}
 	} else {
 		out = append(out, addBuf...)
 		out = append(out, remBuf...)
 	}
 	p.sendOrQueueEngine(out)
-	if fullReload {
+	if fullReload || sameActWarp {
 		for _, o := range peersOnLevel {
 			o.send(append(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y), buildPlayerAlignmentA8(p.id)...))
 		}
