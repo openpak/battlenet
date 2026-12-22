@@ -397,6 +397,8 @@ fn populateSingle(
         defer gpa.free(presets);
         for (presets) |pu| {
             if (pu.etype != 1) continue; // only monsters (eType==1); objects come via objpop
+            // Skip unresolved SuperUnique / MonPlace markers (>= 734) that are not valid MonStats rows.
+            if (pu.txt_file_no < 0 or pu.txt_file_no >= 734) continue;
             try spawns.append(gpa, .{
                 .class_id = pu.txt_file_no,
                 .x = pu.x + lox,

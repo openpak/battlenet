@@ -496,8 +496,8 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
         5 => if (ident) w.write(it.set_id, 12),
         6, 8 => { // rare / crafted: name prefix+suffix, then 3 empty prefix/suffix affix slots
             if (ident) {
-                w.write(0, 8);
-                w.write(0, 8);
+                w.write(if (it.rare_name1 != 0) it.rare_name1 else 156, 8);
+                w.write(if (it.rare_name2 != 0) it.rare_name2 else 1, 8);
             }
             var k: usize = 0;
             while (k < 3) : (k += 1) {
@@ -558,15 +558,95 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
 
     if (stream_version > 0x54 and it.quality == .set) w.write(0, 5); // set partial-list mask (no partials)
 
+    var emitted_groups: u8 = 0;
     var s: usize = 0;
     while (s < it.n_stats) : (s += 1) {
         const id = it.stats[s].id;
         if (id == 31 or id == 72 or id == 73) continue; // base stats — already written in the base section
+        if (statGroupIndex(id)) |gi| {
+            const bit = @as(u8, 1) << gi;
+            if (emitted_groups & bit != 0) continue;
+            emitted_groups |= bit;
+            writeStatGroup(w, it, gi);
+            continue;
+        }
         writeStat(w, it.stats[s]);
     }
     w.write(isc.STAT_LIST_TERMINATOR, 9); // base list terminator
     if (extended) w.write(isc.STAT_LIST_TERMINATOR, 9); // empty runeword extended list
     if (it.d2r_v105) w.write(0, 1);
+}
+
+fn statGroupIndex(id: u16) ?u3 {
+    return switch (id) {
+        17, 18 => 0,
+        48, 49 => 1,
+        50, 51 => 2,
+        52, 53 => 3,
+        54, 55, 56 => 4,
+        57, 58, 59 => 5,
+        else => null,
+    };
+}
+
+fn statReady(id: u16) bool {
+    const row = isc.get(id) orelse return false;
+    return row.save_bits > 0;
+}
+
+fn writeStatGroup(w: *BitWriter, it: *const Item, gi: u3) void {
+    switch (gi) {
+        0 => {
+            if (!statReady(17) or !statReady(18)) return;
+            const v17 = statValueOf(it, 17);
+            const v18 = if (statValueOf(it, 18) != 0) statValueOf(it, 18) else v17;
+            w.write(17, 9);
+            writeStatValue(w, 17, 0, v17);
+            writeStatValue(w, 18, 0, v18);
+        },
+        1 => {
+            if (!statReady(48) or !statReady(49)) return;
+            w.write(48, 9);
+            writeStatValue(w, 48, 0, statValueOf(it, 48));
+            writeStatValue(w, 49, 0, statValueOf(it, 49));
+        },
+        2 => {
+            if (!statReady(50) or !statReady(51)) return;
+            w.write(50, 9);
+            writeStatValue(w, 50, 0, statValueOf(it, 50));
+            writeStatValue(w, 51, 0, statValueOf(it, 51));
+        },
+        3 => {
+            if (!statReady(52) or !statReady(53)) return;
+            w.write(52, 9);
+            writeStatValue(w, 52, 0, statValueOf(it, 52));
+            writeStatValue(w, 53, 0, statValueOf(it, 53));
+        },
+        4 => {
+            if (!statReady(54) or !statReady(55) or !statReady(56)) return;
+            w.write(54, 9);
+            writeStatValue(w, 54, 0, statValueOf(it, 54));
+            writeStatValue(w, 55, 0, statValueOf(it, 55));
+            writeStatValue(w, 56, 0, statValueOf(it, 56));
+        },
+        5 => {
+            if (!statReady(57) or !statReady(58) or !statReady(59)) return;
+            w.write(57, 9);
+            writeStatValue(w, 57, 0, statValueOf(it, 57));
+            writeStatValue(w, 58, 0, statValueOf(it, 58));
+            writeStatValue(w, 59, 0, statValueOf(it, 59));
+        },
+        else => {},
+    }
+}
+
+fn writeStatValue(w: *BitWriter, id: u16, param: u32, value: i32) void {
+    const row = isc.get(id) orelse return;
+    if (row.save_bits == 0) return;
+    if (row.save_param_bits > 0) w.write(param & 0xFFFF, @intCast(row.save_param_bits));
+    const max_raw: i64 = (@as(i64, 1) << @intCast(@min(row.save_bits, 31))) - 1;
+    const raw64 = std.math.clamp(@as(i64, value >> @intCast(row.valshift)) + @as(i64, row.save_add), 0, max_raw);
+    w.write(@intCast(raw64), @intCast(row.save_bits));
 }
 
 /// The value of stat `id` on the item, or 0 when absent.
@@ -604,13 +684,57 @@ pub fn writeItemInto(bytes: []u8, it: *const Item) usize {
 }
 
 /// Encode one generic stat (id, optional param, then the value bits) — the inverse of addGeneric.
-/// The host's mods come from single-stat property funcs, so no grouped min/max damage ids appear here.
 fn writeStat(w: *BitWriter, s: Stat) void {
     const row = isc.get(s.id) orelse return;
+    if (row.save_bits == 0) return;
     w.write(s.id, 9);
-    if (row.save_param_bits > 0) w.write(s.param & 0xFFFF, @intCast(row.save_param_bits));
-    const raw: i32 = (s.value >> @intCast(row.valshift)) +% row.save_add;
-    w.write(@bitCast(raw), @intCast(row.save_bits));
+    writeStatValue(w, s.id, s.param, s.value);
+}
+
+test "writeItem round-trips grouped enhanced and elemental damage stats through parse" {
+    const d2data = @import("d2-data");
+    const tbl =
+        "Stat\tID\tSave Bits\tSave Param Bits\tSave Add\tValShift\n" ++
+        "strength\t0\t8\t0\t32\t0\n" ++
+        "item_maxdamage_percent\t17\t9\t0\t0\t0\n" ++
+        "item_mindamage_percent\t18\t9\t0\t0\t0\n" ++
+        "firemindam\t48\t8\t0\t0\t0\n" ++
+        "firemaxdam\t49\t9\t0\t0\t0\n" ++
+        "coldmindam\t54\t8\t0\t0\t0\n" ++
+        "coldmaxdam\t55\t9\t0\t0\t0\n" ++
+        "coldlength\t56\t8\t0\t0\t0\n";
+    try d2data.setOverride("ItemStatCost", tbl);
+    defer d2data.clearOverrides();
+    try isc.install(std.heap.page_allocator);
+    defer isc.uninstall();
+
+    var buf: [64]u8 = @splat(0);
+    var it = Item{ .flags = flag.IDENTIFIED, .version = 0x60, .dest = 3, .on_ground = true, .x = 12, .y = 34, .ilvl = 25, .quality = .magic, .prefix = 2, .suffix = 4 };
+    it.code = .{ 'r', 'i', 'n', 0 };
+    it.code_len = 3;
+    it.stats[0] = .{ .id = 17, .value = 35 }; // item_maxdamage_percent
+    it.stats[1] = .{ .id = 18, .value = 35 }; // item_mindamage_percent
+    it.stats[2] = .{ .id = 48, .value = 5 }; // firemindam
+    it.stats[3] = .{ .id = 49, .value = 12 }; // firemaxdam
+    it.stats[4] = .{ .id = 54, .value = 3 }; // coldmindam
+    it.stats[5] = .{ .id = 55, .value = 9 }; // coldmaxdam
+    it.stats[6] = .{ .id = 56, .value = 75 }; // coldlength
+    it.stats[7] = .{ .id = 0, .value = 4 }; // strength
+    it.n_stats = 8;
+
+    var w = BitWriter.init(&buf);
+    writeItem(&w, &it);
+    var r = BitReader.init(&buf);
+    const got = parse(&r);
+    try std.testing.expectEqual(@as(u32, @intCast(w.bit_pos)), @as(u32, @intCast(r.bit_pos)));
+    try std.testing.expectEqual(@as(i32, 35), statOf(&got, 17));
+    try std.testing.expectEqual(@as(i32, 35), statOf(&got, 18));
+    try std.testing.expectEqual(@as(i32, 5), statOf(&got, 48));
+    try std.testing.expectEqual(@as(i32, 12), statOf(&got, 49));
+    try std.testing.expectEqual(@as(i32, 3), statOf(&got, 54));
+    try std.testing.expectEqual(@as(i32, 9), statOf(&got, 55));
+    try std.testing.expectEqual(@as(i32, 75), statOf(&got, 56));
+    try std.testing.expectEqual(@as(i32, 4), statOf(&got, 0));
 }
 
 test "writeItem round-trips a magic ring through parse" {

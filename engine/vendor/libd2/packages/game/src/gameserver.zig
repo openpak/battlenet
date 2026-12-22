@@ -4029,6 +4029,10 @@ pub const GameInstance = struct {
         it.suffix = si.drop.suffix_id;
         it.unique_id = si.drop.unique_id;
         it.set_id = si.drop.set_id;
+        if (it.quality == .rare or it.quality == .crafted) {
+            it.rare_name1 = @intCast(156 + (si.item_seed % 46));
+            it.rare_name2 = @intCast(1 + ((si.item_seed >> 8) % 155));
+        }
         if (dest == 3 or dest == 5) {
             it.on_ground = true;
             it.x = a;
@@ -4045,7 +4049,11 @@ pub const GameInstance = struct {
         self.rolledItemStats(&stats, si);
         for (stats.items) |rs| {
             if (it.n_stats >= items.wire.MAX_STATS or rs.stat < 0) continue;
-            it.stats[it.n_stats] = .{ .id = @intCast(rs.stat), .value = rs.value };
+            it.stats[it.n_stats] = .{
+                .id = @intCast(rs.stat),
+                .param = @intCast(std.math.clamp(rs.layer, 0, 65535)),
+                .value = rs.value,
+            };
             it.n_stats += 1;
         }
         return items.wire.writeItemInto(out, &it);
