@@ -186,6 +186,23 @@ func TestDeathReturn(t *testing.T) {
 	default:
 		t.Fatal("missing recovery warp")
 	}
+	if !p.awaitingSpawn || p.spawnRetry.IsZero() {
+		t.Fatal("missing spawn confirmation")
+	}
+	advanceDeaths(p.spawnRetry)
+	if len(p.out) != 1 || !bytes.Equal(<-p.out, playerReassign(p.id, rooms[0].X, rooms[0].Y)) {
+		t.Fatal("expected one delayed snap")
+	}
+	if p.acceptMove(p.x+100, p.y, p.x+100, p.y) || p.x != rooms[0].X || p.spawnRetry.IsZero() {
+		t.Fatal("accepted old location")
+	}
+	if !p.acceptMove(p.x, p.y, p.x+1, p.y) || p.awaitingSpawn || !p.spawnRetry.IsZero() {
+		t.Fatal("town movement did not cancel retry")
+	}
+	advanceDeaths(time.Now().Add(time.Second))
+	if len(p.out) != 0 {
+		t.Fatal("snap after movement")
+	}
 	for _, msg := range pkts {
 		dispatchEngineS2C(msg)
 	}

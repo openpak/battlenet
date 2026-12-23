@@ -934,6 +934,11 @@ death site. The 0x15 handler calls 0x45fa10 and 0x4b63c0, which
 skip position updates for modes 0 and 17 at 0x45fc70 and 0x4b645c.
 From v0.18.7, same-act recovery adds town rooms, sends action 7,
 reassigns the local player with 0x15 and then removes old rooms.
+Harbor still reported the old coordinates after this sequence. Starting
+in v0.18.8 the gateway repeats the assignment after 500 ms unless movement
+already confirmed arrival. While waiting it discards movement originating
+more than 32 subtiles away on either axis and schedules one more assignment
+after 250 ms if needed. A new area or engine teleport cancels the retry.
 
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages

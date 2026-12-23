@@ -68,6 +68,8 @@ type gsPlayer struct {
 	diedAt        time.Time
 	deathFinal    bool
 	returning     bool
+	awaitingSpawn bool
+	spawnRetry    time.Time
 	waypointOpen  bool
 	partyID       uint16
 	invitedBy     map[uint32]bool     // sender unit ids that invited this player
@@ -429,7 +431,9 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	if !eng && !inTown(x, y) {
 		return
 	}
-	p.setPos(x, y)
+	if !p.acceptMove(x, y, x, y) {
+		return
+	}
 	if eng {
 		engineClientPos(p.world.gameID, p.connID, x, y)
 		p.syncRoomWindow(x, y)
@@ -453,7 +457,9 @@ func (p *gsPlayer) walkTo(pkt []byte) {
 	if !eng && (!inTown(tx, ty) || !inTown(cx, cy)) {
 		return
 	}
-	p.setPos(tx, ty)
+	if !p.acceptMove(cx, cy, tx, ty) {
+		return
+	}
 	if eng {
 		if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 			engineClientCmd(p.world.gameID, p.connID, raw)
@@ -691,10 +697,34 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 	p.char.CurrentAct = snap.CurrentAct
 }
 
-func (p *gsPlayer) setPos(x, y uint16) {
+// A movement includes the client's current position. Never let a delayed
+// report from the death site take the character straight back out of town.
+func (p *gsPlayer) acceptMove(cx, cy, x, y uint16) bool {
 	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	if p.dead || p.returning {
+		return false
+	}
+	if p.awaitingSpawn {
+		dx, dy := int(cx)-int(p.x), int(cy)-int(p.y)
+		if dx < -32 || dx > 32 || dy < -32 || dy > 32 {
+			if p.spawnRetry.IsZero() {
+				p.spawnRetry = time.Now().Add(250 * time.Millisecond)
+			}
+			return false
+		}
+		p.awaitingSpawn = false
+		p.spawnRetry = time.Time{}
+	}
 	p.x, p.y = x, y
-	worldsMu.Unlock()
+	return true
+}
+
+func playerReassign(id uint32, x, y uint16) []byte {
+	b := binary.LittleEndian.AppendUint32([]byte{0x15, 0}, id)
+	b = binary.LittleEndian.AppendUint16(b, x)
+	b = binary.LittleEndian.AppendUint16(b, y)
+	return append(b, 1)
 }
 
 // worldPlayerInfo snapshots the live players in a game for GameDetail.
@@ -951,6 +981,11 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	seamless := !returned && lr.Act == prevAct && dx <= 32 && dy <= 32 && isOutdoorLevel(prevLevelID) && isOutdoorLevel(lr.LevelID)
 	fullReload := lr.Act != prevAct
+	p.awaitingSpawn = returned && !fullReload
+	p.spawnRetry = time.Time{}
+	if p.awaitingSpawn {
+		p.spawnRetry = time.Now().Add(500 * time.Millisecond)
+	}
 	sameActWarp := lr.Act == prevAct && !seamless
 
 	p.act = lr.Act
@@ -1067,18 +1102,11 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		// Add destination rooms first so pRoom1 exists for S2C 0x15, then
 		// reassign local player (flag=1), then unload previous level's rooms.
 		out = append(out, addBuf...)
-		reassign := make([]byte, 11)
-		reassign[0] = 0x15
-		reassign[1] = 0x00 // UNIT_PLAYER
-		binary.LittleEndian.PutUint32(reassign[2:6], p.id)
-		binary.LittleEndian.PutUint16(reassign[6:8], lr.X)
-		binary.LittleEndian.PutUint16(reassign[8:10], lr.Y)
-		reassign[10] = 0x01 // warp / teleport snap
 		if returned {
 			// The client ignores position changes while dying or dead (0x45fc70).
 			out = append(out, playerStopMode(p.id, lr.X, lr.Y, 7, 128)...)
 		}
-		out = append(out, reassign...)
+		out = append(out, playerReassign(p.id, lr.X, lr.Y)...)
 		out = append(out, remBuf...)
 		out = append(out, buildCharacterStats(c)...)
 		for _, o := range peersOnLevel {
@@ -1136,6 +1164,10 @@ func advanceDeaths(now time.Time) {
 			continue
 		}
 		for _, p := range w.players {
+			if p.awaitingSpawn && !p.dead && !p.spawnRetry.IsZero() && !now.Before(p.spawnRetry) {
+				p.spawnRetry = time.Time{}
+				p.send(playerReassign(p.id, p.x, p.y))
+			}
 			if !p.dead || p.returning || p.diedAt.IsZero() {
 				continue
 			}
@@ -1243,6 +1275,8 @@ func dispatchEngineS2C(msg engineS2C) {
 			if _, ok := p.ensureRoomForSubtileLocked(ux, uy); ok {
 				p.x = ux
 				p.y = uy
+				p.awaitingSpawn = false
+				p.spawnRetry = time.Time{}
 			}
 		}
 		off += n
