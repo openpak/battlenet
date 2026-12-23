@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.3 — 2026-12-23
+
+- Use walk mode for moving monsters and send the attacking unit with the player death animation.
+- Attribute melee, direct spell and explosion damage to the attacking monster.
+
 ## v0.18.2 — 2026-12-23
 
 - Handle the controller Y drop command, validate the source page and position, and reject stale drops.

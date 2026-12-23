@@ -1518,11 +1518,16 @@ pub const GameInstance = struct {
                 if (unit.unit_type == .player and !unit.isAlive() and inRange(px, py, unit.x, unit.y)) {
                     const last = c.known.getPtr(guid).?;
                     if (last[0] != 0xffff) {
-                        var death: [13]u8 = @splat(0);
-                        death[0] = 0x0d; // player mode zero = death
+                        // Mode zero looks up the killer by type and GUID.
+                        // A coordinate-only stop would put x in the unit-type slot.
+                        const attacker = ls.units.getPtr(unit.last_attacker);
+                        var death: [16]u8 = @splat(0);
+                        death[0] = 0x10;
                         std.mem.writeInt(u32, death[2..6], guid, .little);
-                        std.mem.writeInt(u16, death[7..9], clampU16(unit.x), .little);
-                        std.mem.writeInt(u16, death[9..11], clampU16(unit.y), .little);
+                        death[7] = if (attacker) |killer| @backingInt(killer.unit_type) else 1;
+                        std.mem.writeInt(u32, death[8..12], if (attacker != null) unit.last_attacker else 0xffffffff, .little);
+                        std.mem.writeInt(u16, death[12..14], clampU16(unit.x), .little);
+                        std.mem.writeInt(u16, death[14..16], clampU16(unit.y), .little);
                         pw.appendBytes(&death);
                         last[0] = 0xffff;
                     }
@@ -1575,7 +1580,7 @@ pub const GameInstance = struct {
                         var move: [22]u8 = @splat(0);
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
-                        move[5] = 1;
+                        move[5] = 2; // MonMode WL (1 is neutral)
                         std.mem.writeInt(u16, move[6..8], x, .little);
                         std.mem.writeInt(u16, move[8..10], y, .little);
                         std.mem.writeInt(u16, move[10..12], last[0], .little);
@@ -4117,6 +4122,7 @@ pub const GameInstance = struct {
             if (dx * dx + dy * dy > r2) continue;
             const fire = sim.combat.applyDamageComponent(half, .fire, u).applied;
             const phys = sim.combat.applyDamageComponent(hit.rolled - half, .none, u).applied;
+            if (fire + phys > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, fire + phys);
         }
         _ = ls.units.remove(corpse_guid);
@@ -4138,6 +4144,7 @@ pub const GameInstance = struct {
             const dy: i64 = u.y - m.y;
             if (dx * dx + dy * dy > r2) continue;
             const dmg = self.combat_seed.rollBetween(min, @max(1, max));
+            if (dmg > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, dmg);
         }
         m.setLife(0);
@@ -4389,6 +4396,7 @@ pub const GameInstance = struct {
                     const bf: i32 = if (t.unit_type == .player and t.class_id <= 6) sim.derive.charStats(@fromBackingInt(@intCast(@as(u8, @intCast(t.class_id))))).block_factor else 0;
                     const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, bf);
                     if (res.hit and !res.blocked) {
+                        if (res.damage > 0) t.last_attacker = guid;
                         sim.combat.applyToLife(t, res.damage);
                         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
                             for (self.clients.items) |victim| {
@@ -4574,7 +4582,7 @@ pub const GameInstance = struct {
             else => {
                 const before = t.life();
                 _ = sim.skill.applyOutcome(out, t);
-                if (m.isPet() and t.life() < before) t.last_attacker = m.owner_id;
+                if (t.life() < before) t.last_attacker = if (m.isPet()) m.owner_id else m.unit_id;
                 return true;
             },
         }

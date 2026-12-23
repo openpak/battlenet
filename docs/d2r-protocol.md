@@ -905,7 +905,13 @@ and character stats together after transactions and on exit.
 
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C and cues
-use 0x2C when the data pack maps a sound. Player death and revival use 0x0D.
+use 0x2C when the data pack maps a sound. Monster walk mode is 2 (WL). Mode 1 is neutral. For player death the
+mode-zero callback at 0x49fc28 reads a unit type and GUID. The 0x0D
+stop handler supplied coordinates in these fields. Use the 16-byte 0x10
+unit-target handler at 0x2e6ff0 with player GUID at 2, mode zero at 6,
+killer type at 7, killer GUID at 8 and position at 12 and 14. Use the
+invalid GUID when the source has despawned. The standing transition
+still uses 0x0D.
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages
 on v0.18.0. The Switch sender at 0x3b9e1c writes the GUID at 1, an
