@@ -1092,8 +1092,8 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 				out = append(out, buildUpdateSkill21(p.id, skillID, lvl)...)
 			}
 		}
-		out = append(out, buildQuestList52(c.Quests)...)
-		out = append(out, buildQuestUpdate28(c.Quests)...)
+		out = append(out, buildQuestList52(c.clientQuests())...)
+		out = append(out, buildQuestUpdate28(c.clientQuests())...)
 		out = append(out, buildQuestAvailability5E()...)
 		out = append(out, 0x04) // LoadDone
 		out = append(out, pong(nil)...)
@@ -1234,7 +1234,8 @@ func dispatchEngineS2C(msg engineS2C) {
 			unlock = discoverWaypoint(&p.char.Waypoints, p.levelID) || unlock
 			copy(raw[5:17], p.char.Waypoints[:])
 		case 0x28:
-			copy(raw[7:103], p.char.Quests[:])
+			q := p.char.clientQuests()
+			copy(raw[7:103], q[:])
 		case 0x18:
 			p.char.HP = readBitsLE(raw, 8, 15)
 			p.char.Mana = readBitsLE(raw, 23, 15)
@@ -1343,9 +1344,14 @@ func dispatchEngineEvent(ev engineEvent) {
 		}
 		worldsMu.Lock()
 		p.char.QuestStages[p.world.difficulty][ev.Arg1] |= byte(ev.Arg2)
+		q := p.char.clientQuests()
 		p.char.Items, p.char.Merc = items, merc
 		worldsMu.Unlock()
 		saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
+		if ev.Arg2&128 != 0 && (ev.Arg1 == 3 || ev.Arg1 == 35 || ev.Arg1 == 38) {
+			p.send(buildQuestList52(q))
+			p.send(buildQuestUpdate28(q))
+		}
 	case engEventQuest:
 		if ev.Arg1 >= 48 || ev.Arg2 > 65535 {
 			return
@@ -1362,8 +1368,8 @@ func dispatchEngineEvent(ev engineEvent) {
 		c := p.char
 		worldsMu.Unlock()
 		saveCharacterState(p.subject, p.charID, snap, c.Progression, &items, merc, p.world.difficulty, &c.Quests)
-		p.send(buildQuestList52(c.Quests))
-		p.send(buildQuestUpdate28(c.Quests))
+		p.send(buildQuestList52(c.clientQuests()))
+		p.send(buildQuestUpdate28(c.clientQuests()))
 		p.send(buildCharacterStats(c))
 	case engEventActClear:
 		actNum := ev.Arg1
@@ -1378,6 +1384,7 @@ func dispatchEngineEvent(ev engineEvent) {
 			p.char.Progression = prog
 		}
 		q := p.char.Quests
+		visible := p.char.clientQuests()
 		if actNum < 5 && (actNum < 4 || step == 5) {
 			discoverWaypoint(&p.char.Waypoints, townLevelForAct(byte(actNum)))
 		}
@@ -1385,8 +1392,8 @@ func dispatchEngineEvent(ev engineEvent) {
 		worldsMu.Unlock()
 		saveWaypoints(p.subject, p.charID, wp, p.world.difficulty)
 		updateCharacterQuests(p.subject, p.charID, q, prog, p.world.difficulty)
-		p.send(buildQuestList52(q))
-		p.send(buildQuestUpdate28(q))
+		p.send(buildQuestList52(visible))
+		p.send(buildQuestUpdate28(visible))
 		emitD2RActClear(p.subject, actNum, diff)
 	}
 }

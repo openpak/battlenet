@@ -900,7 +900,7 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-247-byte records including wear, modifiers, sockets and ethereal status. A successful load echoes the game and connection
+263-byte records including wear, modifiers, sockets, ethereal status and the personalization name. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -1065,6 +1065,42 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Quest item services in v0.18.12
+
+The Switch panel at 0x3ae530 submits through 0x431600. The 28-byte
+rows at 0x2097fa8 map NPC class (u16 at 0) to service (byte 11).
+Charsi 154 selects 1, Larzuk 511 selects 2 and Anya 512 selects 3.
+At 0x4317c4 the sender selects 0x2e and length 21 (`cc058052 a1028052`).
+The stores at 0x4317ac and 0x4317d4–0x4317e4 write five little-endian
+u32s at 1, 5, 9, 13 and 17. They carry the service, active NPC GUID,
+item GUID, placement flag and packed inventory x/y. The original slot
+stays reserved when no free rectangle is available.
+
+Only a living nearby player with the matching active NPC may use an
+earned reward on an owned inventory weapon or armor piece. Charsi
+requires level 8 and rolls a rare at character level plus four, capped
+at 99. Larzuk applies the 1–25, 26–40 and 41+ item level bands and
+limits sockets by base type and dimensions. Magic gear rolls one or two
+within that limit. Rare, crafted, set and unique gear get one.
+See the [imbue rules](https://www.mannm.org/d2library/faqtoids/imbue_eng.html)
+and [socket rules](https://d2runewizard.com/articles/mechanics/how-to-socket-an-item).
+
+The client passes version 0x69 at 0x469f00. At 0x57dc0c the item
+reader selects eight bits per character for versions at least 0x62
+(`1f890171 e8008052 0835889a`). Set flag 0x01000000 and include the
+NUL-terminated name after quality and runeword data. The internal
+item record appends 16 bytes at offset 247. Upgrade both processes
+together. The engine rejects mismatched lengths before restoring gear.
+Existing JSON records default to an empty name.
+
+Store the objective completion separately from stage bit 7 in slots
+3, 35 and 38. Expose reward pending (2) until the item and spent bit
+are checkpointed together for this difficulty. Earlier completions
+without a spent bit can claim once. Harrogath uses Objects.txt anchors
+543, 459 and 461. Each player sees Nihlathak until rescuing Anya and
+Anya afterwards. Engine tests cover the requests and item updates.
+The console panel transitions still need a client trace.
+
 ### Personal gold and shops in v0.18.11
 
 - C2S 0x47 is nine bytes. At 0xc55760 (`e8088052`) the sender selects

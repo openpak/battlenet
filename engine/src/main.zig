@@ -529,7 +529,8 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
     writeFrame(EVT_LEVEL_ROOMS, buf.items);
 }
 
-const item_record_size = 55 + 6 * 32;
+const name_offset = 55 + 6 * 32;
+const item_record_size = name_offset + 16;
 fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
     var rec: [item_record_size]u8 = @splat(0);
     rec[26] = si.wear;
@@ -539,6 +540,7 @@ fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)
     std.mem.writeInt(u16, rec[50..52], d.craft_recipe, .little);
     rec[52] = d.level_penalty;
     std.mem.writeInt(u16, rec[53..55], d.runeword, .little);
+    @memcpy(rec[name_offset..], &d.personalized);
     for (d.fillers, 0..) |f, i| @memcpy(rec[55 + i * 32 ..][0..32], &f.bytes);
     const mods = d.rare_prefix_ids ++ d.rare_suffix_ids ++ [_]u16{ d.rare_prefix_name, d.rare_suffix_name, d.auto_prefix_id, d.quality_id, d.low_quality_id };
     for (mods, 0..) |id, j| std.mem.writeInt(u16, rec[27 + j * 2 ..][0..2], id, .little);
@@ -901,6 +903,8 @@ pub fn main() !void {
                         // Hosted gold commands retain the Switch balance fields.
                         if (cmd_bytes[0] == 0x27 or cmd_bytes[0] == 0x47) {
                             hg.gi.goldCommand(hc.client, cmd_bytes);
+                        } else if (cmd_bytes[0] == 0x2e) {
+                            hg.gi.questService(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x1d) {
                             // Validate the requested slot before forwarding the two GUIDs.
                             if (cmd_bytes.len != 13) continue;
@@ -1151,7 +1155,18 @@ pub fn main() !void {
                         var off: usize = 8;
                         const has_merc = body[off];
                         off += 1;
-                        if (has_merc != 0 and off + 16 <= body.len) {
+                        // Validate the entire record layout before restoring any unit.
+                        const count_off = off + @as(usize, has_merc) * 16;
+                        if (has_merc > 1 or count_off + 2 > body.len) {
+                            writeFrame(REP_OK, &.{});
+                            continue;
+                        }
+                        const expected: usize = std.mem.readInt(u16, body[count_off..][0..2], .little);
+                        if (expected > 512 or body.len != count_off + 2 + expected * item_record_size) {
+                            writeFrame(REP_OK, &.{});
+                            continue;
+                        }
+                        if (has_merc != 0) {
                             const kind = std.mem.readInt(u16, body[off..][0..2], .little);
                             const hire_id = std.mem.readInt(u16, body[off + 2 ..][0..2], .little);
                             const name_id = std.mem.readInt(u16, body[off + 4 ..][0..2], .little);
@@ -1162,43 +1177,40 @@ pub fn main() !void {
                             off += 16;
                             hg.gi.loadPersistedMerc(hc.client, kind, hire_id, name_id, mseed, mlvl, mxp, malive);
                         }
-                        if (off + 2 <= body.len) {
-                            const count = std.mem.readInt(u16, body[off..][0..2], .little);
-                            off += 2;
-                            var i: u16 = 0;
-                            while (i < count and off + item_record_size <= body.len) : (i += 1) {
-                                const rec = body[off .. off + item_record_size];
-                                off += item_record_size;
-                                var fillers: [6]gs.Filler = @splat(.{});
-                                for (&fillers, 0..) |*f, k| @memcpy(&f.bytes, rec[55 + k * 32 ..][0..32]);
-                                var mods: [11]u16 = undefined;
-                                for (&mods, 0..) |*id, j| id.* = std.mem.readInt(u16, rec[27 + j * 2 ..][0..2], .little);
-                                var code: [4]u8 = undefined;
-                                @memcpy(&code, rec[4..8]);
-                                hg.gi.loadPersistedItem(
-                                    hc.client,
-                                    rec[0],
-                                    rec[1],
-                                    rec[2],
-                                    rec[3],
-                                    code,
-                                    std.mem.readInt(i32, rec[8..12], .little),
-                                    rec[12],
-                                    rec[13],
-                                    std.mem.readInt(u16, rec[14..16], .little),
-                                    std.mem.readInt(u16, rec[16..18], .little),
-                                    std.mem.readInt(u16, rec[18..20], .little),
-                                    std.mem.readInt(u16, rec[20..22], .little),
-                                    std.mem.readInt(u32, rec[22..26], .little),
-                                    rec[26],
-                                    rec[49],
-                                    std.mem.readInt(u16, rec[50..52], .little),
-                                    rec[52],
-                                    mods,
-                                    fillers,
-                                    std.mem.readInt(u16, rec[53..55], .little),
-                                );
-                            }
+                        off += 2;
+                        for (0..expected) |_| {
+                            const rec = body[off .. off + item_record_size];
+                            off += item_record_size;
+                            var fillers: [6]gs.Filler = @splat(.{});
+                            for (&fillers, 0..) |*f, k| @memcpy(&f.bytes, rec[55 + k * 32 ..][0..32]);
+                            var mods: [11]u16 = undefined;
+                            for (&mods, 0..) |*id, j| id.* = std.mem.readInt(u16, rec[27 + j * 2 ..][0..2], .little);
+                            var code: [4]u8 = undefined;
+                            @memcpy(&code, rec[4..8]);
+                            hg.gi.loadPersistedItem(
+                                hc.client,
+                                rec[0],
+                                rec[1],
+                                rec[2],
+                                rec[3],
+                                code,
+                                std.mem.readInt(i32, rec[8..12], .little),
+                                rec[12],
+                                rec[13],
+                                std.mem.readInt(u16, rec[14..16], .little),
+                                std.mem.readInt(u16, rec[16..18], .little),
+                                std.mem.readInt(u16, rec[18..20], .little),
+                                std.mem.readInt(u16, rec[20..22], .little),
+                                std.mem.readInt(u32, rec[22..26], .little),
+                                rec[26],
+                                rec[49],
+                                std.mem.readInt(u16, rec[50..52], .little),
+                                rec[52],
+                                mods,
+                                rec[name_offset..][0..16].*,
+                                fillers,
+                                std.mem.readInt(u16, rec[53..55], .little),
+                            );
                         }
                         if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
                         writeFrame(REP_OK, body[0..8]);

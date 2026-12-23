@@ -332,6 +332,15 @@ pub const Client = struct {
             else => {},
         }
     }
+    fn visibleInTown(self: *const Client, u: *const sim.Unit) bool {
+        if (self.level_id != 109 or u.unit_type != .monster) return true;
+        return switch (u.class_id) {
+            512 => self.quests.isDone(37),
+            514 => !self.quests.isDone(37),
+            else => true,
+        };
+    }
+
     fn questNpc(self: *Client, id: u32) void {
         switch (id) {
             148 => {
@@ -1573,7 +1582,7 @@ pub const GameInstance = struct {
             }
             if (guid == c.player_guid) continue;
             const u = ls.units.getPtr(guid);
-            const gone = u == null or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
+            const gone = u == null or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
             if (gone) {
                 const utype: u8 = if (u) |uu| @backingInt(uu.unit_type) else @backingInt(sim.UnitType.monster);
                 pw.add(sc.RemoveObject{ .unit_type = utype, .guid = guid });
@@ -1588,7 +1597,7 @@ pub const GameInstance = struct {
             const guid = e.key_ptr.*;
             const u = e.value_ptr;
             if (!u.isAlive()) continue;
-            if (!inRange(px, py, u.x, u.y)) continue;
+            if (!c.visibleInTown(u) or !inRange(px, py, u.x, u.y)) continue;
             const known = c.known.contains(guid);
             if (!known) {
                 self.emitCreate(pw, guid, u);
@@ -1949,6 +1958,8 @@ pub const GameInstance = struct {
                     }
                 }
                 if (ls.npcs.contains(cmd.guid)) {
+                    const target = ls.units.getPtr(cmd.guid) orelse return n;
+                    if (!c.visibleInTown(target)) return n;
                     c.active_npc = cmd.guid;
                     c.shop = @splat(0);
                     if (ls.units.getPtr(cmd.guid)) |npc| {
@@ -5292,6 +5303,10 @@ pub const GameInstance = struct {
         it.ilvl = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
         it.quantity = @intCast(@min(65535, stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity)));
         it.quality = @fromBackingInt(@backingInt(si.drop.quality));
+        if (si.drop.personalized[0] != 0) {
+            it.flags |= items.wire.flag.PLAYERNAME;
+            it.owner = si.drop.personalized;
+        }
         if (si.drop.ethereal) it.flags |= items.wire.flag.ETHEREAL;
         if (si.drop.sockets > 0) {
             it.flags |= items.wire.flag.SOCKETED;
@@ -5503,6 +5518,7 @@ pub const GameInstance = struct {
         recipe: u16,
         level_penalty: u8,
         mods: [11]u16,
+        personalized: [16]u8,
         fillers: [6]Filler,
         runeword: u16,
     ) void {
@@ -5521,6 +5537,7 @@ pub const GameInstance = struct {
                 .ethereal = traits & 8 != 0,
                 .recharged = traits & 16 != 0,
                 .craft_recipe = recipe,
+                .personalized = personalized,
                 .fillers = fillers,
                 .runeword = runeword,
                 .level_penalty = level_penalty,
@@ -5593,7 +5610,7 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(.{}), 0);
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(.{}), 0);
     }
 
     /// Belts.txt indexes the capacity by the equipped waist item.
@@ -6292,6 +6309,78 @@ pub const GameInstance = struct {
         const n = self.serializeItemPage(&body, si, 0, si.x, si.y, 1);
         var buf: [255]u8 = undefined;
         self.queueToClient(c, (sc.ItemAction{ .action = action, .guid = si.guid, .body = body[0..n] }).encode(&buf));
+    }
+
+    /// Switch 0x2e. The cursor item still owns its inventory rectangle until
+    /// placement, so even a full bag can receive the modified item in place.
+    pub fn questService(self: *GameInstance, c: *Client, cmd: []const u8) void {
+        if (cmd.len != 21 or cmd[0] != 0x2e or !isTownLevelId(c.level_id)) return;
+        const service = std.mem.readInt(u32, cmd[1..5], .little);
+        const npc_id = std.mem.readInt(u32, cmd[5..9], .little);
+        const guid = std.mem.readInt(u32, cmd[9..13], .little);
+        const place = std.mem.readInt(u32, cmd[13..17], .little);
+        if (place > 1 or npc_id == 0 or npc_id != c.active_npc or (c.cursor != null and c.cursor != guid)) return;
+        const ls = self.levels.get(c.level_id) orelse return;
+        if (!ls.npcs.contains(npc_id)) return;
+        const npc = ls.units.getPtr(npc_id) orelse return;
+        const p = ls.units.getPtr(c.player_guid) orelse return;
+        if (!c.visibleInTown(npc) or !p.isAlive() or @abs(p.x - npc.x) > 24 or @abs(p.y - npc.y) > 24) return;
+        const slot: u6 = switch (npc.class_id) {
+            154 => if (service == 1 and p.get(.level) >= 8) 3 else return,
+            511 => if (service == 2 and c.expansion) 35 else return,
+            512 => if (service == 3 and c.expansion) 38 else return,
+            else => return,
+        };
+        if (!c.quests.isDone(slot) or c.stages[slot] & 128 != 0) return;
+        const it = for (c.inventory.items) |*item| {
+            if (item.guid == guid) break item;
+        } else return;
+        self.ensureItemTables() catch return;
+        const tables = &self.item_tables.?;
+        const code = std.mem.sliceTo(&it.code, 0);
+        const ref = tables.itemRef(code) orelse return;
+        if (ref.table == .misc or items.item.itemFlags(tables, code).is_quest or it.drop.quality == .invalid) return;
+        var result = it.*;
+        if (place == 1) {
+            const x = std.mem.readInt(u16, cmd[17..19], .little);
+            const y = std.mem.readInt(u16, cmd[19..21], .little);
+            if (x >= INV_W or y >= INV_H) return;
+            if (c.invFitsAt(@intCast(x), @intCast(y), it.w, it.h)) {
+                result.x = @intCast(x);
+                result.y = @intCast(y);
+            }
+        }
+        switch (service) {
+            1 => {
+                if (it.drop.sockets != 0 or it.drop.personalized[0] != 0 or @backingInt(it.drop.quality) > 3) return;
+                result.drop = .{ .kind = .item, .item_code = it.code, .quality = .rare, .item_level = @min(99, p.get(.level) + 4), .ethereal = it.drop.ethereal };
+                if (!self.rollMerchandise(&result.drop) or result.drop.quality != .rare) return;
+                result.item_seed = result.drop.item_seed;
+                result.wear = 0;
+            },
+            2 => {
+                if (it.drop.sockets != 0 or it.drop.filled() != 0) return;
+                const cap = items.sockets.maxSockForItem(tables, code, it.drop.item_level);
+                if (cap <= 0) return;
+                result.drop.sockets = switch (it.drop.quality) {
+                    .low, .normal, .superior => @intCast(cap),
+                    .magic => @intCast(@min(@as(u32, @intCast(cap)), 1 + self.drop_seed.pick(2))),
+                    else => 1,
+                };
+            },
+            3 => {
+                const name = c.charname();
+                if (it.drop.personalized[0] != 0 or name.len == 0 or name.len >= result.drop.personalized.len or std.mem.indexOfScalar(u8, name, 0) != null) return;
+                @memcpy(result.drop.personalized[0..name.len], name);
+            },
+            else => return,
+        }
+        c.pending.ensureUnusedCapacity(self.gpa, 16 * 255) catch return;
+        if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 5, it, 0, it.x, it.y, 1);
+        it.* = result;
+        self.emitOwnedItemPage(c, 4, it, 0, it.x, it.y, 1);
+        c.stages[slot] |= 128;
+        c.dirty_stages |= @as(u64, 1) << slot;
     }
 
     pub fn questReward(self: *GameInstance, c: *Client, slot: u16) bool {

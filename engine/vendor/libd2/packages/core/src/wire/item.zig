@@ -438,7 +438,7 @@ fn writeHeader(w: *BitWriter, flags: u32, code: []const u8, x: u16, y: u16) void
 /// jewel — no armor/weapon base-type fixed stats) of any quality, with a single-stat stat list. Round-
 /// trips with `parse` for those items. DEFERRED (documented): armor/weapon base stats (armorclass/
 /// durability), grouped min/max damage stats, the set partial-list bonuses (mask bits >0), and the
-/// ear/personalization blocks. `writeItemInto` returns the byte length written.
+/// ear block. `writeItemInto` returns the byte length written.
 pub fn writeItem(w: *BitWriter, it: *const Item) void {
     w.write(it.flags, 32);
     w.write(it.version, 10);
@@ -517,6 +517,12 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
     if (it.flags & flag.RUNEWORD != 0) {
         w.write(it.runeword_id, 16);
         extended = true;
+    }
+
+    if (it.flags & flag.PLAYERNAME != 0) {
+        const width: u5 = if (it.d2r_v105) 8 else 7;
+        for (it.ownerSlice()) |ch| w.write(ch, width);
+        w.write(0, width);
     }
 
     // Base-type fixed stats (inverse of the parse armor/weapon branch): armor writes armorclass(31)

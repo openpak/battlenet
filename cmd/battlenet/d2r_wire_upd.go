@@ -439,7 +439,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		return nil
 	}
 	switch pkt[0] {
-	case 0x27, 0x47: // Hosted balance-checked transfer and gold drop.
+	case 0x27, 0x47, 0x2e: // Hosted gold and quest service requests.
 		if len(pkt) != clientPacketSizes[pkt[0]] {
 			return nil
 		}

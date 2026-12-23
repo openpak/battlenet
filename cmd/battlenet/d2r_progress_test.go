@@ -505,6 +505,22 @@ func TestRejectInvalidLoad(t *testing.T) {
 	if engineLoadState(555, 2, nil, nil) || engineLoadState(555, 1, make([]d2rSavedItem, 513), nil) {
 		t.Fatal("missing client or truncated inventory accepted")
 	}
+	for _, size := range []int{247, engineItemSize - 1, engineItemSize + 1} {
+		msg := make([]byte, 11+size)
+		binary.LittleEndian.PutUint32(msg, 555)
+		msg[4], msg[9] = 1, 1
+		d2Engine.mu.Lock()
+		err := d2Engine.writeFrameLocked(engOpLoadState, msg)
+		if err != nil {
+			d2Engine.mu.Unlock()
+			t.Fatal(err)
+		}
+		_, rep, _, err := d2Engine.readReplyLocked()
+		d2Engine.mu.Unlock()
+		if err != nil || len(rep) != 0 {
+			t.Fatalf("invalid record size %d was acknowledged", size)
+		}
+	}
 }
 
 func TestLateSendAfterLeave(t *testing.T) {

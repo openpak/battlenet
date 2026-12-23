@@ -52,6 +52,7 @@ pub const Filler = struct {
 /// kind == .item. prefix/suffix ids are 1-based indices into MagicPrefix.txt /
 /// MagicSuffix.txt (0 = none), faithful to the engine's `affixId+1` return.
 pub const Drop = struct {
+    personalized: [16]u8 = @splat(0),
     fillers: [6]Filler = @splat(.{}),
     runeword: u16 = 0,
     kind: DropKind = .none,

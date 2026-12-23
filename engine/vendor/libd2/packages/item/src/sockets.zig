@@ -68,19 +68,17 @@ pub fn rollSocketCount(seed: *rng.Seed, p: SocketParams) u8 {
     return @intCast(cnt);
 }
 
-/// ITEM_GetMaxSockCount (approx): ItemTypes MaxSock by ilvl tier (>=40 MaxSock40,
-/// >=25 MaxSock25, else MaxSock1), capped at 6. RESIDUAL: the engine also caps by
-/// the base item's inventory dimensions — not modelled here.
+/// Item levels 1–25, 26–40 and 41+ select the three ItemTypes bands.
+/// Both the individual base and its footprint can further limit sockets.
 pub fn maxSockForItem(t: *const tables.Tables, item_code: []const u8, ilvl: i32) i32 {
     const ref = t.itemRef(item_code) orelse return 0;
     const tbl = t.itemTable(ref.table);
     const type_code = tbl.str(ref.row, "type");
     const trow = t.itype_by_code.get(type_code) orelse return 0;
-    const col: []const u8 = if (ilvl >= 40) "MaxSock40" else if (ilvl >= 25) "MaxSock25" else "MaxSock1";
-    var m: i32 = @intCast(t.item_types.int(trow, col));
-    if (m > 6) m = 6;
-    if (m < 0) m = 0;
-    return m;
+    const col: []const u8 = if (ilvl > 40) "MaxSock40" else if (ilvl > 25) "MaxSock25" else "MaxSock1";
+    const dims = t.itemDims(item_code) orelse return 0;
+    const cells = @as(i32, dims[0]) * dims[1];
+    return @intCast(@max(0, @min(6, cells, tbl.int(ref.row, "gemsockets"), t.item_types.int(trow, col))));
 }
 
 const testing = std.testing;

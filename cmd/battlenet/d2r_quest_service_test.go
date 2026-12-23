@@ -1,0 +1,163 @@
+package main
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func TestQuestServiceFlags(t *testing.T) {
+	c := d2rCharacter{}
+	c.HigherQuests[0][70] = 1
+	c.QuestStages[0][35] = 128
+	c = c.forDifficulty(1)
+	if c.clientQuests()[70] != 2 || c.Quests[70] != 1 {
+		t.Fatal("pending reward")
+	}
+	c.QuestStages[1][35] = 128
+	if c.clientQuests()[70] != 1 {
+		t.Fatal("spent reward")
+	}
+	for _, size := range []int{1, 20, 22} {
+		b := make([]byte, size)
+		b[0] = 0x2e
+		if translateC2SUPDTo114d(b) != nil {
+			t.Fatal("invalid packet length")
+		}
+	}
+}
+
+func TestQuestService(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		npc                      uint16
+		service                  uint32
+		slot, act, ilvl, sockets byte
+	}{
+		{"imbue", 154, 1, 3, 0, 25, 0},
+		{"socket25", 511, 2, 35, 4, 25, 3},
+		{"socket26", 511, 2, 35, 4, 26, 4},
+		{"socket40", 511, 2, 35, 4, 40, 4},
+		{"socket41", 511, 2, 35, 4, 41, 6},
+		{"personalize", 512, 3, 38, 4, 25, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Raven", Level: 32, Flags: 32, StarterReceived: true}
+			hero.Quests[tc.slot*2] = 1
+			if tc.service == 3 {
+				hero.Quests[74] = 1
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, tc.act)
+			var npc uint32
+			var x, y uint16
+			for i := -1; i < len(join.Rooms) && npc == 0; i++ {
+				if i >= 0 {
+					r := join.Rooms[i]
+					engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+				}
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xac && tc.act == 4 {
+						id := binary.LittleEndian.Uint16(b[5:])
+						if (tc.service == 2 && id == 512) || (tc.service == 3 && id == 514) {
+							t.Fatalf("unexpected town NPC %d", id)
+						}
+					}
+					if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == tc.npc {
+						npc = binary.LittleEndian.Uint32(b[1:])
+						x = binary.LittleEndian.Uint16(b[7:])
+						y = binary.LittleEndian.Uint16(b[9:])
+					}
+				}
+			}
+			if npc == 0 {
+				t.Fatal("missing NPC")
+			}
+			gear := []d2rSavedItem{{Code: "crs", Quality: 2, ItemLevel: tc.ilvl, Ethereal: true}, {Code: "cap", X: 3, Quality: 2, ItemLevel: 10}}
+			if !engineLoadState(555, 1, gear, nil) {
+				t.Fatal("load")
+			}
+			var ids []uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+				}
+			}
+			if len(ids) != 2 {
+				t.Fatal(ids)
+			}
+			send := func(op byte, words ...uint32) {
+				cmd := translateC2SUPDTo114d(goldRequest(op, words...))
+				if cmd == nil {
+					t.Fatal("untranslated")
+				}
+				engineClientCmd(555, 1, cmd)
+			}
+			submit := func(id uint32) { send(0x2e, tc.service, npc, id, 0, 0) }
+			submit(ids[0])
+			engineClientPos(555, 1, x+1, y)
+			send(0x2f, npc)
+			send(0x2e, tc.service+1, npc, ids[0], 0, 0)
+			send(0x2e, tc.service, npc, ids[0], 1, 65535)
+			submit(ids[0] + 300)
+			engineClientPos(555, 1, x+30, y)
+			submit(ids[0])
+			if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.Stages[tc.slot]&128 != 0 {
+				t.Fatal("invalid service spent reward")
+			}
+			engineClientPos(555, 1, x+1, y)
+			if tc.service == 1 {
+				send(0x2e, tc.service, npc, ids[0], 1, 6)
+			} else {
+				submit(ids[0])
+			}
+			submit(ids[1])
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || len(items) != 2 || snap.Stages[tc.slot]&128 == 0 {
+				t.Fatal("missing service result")
+			}
+			got := items[0]
+			if !got.Ethereal || got.Code != "crs" || got.Sockets != tc.sockets || items[1].Quality != 2 || items[1].Sockets != 0 || items[1].Personalized != "" {
+				t.Fatalf("bad result %s sockets %d quality %d", got.Code, got.Sockets, got.Quality)
+			}
+			if tc.service == 1 && (got.Quality != 6 || got.ItemLevel != 36 || got.ItemSeed == 0 || got.X != 6) {
+				t.Fatal("rare roll")
+			}
+			if tc.service == 3 {
+				if got.Personalized != "Raven" {
+					t.Fatal("missing name")
+				}
+				found := false
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0x9d || b[1] != 4 || binary.LittleEndian.Uint32(b[4:]) != ids[0] {
+						continue
+					}
+					if readBitsLE(b[13:], 24, 1) != 1 {
+						t.Fatal("personalization flag")
+					}
+					for i, ch := range []byte("Raven\x00") {
+						if readBitsLE(b[13:], 108+i*8, 8) != uint32(ch) {
+							t.Fatal("name encoding")
+						}
+					}
+					found = true
+				}
+				if !found {
+					t.Fatal("no item update")
+				}
+			}
+			if _, ok := engineRemoveClient(555, 1); !ok {
+				t.Fatal("leave")
+			}
+			hero.QuestStages[0] = snap.Stages
+			if _, ok := engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, items, nil) {
+				t.Fatal("rejoin")
+			}
+			again, _, ok := engineQueryState(555, 1)
+			if !ok || len(again) != 2 || again[0] != got {
+				t.Fatal("item changed after reload")
+			}
+			if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Stages[tc.slot]&128 == 0 {
+				t.Fatal("reward reset on reload")
+			}
+		})
+	}
+}

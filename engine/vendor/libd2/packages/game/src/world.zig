@@ -397,11 +397,18 @@ fn populateSingle(
         const presets = realdrlg.generateLevelPresets(ctx, gpa, act_no, seed, diff, level_id) catch &.{};
         defer gpa.free(presets);
         for (presets) |pu| {
-            if (pu.etype != 1) continue; // only monsters (eType==1); objects come via objpop
-            // Skip unresolved SuperUnique / MonPlace markers (>= 734) that are not valid MonStats rows.
-            if (pu.txt_file_no < 0 or pu.txt_file_no >= 734) continue;
+            // Harrogath uses Objects.txt markers for three townsfolk.
+            // Use Larzuk's standard anchor, not the separate greeting point.
+            const id = if (pu.etype == 1) pu.txt_file_no else if (pu.etype == 2 and level_id == 109) switch (pu.txt_file_no) {
+                543 => @as(i32, 511),
+                459 => 512,
+                461 => 514,
+                else => continue,
+            } else continue;
+            // Skip unresolved SuperUnique / MonPlace markers outside MonStats.
+            if (id < 0 or id >= 734) continue;
             try spawns.append(gpa, .{
-                .class_id = pu.txt_file_no,
+                .class_id = id,
                 .x = pu.x + lox,
                 .y = pu.y + loy,
                 .count = 1,

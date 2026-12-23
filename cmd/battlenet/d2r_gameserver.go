@@ -213,7 +213,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 						engineClientCmd(player.world.gameID, player.connID, raw)
 					}
 				} else {
-					player.send(npcDialog(npc, c.Quests))
+					player.send(npcDialog(npc, c.clientQuests()))
 					player.send(buildCharacterStats(c))
 				}
 			}
@@ -226,12 +226,12 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 				player.walkTo(pkt)
 			}
 		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
-			0x13, 0x43, 0x19, 0x1d, 0x57, 0x16, 0x17, 0x5C, 0x18, 0x1A, 0x1C, 0x20, 0x23, 0x24, 0x25, 0x53, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x30, 0x32, 0x33, 0x35, 0x36, 0x38, 0x40, 0x54, 0x56, 0x58, 0x62:
+			0x13, 0x43, 0x19, 0x1d, 0x57, 0x16, 0x17, 0x5C, 0x18, 0x1A, 0x1C, 0x20, 0x23, 0x24, 0x25, 0x53, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x30, 0x32, 0x33, 0x35, 0x36, 0x38, 0x40, 0x54, 0x56, 0x58, 0x62:
 			if burstSent && engJoin != nil {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 					engineClientCmd(player.world.gameID, player.connID, raw)
 					switch raw[0] {
-					case 0x1d, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x32, 0x33, 0x35, 0x36, 0x62:
+					case 0x1d, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x32, 0x33, 0x35, 0x36, 0x62:
 						if snap, items, merc, ok := d2Engine.checkpoint(player.world.gameID, player.connID, false); ok {
 							worldsMu.Lock()
 							player.char.Items = items
@@ -294,7 +294,10 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			}
 		case 0x3E: // quest log opened
 			if burstSent {
-				player.send(buildQuestUpdate28(player.char.Quests))
+				worldsMu.Lock()
+				q := player.char.clientQuests()
+				worldsMu.Unlock()
+				player.send(buildQuestUpdate28(q))
 			}
 		case 0x3F: // resurrect
 			if burstSent && dead && !hardcore {
@@ -598,8 +601,8 @@ func engineJoinBurst(p *gsPlayer, ej *engineJoinResult, flags []byte) []byte {
 		}
 	}
 	out = append(out, idle...)
-	out = append(out, buildQuestList52(p.char.Quests)...)
-	out = append(out, buildQuestUpdate28(p.char.Quests)...)
+	out = append(out, buildQuestList52(p.char.clientQuests())...)
+	out = append(out, buildQuestUpdate28(p.char.clientQuests())...)
 	out = append(out, buildQuestAvailability5E()...)
 	out = append(out, idle...)
 	return append(append(out, 0x04), idle...)
@@ -637,8 +640,8 @@ func joinBurst(playerID uint32, class byte, name string, c d2rCharacter, flags [
 		}
 	}
 	out = append(out, idle...)
-	out = append(out, buildQuestList52(c.Quests)...)
-	out = append(out, buildQuestUpdate28(c.Quests)...)
+	out = append(out, buildQuestList52(c.clientQuests())...)
+	out = append(out, buildQuestUpdate28(c.clientQuests())...)
 	out = append(out, buildQuestAvailability5E()...)
 	out = append(out, idle...)
 	return append(append(out, 0x04), idle...)

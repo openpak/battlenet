@@ -109,13 +109,14 @@ type d2rSavedItem struct {
 	LevelPenalty uint8  `json:"levelPenalty,omitempty"`
 	Recharged    bool   `json:"recharged,omitempty"`
 	// Three rare prefixes, three suffixes, both name IDs, automagic, superior and low-quality IDs.
-	Modifiers [11]uint16      `json:"modifiers,omitempty"`
-	Runeword  uint16          `json:"runeword,omitempty"`
-	Fillers   [6]socketFiller `json:"fillers,omitzero"`
-	Sockets   uint8           `json:"sockets,omitempty"`
-	Ethereal  bool            `json:"ethereal,omitempty"`
-	Wear      uint8           `json:"wear,omitempty"`
-	ItemSeed  uint32          `json:"item_seed,omitempty"`
+	Modifiers    [11]uint16      `json:"modifiers,omitempty"`
+	Runeword     uint16          `json:"runeword,omitempty"`
+	Personalized string          `json:"personalized,omitempty"`
+	Fillers      [6]socketFiller `json:"fillers,omitzero"`
+	Sockets      uint8           `json:"sockets,omitempty"`
+	Ethereal     bool            `json:"ethereal,omitempty"`
+	Wear         uint8           `json:"wear,omitempty"`
+	ItemSeed     uint32          `json:"item_seed,omitempty"`
 }
 
 // d2rMerc persists a character's hired mercenary across sessions.
@@ -432,6 +433,18 @@ func lookupSubjectNSAID(subject string) string {
 }
 
 func (c d2rCharacter) fallen() bool { return c.Flags&0x0c == 0x0c }
+
+// Keep objective completion durable. While the item service is unclaimed,
+// expose RewardPending instead of RewardGranted to the client.
+func (c *d2rCharacter) clientQuests() [96]byte {
+	q := c.Quests
+	for _, slot := range [...]int{3, 35, 38} {
+		if q[slot*2]&1 != 0 && c.QuestStages[c.activeDifficulty][slot]&128 == 0 {
+			q[slot*2] = q[slot*2]&^1 | 2
+		}
+	}
+	return q
+}
 
 // Keep Normal in the original fields for existing rosters.
 func (c d2rCharacter) forDifficulty(d byte) d2rCharacter {

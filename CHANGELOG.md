@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.12 — 2026-12-23
+
+- Handle Charsi, Larzuk and Anya item rewards once per difficulty.
+- Place the Harrogath merchants at their map markers and show Anya after her rescue.
+- Correct socket limits at item levels 25 and 40 and preserve personalized names.
+- Reject incomplete inventory loads before changing the character.
+
 ## v0.18.11 — 2026-12-23
 
 - Persist personal stash gold, validate transfers and handle ground gold above 65,535.
