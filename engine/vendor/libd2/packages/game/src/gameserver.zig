@@ -1518,16 +1518,13 @@ pub const GameInstance = struct {
                 if (unit.unit_type == .player and !unit.isAlive() and inRange(px, py, unit.x, unit.y)) {
                     const last = c.known.getPtr(guid).?;
                     if (last[0] != 0xffff) {
-                        // Mode zero looks up the killer by type and GUID.
-                        // A coordinate-only stop would put x in the unit-type slot.
-                        const attacker = ls.units.getPtr(unit.last_attacker);
-                        var death: [16]u8 = @splat(0);
-                        death[0] = 0x10;
+                        // Switch action 8 reads coordinates, including for a local death.
+                        var death: [13]u8 = @splat(0);
+                        death[0] = 0x0d;
                         std.mem.writeInt(u32, death[2..6], guid, .little);
-                        death[7] = if (attacker) |killer| @backingInt(killer.unit_type) else 1;
-                        std.mem.writeInt(u32, death[8..12], if (attacker != null) unit.last_attacker else 0xffffffff, .little);
-                        std.mem.writeInt(u16, death[12..14], clampU16(unit.x), .little);
-                        std.mem.writeInt(u16, death[14..16], clampU16(unit.y), .little);
+                        death[6] = 8;
+                        std.mem.writeInt(u16, death[7..9], clampU16(unit.x), .little);
+                        std.mem.writeInt(u16, death[9..11], clampU16(unit.y), .little);
                         pw.appendBytes(&death);
                         last[0] = 0xffff;
                     }
@@ -1538,7 +1535,7 @@ pub const GameInstance = struct {
                     var stand: [13]u8 = @splat(0);
                     stand[0] = 0x0d;
                     std.mem.writeInt(u32, stand[2..6], guid, .little);
-                    stand[6] = 1;
+                    stand[6] = 7;
                     std.mem.writeInt(u16, stand[7..9], clampU16(unit.x), .little);
                     std.mem.writeInt(u16, stand[9..11], clampU16(unit.y), .little);
                     stand[12] = 128;
@@ -1580,7 +1577,7 @@ pub const GameInstance = struct {
                         var move: [22]u8 = @splat(0);
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
-                        move[5] = 2; // MonMode WL (1 is neutral)
+                        move[5] = 1; // Coordinate walk action selects monster mode WL (2).
                         std.mem.writeInt(u16, move[6..8], x, .little);
                         std.mem.writeInt(u16, move[8..10], y, .little);
                         std.mem.writeInt(u16, move[10..12], last[0], .little);
@@ -4359,7 +4356,7 @@ pub const GameInstance = struct {
                 var swing: [16]u8 = @splat(0);
                 swing[0] = 0x6c;
                 std.mem.writeInt(u32, swing[1..5], guid, .little);
-                swing[5] = 4; // MONMODE_ATTACK1
+                swing[5] = 10; // Unit-target attack action selects monster mode A1 (4).
                 swing[6] = @backingInt(t.unit_type);
                 std.mem.writeInt(u32, swing[7..11], t.unit_id, .little);
                 std.mem.writeInt(u16, swing[12..14], clampU16(m.x), .little);

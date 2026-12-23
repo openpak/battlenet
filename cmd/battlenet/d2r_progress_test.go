@@ -77,10 +77,13 @@ func TestCombatAndDeath(t *testing.T) {
 					engineClientPos(555, 1, uint16(readBitsLE(b, 56, 16))+1, uint16(readBitsLE(b, 72, 16)))
 					placed = true
 				}
-				if b[0] == 0x67 && b[5] != 2 {
+				if b[0] == 0x67 && b[5] != 1 {
 					t.Fatalf("expected walk mode, got %d", b[5])
 				}
-				if b[0] == 0x10 && (b[1] != 0 || b[6] != 0 || b[7] != 1 || binary.LittleEndian.Uint32(b[8:]) == 0xffffffff || binary.LittleEndian.Uint16(b[12:]) == 0 || binary.LittleEndian.Uint16(b[14:]) == 0) {
+				if b[0] == 0x6c && (b[5] != 10 || b[6] != 0 || binary.LittleEndian.Uint32(b[7:]) == 0) {
+					t.Fatalf("unexpected monster attack %x", b[:n])
+				}
+				if b[0] == 0x0d && (b[1] != 0 || b[6] != 8 || binary.LittleEndian.Uint16(b[7:]) == 0 || binary.LittleEndian.Uint16(b[9:]) == 0 || b[12] != 0) {
 					t.Fatalf("unexpected player mode %x", b[:n])
 				}
 				b = b[n:]
@@ -88,7 +91,7 @@ func TestCombatAndDeath(t *testing.T) {
 		}
 	}
 	t.Logf("opcode counts %v", counts)
-	if counts[0x67] == 0 || counts[0x6c] == 0 || counts[0x2c] == 0 || counts[0x10] != 1 {
+	if counts[0x67] == 0 || counts[0x6c] == 0 || counts[0x2c] == 0 || counts[0x0d] != 1 {
 		t.Error("expected walk, attack and a single death")
 	}
 	s, ok := engineRemoveClient(555, 1)
@@ -127,7 +130,7 @@ func TestDeathReturn(t *testing.T) {
 				engineClientPos(555, 1, p.x, p.y)
 				placed = true
 			}
-			if b[0] == 0x10 {
+			if b[0] == 0x0d && b[6] == 8 {
 				p.id = binary.LittleEndian.Uint32(b[2:])
 			}
 			if b[0] == 0x18 {
@@ -146,7 +149,7 @@ func TestDeathReturn(t *testing.T) {
 	if len(p.out) != 1 {
 		t.Fatal("expected one final death mode")
 	}
-	if b := <-p.out; b[0] != 13 || b[6] != 17 {
+	if b := <-p.out; b[0] != 13 || b[6] != 9 {
 		t.Fatalf("mode %x", b)
 	}
 	p.char.Flags |= 4

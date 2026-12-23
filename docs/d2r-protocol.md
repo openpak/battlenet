@@ -908,20 +908,28 @@ path entry). Position corrections use 0x15. Attack modes use 0x6C and cues
 use 0x2C when the data pack maps a sound. The client handler at 0x4bd710
 dispatches selected events and only takes the default branch for player
 units. A raw Sounds index on a monster does not establish audible playback.
-Monster walk mode is 2 (WL). Mode 1 is neutral. For player death the
-mode-zero callback at 0x49fc28 reads a unit type and GUID. The 0x0D
-stop handler supplied coordinates in these fields. Use the 16-byte 0x10
-unit-target handler at 0x2e6ff0 with player GUID at 2, mode zero at 6,
-killer type at 7, killer GUID at 8 and position at 12 and 14. Use the
-invalid GUID when the source has despawned. The standing transition
-still uses 0x0D. Harbor displayed a stalled animation and 1 HP after
-the v0.18.3 server registered lethal damage. Starting in v0.18.4 the
-gateway sends 0x0D mode 17 once after one second. A regular character
+
+### Switch action selectors (v0.18.6)
+
+The dispatch at 0x4b6ad0 takes an action selector. The monster table at
+0x1da7c4c maps selector 1 (destination coordinates) to walk mode 2,
+and selector 10 (unit type and GUID) to attack mode 4. Use these at
+offset 5 of 0x67 and 0x6C respectively. Selector 2 falls through the
+monster switch and selector 4 treats its arguments as coordinates.
+
+Player action 0 targets a unit for movement. Action 8 at 0x4aa71c
+reads coordinates (0x4ab32c) and starts mode 0. Action 9 at 0x4aa974
+sets mode 17. Action 7 returns the player to neutral after revival.
+Send all three via 0x0D with the action at 6 and u16 x and y at 7
+and 9. On v0.18.5 Harbor displayed 1 HP without a death prompt
+until automatic recovery. The gateway sends action 9 once after
+one second. A regular character
 can request revival with C2S 0x3F. After ten seconds without that
 request the gateway initiates the same town return. Both paths check
 the live connection and Hardcore flag under the game lifecycle lock.
 The engine heals on town entry. The gateway waits for destination
-rooms to send standing mode 1 and resume input.
+rooms to send action 7 and resume input.
+
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages
 on v0.18.0. The Switch sender at 0x3b9e1c writes the GUID at 1, an

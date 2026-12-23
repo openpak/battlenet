@@ -49,10 +49,10 @@ func TestRecoverGear(t *testing.T) {
 				py = binary.LittleEndian.Uint16(b[9:])
 				engineClientPos(555, 1, px, py)
 			}
-			if b[0] == 0x10 && b[1] == 0 && b[6] == 0 {
+			if b[0] == 0x0d && b[1] == 0 && b[6] == 8 {
 				dead = true
-				px = binary.LittleEndian.Uint16(b[12:])
-				py = binary.LittleEndian.Uint16(b[14:])
+				px = binary.LittleEndian.Uint16(b[7:])
+				py = binary.LittleEndian.Uint16(b[9:])
 			}
 		}
 	}

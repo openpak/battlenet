@@ -1076,7 +1076,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		reassign[10] = 0x01 // warp / teleport snap
 		out = append(out, reassign...)
 		if returned {
-			out = append(out, playerStopMode(p.id, lr.X, lr.Y, 1, 128)...)
+			out = append(out, playerStopMode(p.id, lr.X, lr.Y, 7, 128)...)
 		}
 		out = append(out, remBuf...)
 		out = append(out, buildCharacterStats(c)...)
@@ -1141,7 +1141,7 @@ func advanceDeaths(now time.Time) {
 			elapsed := now.Sub(p.diedAt)
 			if !p.deathFinal && elapsed >= time.Second {
 				p.deathFinal = true
-				final := playerStopMode(p.id, p.x, p.y, 17, 0)
+				final := playerStopMode(p.id, p.x, p.y, 9, 0)
 				for _, o := range w.players {
 					if o.ready && o.levelID == p.levelID {
 						o.send(final)

@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.6 — 2026-12-23
+
+- Send the Switch actions for monster walking and targeted attacks, player death and return to town.
+
 ## v0.18.5 — 2026-12-23
 
 - Initialize player and monster movement and animation rates. Correct byte-sized monster updates on Switch.
