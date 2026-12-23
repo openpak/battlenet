@@ -470,7 +470,7 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
         return;
     }
 
-    w.write(0, 3); // param field
+    w.write(it.socketed_count, 3);
     w.write(it.ilvl, 7);
     w.write(@backingInt(it.quality), 4);
     w.write(0, 1); // no variant
@@ -538,7 +538,8 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
     if (it.d2r_v105) {
         if (stackable) {
             w.write(1, 1);
-            w.write(if (it.quantity > 0) it.quantity else 1, 9);
+            const book = std.mem.eql(u8, it.codeSlice(), "tbk") or std.mem.eql(u8, it.codeSlice(), "ibk");
+            w.write(if (it.quantity > 0 or book) it.quantity else 1, 9);
         } else {
             w.write(0, 1);
         }

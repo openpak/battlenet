@@ -170,6 +170,10 @@ pub fn recipe(gpa: std.mem.Allocator, t: *const items.Tables, grid: []const Stor
                 it.drop.item_code = it.code;
                 it.w = size[0];
                 it.h = size[1];
+            } else if (eq(field, "uns")) {
+                if (it.drop.filled() == 0) return null;
+                it.drop.fillers = @splat(.{});
+                it.drop.runeword = 0;
             } else if (eq(field, "rep")) {
                 it.wear = 0;
             } else if (eq(field, "rch")) {

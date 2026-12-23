@@ -683,7 +683,45 @@ func engineClientHeal(gameID, connID uint32) {
 	_ = d2Engine.writeFrameLocked(engOpClientHeal, body[:])
 }
 
-const engineItemSize = 53
+const engineFillerSize = 32
+const engineItemSize = 55 + 6*engineFillerSize
+
+func putSocketFillers(buf []byte, fillers [6]socketFiller) {
+	for i, f := range fillers {
+		rec := buf[i*engineFillerSize:][:engineFillerSize]
+		copy(rec[:3], f.Code)
+		rec[3] = f.Quality
+		rec[4] = f.ItemLevel
+		binary.LittleEndian.PutUint32(rec[6:], f.ItemSeed)
+		binary.LittleEndian.PutUint16(rec[10:], f.Prefix)
+		binary.LittleEndian.PutUint16(rec[12:], f.Suffix)
+		binary.LittleEndian.PutUint16(rec[14:], f.Unique)
+		for j, id := range f.Modifiers {
+			binary.LittleEndian.PutUint16(rec[16+2*j:], id)
+		}
+	}
+}
+
+func readSocketFillers(buf []byte) (fillers [6]socketFiller) {
+	for i := range fillers {
+		rec := buf[i*engineFillerSize:][:engineFillerSize]
+		if rec[0] == 0 {
+			break
+		}
+		f := &fillers[i]
+		f.Code = string(rec[:3])
+		f.Quality = rec[3]
+		f.ItemLevel = rec[4]
+		f.ItemSeed = binary.LittleEndian.Uint32(rec[6:])
+		f.Prefix = binary.LittleEndian.Uint16(rec[10:])
+		f.Suffix = binary.LittleEndian.Uint16(rec[12:])
+		f.Unique = binary.LittleEndian.Uint16(rec[14:])
+		for j := range f.Modifiers {
+			f.Modifiers[j] = binary.LittleEndian.Uint16(rec[16+2*j:])
+		}
+	}
+	return
+}
 
 func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc) bool {
 	if d2Engine == nil {
@@ -727,7 +765,7 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		rec[3] = it.Y
 		copy(rec[4:8], it.Code)
 		qty := it.Quantity
-		if qty <= 0 {
+		if qty < 0 || (qty == 0 && it.Code != "tbk" && it.Code != "ibk") {
 			qty = 1
 		}
 		binary.LittleEndian.PutUint32(rec[8:12], uint32(qty))
@@ -745,6 +783,8 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		}
 		binary.LittleEndian.PutUint16(rec[50:52], it.CraftRecipe)
 		rec[52] = it.LevelPenalty
+		binary.LittleEndian.PutUint16(rec[53:], it.Runeword)
+		putSocketFillers(rec[55:], it.Fillers)
 		if it.Ethereal {
 			rec[49] |= 8
 		}
@@ -854,7 +894,7 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 		for j := range mods {
 			mods[j] = binary.LittleEndian.Uint16(rec[27+2*j:])
 		}
-		items = append(items, d2rSavedItem{Modifiers: mods,
+		items = append(items, d2rSavedItem{Modifiers: mods, Runeword: binary.LittleEndian.Uint16(rec[53:]), Fillers: readSocketFillers(rec[55:]),
 			Container: rec[0],
 			BodyLoc:   rec[1],
 			X:         rec[2],

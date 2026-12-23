@@ -80,6 +80,16 @@ type d2rCharacter struct {
 	NSAID            string           `json:"nsa_id,omitempty"`
 }
 
+// Socket contents are ordered. Jewels retain their affix rolls and level requirements.
+type socketFiller struct {
+	Code                   string `json:"code,omitempty"`
+	Quality                uint8  `json:"quality,omitempty"`
+	ItemLevel              uint8  `json:"ilvl,omitempty"`
+	ItemSeed               uint32 `json:"seed,omitempty"`
+	Prefix, Suffix, Unique uint16
+	Modifiers              [8]uint16
+}
+
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
 // (Container=1, BodyLoc=1..12), Belt (Container=2), Cube (Container=3), or Personal Stash (Container=4, 10x10 grid).
 type d2rSavedItem struct {
@@ -99,11 +109,13 @@ type d2rSavedItem struct {
 	LevelPenalty uint8  `json:"levelPenalty,omitempty"`
 	Recharged    bool   `json:"recharged,omitempty"`
 	// Three rare prefixes, three suffixes, both name IDs, automagic, superior and low-quality IDs.
-	Modifiers [11]uint16 `json:"modifiers,omitempty"`
-	Sockets   uint8      `json:"sockets,omitempty"`
-	Ethereal  bool       `json:"ethereal,omitempty"`
-	Wear      uint8      `json:"wear,omitempty"`
-	ItemSeed  uint32     `json:"item_seed,omitempty"`
+	Modifiers [11]uint16      `json:"modifiers,omitempty"`
+	Runeword  uint16          `json:"runeword,omitempty"`
+	Fillers   [6]socketFiller `json:"fillers,omitzero"`
+	Sockets   uint8           `json:"sockets,omitempty"`
+	Ethereal  bool            `json:"ethereal,omitempty"`
+	Wear      uint8           `json:"wear,omitempty"`
+	ItemSeed  uint32          `json:"item_seed,omitempty"`
 }
 
 // d2rMerc persists a character's hired mercenary across sessions.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"testing"
 )
 
@@ -62,6 +63,7 @@ func TestTransmute(t *testing.T) {
 		{"invalid", []string{"r01", "r02", "r01"}, "", false},
 		{"ring", []string{"rin", "rin", "rin"}, "amu", false},
 		{"repair", []string{"r08", "cap"}, "cap", false},
+		{"unsocket", []string{"cap", "r15", "tsc"}, "cap", false},
 		{"socket", []string{"cap", "r08", "r10", "gpb"}, "cap", false},
 		{"staff", []string{"vip", "msf"}, "hst", false},
 		{"flail", []string{"qhr", "qey", "qbr", "qf1"}, "qf2", false},
@@ -108,6 +110,12 @@ func TestTransmute(t *testing.T) {
 				}
 				if code == "cap" {
 					it.Wear = 5
+					if tc.name == "unsocket" {
+						it.Sockets = 2
+						it.Fillers[0] = socketFiller{Code: "r09", Quality: 2}
+						it.Fillers[1] = socketFiller{Code: "r12", Quality: 2}
+						it.Runeword = 75
+					}
 					it.Ethereal = tc.name == "ethereal"
 				}
 				gear = append(gear, it)
@@ -207,6 +215,9 @@ func TestTransmute(t *testing.T) {
 				t.Fatalf("got %+v", items)
 			}
 			out := items[1]
+			if tc.name == "unsocket" && (out.Sockets != 2 || out.Fillers != [6]socketFiller{} || out.Runeword != 0) {
+				t.Fatalf("unsocket %+v", out)
+			}
 			if tc.name == "craft" && (out.CraftRecipe != 89 || out.Quality != 8 || out.ItemLevel != 45) {
 				t.Fatalf("craft %+v", out)
 			}
@@ -253,5 +264,210 @@ func TestQuestCheckpointReload(t *testing.T) {
 	c, ok := findCharacter("owner", hero.ID)
 	if !ok || len(c.Items) != 2 || c.Items[1] != gear[1] || c.Quests[20] != 0 || c.HigherQuests[0][20] != 1 || c.QuestStages[1][10] != 7 || c.QuestStages[0][10] != 0 {
 		t.Fatal("lost items or quest state across reload")
+	}
+}
+
+func TestScrollToBook(t *testing.T) {
+	for _, test := range []struct {
+		name, scroll, book string
+		qty                int32
+		ok                 bool
+	}{
+		{"portal", "tsc", "tbk", 19, true},
+		{"identify", "isc", "ibk", 0, true},
+		{"full", "tsc", "tbk", 20, false},
+		{"wrong", "isc", "tbk", 1, false},
+		{"other", "hp1", "ibk", 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Scroll", Level: 5, StarterReceived: true}
+			startProgressGame(t, hero)
+			engineTickAll(555)
+			gear := []d2rSavedItem{{Code: test.scroll, Quality: 2, Quantity: 1, ItemLevel: 1}, {Code: test.book, Quality: 2, Quantity: test.qty, X: 2, Y: 1, ItemLevel: 1}}
+			if !engineLoadState(555, 1, gear, nil) {
+				t.Fatal("load")
+			}
+			var ids []uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+				}
+			}
+			if len(ids) != 2 {
+				t.Fatal("missing items")
+			}
+			before, _, ok := engineQueryState(555, 1)
+			if !ok || len(before) != 2 || before[1].Quantity != test.qty {
+				t.Fatalf("before %+v", before)
+			}
+			b := []byte{0x29}
+			for _, v := range []uint32{ids[0], ids[1], 0, uint32(before[1].X), uint32(before[1].Y)} {
+				b = binary.LittleEndian.AppendUint32(b, v)
+			}
+			if translateC2SUPDTo114d(b[:20]) != nil {
+				t.Fatal("truncated packet")
+			}
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{0x19}, ids[0]))
+			for _, i := range []int{1, 5, 9, 13, 17} {
+				bad := bytes.Clone(b)
+				bad[i] ^= 8
+				engineClientCmd(555, 1, translateC2SUPDTo114d(bad))
+				if got, _, ok := engineQueryState(555, 1); !ok || len(got) != 2 || got[1].Quantity != test.qty {
+					t.Fatal("accepted stale packet")
+				}
+			}
+			for i := 0; i < 2; i++ {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(b))
+			}
+			items, _, ok := engineQueryState(555, 1)
+			if !ok {
+				t.Fatal("state")
+			}
+			if !test.ok {
+				if len(items) != 2 || items[1].Quantity != test.qty {
+					t.Fatalf("invalid refill %+v", items)
+				}
+			} else if len(items) != 1 || items[0].Quantity != test.qty+1 || items[0].Code != test.book {
+				t.Fatalf("refill %+v", items)
+			}
+		})
+	}
+}
+
+func TestEmptyTomePersistence(t *testing.T) {
+	hero := d2rCharacter{Name: "Portal", Level: 4, StarterReceived: true}
+	startProgressGame(t, hero)
+	engineTickAll(555)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "tbk", Quantity: 1, Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	engineClientWarp(555, 1, 2)
+	engineTickAll(555)
+	engineClientCmd(555, 1, []byte{0x3c, 220, 0, 0, 0, 255, 255, 255, 255})
+	cast := func() bool {
+		engineClientCmd(555, 1, []byte{0x0c, 1, 0, 1, 0})
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x60 {
+				return true
+			}
+		}
+		return false
+	}
+	if !cast() || cast() {
+		t.Fatal("expected one portal")
+	}
+	_, items, _, ok := d2Engine.checkpoint(555, 1, true)
+	if !ok || len(items) != 1 || items[0].Code != "tbk" || items[0].Quantity != 0 {
+		t.Fatalf("last charge %+v", items)
+	}
+	if _, ok := engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, items, nil) {
+		t.Fatal("rejoin")
+	}
+	if got, _, ok := engineQueryState(555, 1); !ok || len(got) != 1 || got[0] != items[0] {
+		t.Fatalf("empty tome recharged %+v", got)
+	}
+}
+
+func TestSocketContents(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		word                bool
+	}{
+		{"lore", "r09", "r12", true}, {"reversed", "r12", "r09", false}, {"jewel", "jew", "gpr", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Socket", Level: 70, StarterReceived: true}
+			startProgressGame(t, hero)
+			engineTickAll(555)
+			gear := []d2rSavedItem{
+				{Code: "cap", Quality: 2, Sockets: 2, ItemLevel: 45, ItemSeed: 678},
+				{Code: tc.first, Quality: 2, ItemLevel: 36, X: 3, ItemSeed: 111},
+				{Code: tc.second, Quality: 2, ItemLevel: 36, X: 4, ItemSeed: 222},
+				{Code: "r01", Quality: 2, ItemLevel: 1, X: 5},
+				{Code: "hp1", Quality: 2, ItemLevel: 1, X: 6},
+			}
+			if tc.first == "jew" {
+				gear[1].Quality = 4
+				gear[1].PrefixID = 1
+			}
+			if !engineLoadState(555, 1, gear, nil) {
+				t.Fatal("load")
+			}
+			var ids []uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+				}
+			}
+			if len(ids) != len(gear) {
+				t.Fatalf("missing items %v", ids)
+			}
+			insert := func(src int, x byte) {
+				b := binary.LittleEndian.AppendUint32([]byte{0x28}, ids[src])
+				b = binary.LittleEndian.AppendUint32(b, ids[0])
+				b = append(b, make([]byte, 12)...)
+				b[17] = x
+				engineClientCmd(555, 1, translateC2SUPDTo114d(b))
+			}
+			insert(4, 0)
+			insert(2, 1)
+			if got, _, ok := engineQueryState(555, 1); !ok || len(got) != 5 {
+				t.Fatal("invalid socket input accepted")
+			}
+			insert(1, 0)
+			insert(1, 0)
+			insert(2, 0)
+			insert(3, 0)
+			got, _, ok := engineQueryState(555, 1)
+			if !ok || len(got) != 3 || got[0].Fillers[0].Code != tc.first || got[0].Fillers[1].Code != tc.second || got[0].Fillers[0].ItemSeed != 111 || got[0].Fillers[0].Prefix != gear[1].PrefixID || (got[0].Runeword != 0) != tc.word {
+				t.Fatalf("insert %+v", got)
+			}
+			cap := got[0]
+			engineClientCmd(555, 1, selectItemDrop(ids[0]))
+			collectGamePackets(t)
+			engineClientCmd(555, 1, translateC2SUPDTo114d(binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, ids[0])))
+			_, saved, _, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok || len(saved) != 3 || saved[2].Fillers != cap.Fillers || saved[2].Runeword != cap.Runeword {
+				t.Fatal("dropped gear changed")
+			}
+			raw, err := json.Marshal(saved)
+			var restored []d2rSavedItem
+			if err != nil || json.Unmarshal(raw, &restored) != nil {
+				t.Fatal("socket save round trip")
+			}
+			if _, ok := engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, restored, nil) {
+				t.Fatal("reload")
+			}
+			if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 3 || items[2] != saved[2] {
+				t.Fatal("reloaded gear changed")
+			}
+			var owner uint32
+			var children []uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0x9d {
+					continue
+				}
+				if len(b) < 25 || len(b) > 252 {
+					t.Fatalf("item size %d", len(b))
+				}
+				id := binary.LittleEndian.Uint32(b[4:])
+				body := b[13:]
+				if b[1] == 4 && (binary.LittleEndian.Uint32(body[7:])>>4)&0xffffff == 0x706163 {
+					if body[11]>>4&7 != 2 {
+						t.Fatal("missing socket count")
+					}
+					owner = id
+				}
+				if b[1] == 0x13 {
+					if owner == 0 || b[8] != 4 || binary.LittleEndian.Uint32(b[9:]) != owner || id == owner || id == 0 || body[5]>>2&7 != 6 || int(body[6]>>1&15) != len(children) {
+						t.Fatalf("bad socket attachment %x", b)
+					}
+					children = append(children, id)
+				}
+			}
+			if len(children) != 2 || children[0] == children[1] {
+				t.Fatalf("children %v", children)
+			}
+		})
 	}
 }

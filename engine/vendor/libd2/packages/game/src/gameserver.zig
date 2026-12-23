@@ -59,6 +59,8 @@ const STASH_H: u8 = 10;
 
 /// One item held in a player's server-side inventory or stash: its base code + stack, the top-left grid cell it
 /// occupies, and its footprint (invwidth x invheight). Replaces "picked items cease to exist".
+pub const Filler = items.model.Filler;
+
 pub const StoredItem = struct {
     guid: u32,
     code: [4]u8,
@@ -1667,7 +1669,7 @@ pub const GameInstance = struct {
         for (ls.ground_items.items) |*gi| {
             if (!inRange(px, py, gi.x, gi.y)) continue;
             if (c.known_items.contains(gi.guid)) continue;
-            var body: [128]u8 = @splat(0);
+            var body: [239]u8 = @splat(0);
             var n: usize = 0;
             if (!gi.is_gold and gi.drop.quality != .invalid) {
                 const si = StoredItem{ .guid = gi.guid, .code = gi.code, .quantity = gi.quantity, .wear = gi.wear, .drop = gi.drop, .item_seed = gi.drop.item_seed, .x = 0, .y = 0, .w = 1, .h = 1 };
@@ -1840,7 +1842,7 @@ pub const GameInstance = struct {
             .select_skill => {
                 const cmd = cs.SelectSkill.decode(buf) catch return n;
                 if (c.learned) |book| {
-                    if (cmd.skill_id >= 6 and book.get(cmd.skill_id) == 0) return n;
+                    if (cmd.skill_id >= 6 and cmd.skill_id != 219 and cmd.skill_id != 220 and book.get(cmd.skill_id) == 0) return n;
                 }
                 if (cmd.left) c.left_skill = cmd.skill_id else {
                     c.right_skill = cmd.skill_id;
@@ -1988,6 +1990,8 @@ pub const GameInstance = struct {
                     break;
                 }
             },
+            .socket_item => self.socketItem(c, ls, buf),
+            .scroll_to_book => self.scrollToBook(c, buf),
             .belt_move => self.placeBelt(c, std.mem.readInt(u32, buf[1..5], .little), std.mem.readInt(u32, buf[5..9], .little), std.mem.readInt(u32, buf[9..13], .little)),
             .use_item => {
                 if (buf.len >= 5) {
@@ -2250,13 +2254,17 @@ pub const GameInstance = struct {
             // Store it in the server-side inventory. Resolve the grid footprint from the item tables
             // (default 1x1 when unknown); a FULL inventory rejects the pickup, leaving it on the ground.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
+            if (self.refillBook(c, code_slice, null)) {
+                _ = ls.ground_items.swapRemove(idx);
+                return;
+            }
             const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
             const slot = c.invFindSlot(dims[0], dims[1]) orelse return; // no room -> item stays on the ground
             c.inventory.append(self.gpa, .{
                 .guid = gi.guid,
                 .code = gi.code,
                 .wear = gi.wear,
-                .quantity = @max(1, gi.quantity),
+                .quantity = stackQuantity(code_slice, gi.quantity),
                 .x = slot[0],
                 .y = slot[1],
                 .w = dims[0],
@@ -2265,7 +2273,7 @@ pub const GameInstance = struct {
                 .item_seed = gi.drop.item_seed,
             }) catch return;
 
-            var body: [128]u8 = @splat(0);
+            var body: [239]u8 = @splat(0);
             var n: usize = 0;
             if (gi.drop.quality != .invalid) {
                 const si = StoredItem{ .guid = gi.guid, .code = gi.code, .quantity = gi.quantity, .wear = gi.wear, .drop = gi.drop, .item_seed = gi.drop.item_seed, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1] };
@@ -2287,7 +2295,7 @@ pub const GameInstance = struct {
                 it.code_len = cl;
                 n = items.wire.writeItemInto(&body, &it);
             }
-            var abuf: [144]u8 = undefined;
+            var abuf: [255]u8 = undefined;
             self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = gi.guid, .body = body[0..n] }).encode(&abuf));
             // The ItemAction moves it off the ground client-side; drop it from the picker's known set so
             // the exit pass doesn't also RemoveObject.
@@ -3088,6 +3096,16 @@ pub const GameInstance = struct {
         const caster = ls.units.getPtr(c.player_guid) orelse return;
         self.ensureSkillTables() catch return;
 
+        if (skill_id == 219 or skill_id == 220) {
+            const code: *const [3]u8 = if (skill_id == 219) "tsc" else "tbk";
+            for (c.inventory.items) |it| {
+                if (it.quantity > 0 and it.guid != c.cursor and std.mem.eql(u8, it.code[0..3], code)) {
+                    self.useItem(c, ls, it.guid);
+                    break;
+                }
+            }
+            return;
+        }
         if (c.learned) |book| {
             if (skill_id >= 6 and book.get(skill_id) == 0) return;
             if (skill_id >= 6) {
@@ -3142,18 +3160,6 @@ pub const GameInstance = struct {
                     for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
                     return;
                 }
-            }
-        }
-
-        // Utility scrolls (srvdofunc 113): Town Portal spawns a linked field <-> Act town Blue Portal pair.
-        if (self.skills.?.byId(skill_id)) |sdd113| {
-            if (sdd113.doFunc() == .use_scroll_or_book) {
-                if (self.skills.?.rowById(skill_id)) |row| {
-                    if (std.mem.indexOf(u8, self.skills.?.table.get(row, "skill"), "Townportal") != null) {
-                        self.openTownPortal(c, ls);
-                    }
-                }
-                return;
             }
         }
 
@@ -5038,6 +5044,28 @@ pub const GameInstance = struct {
                 .misc => {},
             }
         }
+        if (si.drop.filled() != 0) self.socketStats(out, si) catch {};
+    }
+
+    fn socketStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) !void {
+        const t = &self.item_tables.?;
+        const host = si.drop.code();
+        const ref = t.itemRef(host) orelse return;
+        var types = try items.itemtype.typesForItem(self.gpa, t, host);
+        defer types.deinit(self.gpa);
+        const target: items.properties.SocketTarget = if (ref.table == .weapons) .weapon else if (types.has("shld")) .shield else .helm;
+        const ctx = items.properties.PropContext{ .code = host, .item_level = si.drop.item_level };
+        for (si.drop.fillers[0..si.drop.filled()]) |*f| {
+            const part = f.drop();
+            var seed = items.rng.Seed.fromValue(part.item_seed);
+            if (std.mem.eql(u8, part.code(), "jew")) {
+                try items.properties.rollDropStats(self.gpa, out, &seed, t, &part);
+            } else try items.properties.rollSocketFillerStats(self.gpa, out, &seed, t, part.code(), target, ctx);
+        }
+        if (si.drop.runeword != 0) {
+            var seed = items.rng.Seed.fromValue(si.item_seed);
+            try items.properties.rollRunewordStats(self.gpa, out, &seed, t, si.drop.runeword, ctx);
+        }
     }
 
     fn appendDurability(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), tbl: *const items.txt.Table, row: usize, wear: u8) void {
@@ -5126,7 +5154,12 @@ pub const GameInstance = struct {
             level = @max(level, t.magic_suffix.int(id - 1, "levelreq"));
         }
         if (drop.quality == .crafted) level += 10 + 3 * affixes;
-        return @min(99, level + drop.level_penalty);
+        level += drop.level_penalty;
+        for (drop.fillers[0..drop.filled()]) |*f| {
+            const part = f.drop();
+            level = @max(level, requiredItemLevel(t, &part));
+        }
+        return @min(99, level);
     }
 
     fn emitOwnedItem(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16) void {
@@ -5134,7 +5167,7 @@ pub const GameInstance = struct {
     }
 
     fn emitOwnedItemPage(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) void {
-        var body: [128]u8 = @splat(0);
+        var body: [239]u8 = @splat(0);
         var n: usize = 0;
         if (si.drop.quality != .invalid) {
             n = self.serializeItemPage(&body, si, dest, a, b, page_raw);
@@ -5145,7 +5178,7 @@ pub const GameInstance = struct {
                 .dest = dest,
                 .code = si.code,
                 .compact = true,
-                .quantity = @intCast(@max(1, @min(65535, si.quantity))),
+                .quantity = @intCast(@min(65535, stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity))),
                 .d2r_v105 = true,
             };
             if (dest == 0 or dest == 2) {
@@ -5160,7 +5193,7 @@ pub const GameInstance = struct {
             it.code_len = cl;
             n = items.wire.writeItemInto(&body, &it);
         }
-        var abuf: [148]u8 = undefined;
+        var abuf: [255]u8 = undefined;
         self.queueToClient(c, (sc.ItemActionOwned{
             .action = action,
             .guid = si.guid,
@@ -5168,6 +5201,21 @@ pub const GameInstance = struct {
             .owner_guid = c.player_guid,
             .body = body[0..n],
         }).encode(&abuf));
+        if (action != 4 and action != 6) return;
+        // The socket attachment uses the host item as its owner. Keep child
+        // GUIDs stable when the same host is moved or refreshed.
+        for (si.drop.fillers[0..si.drop.filled()], 0..) |*part, i| {
+            const drop = part.drop();
+            const child = StoredItem{ .guid = part.guid, .code = drop.item_code, .drop = drop, .item_seed = drop.item_seed, .x = @intCast(i), .y = 0, .w = 1, .h = 1 };
+            const size = self.serializeItemPage(&body, &child, items.wire.Mode.socketed, child.x, 0, 0);
+            self.queueToClient(c, (sc.ItemActionOwned{
+                .action = 0x13,
+                .guid = child.guid,
+                .owner_type = 4,
+                .owner_guid = si.guid,
+                .body = body[0..size],
+            }).encode(&abuf));
+        }
     }
 
     fn serializeItem(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16) usize {
@@ -5185,12 +5233,13 @@ pub const GameInstance = struct {
         while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
         it.code_len = cl;
         it.ilvl = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
-        it.quantity = @intCast(@max(1, @min(65535, si.quantity)));
+        it.quantity = @intCast(@min(65535, stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity)));
         it.quality = @fromBackingInt(@backingInt(si.drop.quality));
         if (si.drop.ethereal) it.flags |= items.wire.flag.ETHEREAL;
         if (si.drop.sockets > 0) {
             it.flags |= items.wire.flag.SOCKETED;
             it.sockets = si.drop.sockets;
+            it.socketed_count = @intCast(si.drop.filled());
         }
         it.prefix = si.drop.prefix_id;
         it.suffix = si.drop.suffix_id;
@@ -5206,7 +5255,7 @@ pub const GameInstance = struct {
             it.on_ground = true;
             it.x = a;
             it.y = b;
-        } else if (dest == 0 or dest == 2) {
+        } else if (dest == 0 or dest == 2 or dest == items.wire.Mode.socketed) {
             it.x = a;
             it.y = b;
             it.page_raw = page_raw; // 1 = Inventory, 5 = Personal Stash
@@ -5215,8 +5264,26 @@ pub const GameInstance = struct {
         }
         var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
         defer stats.deinit(self.gpa);
-        self.rolledItemStats(&stats, si);
-        for (stats.items) |rs| {
+        // Owned items get their gem and jewel effects from the attached
+        // children. Ground views have only the host record.
+        var base = si.*;
+        if (!it.on_ground) base.drop.fillers = @splat(.{});
+        self.rolledItemStats(&stats, &base);
+        if (!it.on_ground and si.drop.runeword != 0) {
+            if (self.item_tables) |*t| {
+                var seed = items.rng.Seed.fromValue(si.item_seed);
+                items.properties.rollRunewordStats(self.gpa, &stats, &seed, t, si.drop.runeword, .{ .code = si.drop.code(), .item_level = si.drop.item_level }) catch {};
+            }
+        }
+        stat: for (stats.items) |rs| {
+            if (si.drop.filled() != 0 and rs.stat != 204) {
+                for (it.stats[0..it.n_stats]) |*prev| {
+                    if (prev.id == rs.stat and prev.param == rs.layer) {
+                        prev.value +|= rs.value;
+                        continue :stat;
+                    }
+                }
+            }
             if (it.n_stats >= items.wire.MAX_STATS or rs.stat < 0) continue;
             it.stats[it.n_stats] = .{
                 .id = @intCast(rs.stat),
@@ -5225,7 +5292,14 @@ pub const GameInstance = struct {
             };
             it.n_stats += 1;
         }
-        return items.wire.writeItemInto(out, &it);
+        // The owned item header leaves at most 239 bytes for its bitstream.
+        while (true) {
+            @memset(out, 0);
+            const written = items.wire.writeItemInto(out, &it);
+            if (written <= out.len) return written;
+            if (it.n_stats == 0) return 0;
+            it.n_stats -= 1;
+        }
     }
 
     /// Move an owned item between inventory (0), Cube (3) and personal stash
@@ -5372,6 +5446,8 @@ pub const GameInstance = struct {
         recipe: u16,
         level_penalty: u8,
         mods: [11]u16,
+        fillers: [6]Filler,
+        runeword: u16,
     ) void {
         self.ensureItemTables() catch {};
         const code_slice = std.mem.sliceTo(&code, 0);
@@ -5388,6 +5464,8 @@ pub const GameInstance = struct {
                 .ethereal = traits & 8 != 0,
                 .recharged = traits & 16 != 0,
                 .craft_recipe = recipe,
+                .fillers = fillers,
+                .runeword = runeword,
                 .level_penalty = level_penalty,
                 .rare_prefix_ids = mods[0..3].*,
                 .rare_suffix_ids = mods[3..6].*,
@@ -5400,7 +5478,7 @@ pub const GameInstance = struct {
                 .suffix_id = suffix_id,
                 .unique_id = unique_id,
                 .set_id = set_id,
-                .quantity = @max(1, quantity),
+                .quantity = stackQuantity(code_slice, quantity),
                 .item_seed = item_seed,
             };
         }
@@ -5408,7 +5486,7 @@ pub const GameInstance = struct {
             .wear = wear,
             .guid = self.allocGuid(),
             .code = code,
-            .quantity = @max(1, quantity),
+            .quantity = stackQuantity(code_slice, quantity),
             .x = x,
             .y = y,
             .w = dims[0],
@@ -5416,6 +5494,7 @@ pub const GameInstance = struct {
             .drop = drop,
             .item_seed = item_seed,
         };
+        for (si.drop.fillers[0..si.drop.filled()]) |*part| part.guid = self.allocGuid();
         if (container == 1 and body_loc >= 1 and body_loc <= 12) {
             c.equipped.put(self.gpa, body_loc, si) catch return;
             if (self.levels.get(c.level_id)) |ls| {
@@ -5457,7 +5536,7 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0));
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(.{}), 0);
     }
 
     /// Belts.txt indexes the capacity by the equipped waist item.
@@ -5515,6 +5594,108 @@ pub const GameInstance = struct {
                 self.emitOwnedItemPage(c, 0x0e, next, 2, next.x, 0, 0);
                 break;
             } else break;
+        }
+    }
+
+    fn bookForScroll(code: []const u8) ?*const [3]u8 {
+        if (std.mem.eql(u8, code, "tsc")) return "tbk";
+        if (std.mem.eql(u8, code, "isc")) return "ibk";
+        return null;
+    }
+
+    fn stackQuantity(code: []const u8, qty: i32) i32 {
+        if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "ibk")) return std.math.clamp(qty, 0, 20);
+        return @max(1, qty);
+    }
+
+    fn refillBook(self: *GameInstance, c: *Client, code: []const u8, expected: ?[]const u8) bool {
+        const book = bookForScroll(code) orelse return false;
+        for (c.inventory.items) |*it| {
+            if (!std.mem.eql(u8, it.code[0..3], book) or it.quantity >= 20 or c.cursor == it.guid) continue;
+            if (expected) |packet| {
+                if (it.guid != std.mem.readInt(u32, packet[5..9], .little) or
+                    std.mem.readInt(u32, packet[9..13], .little) != 0 or
+                    it.x != std.mem.readInt(u32, packet[13..17], .little) or
+                    it.y != std.mem.readInt(u32, packet[17..21], .little)) continue;
+            }
+            it.quantity += 1;
+            it.drop.quantity = it.quantity;
+            self.emitOwnedItemPage(c, 0x04, it, 0, it.x, it.y, 1);
+            return true;
+        }
+        return false;
+    }
+
+    fn socketItem(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
+        if (packet.len != 21 or c.corpse_id != 0) return;
+        const id = std.mem.readInt(u32, packet[1..5], .little);
+        const dst = std.mem.readInt(u32, packet[5..9], .little);
+        const slot = std.mem.readInt(u32, packet[9..13], .little);
+        const page = std.mem.readInt(u32, packet[13..17], .little);
+        if (id == dst or (c.cursor != null and c.cursor != id)) return;
+        const index = for (c.inventory.items, 0..) |it, i| {
+            if (it.guid == id) break i;
+        } else return;
+        const src = c.inventory.items[index];
+        self.ensureItemTables() catch return;
+        const t = &self.item_tables.?;
+        var types = items.itemtype.typesForItem(self.gpa, t, src.code[0..3]) catch return;
+        defer types.deinit(self.gpa);
+        if (!types.has("sock")) return;
+        const target = if (page == 255 and slot >= 1 and slot <= 12) c.equipped.getPtr(@intCast(slot)) orelse return else find: {
+            if (slot != 0) return;
+            const grid = switch (page) {
+                0 => c.inventory.items,
+                3 => c.cube.items,
+                4 => c.stash.items,
+                else => return,
+            };
+            for (grid) |*it| {
+                if (it.guid == dst and it.x == std.mem.readInt(u16, packet[17..19], .little) and it.y == std.mem.readInt(u16, packet[19..21], .little)) break :find it;
+            }
+            return;
+        };
+        if (target.guid != dst or target.drop.quality == .invalid or target.drop.sockets > 6) return;
+        const filled = target.drop.filled();
+        if (filled >= target.drop.sockets) return;
+        const ref = t.itemRef(target.drop.code()) orelse return;
+        if (ref.table == .misc or t.itemTable(ref.table).int(ref.row, "gemsockets") < target.drop.sockets) return;
+        var updated = target.*;
+        var filler = src.drop;
+        filler.item_code = src.code;
+        updated.drop.fillers[filled] = Filler.fromDrop(filler);
+        updated.drop.fillers[filled].guid = src.guid;
+        if (filled + 1 == updated.drop.sockets and @backingInt(updated.drop.quality) <= 3) {
+            var codes: [6][]const u8 = undefined;
+            for (updated.drop.fillers[0 .. filled + 1], 0..) |*f, i| codes[i] = f.bytes[0..3];
+            var host = items.itemtype.typesForItem(self.gpa, t, updated.drop.code()) catch return;
+            defer host.deinit(self.gpa);
+            if (items.affix.detectRuneword(self.gpa, t, &host, codes[0 .. filled + 1]) catch return) |row| {
+                if (c.ladder or t.runes.int(row - 1, "server") == 0) updated.drop.runeword = row;
+            }
+        }
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        if (slot != 0 and player.get(.level) < requiredItemLevel(t, &updated.drop)) return;
+        c.pending.ensureUnusedCapacity(self.gpa, 8 * 252) catch return;
+        if (slot != 0) self.applyItemMods(player, target, false);
+        target.* = updated;
+        if (slot != 0) self.applyItemMods(player, target, true);
+        c.cursor = null;
+        self.consumeOwned(c, false, index);
+        if (slot != 0) self.emitOwnedItem(c, 0x06, &updated, 1, @intCast(slot), 0) else self.emitOwnedItemPage(c, 0x04, &updated, 0, updated.x, updated.y, @intCast(page + 1));
+    }
+
+    fn scrollToBook(self: *GameInstance, c: *Client, packet: []const u8) void {
+        if (packet.len != 21) return;
+        const id = std.mem.readInt(u32, packet[1..5], .little);
+        if (c.cursor != null and c.cursor != id) return;
+        for (c.inventory.items, 0..) |it, i| {
+            if (it.guid != id) continue;
+            c.pending.ensureUnusedCapacity(self.gpa, 320) catch return;
+            if (!self.refillBook(c, it.code[0..3], packet)) return;
+            c.cursor = null;
+            self.consumeOwned(c, false, i);
+            return;
         }
     }
 
@@ -5622,13 +5803,14 @@ pub const GameInstance = struct {
         if (c.cursor == guid) return;
         const code = std.mem.sliceTo(&si.code, 0);
         if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "tsc")) {
-            if (isTownLevelId(ls.level_id)) return;
+            if (isTownLevelId(ls.level_id) or si.quantity <= 0) return;
             const old = c.tp_field_guid;
             self.openTownPortal(c, ls);
             if (old == c.tp_field_guid or c.tp_field_guid == 0) return;
-            if (std.mem.eql(u8, code, "tbk") and si.quantity > 1) {
+            if (std.mem.eql(u8, code, "tbk") and !from_belt) {
                 const tome = &c.inventory.items[i];
                 tome.quantity -= 1;
+                tome.drop.quantity = tome.quantity;
                 self.emitOwnedItemPage(c, 0x04, tome, 0, tome.x, tome.y, 1);
             } else {
                 self.consumeOwned(c, from_belt, i);
@@ -5962,9 +6144,9 @@ pub const GameInstance = struct {
     }
 
     fn shopEntry(self: *GameInstance, c: *Client, si: *const StoredItem, action: u8) void {
-        var body: [128]u8 = @splat(0);
+        var body: [239]u8 = @splat(0);
         const n = self.serializeItemPage(&body, si, 0, si.x, si.y, 1);
-        var buf: [144]u8 = undefined;
+        var buf: [255]u8 = undefined;
         self.queueToClient(c, (sc.ItemAction{ .action = action, .guid = si.guid, .body = body[0..n] }).encode(&buf));
     }
 
@@ -6067,6 +6249,10 @@ pub const GameInstance = struct {
             }
             const price: i32 = @intCast(amount);
             if (price <= 0 or p.get(.gold) < price) return 0x0c;
+            if (!c.gambling and self.refillBook(c, name, null)) {
+                self.setGold(c, p, p.get(.gold) - price);
+                return 0;
+            }
             const dims = tables.itemDims(name) orelse return 0x0c;
             const slot = c.invFindSlot(dims[0], dims[1]) orelse return 0x0c;
             const ilvl = @max(1, p.get(.level));
@@ -8499,4 +8685,22 @@ test "Cube portal bosses drop keys, organs and one torch" {
     try std.testing.expect(stats.items.len >= 3);
     const cap = items.Drop{ .kind = .item, .quality = .rare, .item_code = .{ 'x', 'a', 'p', 0 }, .item_level = 40, .level_penalty = 5 };
     try std.testing.expectEqual(@as(i64, 27), GameInstance.requiredItemLevel(&gi.item_tables.?, &cap));
+}
+
+test "Cube sockets apply and remove rune and word bonuses together" {
+    var gi = GameInstance.init(std.testing.allocator, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var drop = items.Drop{ .kind = .item, .quality = .normal, .item_code = .{ 'c', 'a', 'p', 0 }, .sockets = 2, .item_level = 45 };
+    drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = .{ 'r', '0', '9', 0 } });
+    drop.fillers[1] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = .{ 'r', '1', '2', 0 } });
+    drop.runeword = @intCast(gi.item_tables.?.runes.findByStr("Name", "Runeword75").? + 1);
+    const cap = StoredItem{ .guid = 1, .code = drop.item_code, .x = 0, .y = 0, .w = 2, .h = 2, .drop = drop };
+    var player = sim.Unit.init(.player);
+    gi.applyItemMods(&player, &cap, true);
+    try std.testing.expectEqual(@as(i32, 10), player.get(.energy));
+    try std.testing.expectEqual(@as(i32, 30), player.get(.lightresist));
+    gi.applyItemMods(&player, &cap, false);
+    try std.testing.expectEqual(@as(i32, 0), player.get(.energy));
+    try std.testing.expectEqual(@as(i32, 0), player.get(.lightresist));
 }

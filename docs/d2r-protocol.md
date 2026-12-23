@@ -899,7 +899,7 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-53-byte records including wear, modifiers, sockets and ethereal status. A successful load echoes the game and connection
+247-byte records including wear, modifiers, sockets and ethereal status. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -948,8 +948,34 @@ hold the one-based CubeMain recipe row in little endian. Byte 52 holds
 the cumulative level penalty. Deploy the host and engine together and keep
 CubeMain row ordering stable for saved crafts. The engine rolls fixed
 modifiers after the affixes using the saved seed. Equip checks include the
-base type, quality, affixes, crafting and tier penalties. Removing socket
-contents is unsupported.
+base type, quality, affixes, crafting, socket contents and tier penalties.
+
+### Controller sockets and tomes (v0.18.0)
+
+On Switch v1.0.34.0 both commands are 21 bytes. Offsets include the opcode.
+The four-byte fields are little endian.
+
+- C2S 0x28 sends the filler and host GUIDs at 1 and 5, body slot at 9,
+  page at 13 and two u16 grid coordinates at 17 and 19. The grid sender
+  at 0x3b4860 sets slot zero. Equipment uses page 255 at 0x3d766c.
+  The check at 0x3bfbe4 uses ItemTypes row 53. Check ownership, cursor,
+  slot or cell, free sockets and level before consuming a gem, rune or jewel.
+- C2S 0x29 sends scroll and tome GUIDs at 1 and 5, then page, x and y
+  at 9, 13 and 17 (0x3bfb3c). The checks at 0x3bf9f4 and 0x3bfa58
+  distinguish scrolls and books and require matching subtypes. Inventory
+  tomes keep zero charges after use. Pickups and purchases can refill them.
+- S2C 0x9D action 0x13 dispatches at 0x2ee9fc to 0x472b80, which looks
+  up the owner using bytes 8–12 and attaches the item at 0x47302c.
+  Send a separate mode-6 child per occupied socket with owner type 4
+  and the host GUID. Regenerate child GUIDs on join. The 252-byte packet
+  limit leaves 239 bytes for the body. The engine includes word bonuses
+  in the host stats. Client rendering and localized word names are unverified.
+- Bytes 53–54 of the engine record store a one-based Runes row. Keep its
+  order stable. Bytes 55–246 store six ordered 32-byte records with code,
+  quality, level, padding, seed, prefix, suffix, unique ID, six rare affixes
+  and two name IDs. Old JSON defaults to empty sockets. Roll effects by
+  equipment type and seed. The Cube unsocket recipe destroys all contents
+  and clears the word while preserving the number of sockets.
 
 The 108-byte snapshot extends the 54-byte stats prefix with 48 stage bytes
 and a six-byte quest completion bitset. Inventory and snapshot requests

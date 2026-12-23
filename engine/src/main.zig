@@ -529,14 +529,17 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
     writeFrame(EVT_LEVEL_ROOMS, buf.items);
 }
 
+const item_record_size = 55 + 6 * 32;
 fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
-    var rec: [53]u8 = @splat(0);
+    var rec: [item_record_size]u8 = @splat(0);
     rec[26] = si.wear;
     rec[49] = (si.drop.sockets & 7) | (if (si.drop.ethereal) @as(u8, 8) else 0);
     const d = si.drop;
     if (d.recharged) rec[49] |= 16;
     std.mem.writeInt(u16, rec[50..52], d.craft_recipe, .little);
     rec[52] = d.level_penalty;
+    std.mem.writeInt(u16, rec[53..55], d.runeword, .little);
+    for (d.fillers, 0..) |f, i| @memcpy(rec[55 + i * 32 ..][0..32], &f.bytes);
     const mods = d.rare_prefix_ids ++ d.rare_suffix_ids ++ [_]u16{ d.rare_prefix_name, d.rare_suffix_name, d.auto_prefix_id, d.quality_id, d.low_quality_id };
     for (mods, 0..) |id, j| std.mem.writeInt(u16, rec[27 + j * 2 ..][0..2], id, .little);
     rec[0] = container;
@@ -1155,9 +1158,11 @@ pub fn main() !void {
                             const count = std.mem.readInt(u16, body[off..][0..2], .little);
                             off += 2;
                             var i: u16 = 0;
-                            while (i < count and off + 53 <= body.len) : (i += 1) {
-                                const rec = body[off .. off + 53];
-                                off += 53;
+                            while (i < count and off + item_record_size <= body.len) : (i += 1) {
+                                const rec = body[off .. off + item_record_size];
+                                off += item_record_size;
+                                var fillers: [6]gs.Filler = @splat(.{});
+                                for (&fillers, 0..) |*f, k| @memcpy(&f.bytes, rec[55 + k * 32 ..][0..32]);
                                 var mods: [11]u16 = undefined;
                                 for (&mods, 0..) |*id, j| id.* = std.mem.readInt(u16, rec[27 + j * 2 ..][0..2], .little);
                                 var code: [4]u8 = undefined;
@@ -1182,6 +1187,8 @@ pub fn main() !void {
                                     std.mem.readInt(u16, rec[50..52], .little),
                                     rec[52],
                                     mods,
+                                    fillers,
+                                    std.mem.readInt(u16, rec[53..55], .little),
                                 );
                             }
                         }

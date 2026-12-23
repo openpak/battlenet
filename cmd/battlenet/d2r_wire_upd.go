@@ -403,7 +403,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			} else {
 				out = append(out, pkt...)
 			}
-		case 0x9D: // ItemAction (owned): 13-byte header + bitstream (0x2ef950 checks len >= 13)
+		case 0x9D: // ItemAction (owned): 13-byte header + bitstream (0x2ee94c checks len >= 13)
 			if len(pkt) >= 13 && len(pkt) <= 0xFC {
 				out = append(out, pkt...)
 			}
@@ -544,6 +544,15 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		}
 		binary.LittleEndian.PutUint32(out[13:17], dstContainer)
 		return out
+	case 0x28, 0x29: // Socket filler or scroll to book. Engine checks both owned IDs and the destination.
+		if len(pkt) != 21 {
+			return nil
+		}
+		src, dst := binary.LittleEndian.Uint32(pkt[1:]), binary.LittleEndian.Uint32(pkt[5:])
+		if src == 0 || src == 0xffffffff || dst == 0 || dst == 0xffffffff || src == dst {
+			return nil
+		}
+		return append([]byte(nil), pkt...)
 	case 0x24:
 		if len(pkt) != 24 || pkt[5] >= 16 {
 			return nil

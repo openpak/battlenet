@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.0 — 2026-12-23
+
+- Handle controller socket insertion, ordered rune words, jewel modifiers and Cube socket removal.
+- Persist socket contents through inventory moves, drops and reconnects. Ship the updated gateway and engine together.
+- Refill matching tomes and preserve empty tomes after the last charge.
+- Limit owned item records to the Switch packet size.
+
 ## v0.17.2 — 2026-12-23
 
 - Coordinate concurrent GameJoin responses, reject stale sockets and recheck seats as the game connection opens.
