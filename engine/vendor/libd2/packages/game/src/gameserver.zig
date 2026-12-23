@@ -681,6 +681,17 @@ pub const GameInstance = struct {
         }
     }
 
+    // Outdoor rosters are generated before terrain collision is attached.
+    // Resolve each spawn against walls and previously placed units before
+    // sending its first position. Never move a blocked spawn during a walk.
+    fn placeMonster(ls: *LevelState, u: *sim.Unit) bool {
+        if (ls.level == null) return true;
+        const pos = ls.freeNear(u.x, u.y, u.collision.path_mask, 32) orelse return false;
+        u.x = pos.x;
+        u.y = pos.y;
+        return true;
+    }
+
     pub fn ensureLevel(self: *GameInstance, level_id: u16) !*LevelState {
         if (self.levels.get(level_id)) |ls| return ls;
 
@@ -705,8 +716,19 @@ pub const GameInstance = struct {
         for (pop.spawns) |spawn| {
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue; // released by the fifth seal
             const guid = self.allocGuid();
-            const u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
+            var u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
+            if (self.aiScript(spawn.class_id) != .passive) {
+                if (!placeMonster(ls, &u)) {
+                    // Keep unique encounters even if their preset is
+                    // outside the playable map.
+                    if (!spawn.unique) continue;
+                    u.x = ls.entry_x;
+                    u.y = ls.entry_y;
+                    if (!placeMonster(ls, &u)) continue;
+                }
+            }
             try ls.units.put(self.gpa, guid, u);
+            ls.settle(guid, &u);
             // A passive-AI unit is a non-combat NPC (town folk / neutral): it's placed at its real DS1
             // preset position, is interactable (opens the NPC menu), and gets NO AI-think or stat-regen
             // timers. Everything else is a monster: arm MONSTER_StartAiAndRegenTimers @0x5738d0 (delay 0
@@ -787,6 +809,12 @@ pub const GameInstance = struct {
         }
 
         try self.ensureObjectives(ls);
+        // The terrain entry was resolved before the population. A monster
+        // footprint may now cover it, especially in narrow preset rooms.
+        if (ls.freeNear(ls.entry_x, ls.entry_y, PLAYER_MASK, 32)) |entry| {
+            ls.entry_x = entry.x;
+            ls.entry_y = entry.y;
+        }
         try self.levels.put(self.gpa, level_id, ls);
         return ls;
     }
@@ -1391,8 +1419,8 @@ pub const GameInstance = struct {
         while (tit.next()) |e| {
             const guid = e.key_ptr.*;
             const tgt = e.value_ptr.*;
-            const u = ls.units.getPtr(guid) orelse continue;
-            if (self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true)) reached.append(self.gpa, guid) catch {};
+            const u = ls.units.getPtr(guid);
+            if (u == null or !u.?.isAlive() or self.moveUnitToward(ls, u.?, guid, tgt.x, tgt.y, MOVE_STEP, true)) reached.append(self.gpa, guid) catch {};
         }
         for (reached.items) |guid| _ = ls.targets.remove(guid);
     }
@@ -3873,8 +3901,10 @@ pub const GameInstance = struct {
     /// NOTE: mutates ls.units — callers MUST re-fetch any held `*Unit` afterward.
     fn spawnHostileMonster(self: *GameInstance, ls: *LevelState, level_id: u16, class_id: i32, x: i32, y: i32) u32 {
         const guid = self.allocGuid();
-        const u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
+        var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
+        if (!placeMonster(ls, &u)) return 0;
         ls.units.put(self.gpa, guid, u) catch return 0;
+        ls.settle(guid, &u);
         ls.ai.put(self.gpa, guid, .{}) catch {};
         ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
         ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
@@ -3913,10 +3943,11 @@ pub const GameInstance = struct {
         }
         if (best == 0) return false;
         if (self.combat_seed.pick(100) >= @as(u32, @intCast(@max(0, chance_pct)))) return false;
+        if (self.spawnHostileMonster(ls, level_id, best_class, best_x, best_y) == 0) return false;
         _ = ls.corpses.remove(best);
         _ = ls.units.remove(best);
         _ = ls.ai.remove(best);
-        return self.spawnHostileMonster(ls, level_id, best_class, best_x, best_y) != 0 or true;
+        return true;
     }
 
     /// Spawner step (SandMaggot / SandMaggotQueen): if the spawner owns fewer than `cap` live minions of
@@ -4185,7 +4216,9 @@ pub const GameInstance = struct {
         // A stationary trap sentry never moves: it just fires its own skill at any hostile monster that
         // has come into cast range (tryMonsterCast self-gates on range), else sits idle.
         if (is_pet and ls.stationary.contains(guid)) {
-            if (tgt) |t| _ = self.tryMonsterCast(ls, m, t);
+            if (tgt) |t| {
+                if (self.tick_count >= st.next_attack_tick and self.tryMonsterCast(ls, m, t)) st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+            }
             return;
         }
 
@@ -4240,10 +4273,24 @@ pub const GameInstance = struct {
                 if (tgt) |t| {
                     const dx = t.x - m.x;
                     const dy = t.y - m.y;
-                    if (sim.monai.kiteBackpedals(dx * dx + dy * dy, RANGED_KITE_STANDOFF)) {
-                        _ = self.moveUnitToward(ls, m, guid, m.x - dx, m.y - dy, AI_CONFIG.monster_step, false);
-                        _ = self.tryMonsterCast(ls, m, t);
-                        return;
+                    if (!st.close_after_retreat and sim.monai.kiteBackpedals(dx * dx + dy * dy, RANGED_KITE_STANDOFF)) {
+                        // A cornered archer with no available projectile
+                        // must still reach the normal attack decision.
+                        if (self.tick_count < st.next_attack_tick) return;
+                        if (ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
+                            _ = self.advanceUnit(ls, m, guid, m.x - dx, m.y - dy, AI_CONFIG.monster_step, false, 0);
+                            if (self.tryMonsterCast(ls, m, t)) {
+                                st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                                return;
+                            }
+                            // Do not immediately undo a retreat. On the
+                            // next decision, close for a normal attack.
+                            if (ls.moved.contains(guid)) {
+                                st.close_after_retreat = true;
+                                st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                                return;
+                            }
+                        }
                     }
                 }
             },
@@ -4251,7 +4298,9 @@ pub const GameInstance = struct {
                 // Emplacement (tower / hydra / totem / trap / catapult): never moves — fires its
                 // MonStats skill at any enemy that wanders into range, otherwise holds. tryMonsterCast
                 // self-gates on range and doesn't reallocate ls.units.
-                if (tgt) |t| _ = self.tryMonsterCast(ls, m, t);
+                if (tgt) |t| {
+                    if (self.tick_count >= st.next_attack_tick and self.tryMonsterCast(ls, m, t)) st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                }
                 return;
             },
             .passive => return, // town / neutral NPC — no combat AI
@@ -4338,10 +4387,10 @@ pub const GameInstance = struct {
                 if (tgt) |t| {
                     const dx = t.x - m.x;
                     const dy = t.y - m.y;
-                    if (sim.monai.suicideDetonates(dx * dx + dy * dy, SUICIDE_DETONATE_RANGE)) {
+                    if (ls.hasLineOfSight(m.x, m.y, t.x, t.y) and sim.monai.suicideDetonates(dx * dx + dy * dy, SUICIDE_DETONATE_RANGE)) {
                         self.suicideDetonate(ls, m);
                     } else {
-                        _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
+                        _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, SUICIDE_DETONATE_RANGE - 1);
                     }
                     return;
                 }
@@ -4349,10 +4398,19 @@ pub const GameInstance = struct {
             .generic => {},
         };
 
+        // At melee range on opposite sides of a wall, route to the
+        // target before committing to an attack or spending its cooldown.
+        if (tgt) |t| {
+            if (@abs(t.x - m.x) <= AI_CONFIG.melee_range and @abs(t.y - m.y) <= AI_CONFIG.melee_range and !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
+                _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
+                return;
+            }
+        }
         switch (sim.ai.decideMonster(m, tgt, AI_CONFIG, self.tick_count, st)) {
             .idle => {},
             .approach => |a| _ = self.moveUnitToward(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false),
             .attack => if (tgt) |t| {
+                st.close_after_retreat = false;
                 var swing: [16]u8 = @splat(0);
                 swing[0] = 0x6c;
                 std.mem.writeInt(u32, swing[1..5], guid, .little);
@@ -4481,14 +4539,13 @@ pub const GameInstance = struct {
         const scale: f32 = @as(f32, @floatFromInt(BOSS_TELEPORT_LANDING)) / @max(1.0, mag);
         var lx = tx + @as(i32, @intFromFloat(@as(f32, @floatFromInt(dx)) * scale));
         var ly = ty + @as(i32, @intFromFloat(@as(f32, @floatFromInt(dy)) * scale));
-        // Prefer a landing the boss can actually stand on; fall back onto the target's own cell.
+        // Never overlap the target when every landing cell is blocked.
         if (ls.level != null and !ls.passable(lx, ly, MONSTER_MASK)) {
             if (ls.freeNear(lx, ly, MONSTER_MASK, BOSS_TELEPORT_LANDING)) |free| {
                 lx = free.x;
                 ly = free.y;
             } else {
-                lx = tx;
-                ly = ty;
+                return;
             }
         }
         u.x = lx;
@@ -4521,7 +4578,7 @@ pub const GameInstance = struct {
         const cast_id = mc.pickCastableRotating(&self.skills.?, rot) orelse return false; // melee-only monster
         const dx = t.x - m.x;
         const dy = t.y - m.y;
-        if (dx * dx + dy * dy > MONSTER_CAST_RANGE * MONSTER_CAST_RANGE) return false;
+        if (dx * dx + dy * dy > MONSTER_CAST_RANGE * MONSTER_CAST_RANGE or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
         // Committed to a cast this tick — advance the rotation so the next cast picks the next skill.
         ls.cast_rotation.put(self.gpa, m.unit_id, rot + 1) catch {};
 
@@ -4791,17 +4848,19 @@ pub const GameInstance = struct {
         const to = lv.fromWorld(.{ .x = gx, .y = gy });
         self.path_buf.clearRetainingCapacity();
         self.pather.find(pm, from.x, from.y, to.x, to.y, .{
-            // A node budget rather than best-effort: an unreachable or too-expensive target falls
-            // back to straight-line stepping, which at least keeps the unit moving, instead of
-            // walking it confidently into the closest reachable dead end.
+            // Only step off an overlapping spawn into an adjacent free cell.
+            .snap_radius = 1,
+            .goal_snap_radius = 8,
             .max_nodes = if (is_player) PLAYER_PATH_NODES else MONSTER_PATH_NODES,
             .compress = false,
             .max_step = null,
         }, &self.path_buf) catch return null;
         // find() always emits the (possibly snapped) start first, so index `step` is `step` cells
         // along, clamped to the end of the route.
-        if (self.path_buf.items.len < 2) return null;
-        const ahead: usize = @intCast(@max(1, step));
+        if (self.path_buf.items.len == 0) return null;
+        const start = self.path_buf.items[0];
+        const overlap = start.x != from.x or start.y != from.y;
+        const ahead: usize = @intCast(@max(1, step) - @as(i32, @intFromBool(overlap)));
         return lv.toWorld(self.path_buf.items[@min(ahead, self.path_buf.items.len - 1)]);
     }
 
@@ -4811,51 +4870,43 @@ pub const GameInstance = struct {
     const MONSTER_PATH_NODES: u32 = 2_000;
 
     /// Step a unit one tick toward (tx,ty), routing around the level's collision when it has a map.
-    /// Returns true once the unit has arrived at the final target. `is_player` selects the engine's
+    /// Returns true when the move completes or is blocked. `is_player` selects the engine's
     /// player path shape (PATH_ExtendPathEndpoint), matching how D2 routes players vs. monsters.
     fn moveUnitToward(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool) bool {
+        return self.advanceUnit(ls, u, guid, tx, ty, step_in, is_player, 4);
+    }
+
+    fn advanceUnit(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32) bool {
         // A CHILLED unit (Duriel Holy-Freeze aura) crawls at half step until its chill lapses.
         var step = step_in;
         if (ls.chilled.get(guid)) |end| {
             if (self.tick_count < end) step = @max(1, @divTrunc(step_in, 2)) else _ = ls.chilled.remove(guid);
         }
-        // Keep chasing monsters at melee standoff (4 subtiles) instead of snapping onto the
+        // Keep chasing monsters at their attack distance instead of snapping onto the
         // target's exact subtile, which traps the client inside the monster's COLLIDE_MONSTER box.
         var goal_x = tx;
         var goal_y = ty;
-        if (!is_player) {
+        if (!is_player and standoff > 0 and ls.hasLineOfSight(u.x, u.y, tx, ty)) {
             const ddx = tx - u.x;
             const ddy = ty - u.y;
             const d2 = ddx * ddx + ddy * ddy;
-            if (d2 <= 16) return true; // already at melee standoff (<= 4 subtiles)
+            if (d2 <= standoff * standoff) return true;
             const dist: i32 = @intCast(std.math.sqrt(@as(u32, @intCast(d2))));
-            if (dist > 4) {
-                goal_x = tx - @divTrunc(ddx * 4, dist);
-                goal_y = ty - @divTrunc(ddy * 4, dist);
+            if (dist >= standoff) {
+                goal_x = tx - @divTrunc(ddx * standoff, dist);
+                goal_y = ty - @divTrunc(ddy * standoff, dist);
             }
         }
-        var used_path = false;
-        if (self.pathStep(ls, u, guid, goal_x, goal_y, is_player, step)) |dest| {
-            if (dest.x != u.x or dest.y != u.y) {
-                u.x = dest.x;
-                u.y = dest.y;
-                used_path = true;
-            }
-        }
-        var reached = false;
-        if (used_path) {
-            // The path advanced the unit; snap to the final target when within one step of it so
-            // the caller can retire the move.
-            const dx = goal_x - u.x;
-            const dy = goal_y - u.y;
-            if (dx * dx + dy * dy <= step * step) {
-                u.x = goal_x;
-                u.y = goal_y;
-                reached = true;
-            }
-        } else {
-            reached = u.stepToward(goal_x, goal_y, step);
-        }
+        const reached = if (ls.level != null) checked: {
+            // A failed search is a blocked move. Monsters retry on their
+            // next decision. Never extend the checked path into a wall,
+            // occupied destination or second step in the same frame.
+            const dest = self.pathStep(ls, u, guid, goal_x, goal_y, is_player, step) orelse return true;
+            if (dest.x == u.x and dest.y == u.y) return true;
+            u.x = dest.x;
+            u.y = dest.y;
+            break :checked u.x == goal_x and u.y == goal_y;
+        } else u.stepToward(goal_x, goal_y, step);
         ls.settle(guid, u);
         ls.moved.put(self.gpa, guid, {}) catch {};
         return reached;
@@ -7339,10 +7390,18 @@ test "csPacketSize frames coord/entity/chat commands" {
 
 test "walk sets a target and tick moves the player toward it" {
     const gpa = std.testing.allocator;
+    var lv = try bareLevel(gpa, 160, 40);
+    defer lv.deinit();
     var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
     gi.setLevel(8);
     defer gi.deinit();
-    _ = try gi.generateLevel();
+    const fixture = try gpa.create(LevelState);
+    fixture.* = testLevelState();
+    fixture.level_id = 8;
+    fixture.level = &lv;
+    fixture.entry_x = 10;
+    fixture.entry_y = 20;
+    try gi.levels.put(gpa, 8, fixture);
 
     const sink = struct {
         fn f(_: i32, _: []const u8) isize {
@@ -7373,6 +7432,51 @@ fn bareLevel(gpa: std.mem.Allocator, w: i32, h: i32) !drlg.Level {
     @memset(cells, 0);
     errdefer gpa.free(cells);
     return drlg.Level.initBare(gpa, w, h, cells);
+}
+
+test "blocked movement respects walls, step budgets, occupants and death" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 40, 40);
+    defer lv.deinit();
+    for (0..40) |y| lv.cells[20 + y * 40] = pf.Colbit.wall;
+    var ls = testLevelState();
+    ls.level = &lv;
+    defer ls.deinit(gpa);
+    var spawn = testMonster(4, 20, 10, 100);
+    try std.testing.expect(GameInstance.placeMonster(&ls, &spawn));
+    try std.testing.expect(spawn.x != 20);
+    try ls.units.put(gpa, 1, testPlayer(1, 23, 10, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 17, 10, 100));
+    try ls.ai.put(gpa, 2, .{});
+    ls.syncOccupancy(gpa);
+    const m = ls.units.getPtr(2).?;
+    const p = ls.units.getPtr(1).?;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(@as(i32, 100), p.life());
+    _ = gi.moveUnitToward(&ls, m, 2, 35, 10, 5, false);
+    try std.testing.expectEqual(@as(i32, 17), m.x);
+    try std.testing.expect(!ls.moved.contains(2));
+    _ = gi.moveUnitToward(&ls, m, 2, 5, 10, 5, false);
+    try std.testing.expectEqual(@as(i32, 12), m.x);
+    _ = gi.advanceUnit(&ls, m, 2, 8, 10, 5, false, GameInstance.SUICIDE_DETONATE_RANGE - 1);
+    try std.testing.expect(@abs(m.x - 8) <= GameInstance.SUICIDE_DETONATE_RANGE);
+    for (0..4) |_| _ = gi.moveUnitToward(&ls, m, 2, 24, 10, 5, false);
+    try std.testing.expect(m.x < 20);
+    _ = gi.moveUnitToward(&ls, p, 1, 20, 10, 6, true);
+    try std.testing.expect(p.x > 20);
+    try ls.units.put(gpa, 3, testMonster(3, 30, 10, 100));
+    ls.syncOccupancy(gpa);
+    const actor = ls.units.getPtr(1).?;
+    for (0..3) |_| _ = gi.moveUnitToward(&ls, actor, 1, 30, 10, 6, true);
+    try std.testing.expect(actor.x != 30 or actor.y != 10);
+    const before = actor.x;
+    actor.setLife(0);
+    try ls.targets.put(gpa, 1, .{ .x = 36, .y = 10 });
+    gi.playerPathStep(&ls);
+    try std.testing.expectEqual(before, actor.x);
+    try std.testing.expect(!ls.targets.contains(1));
 }
 
 test "player routes around a wall instead of walking through it" {

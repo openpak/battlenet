@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.10 — 2026-12-23
+
+- Place monsters on open terrain and pace ranged attacks.
+- Stop movement through blocked tiles and remove extra end-of-route jumps.
+- Route melee enemies around barriers, handle contact attacks and check landing space for boss teleports.
+- Ignore movement after death and keep a monster corpse if raising it fails.
+
 ## v0.18.9 — 2026-12-23
 
 - Recheck character ownership, difficulty unlocks, game modes, level limits and capacity on admission.

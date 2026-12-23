@@ -1065,6 +1065,27 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Movement and attacks in v0.18.10
+
+Resolve hostile spawns against terrain and occupied cells before sending
+the first position. Search within 32 subtiles and retry misplaced unique
+encounters near the entry. Skip spawns with no valid cell. Respect attack
+cooldowns for retreating and stationary casters.
+
+For levels with collision data, stop a failed route and let the next AI
+decision retry. Consume at most the configured number of path cells per
+frame, including an adjacent start correction. Never append an unchecked
+step to the original destination. Only mapless fixtures use straight
+movement. Check line of sight before generic melee attacks, targeted
+monster casts and contact detonation. Contact attackers need a shorter
+stopping distance than ordinary melee units. Abort a boss blink without
+a free landing. Ignore dead players' position messages and retire their
+queued movement.
+
+The Blood Moor integration test checks the previous and current coordinates
+of each 0x67 walk against the five-subtile budget. Run `zig build test-combat`
+from engine for fixed wall, detour, occupancy and movement tests.
+
 ### Game admission in v0.18.9
 
 GameJoin requires an owned, playable character. Recheck the roster at seat

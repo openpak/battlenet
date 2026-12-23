@@ -921,6 +921,7 @@ pub fn main() !void {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         if (hg.gi.levels.get(hc.client.level_id)) |ls| {
                             if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                if (!u.isAlive()) continue;
                                 u.x = x;
                                 u.y = y;
                                 if (hc.client.pickup_target != 0) {

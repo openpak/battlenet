@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -58,6 +59,57 @@ func startProgressMode(t *testing.T, c d2rCharacter, seed uint32, difficulty, ac
 	}
 }
 
+func checkBloodMoorWalk(t *testing.T, b []byte) {
+	t.Helper()
+
+	if b[5] != 1 {
+		t.Fatalf("expected walk mode, got %d", b[5])
+	}
+	for _, axis := range []int{6, 8} {
+		dst := int(binary.LittleEndian.Uint16(b[axis:]))
+		src := int(binary.LittleEndian.Uint16(b[axis+4:]))
+		if dst-src > 5 || src-dst > 5 {
+			t.Fatalf("oversized Blood Moor walk %d to %d", src, dst)
+		}
+	}
+}
+
+// Exercise placement and attacks after the first real collision pass. Move
+// beside a visible monster, then keep the player alive throughout the sample.
+func TestBloodMoorMovement(t *testing.T) {
+	if testing.Short() || os.Getenv("BATTLENET_D2_DATA_DIR") == "" {
+		t.Skip("requires engine tables and full run")
+	}
+	for i := uint32(1); i <= 64; i++ {
+		seed := i * 2654435761
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}, seed)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			walks, attacks, spawns := 0, 0, 0
+			for tick := 0; tick < 100; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xac:
+						spawns++
+						if spawns == 1 {
+							engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+						}
+					case 0x67:
+						walks++
+						checkBloodMoorWalk(t, b)
+					case 0x6c:
+						attacks++
+					}
+				}
+			}
+			if walks == 0 || attacks == 0 {
+				t.Fatalf("spawns=%d walks=%d attacks=%d", spawns, walks, attacks)
+			}
+		})
+	}
+}
+
 func TestCombatAndDeath(t *testing.T) {
 	startProgressGame(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 1, MaxHP: 40})
 	engineTickAll(555)
@@ -77,8 +129,8 @@ func TestCombatAndDeath(t *testing.T) {
 					engineClientPos(555, 1, uint16(readBitsLE(b, 56, 16))+1, uint16(readBitsLE(b, 72, 16)))
 					placed = true
 				}
-				if b[0] == 0x67 && b[5] != 1 {
-					t.Fatalf("expected walk mode, got %d", b[5])
+				if b[0] == 0x67 {
+					checkBloodMoorWalk(t, b)
 				}
 				if b[0] == 0x6c && (b[5] != 10 || b[6] != 0 || binary.LittleEndian.Uint32(b[7:]) == 0) {
 					t.Fatalf("unexpected monster attack %x", b[:n])
