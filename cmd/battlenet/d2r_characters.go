@@ -97,6 +97,8 @@ type d2rSavedItem struct {
 	SetID     uint16 `json:"set_id,omitempty"`
 	// Three rare prefixes, three suffixes, both name IDs, automagic, superior and low-quality IDs.
 	Modifiers [11]uint16 `json:"modifiers,omitempty"`
+	Sockets   uint8      `json:"sockets,omitempty"`
+	Ethereal  bool       `json:"ethereal,omitempty"`
 	Wear      uint8      `json:"wear,omitempty"`
 	ItemSeed  uint32     `json:"item_seed,omitempty"`
 }
@@ -534,6 +536,16 @@ func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgre
 			}
 		}
 		if items != nil {
+			if snap != nil && difficulty <= 2 {
+				dest := &c.Quests
+				if difficulty > 0 {
+					dest = &c.HigherQuests[difficulty-1]
+				}
+				for slot, bits := range snap.Stages {
+					c.QuestStages[difficulty][slot] |= bits
+					dest[slot*2] |= (snap.Completed[slot/8] >> uint(slot%8)) & 1
+				}
+			}
 			c.StarterReceived = true
 			c.Items = append([]d2rSavedItem(nil), (*items)...)
 			c.Merc = nil

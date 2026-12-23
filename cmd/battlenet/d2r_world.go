@@ -317,8 +317,7 @@ func (p *gsPlayer) leave() {
 	worldsMu.Unlock()
 
 	if engineBacked {
-		items, merc, loaded := engineQueryState(gameID, connID)
-		if snap, ok := engineRemoveClient(gameID, connID); ok && loaded {
+		if snap, items, merc, ok := d2Engine.checkpoint(gameID, connID, true); ok {
 			saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
 		}
 		if empty {
@@ -1177,42 +1176,31 @@ func dispatchEngineEvent(ev engineEvent) {
 		if ev.Arg1 >= 48 || ev.Arg2 > 255 {
 			return
 		}
+		snap, items, merc, ok := d2Engine.checkpoint(ev.GameID, ev.ConnID, false)
+		if !ok {
+			return
+		}
 		worldsMu.Lock()
 		p.char.QuestStages[p.world.difficulty][ev.Arg1] |= byte(ev.Arg2)
+		p.char.Items, p.char.Merc = items, merc
 		worldsMu.Unlock()
-		charMu.Lock()
-		for i := range charRosters[p.subject] {
-			ch := &charRosters[p.subject][i]
-			if ch.ID == p.charID {
-				ch.QuestStages[p.world.difficulty][ev.Arg1] |= byte(ev.Arg2)
-				saveCharactersLocked()
-				break
-			}
-		}
-		charMu.Unlock()
+		saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
 	case engEventQuest:
 		if ev.Arg1 >= 48 || ev.Arg2 > 65535 {
 			return
 		}
+		snap, items, merc, loaded := d2Engine.checkpoint(ev.GameID, ev.ConnID, false)
+		if !loaded {
+			return
+		}
+		p.applySnapshot(snap)
 		worldsMu.Lock()
 		p.char.Quests[ev.Arg1*2] |= 1
 		p.char.SkillPts = uint16(ev.Arg2)
+		p.char.Items, p.char.Merc = items, merc
 		c := p.char
 		worldsMu.Unlock()
-		snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap)
-		if ok {
-			p.applySnapshot(snap)
-		}
-		var inventory *[]d2rSavedItem
-		items, merc, loaded := engineQueryState(ev.GameID, ev.ConnID)
-		worldsMu.Lock()
-		if loaded {
-			p.char.Items, p.char.Merc = items, merc
-			inventory = &items
-		}
-		c = p.char
-		worldsMu.Unlock()
-		saveCharacterState(p.subject, p.charID, snap, c.Progression, inventory, merc, p.world.difficulty, &c.Quests)
+		saveCharacterState(p.subject, p.charID, snap, c.Progression, &items, merc, p.world.difficulty, &c.Quests)
 		p.send(buildQuestList52(c.Quests))
 		p.send(buildQuestUpdate28(c.Quests))
 		p.send(buildCharacterStats(c))

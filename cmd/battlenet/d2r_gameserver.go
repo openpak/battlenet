@@ -213,16 +213,14 @@ func serveGame(conn net.Conn) {
 					engineClientCmd(player.world.gameID, player.connID, raw)
 					switch raw[0] {
 					case 0x1d, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x32, 0x33, 0x35, 0x36, 0x62:
-						if items, merc, ok := engineQueryState(player.world.gameID, player.connID); ok {
+						if snap, items, merc, ok := d2Engine.checkpoint(player.world.gameID, player.connID, false); ok {
 							worldsMu.Lock()
 							player.char.Items = items
 							player.char.Merc = merc
 							worldsMu.Unlock()
 
-							if snap, ok := engineSnapshot(player.world.gameID, player.connID, engOpQuerySnap); ok {
-								player.applySnapshot(snap)
-								saveCharacterSnapshot(player.subject, player.charID, snap, 0, &items, merc, player.world.difficulty)
-							}
+							player.applySnapshot(snap)
+							saveCharacterSnapshot(player.subject, player.charID, snap, 0, &items, merc, player.world.difficulty)
 						}
 					}
 				}

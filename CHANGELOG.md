@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.16.0 — 2026-12-23
+
+- Validate the Cube grid and transmute supported runtime recipes. Grant staff and flail components and clear them on quest completion.
+- Preserve socket counts and ethereal items across saves. Checkpoint inventory, quest state and character stats together before disconnect.
+
 ## v0.15.0 — 2026-12-23
 
 - Grant the Horadric Cube from its Act II chest. Support its 3×4 storage grid, controller transfers, full-grid rollback and saved contents.

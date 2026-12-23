@@ -899,7 +899,7 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-49-byte records including wear and modifiers. A successful load echoes the game and connection
+50-byte records including wear, modifiers, sockets and ethereal status. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -923,6 +923,33 @@ and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
 and state. Verify motion, audio, death, return to town and inventory actions
 on a Switch as a separate step.
 
+### Cube and character saves in v0.16.0
+
+The Switch Cube panel selects the box and enumerates storage page 3.
+The sender sets opcode 0x20 at 0x3a8914 (0b048052), stores the count
+minus one at +7 at 0x3a8938 (e81f0439), then sends at 0x3a89e4
+(3398fc97). Bytes 1–4 hold the Cube GUID, followed by its page and
+packed position. Each ingredient from +8 occupies five bytes, a u32
+GUID and X in the low nibble with Y in the high nibble. The server
+requires a complete one-to-one match with the occupied grid.
+
+CubeMain rows use item codes, equivalent item types, qualities, quantities,
+difficulty and the Ladder join flag (bit 5). Supported outputs include
+gem and rune upgrades, rejuvenation potions, magic and rare rerolls,
+repairs, socket rolls and the two campaign assemblies. Portal creation,
+crafted modifiers, tier changes and charge restoration are unsupported.
+Unrecognized recipes leave the grid intact. Act II and III objectives
+supply ingredients. Stage credit still allows the final interaction for
+characters that progressed without physical ingredients.
+
+Item record byte 49 stores socket count in bits 0–2 and ethereal in bit 3.
+The 108-byte snapshot extends the 54-byte stats prefix with 48 stage bytes
+and a six-byte quest completion bitset. Inventory and snapshot requests
+hold one engine lock across both replies and verify the game and connection
+IDs. On leave, a complete checkpoint survives loss of the removal reply.
+TestLeaveCheckpoint simulates this failure. TestTransmute covers stale,
+duplicate and reordered IDs, unsupported recipes, replay and reconnects.
+
 ### Storage in v0.15.0
 
 Object 354 in area 60 grants one 2×2 `box` before advancing the staff
@@ -930,8 +957,7 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
-Storage is implemented independently of recipe execution, which remains
-unsupported. C2S 0x1D and 0x57 normalize to a 13-byte hosted command
+Recipe handling arrived in v0.16.0. C2S 0x1D and 0x57 normalize to a 13-byte hosted command
 carrying the incoming GUID, equipped GUID and slot as little-endian u32s.
 The host checks that the slot contains that GUID before dispatch.
 

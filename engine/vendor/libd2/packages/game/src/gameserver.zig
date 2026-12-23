@@ -169,6 +169,7 @@ pub const Client = struct {
     last_mana: i32 = -1,
     starter_received: bool = false,
     hardcore: bool = false,
+    ladder: bool = false,
     corpse_id: u32 = 0,
     corpse_level: u16 = 0,
     corpse_x: i32 = 0,
@@ -1984,7 +1985,7 @@ pub const GameInstance = struct {
             .use_item => {
                 if (buf.len >= 5) {
                     const item_guid = std.mem.readInt(u32, buf[1..5], .little);
-                    self.useItem(c, ls, item_guid);
+                    if (!self.tryCube(c, actor, item_guid, buf)) self.useItem(c, ls, item_guid);
                 }
             },
             .close_npc => {
@@ -2343,6 +2344,50 @@ pub const GameInstance = struct {
     /// nResetTimeInMins later; wells (22) reset after 750 frames.
     /// Every mode change is broadcast to the level via ObjectState 0x0E; the engine
     /// routes that through UNITFLAG_DOUPDATE -> PacketUpdateForClient @0x581ad0.
+    pub fn questIngredient(self: *GameInstance, c: *Client, slot: u16, code: *const [3]u8) bool {
+        if (c.quests.isDone(slot)) return true;
+        const final: *const [3]u8 = if (slot == 10) "hst" else "qf2";
+        for ([_][]const StoredItem{ c.inventory.items, c.stash.items, c.cube.items }) |grid| {
+            for (grid) |it| if (std.mem.eql(u8, it.code[0..3], code) or std.mem.eql(u8, it.code[0..3], final)) return true;
+        }
+        var equipped = c.equipped.valueIterator();
+        while (equipped.next()) |it| if (std.mem.eql(u8, it.code[0..3], code) or std.mem.eql(u8, it.code[0..3], final)) return true;
+        self.ensureItemTables() catch return false;
+        const dims = self.item_tables.?.itemDims(code) orelse return false;
+        const pos = c.invFindSlot(dims[0], dims[1]) orelse return false;
+        const id = code.* ++ [_]u8{0};
+        const item = StoredItem{ .guid = self.allocGuid(), .code = id, .w = dims[0], .h = dims[1], .x = pos[0], .y = pos[1], .drop = .{ .kind = .item, .quality = .normal, .item_code = id, .item_level = 1 } };
+        c.inventory.append(self.gpa, item) catch return false;
+        self.emitOwnedItemPage(c, 0x04, &item, 0, item.x, item.y, 1);
+        return true;
+    }
+
+    fn consumeQuestItems(self: *GameInstance, c: *Client, ls: *LevelState, codes: []const *const [3]u8) void {
+        for ([_]*std.ArrayListUnmanaged(StoredItem){ &c.inventory, &c.cube, &c.stash }, [_]u8{ 1, 4, 5 }) |grid, page| {
+            var i = grid.items.len;
+            while (i > 0) {
+                i -= 1;
+                for (codes) |code| {
+                    if (!std.mem.eql(u8, grid.items[i].code[0..3], code)) continue;
+                    const item = grid.orderedRemove(i);
+                    if (c.cursor == item.guid) c.cursor = null else self.emitOwnedItemPage(c, 0x05, &item, 0, item.x, item.y, page);
+                    break;
+                }
+            }
+        }
+        for (1..13) |index| {
+            const slot: u8 = @intCast(index);
+            const it = c.equipped.get(slot) orelse continue;
+            for (codes) |code| {
+                if (!std.mem.eql(u8, it.code[0..3], code)) continue;
+                _ = c.equipped.remove(slot);
+                if (c.corpse_id == 0) if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &it, false);
+                self.emitOwnedItem(c, 0x08, &it, 1, slot, 0);
+                break;
+            }
+        }
+    }
+
     fn operateObject(self: *GameInstance, c: *Client, ls: *LevelState, o: *WorldObject) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const dx = player.x - o.x;
@@ -2392,6 +2437,17 @@ pub const GameInstance = struct {
             const box = StoredItem{ .guid = self.allocGuid(), .code = code, .x = slot[0], .y = slot[1], .w = 2, .h = 2, .drop = .{ .kind = .item, .item_code = code, .quality = .normal, .item_level = 1 } };
             c.inventory.append(self.gpa, box) catch return;
             self.emitOwnedItemPage(c, 0x04, &box, 0, box.x, box.y, 1);
+        }
+        if (ls.level_id == 64 and o.class_id == 356 and !self.questIngredient(c, 10, "msf")) return;
+        if (ls.level_id == 61 and o.class_id == 149 and !self.questIngredient(c, 10, "vip")) return;
+        if (o.class_id >= 405 and o.class_id <= 407) {
+            const code: *const [3]u8 = switch (ls.level_id) {
+                85 => "qey",
+                91 => "qbr",
+                93 => "qhr",
+                else => return,
+            };
+            if (!self.questIngredient(c, 18, code)) return;
         }
         c.questObject(o.class_id);
         if (o.class_id == 152 and (c.quests.isDone(10) or c.stages[10] & 7 == 7)) {
@@ -5087,6 +5143,11 @@ pub const GameInstance = struct {
         it.ilvl = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
         it.quantity = @intCast(@max(1, @min(65535, si.quantity)));
         it.quality = @fromBackingInt(@backingInt(si.drop.quality));
+        if (si.drop.ethereal) it.flags |= items.wire.flag.ETHEREAL;
+        if (si.drop.sockets > 0) {
+            it.flags |= items.wire.flag.SOCKETED;
+            it.sockets = si.drop.sockets;
+        }
         it.prefix = si.drop.prefix_id;
         it.suffix = si.drop.suffix_id;
         it.unique_id = si.drop.unique_id;
@@ -5263,6 +5324,7 @@ pub const GameInstance = struct {
         set_id: u16,
         item_seed: u32,
         wear: u8,
+        traits: u8,
         mods: [11]u16,
     ) void {
         self.ensureItemTables() catch {};
@@ -5276,6 +5338,8 @@ pub const GameInstance = struct {
                 .item_code = code,
                 .item_level = ilvl,
                 .quality = q,
+                .sockets = traits & 7,
+                .ethereal = traits & 8 != 0,
                 .rare_prefix_ids = mods[0..3].*,
                 .rare_suffix_ids = mods[3..6].*,
                 .rare_prefix_name = mods[6],
@@ -5344,7 +5408,7 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, @splat(0));
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, @splat(0));
     }
 
     /// Belts.txt indexes the capacity by the equipped waist item.
@@ -5414,6 +5478,36 @@ pub const GameInstance = struct {
             const removed = c.inventory.orderedRemove(i);
             self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
         }
+    }
+
+    fn tryCube(self: *GameInstance, c: *Client, actor: *sim.Unit, guid: u32, packet: []const u8) bool {
+        const cube = @import("cube.zig");
+        const box = for (c.inventory.items) |it| {
+            if (it.guid == guid and std.mem.eql(u8, it.code[0..3], "box")) break it;
+        } else return false;
+        if (c.cursor != null or !cube.matchesGrid(packet, c.cube.items) or packet[5] != 0 or packet[6] != (box.x | (box.y << 4))) return true;
+        self.ensureItemTables() catch return true;
+        var result = (cube.recipe(self.gpa, &self.item_tables.?, c.cube.items, actor.get(.level), @intCast(@backingInt(self.difficulty)), c.ladder) catch return true) orelse return true;
+        const output = &result.item;
+        if (result.roll) {
+            const quality = output.drop.quality;
+            if (!self.rollMerchandise(&output.drop) or output.drop.quality != quality) return true;
+            if (result.prefix != 0) output.drop.prefix_id = result.prefix;
+            if (result.suffix != 0) output.drop.suffix_id = result.suffix;
+            output.item_seed = output.drop.item_seed;
+        }
+        if (result.sockets != 0) {
+            const sides: u32 = if (result.roll) 2 else 6;
+            output.drop.sockets = @intCast(@min(result.sockets, 1 + self.drop_seed.pick(sides)));
+        }
+        output.guid = self.allocGuid();
+        // Keep ownership unchanged until every check and allocation succeeds.
+        c.pending.ensureUnusedCapacity(self.gpa, (c.cube.items.len + 1) * 160) catch return true;
+        for (c.cube.items) |*it| self.emitOwnedItemPage(c, 0x05, it, 0, it.x, it.y, 4);
+        c.cube.clearRetainingCapacity();
+        c.cube.appendAssumeCapacity(output.*);
+        self.emitOwnedItemPage(c, 0x04, output, 0, 0, 0, 4);
+        return true;
     }
 
     fn useItem(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32) void {
@@ -5790,6 +5884,8 @@ pub const GameInstance = struct {
         const p = ls.units.getPtr(c.player_guid) orelse return false;
         const diff: usize = @backingInt(self.difficulty);
         switch (slot) {
+            10 => self.consumeQuestItems(c, ls, &.{ "msf", "vip", "hst" }),
+            18 => self.consumeQuestItems(c, ls, &.{ "qey", "qbr", "qhr", "qf1", "qf2" }),
             4, 19 => {
                 var ring = items.Drop{ .kind = .item, .item_code = .{ 'r', 'i', 'n', 0 }, .quality = if (slot == 4 and diff == 0) .magic else .rare, .item_level = @min(99, p.get(.level) + 5) };
                 self.ensureItemTables() catch return false;

@@ -221,7 +221,25 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	}
 	interact(locate(64, 356)[356], 2, engEventStage, 10, 3)
 	interact(locate(61, 149)[149], 2, engEventStage, 10, 7)
+	checkStaff := func(want int) {
+		t.Helper()
+		snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+		if !ok || snap.Stages[10] != 7 || (snap.Completed[1]&4 != 0) != (want == 0) {
+			t.Fatalf("staff state %+v", snap)
+		}
+		n := 0
+		for _, it := range items {
+			if it.Code == "msf" || it.Code == "vip" {
+				n++
+			}
+		}
+		if n != want {
+			t.Fatalf("staff components %d, want %d", n, want)
+		}
+	}
+	checkStaff(2)
 	interact(locate(tomb, 152)[152], 2, engEventQuest, 10, 0)
+	checkStaff(0)
 	if len(travel) == 0 || travel[0].LevelID != 73 {
 		t.Fatal("missing Duriel chamber")
 	}

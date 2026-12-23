@@ -377,6 +377,9 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
         if (level_id >= 76 and level_id <= 102 and unique) client.advance(20, 1);
         if (level_id == 78 and class_id == 143 and client.stages[19] & 1 != 0 and unique) client.advance(19, 2);
         if (level_id == 83 and class_id >= 345 and class_id <= 347 and unique) {
+            // The Council may already be dead when the player frees bag space.
+            // Retain stage credit for the orb interaction in that case.
+            _ = hg.gi.questIngredient(client, 18, "qf1");
             client.advance(18, 8);
             var remaining = ls.units.valueIterator();
             while (remaining.next()) |mob| {
@@ -525,8 +528,9 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
 }
 
 fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
-    var rec: [49]u8 = @splat(0);
+    var rec: [50]u8 = @splat(0);
     rec[26] = si.wear;
+    rec[49] = (si.drop.sockets & 7) | (if (si.drop.ethereal) @as(u8, 8) else 0);
     const d = si.drop;
     const mods = d.rare_prefix_ids ++ d.rare_suffix_ids ++ [_]u16{ d.rare_prefix_name, d.rare_suffix_name, d.auto_prefix_id, d.quality_id, d.low_quality_id };
     for (mods, 0..) |id, j| std.mem.writeInt(u16, rec[27 + j * 2 ..][0..2], id, .little);
@@ -586,7 +590,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
-    var payload: [54]u8 = @splat(0);
+    var payload: [108]u8 = @splat(0);
     std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
     std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
     var lvl: u8 = 1;
@@ -630,6 +634,10 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     std.mem.writeInt(u16, payload[49..51], hc.stat_pts, .little);
     std.mem.writeInt(u16, payload[51..53], hc.skill_pts, .little);
     payload[53] = levelToAct(hc.client.level_id);
+    @memcpy(payload[54..102], &hc.client.stages);
+    for (0..48) |slot| {
+        if (hc.client.quests.isDone(@intCast(slot))) payload[102 + slot / 8] |= @as(u8, 1) << @intCast(slot % 8);
+    }
     writeFrame(REP_CLIENT_SNAP, &payload);
 }
 
@@ -767,6 +775,7 @@ pub fn main() !void {
                         if (off < body.len) {
                             cl.starter_received = body[off] & 1 != 0;
                             cl.hardcore = body[off] & 2 != 0;
+                            cl.ladder = body[off] & 32 != 0;
                             const reward: i32 = @as(i32, (body[off] >> 3) & 3) * 10;
                             const resist = reward + d2game.resistPenalty(@fromBackingInt(@intCast(@backingInt(hg.gi.difficulty))));
                             for ([_]d2game.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| u.set(stat, resist);
@@ -1140,9 +1149,9 @@ pub fn main() !void {
                             const count = std.mem.readInt(u16, body[off..][0..2], .little);
                             off += 2;
                             var i: u16 = 0;
-                            while (i < count and off + 49 <= body.len) : (i += 1) {
-                                const rec = body[off .. off + 49];
-                                off += 49;
+                            while (i < count and off + 50 <= body.len) : (i += 1) {
+                                const rec = body[off .. off + 50];
+                                off += 50;
                                 var mods: [11]u16 = undefined;
                                 for (&mods, 0..) |*id, j| id.* = std.mem.readInt(u16, rec[27 + j * 2 ..][0..2], .little);
                                 var code: [4]u8 = undefined;
@@ -1163,6 +1172,7 @@ pub fn main() !void {
                                     std.mem.readInt(u16, rec[20..22], .little),
                                     std.mem.readInt(u32, rec[22..26], .little),
                                     rec[26],
+                                    rec[49],
                                     mods,
                                 );
                             }

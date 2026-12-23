@@ -573,14 +573,12 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		raw := binary.LittleEndian.AppendUint32([]byte{0x26}, guid)
 		raw = binary.LittleEndian.AppendUint32(raw, old)
 		return binary.LittleEndian.AppendUint32(raw, slot)
-	case 0x20: // UseItem (variable UPD: [20 | u32 itemId@1 | ...] -> 13B 1.14d: [20 | u32 itemId@1 | u32 x@5 | u32 y@9])
-		if len(pkt) < 5 {
+	case 0x20: // UseItem and Cube transmutation share a variable-length header.
+		// The Cube action includes one GUID and packed grid position per ingredient.
+		if len(pkt) < 13 || len(pkt) != 13+5*int(pkt[7]) {
 			return nil
 		}
-		out := make([]byte, 13)
-		out[0] = 0x20
-		copy(out[1:5], pkt[1:5])
-		return out
+		return append([]byte(nil), pkt...)
 	case 0x26: // Controller UseItem from inventory (36B UPD, 0x2cecf0: u32 itemId@10 -> 13B 1.14d 0x20)
 		if len(pkt) < 14 {
 			return nil
