@@ -1,11 +1,9 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"math"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -479,15 +477,10 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 // Club membership is keyed by account subject, so all eligible characters are
 // included. Preserve global positions and paginate only the matching entries.
 func clubRanks(board string, clubID, offset uint64, entries []d2rLadderChar) []byte {
-	path := os.Getenv("BATTLENET_D2_CLUBS_FILE")
-	if path == "" || clubID == 0 || offset >= uint64(len(entries)) {
+	if clubID == 0 || offset >= uint64(len(entries)) {
 		return nil
 	}
-	data, err := os.ReadFile(path)
-	var clubs map[string][]string
-	if err != nil || json.Unmarshal(data, &clubs) != nil {
-		return nil
-	}
+	clubs := loadClubs()
 	members := map[string]bool{}
 	for _, id := range clubs[strconv.FormatUint(clubID, 10)] {
 		if id != "" {

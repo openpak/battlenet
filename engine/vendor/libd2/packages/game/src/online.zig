@@ -21,7 +21,24 @@ pub var merchants: [1024]Merchant = @splat(.{});
 pub var gambleCodes: [512][4]u8 = undefined;
 pub var gambleCount: usize = 0;
 
+pub var gambleOdds: [3][3]u32 = @splat(.{ 50, 100, 10000 });
+pub var waveSizes: [5]u8 = @splat(0);
+pub var beltSlots: [7]u8 = @splat(4);
 pub fn init(gpa: std.mem.Allocator) !void {
+    var diffTbl = try data.open(gpa, "DifficultyLevels");
+    defer diffTbl.deinit();
+    for (0..3) |i| for ([_][]const u8{ "GambleUnique", "GambleSet", "GambleRare" }, 0..) |key, j| {
+        gambleOdds[i][j] = diffTbl.getInt(u32, i, key) orelse gambleOdds[i][j];
+    };
+    var uniques = try data.open(gpa, "SuperUniques");
+    defer uniques.deinit();
+    for ([_][]const u8{ "Baal Subject 1", "Baal Subject 2", "Baal Subject 3", "Baal Subject 4", "Baal Subject 5" }, 0..) |name, i| {
+        const row = uniques.findRow("Superunique", name) orelse continue;
+        waveSizes[i] = uniques.getInt(u8, row, "MinGrp") orelse 0;
+    }
+    var belts = try data.open(gpa, "Belts");
+    defer belts.deinit();
+    for (0..@min(belts.rowCount(), beltSlots.len)) |i| beltSlots[i] = @min(16, belts.getInt(u8, i, "numboxes") orelse 4);
     var skills = try data.open(gpa, "Skills");
     defer skills.deinit();
     for (0..skills.rowCount()) |row| {

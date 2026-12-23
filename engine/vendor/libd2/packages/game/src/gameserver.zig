@@ -184,8 +184,8 @@ pub const Client = struct {
     dirty_stages: u64 = 0,
 
     active_npc: u32 = 0,
-    shop_codes: [6][4]u8 = undefined,
-    shop: [6]u32 = @splat(0),
+    stock: [16]StoredItem = undefined,
+    shop: [16]u32 = @splat(0),
     gambling: bool = false,
     pending_loadact: bool = false,
     left_skill: u16 = DEFAULT_SKILL,
@@ -232,6 +232,7 @@ pub const Client = struct {
     known_objects: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Server-side main inventory (the INV_W x INV_H grid). A picked-up item lands here and occupies its
     /// footprint until moved/dropped, instead of vanishing.
+    belt: std.ArrayListUnmanaged(StoredItem) = .empty,
     inventory: std.ArrayListUnmanaged(StoredItem) = .empty,
     /// Server-side personal stash (the STASH_W x STASH_H 10x10 grid), persisted across sessions.
     stash: std.ArrayListUnmanaged(StoredItem) = .empty,
@@ -362,6 +363,7 @@ pub const Client = struct {
         self.known_missiles.deinit(gpa);
         self.known_warps.deinit(gpa);
         self.known_objects.deinit(gpa);
+        self.belt.deinit(gpa);
         self.inventory.deinit(gpa);
         self.stash.deinit(gpa);
         self.equipped.deinit(gpa);
@@ -1067,9 +1069,9 @@ pub const GameInstance = struct {
                 continue;
             }
             if (c.learned != null and player.get(.mana) < player.get(.maxmana)) {
-                c.mana_fraction += @max(0, player.get(.maxmana));
-                const gain: i32 = @intCast(@divTrunc(c.mana_fraction, 3000));
-                c.mana_fraction = @rem(c.mana_fraction, 3000);
+                c.mana_fraction += @as(i64, @max(0, player.get(.maxmana))) * std.math.clamp(100 + player.get(.manarecoverybonus), 0, 10000);
+                const gain: i32 = @intCast(@divTrunc(c.mana_fraction, 300000));
+                c.mana_fraction = @rem(c.mana_fraction, 300000);
                 player.set(.mana, @min(player.get(.maxmana), player.get(.mana) + gain));
             }
             if (c.pickup_target != 0) {
@@ -1283,7 +1285,10 @@ pub const GameInstance = struct {
                     const act = world.actOf(lid);
                     var keys = self.levels.keyIterator();
                     while (keys.next()) |key| {
-                        if (world.actOf(key.*) == act) break;
+                        if (world.actOf(key.*) == act) {
+                            world.parkLevel(lid);
+                            break;
+                        }
                     } else world.releaseAct(act);
                 }
             }
@@ -1446,6 +1451,7 @@ pub const GameInstance = struct {
             for (c.stash.items) |*si| {
                 self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 5);
             }
+            for (c.belt.items) |*si| self.emitOwnedItemPage(c, 0x0e, si, 2, si.x, 0, 0);
             c.light_phase = 255;
             c.corpse_visible = false;
             var eq_it = c.equipped.iterator();
@@ -1837,7 +1843,16 @@ pub const GameInstance = struct {
                 if (c.learned) |book| {
                     if (cmd.skill_id >= 6 and book.get(cmd.skill_id) == 0) return n;
                 }
-                if (cmd.left) c.left_skill = cmd.skill_id else c.right_skill = cmd.skill_id;
+                if (cmd.left) c.left_skill = cmd.skill_id else {
+                    c.right_skill = cmd.skill_id;
+                    if (c.learned != null) {
+                        self.ensureSkillTables() catch return n;
+                        c.active_aura = 0;
+                        if (self.skills.?.byId(cmd.skill_id)) |sd| {
+                            if (sd.is_aura) c.active_aura = cmd.skill_id;
+                        }
+                    }
+                }
             },
             .left_skill_on_entity, .right_skill_on_entity => {
                 const target_id = std.mem.readInt(u32, buf[5..9], .little);
@@ -1965,6 +1980,15 @@ pub const GameInstance = struct {
                     _ = self.moveItemToBuffer(c, ls, item_guid, dst_x, dst_y, container);
                 }
             },
+            .belt_remove => {
+                const guid = std.mem.readInt(u32, buf[1..5], .little);
+                for (c.belt.items) |item| {
+                    if (item.guid != guid) continue;
+                    _ = self.moveItemToBuffer(c, ls, guid, 255, 255, 0);
+                    break;
+                }
+            },
+            .belt_move => self.placeBelt(c, std.mem.readInt(u32, buf[1..5], .little), std.mem.readInt(u32, buf[5..9], .little), std.mem.readInt(u32, buf[9..13], .little)),
             .use_item => {
                 if (buf.len >= 5) {
                     const item_guid = std.mem.readInt(u32, buf[1..5], .little);
@@ -1998,7 +2022,7 @@ pub const GameInstance = struct {
                     const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return n;
                     const tbl = tables.itemTable(ref.table);
                     const denom = 1024 * @max(@as(i64, 1), tbl.int(ref.row, "durability"));
-                    const amount = tbl.int(ref.row, "cost") * online.merchants[smith.class_id].repair * si.wear;
+                    const amount = merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * online.merchants[smith.class_id].repair * si.wear;
                     cost += @intCast(@max(1, @divTrunc(amount + denom - 1, denom)));
                 }
                 const paid = cost == 0 or self.spendGold(c, ls, cost);
@@ -2180,6 +2204,9 @@ pub const GameInstance = struct {
     /// size switch of the 0x19 sender @0x53e9b0. Items: confirm with ItemAction action=1
     /// (picked) and retain the item on the owning client for later use or drop.
     fn pickUpItem(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem) void {
+        self.pickUpWithin(c, ls, cmd, PICKUP_RANGE);
+    }
+    fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const idx = for (ls.ground_items.items, 0..) |*gi, i| {
             if (gi.guid == cmd.guid) break i;
@@ -2190,7 +2217,8 @@ pub const GameInstance = struct {
         const dx = player.x - gi.x;
         const dy = player.y - gi.y;
         const dist = @as(i64, dx) * dx + @as(i64, dy) * dy;
-        if (dist >= PICKUP_RANGE * PICKUP_RANGE) {
+        if (dist >= reach * reach) {
+            if (reach != PICKUP_RANGE) return;
             if (dist < 51 * 51 and ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) {
                 ls.targets.put(self.gpa, c.player_guid, .{ .x = gi.x, .y = gi.y }) catch return;
                 c.pickup_target = gi.guid;
@@ -2913,7 +2941,7 @@ pub const GameInstance = struct {
     fn utilitySkill(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget) bool {
         const player = ls.units.getPtr(c.player_guid) orelse return true;
         switch (skill) {
-            4 => { // Unsummon only a minion belonging to this player.
+            3 => { // Unsummon only a minion belonging to this player.
                 const pet = ls.units.getPtr(target.guid) orelse return true;
                 if (!pet.isPet() or pet.owner_id != c.player_guid or c.merc_guid == target.guid) return true;
                 ls.unsettle(target.guid);
@@ -2922,7 +2950,7 @@ pub const GameInstance = struct {
                 _ = ls.stationary.remove(target.guid);
                 if (c.golem_guid == target.guid) c.golem_guid = 0;
             },
-            21 => {
+            43 => {
                 if (objectByGuid(ls, target.guid)) |o| {
                     self.operateObject(c, ls, o);
                 } else if (ls.units.getPtr(target.guid)) |victim| {
@@ -2935,19 +2963,40 @@ pub const GameInstance = struct {
                         if (it.guid != target.guid) continue;
                         const code = std.mem.sliceTo(&it.code, 0);
                         if (it.is_gold or std.mem.startsWith(u8, code, "hp") or std.mem.startsWith(u8, code, "mp") or std.mem.eql(u8, code, "tsc") or std.mem.eql(u8, code, "isc"))
-                            self.pickUpItem(c, ls, .{ .guid = target.guid, .unit_type = 4 });
+                            self.pickUpWithin(c, ls, .{ .guid = target.guid, .unit_type = 4 }, 25);
                         break;
                     }
                 }
             },
-            69, 72 => {
+            52, 101 => {
+                for (self.clients.items) |ally| {
+                    if (ally.player_guid != target.guid or ally.level_id != c.level_id) continue;
+                    if (c != ally and (c.party == 0xffff or c.party != ally.party)) return true;
+                    const u = ls.units.getPtr(target.guid) orelse return true;
+                    if (!u.isAlive() or !inRange(player.x, player.y, u.x, u.y) or !ls.hasLineOfSight(player.x, player.y, u.x, u.y)) return true;
+                    const sk = &self.skills.?;
+                    const book = c.skillBook(sk);
+                    const lvl = book.get(skill);
+                    if (skill == 52) {
+                        if (self.buff_ctx) |*bx| bx.cast(&ally.buffs, u, sk, book, skill, lvl);
+                    } else {
+                        const lo = sk.evalCalc(book, player.get(.level), skill, lvl, "calc1");
+                        const hi = sk.evalCalc(book, player.get(.level), skill, lvl, "calc2");
+                        const gain = lo + @as(i32, @intCast(self.combat_seed.pick(@intCast(@max(1, hi - lo + 1)))));
+                        u.setLife(@min(u.get(.maxhp), u.life() + gain));
+                    }
+                    return true;
+                }
+                return false;
+            },
+            131, 142 => {
                 const guid = if (ls.corpses.contains(target.guid)) target.guid else self.findCorpse(ls, player.x, player.y, 8) orelse return true;
                 const corpse = ls.units.getPtr(guid) orelse return true;
                 if (corpse.isPet() or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
                 const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
-                const chance: u32 = @intCast(10 + @divTrunc(50 * rank, rank + 5));
+                const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
                 if (self.combat_seed.pick(100) < chance) {
-                    if (skill == 72) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, if (self.combat_seed.pick(2) == 0) .{ 'h', 'p', '1', 0 } else .{ 'm', 'p', '1', 0 });
+                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, if (self.combat_seed.pick(2) == 0) .{ 'h', 'p', '1', 0 } else .{ 'm', 'p', '1', 0 });
                 }
                 _ = ls.corpses.remove(guid);
                 _ = ls.units.remove(guid);
@@ -3431,6 +3480,12 @@ pub const GameInstance = struct {
     /// Radius over which a teleport landing snaps to the nearest walkable subtile (world subtiles).
     const TELEPORT_LANDING_RADIUS: i32 = 8;
 
+    pub fn adjustPassives(self: *GameInstance, u: *sim.Unit, book: sim.skill.SkillBook, sign: i32) void {
+        self.ensureSkillTables() catch return;
+        const ctx = if (self.buff_ctx) |*ctx| ctx else return;
+        sim.skill.adjustPassives(&self.skills.?, u, book, &ctx.isc, sign);
+    }
+
     fn ensureSkillTables(self: *GameInstance) !void {
         if (self.skills != null) return;
         var sk = try sim.Skills.load(self.gpa);
@@ -3911,8 +3966,15 @@ pub const GameInstance = struct {
         switch (sim.baal.nextWaveAction(ls.baal_wave, alive, ls.baal_spawned)) {
             .wait, .done => {},
             .spawn_wave => |n| {
-                if (sim.skill.monClassByName(self.gpa, BAAL_WAVE_CLASSES[n])) |cls|
-                    _ = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
+                const cls = sim.skill.monClassByName(self.gpa, BAAL_WAVE_CLASSES[n]) orelse return;
+                const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
+                if (ls.units.getPtr(leader)) |mob| mob.quest_unique = true else return;
+                const minions = [_][]const u8{ "fallen5", "skeletonmage2", "baalhighpriest", "venomlord", "baalminion1" };
+                const follower = sim.skill.monClassByName(self.gpa, minions[n]) orelse cls;
+                for (0..online.waveSizes[n]) |i| {
+                    const pt = objectivePoint(ls, i, MONSTER_MASK);
+                    _ = self.spawnHostileMonster(ls, ls.level_id, @intCast(follower), pt.x, pt.y);
+                }
                 ls.baal_wave = n + 1;
             },
             .spawn_baal => {
@@ -4485,14 +4547,42 @@ pub const GameInstance = struct {
             const caster = ls.units.getPtr(c.player_guid) orelse continue;
             if (!caster.isAlive() or lvl <= 0) continue;
             const radius = sk.evalCalc(book, 0, c.active_aura, lvl, "aurarangecalc");
+            const pulse = self.tick_count % 50 == 0;
+            if (c.active_aura == 124) {
+                if (!pulse) continue;
+                const chance: u32 = @intCast(std.math.clamp(sk.evalCalc(book, 0, 124, lvl, "calc1"), 0, 100));
+                const gain = sk.evalCalc(book, 0, 124, lvl, "calc2");
+                while (self.findCorpse(ls, caster.x, caster.y, radius)) |guid| {
+                    if (self.combat_seed.pick(100) >= chance) break;
+                    _ = ls.corpses.remove(guid);
+                    _ = ls.units.remove(guid);
+                    _ = ls.stationary.remove(guid);
+                    caster.setLife(@min(caster.get(.maxhp), caster.life() + gain));
+                    caster.set(.mana, @min(caster.get(.maxmana), caster.get(.mana) + gain));
+                }
+                continue;
+            }
             if (filter & AURA_TARGETS_OWN_SIDE != 0) {
+                const heals = pulse and (c.active_aura == 99 or c.active_aura == 109 or c.active_aura == 120) and book.get(99) > 0;
+                var spent = false;
                 for (self.clients.items) |ally| {
                     if (ally.level_id != c.level_id) continue;
                     if (ally != c and (c.party == 0xffff or c.party != ally.party)) continue;
                     const u = ls.units.getPtr(ally.player_guid) orelse continue;
                     const dx: i64 = u.x - caster.x;
                     const dy: i64 = u.y - caster.y;
-                    if (u.isAlive() and dx * dx + dy * dy <= @as(i64, radius) * radius) ally.buffs.apply(u, sk, isc, c.active_aura, lvl, 2);
+                    if (!u.isAlive() or dx * dx + dy * dy > @as(i64, radius) * radius) continue;
+                    ally.buffs.apply(u, sk, isc, c.active_aura, lvl, 2);
+                    if (heals and u.life() < u.get(.maxhp)) {
+                        if (c.active_aura == 99 and !spent) {
+                            const cost = sk.byId(99).?.manaCostAt(lvl);
+                            if (caster.get(.mana) < cost) continue;
+                            caster.set(.mana, caster.get(.mana) - cost);
+                            spent = true;
+                        }
+                        const gain = sk.byId(99).?.dmg.minAt(book.get(99));
+                        u.setLife(@min(u.get(.maxhp), u.life() + gain));
+                    }
                 }
             } else {
                 // (a) STAT penalty (Conviction resist/def, Holy Freeze slow): refresh on foes in range.
@@ -4896,6 +4986,7 @@ pub const GameInstance = struct {
         var base = unit.*;
         var temporary = c.buffs;
         temporary.clearAll(&base);
+        if (c.learned) |book| self.adjustPassives(&base, book, -1);
         if (c.corpse_id != 0) return base;
         var gear = c.equipped.valueIterator();
         while (gear.next()) |si| self.applyItemMods(&base, si, false);
@@ -4951,7 +5042,7 @@ pub const GameInstance = struct {
                 .quantity = @intCast(@max(1, @min(65535, si.quantity))),
                 .d2r_v105 = true,
             };
-            if (dest == 0) {
+            if (dest == 0 or dest == 2) {
                 it.x = a;
                 it.y = b;
                 it.page_raw = page_raw;
@@ -4995,14 +5086,16 @@ pub const GameInstance = struct {
         it.unique_id = si.drop.unique_id;
         it.set_id = si.drop.set_id;
         if (it.quality == .rare or it.quality == .crafted) {
-            it.rare_name1 = @intCast(156 + (si.item_seed % 46));
-            it.rare_name2 = @intCast(1 + ((si.item_seed >> 8) % 155));
+            it.rare_prefixes = si.drop.rare_prefix_ids;
+            it.rare_suffixes = si.drop.rare_suffix_ids;
+            it.rare_name1 = if (si.drop.rare_prefix_name > 0) @intCast(@min(255, 155 + @as(u32, si.drop.rare_prefix_name))) else @intCast(156 + (si.item_seed % 46));
+            it.rare_name2 = if (si.drop.rare_suffix_name > 0) @intCast(@min(255, si.drop.rare_suffix_name)) else @intCast(1 + ((si.item_seed >> 8) % 155));
         }
         if (dest == 3 or dest == 5) {
             it.on_ground = true;
             it.x = a;
             it.y = b;
-        } else if (dest == 0) {
+        } else if (dest == 0 or dest == 2) {
             it.x = a;
             it.y = b;
             it.page_raw = page_raw; // 1 = Inventory, 5 = Personal Stash
@@ -5056,6 +5149,15 @@ pub const GameInstance = struct {
                 }
             }
         }
+        if (found == null) {
+            for (c.belt.items, 0..) |it, i| {
+                if (it.guid == guid) {
+                    found = c.belt.orderedRemove(i);
+                    src_kind = 2;
+                    break;
+                }
+            }
+        }
         if (found == null and c.corpse_id == 0) {
             var eq_it = c.equipped.iterator();
             while (eq_it.next()) |e| {
@@ -5087,6 +5189,9 @@ pub const GameInstance = struct {
         if (placed) |pos| {
             if (c.cursor == guid) {
                 c.cursor = null;
+            } else if (src_kind == 2) {
+                self.emitOwnedItemPage(c, 0x0f, &si, 2, orig_x, 0, 0);
+                self.shiftBelt(c, orig_x);
             } else if (src_kind == 1) {
                 self.emitOwnedItem(c, 0x08, &si, 1, src_slot, 0);
             } else {
@@ -5105,7 +5210,9 @@ pub const GameInstance = struct {
         }
 
         // Destination full: restore item to its source container.
-        if (src_kind == 4) {
+        if (src_kind == 2) {
+            c.belt.appendAssumeCapacity(si);
+        } else if (src_kind == 4) {
             c.stash.append(self.gpa, si) catch {};
         } else if (src_kind == 1) {
             c.equipped.put(self.gpa, src_slot, si) catch {};
@@ -5135,6 +5242,7 @@ pub const GameInstance = struct {
         set_id: u16,
         item_seed: u32,
         wear: u8,
+        mods: [11]u16,
     ) void {
         self.ensureItemTables() catch {};
         const code_slice = std.mem.sliceTo(&code, 0);
@@ -5147,6 +5255,13 @@ pub const GameInstance = struct {
                 .item_code = code,
                 .item_level = ilvl,
                 .quality = q,
+                .rare_prefix_ids = mods[0..3].*,
+                .rare_suffix_ids = mods[3..6].*,
+                .rare_prefix_name = mods[6],
+                .rare_suffix_name = mods[7],
+                .auto_prefix_id = mods[8],
+                .quality_id = mods[9],
+                .low_quality_id = mods[10],
                 .prefix_id = prefix_id,
                 .suffix_id = suffix_id,
                 .unique_id = unique_id,
@@ -5173,6 +5288,12 @@ pub const GameInstance = struct {
                 if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
             }
             self.emitOwnedItem(c, 0x06, &si, 1, body_loc, 0);
+        } else if (container == 2 and si.x < 16) {
+            for (c.belt.items) |other| {
+                if (other.x == si.x) return;
+            }
+            c.belt.append(self.gpa, si) catch return;
+            self.emitOwnedItemPage(c, 0x0e, &si, 2, si.x, 0, 0);
         } else if (container == 4) {
             if (!c.stashFitsAt(si.x, si.y, si.w, si.h)) {
                 const slot = c.stashFindSlot(si.w, si.h) orelse return;
@@ -5203,10 +5324,78 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0);
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, @splat(0));
     }
 
-    /// C2S 0x20 UseItem: use a Town Portal scroll/tome (`tsc`/`tbk`) or healing/mana potion.
+    /// Belts.txt indexes the capacity by the equipped waist item.
+    fn beltCapacity(self: *GameInstance, c: *Client) u32 {
+        if (c.corpse_id != 0) return 4;
+        const waist = c.equipped.get(8) orelse return 4;
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(std.mem.sliceTo(&waist.code, 0)) orelse return 4;
+        const tbl = tables.itemTable(ref.table);
+        const row = tbl.int(ref.row, "belt");
+        if (row < 0 or row >= online.beltSlots.len) return 4;
+        return online.beltSlots[@intCast(row)];
+    }
+
+    fn placeBelt(self: *GameInstance, c: *Client, guid: u32, old: u32, slot: u32) void {
+        self.ensureItemTables() catch return;
+        if (slot >= self.beltCapacity(c) or (c.cursor != null and c.cursor != guid)) return;
+        const tables = &self.item_tables.?;
+        for (c.inventory.items, 0..) |si, i| {
+            if (si.guid != guid) continue;
+            const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return;
+            if (si.w != 1 or si.h != 1 or tables.itemTable(ref.table).int(ref.row, "belt") != 1) return;
+            var incoming = si;
+            incoming.x = @intCast(slot);
+            incoming.y = 0;
+            const displaced = for (c.belt.items) |*other| {
+                if (other.x == slot) break other;
+            } else null;
+            if (old != if (displaced) |other| other.guid else @as(u32, 0)) return;
+            if (displaced == null) c.belt.ensureUnusedCapacity(self.gpa, 1) catch return;
+            if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 0x05, &si, 0, si.x, si.y, 1);
+            if (displaced) |other| {
+                self.emitOwnedItemPage(c, 0x0f, other, 2, other.x, 0, 0);
+                other.x = si.x;
+                other.y = si.y;
+                c.inventory.items[i] = other.*;
+                self.emitOwnedItemPage(c, 0x04, other, 0, si.x, si.y, 1);
+                other.* = incoming;
+            } else {
+                _ = c.inventory.orderedRemove(i);
+                c.belt.appendAssumeCapacity(incoming);
+            }
+            self.emitOwnedItemPage(c, 0x0e, &incoming, 2, incoming.x, 0, 0);
+            return;
+        }
+    }
+
+    fn shiftBelt(self: *GameInstance, c: *Client, slot: u8) void {
+        var hole = slot;
+        while (hole < 12) : (hole += 4) {
+            for (c.belt.items) |*next| {
+                if (next.x != hole + 4) continue;
+                self.emitOwnedItemPage(c, 0x0f, next, 2, next.x, 0, 0);
+                next.x = hole;
+                self.emitOwnedItemPage(c, 0x0e, next, 2, next.x, 0, 0);
+                break;
+            } else break;
+        }
+    }
+
+    fn consumeOwned(self: *GameInstance, c: *Client, from_belt: bool, i: usize) void {
+        if (from_belt) {
+            const removed = c.belt.orderedRemove(i);
+            self.emitOwnedItemPage(c, 0x0f, &removed, 2, removed.x, 0, 0);
+            self.shiftBelt(c, removed.x);
+        } else {
+            const removed = c.inventory.orderedRemove(i);
+            self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+        }
+    }
+
     fn useItem(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32) void {
         var idx: ?usize = null;
         for (c.inventory.items, 0..) |it, i| {
@@ -5215,8 +5404,18 @@ pub const GameInstance = struct {
                 break;
             }
         }
+        const from_belt = idx == null;
+        if (from_belt) {
+            for (c.belt.items, 0..) |it, j| {
+                if (it.guid == guid) {
+                    idx = j;
+                    break;
+                }
+            }
+        }
         const i = idx orelse return;
-        const si = c.inventory.items[i];
+        const si = if (from_belt) c.belt.items[i] else c.inventory.items[i];
+        if (from_belt and si.x >= self.beltCapacity(c)) return;
         if (c.cursor == guid) return;
         const code = std.mem.sliceTo(&si.code, 0);
         if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "tsc")) {
@@ -5229,8 +5428,7 @@ pub const GameInstance = struct {
                 tome.quantity -= 1;
                 self.emitOwnedItemPage(c, 0x04, tome, 0, tome.x, tome.y, 1);
             } else {
-                const removed = c.inventory.orderedRemove(i);
-                self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+                self.consumeOwned(c, from_belt, i);
             }
             return;
         }
@@ -5262,8 +5460,7 @@ pub const GameInstance = struct {
                     } else return;
                 }
                 {
-                    const removed = c.inventory.orderedRemove(i);
-                    self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+                    self.consumeOwned(c, from_belt, i);
                 }
             }
         }
@@ -5463,14 +5660,14 @@ pub const GameInstance = struct {
         const tables = &self.item_tables.?;
         c.gambling = gamble;
         c.shop = @splat(0);
-        c.shop_codes = if (gamble) gambles else supplies;
+        var codes = if (gamble) gambles else supplies;
         const p = ls.units.getPtr(c.player_guid) orelse return;
         if (!gamble) {
             const tier: u8 = if (self.difficulty == .normal) actForLevelId(ls.level_id) else 4;
-            c.shop_codes[0][2] = '1' + tier;
-            c.shop_codes[1][2] = '1' + tier;
+            codes[0][2] = '1' + tier;
+            codes[1][2] = '1' + tier;
         }
-        for (&c.shop_codes, 0..) |*entry, i| {
+        for (&codes, 0..) |*entry, i| {
             if (gamble and i >= 2 and online.gambleCount > 0) {
                 for (0..128) |_| {
                     const candidate = online.gambleCodes[self.drop_seed.pick(@intCast(online.gambleCount))];
@@ -5484,10 +5681,81 @@ pub const GameInstance = struct {
             const code = entry.*;
             const name = std.mem.sliceTo(&code, 0);
             const dims = tables.itemDims(name) orelse continue;
-            const si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast(i % 3 * 3), .y = @intCast(i / 3 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
+            const si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast(if (gamble) i % 3 * 3 else i), .y = @intCast(if (gamble) i / 3 * 4 else 0), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
             self.shopEntry(c, &si, 0x0b);
             c.shop[i] = si.guid;
+            c.stock[i] = si;
         }
+        if (gamble) return;
+        const column: []const u8 = switch (npc.class_id) {
+            147 => "Gheed",
+            148 => "Akara",
+            154 => "Charsi",
+            177 => "Drognan",
+            178 => "Fara",
+            199 => "Elzix",
+            202 => "Lysander",
+            252 => "Asheara",
+            253 => "Hralti",
+            254 => "Alkor",
+            255 => "Ormus",
+            257 => "Halbu",
+            405 => "Jamella",
+            511 => "Larzuk",
+            512 => "Drehya",
+            513 => "Malah",
+            else => return,
+        };
+        var buf: [32]u8 = undefined;
+        const maxcol = std.mem.print(&buf, "{s}Max", .{column}) catch return;
+        var mbuf: [32]u8 = undefined;
+        const magiccol = std.mem.print(&mbuf, "{s}MagicMax", .{column}) catch return;
+        const ilvl = std.math.clamp(p.get(.level) + 5, 1, 99);
+        var index: usize = 6;
+        for ([_]*const items.txt.Table{ &tables.weapons, &tables.armor }) |tbl| {
+            const count = tbl.rowCount();
+            if (count == 0) continue;
+            const start = self.drop_seed.pick(@intCast(count));
+            var offers: usize = 0;
+            for (0..count) |step| {
+                const row = (start + step) % count;
+                const magic = tbl.int(row, magiccol) > 0;
+                if ((!magic and tbl.int(row, maxcol) <= 0) or tbl.int(row, "level") > ilvl or tbl.int(row, "spawnable") == 0 or tbl.int(row, "quest") != 0 or tbl.int(row, "cost") <= 0) continue;
+                const key = tbl.str(row, "code");
+                if (key.len != 3) continue;
+                const dims = tables.itemDims(key) orelse continue;
+                if (dims[0] > 2 or dims[1] > 4) continue;
+                const code = [4]u8{ key[0], key[1], key[2], 0 };
+                var si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast((index - 6) % 5 * 2), .y = @intCast(2 + (index - 6) / 5 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = ilvl } };
+                if (magic and (tbl.int(row, maxcol) <= 0 or self.drop_seed.pick(2) == 0)) {
+                    si.drop.quality = .magic;
+                    if (!self.rollMerchandise(&si.drop)) continue;
+                    si.item_seed = si.drop.item_seed;
+                }
+                c.stock[index] = si;
+                c.shop[index] = si.guid;
+                self.shopEntry(c, &si, 0x0b);
+                index += 1;
+                offers += 1;
+                if (offers == 5) break;
+            }
+        }
+    }
+
+    fn merchandiseValue(tables: *const items.Tables, base: i64, d: items.Drop) i64 {
+        var value = base;
+        for ([_]*const items.txt.Table{ &tables.magic_prefix, &tables.magic_suffix }, [_][5]u16{ d.rare_prefix_ids ++ [_]u16{ d.prefix_id, d.auto_prefix_id }, d.rare_suffix_ids ++ [_]u16{ d.suffix_id, 0 } }) |tbl, ids| {
+            for (ids) |id| {
+                if (id == 0 or id > tbl.rowCount()) continue;
+                const row = id - 1;
+                value += @divTrunc(base * tbl.int(row, "multiply"), 1024) + tbl.int(row, "add");
+            }
+        }
+        for ([_]*const items.txt.Table{ &tables.unique_items, &tables.set_items }, [_]u16{ d.unique_id, d.set_id }) |tbl, id| {
+            if (id == 0 or id > tbl.rowCount()) continue;
+            value = value * @max(1, tbl.int(id - 1, "cost mult")) + tbl.int(id - 1, "cost add");
+        }
+        return std.math.clamp(value, 0, 100000000);
     }
 
     fn shopEntry(self: *GameInstance, c: *Client, si: *const StoredItem, action: u8) void {
@@ -5495,6 +5763,53 @@ pub const GameInstance = struct {
         const n = self.serializeItemPage(&body, si, 0, si.x, si.y, 1);
         var buf: [144]u8 = undefined;
         self.queueToClient(c, (sc.ItemAction{ .action = action, .guid = si.guid, .body = body[0..n] }).encode(&buf));
+    }
+
+    pub fn questReward(self: *GameInstance, c: *Client, slot: u16) void {
+        const ls = self.levels.get(c.level_id) orelse return;
+        const p = ls.units.getPtr(c.player_guid) orelse return;
+        const diff: usize = @backingInt(self.difficulty);
+        switch (slot) {
+            4, 19 => {
+                var ring = items.Drop{ .kind = .item, .item_code = .{ 'r', 'i', 'n', 0 }, .quality = if (slot == 4 and diff == 0) .magic else .rare, .item_level = @min(99, p.get(.level) + 5) };
+                self.ensureItemTables() catch return;
+                if (self.rollMerchandise(&ring)) self.giveReward(c, ls, p, ring);
+            },
+            27 => {
+                const first = [_]u32{ 1, 12, 15 };
+                const rune = first[diff] + self.drop_seed.pick(11);
+                self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', @intCast('0' + rune / 10), @intCast('0' + rune % 10), 0 }, .quality = .normal, .item_level = 1 });
+                const gems = [_]u8{ 'y', 'b', 'g', 'r', 'w', 'v' };
+                for ("plls") |grade| {
+                    const color = gems[self.drop_seed.pick(gems.len)];
+                    self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'g', if (grade == 'l' and color == 'v') 'z' else grade, color, 0 }, .quality = .normal, .item_level = 1 });
+                }
+            },
+            36 => for ("798") |digit| self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', '0', digit, 0 }, .quality = .normal, .item_level = 1 }),
+            else => {},
+        }
+    }
+
+    fn giveReward(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, drop: items.Drop) void {
+        self.ensureItemTables() catch return;
+        const dims = self.item_tables.?.itemDims(drop.code()) orelse return;
+        const slot = c.invFindSlot(dims[0], dims[1]) orelse return self.spawnItemDrop(ls, p.x, p.y, drop);
+        const si = StoredItem{ .guid = self.allocGuid(), .code = drop.item_code, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1], .item_seed = drop.item_seed, .drop = drop };
+        c.inventory.append(self.gpa, si) catch return;
+        self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
+    }
+
+    fn rollMerchandise(self: *GameInstance, drop: *items.Drop) bool {
+        const tables = &self.item_tables.?;
+        const ratio = items.quality.Ratio{ .v = tables.ratioRow(1, 0, 0) orelse return false };
+        const flags = items.item.itemFlags(tables, drop.code());
+        var seeds = items.item.createItemSeeds(&self.drop_seed);
+        drop.item_seed = seeds.item.low;
+        items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, drop, flags, .{}, 0) catch return false;
+        return switch (drop.quality) {
+            .rare, .unique, .set, .magic => true,
+            else => false,
+        };
     }
 
     fn trade(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, guid: u32, sell: bool) u8 {
@@ -5509,7 +5824,7 @@ pub const GameInstance = struct {
                 const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return 0x0c;
                 const tbl = tables.itemTable(ref.table);
                 if (tbl.int(ref.row, "quest") != 0 or tbl.int(ref.row, "cost") <= 0) return 0x0c;
-                const price: i32 = @intCast(std.math.clamp(@divTrunc(tbl.int(ref.row, "cost") * vendor.buy, 1024), 1, vendor.cap[@backingInt(self.difficulty)]));
+                const price: i32 = @intCast(std.math.clamp(@divTrunc(merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * vendor.buy, 1024), 1, vendor.cap[@backingInt(self.difficulty)]));
                 if (p.get(.gold) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
                 if (c.cursor == guid) c.cursor = null;
@@ -5521,13 +5836,14 @@ pub const GameInstance = struct {
         }
         for (c.shop, 0..) |offer, index| {
             if (offer != guid) continue;
-            const code = c.shop_codes[index];
+            const offer_item = c.stock[index];
+            const code = offer_item.code;
             const name = std.mem.sliceTo(&code, 0);
             const ref = tables.itemRef(name) orelse return 0x0c;
             const tbl = tables.itemTable(ref.table);
             var amount: i64 = tbl.int(ref.row, if (c.gambling) "gamble cost" else "cost");
             if (!c.gambling) {
-                amount = @divTrunc(amount * vendor.sell, 1024);
+                amount = @divTrunc(merchandiseValue(tables, amount, offer_item.drop) * vendor.sell, 1024);
                 for (vendor.quests, vendor.discounts) |q, mult| {
                     if (q != 0 and c.quests.isDone(q)) amount = @divTrunc(amount * mult, 1024);
                 }
@@ -5537,23 +5853,22 @@ pub const GameInstance = struct {
             const dims = tables.itemDims(name) orelse return 0x0c;
             const slot = c.invFindSlot(dims[0], dims[1]) orelse return 0x0c;
             const ilvl = @max(1, p.get(.level));
-            var si = StoredItem{ .guid = self.allocGuid(), .code = code, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1], .drop = .{ .kind = .item, .item_code = code, .quality = .normal, .item_level = ilvl } };
+            var si = offer_item;
+            si.guid = self.allocGuid();
+            si.x = slot[0];
+            si.y = slot[1];
             if (c.gambling) {
-                var types = items.itemtype.typesForItem(self.gpa, tables, name) catch return 0x0c;
-                defer types.deinit(self.gpa);
-                const mods = items.affix.rollMagicPrefixSuffix(self.gpa, &self.drop_seed, tables, .{ .types = &types, .ilvl = ilvl, .qlvl = @intCast(tbl.int(ref.row, "level")) }) catch return 0x0c;
-                if (mods.prefix.id == 0 and mods.suffix.id == 0) return 0x0c;
-                si.drop.quality = .magic;
-                si.drop.prefix_id = mods.prefix.id;
-                si.drop.suffix_id = mods.suffix.id;
-                si.item_seed = self.drop_seed.pick(0x7fffffff);
-                si.drop.item_seed = si.item_seed;
+                const odds = online.gambleOdds[@backingInt(self.difficulty)];
+                const roll = self.drop_seed.pick(100000);
+                si.drop.item_level = std.math.clamp(ilvl + @as(i32, @intCast(self.drop_seed.pick(10))) - 5, 1, 99);
+                si.drop.quality = if (roll < odds[0]) .unique else if (roll < odds[0] + odds[1]) .set else if (roll < odds[0] + odds[1] + odds[2]) .rare else .magic;
+                if (!self.rollMerchandise(&si.drop)) return 0x0c;
+                si.item_seed = si.drop.item_seed;
             }
             c.inventory.append(self.gpa, si) catch return 0x0c;
-            if (c.gambling) {
+            if (c.gambling or index >= 6) {
                 c.shop[index] = 0;
-                const old = StoredItem{ .guid = guid, .code = code, .w = dims[0], .h = dims[1], .x = @intCast(index % 3 * 3), .y = @intCast(index / 3 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
-                self.shopEntry(c, &old, 0x0c);
+                self.shopEntry(c, &offer_item, 0x0c);
             }
             self.setGold(c, p, p.get(.gold) - price);
             self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);

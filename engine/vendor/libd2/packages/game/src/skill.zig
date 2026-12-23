@@ -703,6 +703,10 @@ pub fn statIdByName(isc: *const d2data.Table, name: []const u8) ?u16 {
 /// Critical Strike / Iron Skin / the masteries actually reach the unit. `isc` is a loaded
 /// ItemStatCost table (owned by the caller). Idempotency is the caller's concern (call once on load).
 pub fn applyPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *const d2data.Table) void {
+    adjustPassives(skills, u, book, isc, 1);
+}
+
+pub fn adjustPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *const d2data.Table, sign: i32) void {
     for (book.levels, 0..) |lvl, id| {
         if (lvl <= 0) continue;
         const row = skills.rowById(@intCast(id)) orelse continue;
@@ -714,7 +718,7 @@ pub fn applyPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *con
             const stat = skills.table.get(row, stat_col);
             if (stat.len != 0) {
                 if (statIdByName(isc, stat)) |sid| {
-                    u.stats.add(@fromBackingInt(sid), skills.evalCalc(.{}, 0, @intCast(id), lvl, calc_col));
+                    u.stats.add(@fromBackingInt(sid), sign * skills.evalCalc(book, 0, @intCast(id), lvl, calc_col));
                 }
             }
         }

@@ -1199,14 +1199,20 @@ func dispatchEngineEvent(ev engineEvent) {
 		p.char.SkillPts = uint16(ev.Arg2)
 		c := p.char
 		worldsMu.Unlock()
-		updateCharacterQuests(p.subject, p.charID, c.Quests, c.Progression, p.world.difficulty)
-		if snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap); ok {
+		snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap)
+		if ok {
 			p.applySnapshot(snap)
-			worldsMu.Lock()
-			c = p.char
-			worldsMu.Unlock()
-			saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 		}
+		var inventory *[]d2rSavedItem
+		items, merc, loaded := engineQueryState(ev.GameID, ev.ConnID)
+		worldsMu.Lock()
+		if loaded {
+			p.char.Items, p.char.Merc = items, merc
+			inventory = &items
+		}
+		c = p.char
+		worldsMu.Unlock()
+		saveCharacterState(p.subject, p.charID, snap, c.Progression, inventory, merc, p.world.difficulty, &c.Quests)
 		p.send(buildQuestList52(c.Quests))
 		p.send(buildQuestUpdate28(c.Quests))
 		p.send(buildCharacterStats(c))

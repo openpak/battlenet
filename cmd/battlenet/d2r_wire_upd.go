@@ -544,6 +544,35 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		}
 		binary.LittleEndian.PutUint32(out[13:17], dstContainer)
 		return out
+	case 0x24:
+		if len(pkt) != 24 || pkt[5] >= 16 {
+			return nil
+		}
+		return append([]byte(nil), pkt[:5]...)
+	case 0x23, 0x25, 0x53:
+		// Normalize to item, expected occupant and belt index.
+		size := map[byte]int{0x23: 9, 0x25: 13, 0x53: 21}[pkt[0]]
+		if len(pkt) != size {
+			return nil
+		}
+		guid := binary.LittleEndian.Uint32(pkt[1:])
+		slot := binary.LittleEndian.Uint32(pkt[size-4:])
+		if guid == 0 || guid == 0xffffffff || slot >= 16 {
+			return nil
+		}
+		var old uint32
+		if pkt[0] != 0x23 {
+			old = binary.LittleEndian.Uint32(pkt[5:])
+			if old == 0xffffffff {
+				old = 0
+			}
+		}
+		if pkt[0] == 0x25 && old == 0 {
+			return nil
+		}
+		raw := binary.LittleEndian.AppendUint32([]byte{0x26}, guid)
+		raw = binary.LittleEndian.AppendUint32(raw, old)
+		return binary.LittleEndian.AppendUint32(raw, slot)
 	case 0x20: // UseItem (variable UPD: [20 | u32 itemId@1 | ...] -> 13B 1.14d: [20 | u32 itemId@1 | u32 x@5 | u32 y@9])
 		if len(pkt) < 5 {
 			return nil

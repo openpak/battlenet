@@ -178,6 +178,16 @@ func TestCampaignStages(t *testing.T) {
 			t.Fatal("duplicate completion")
 		}
 	}
+	items, _, ok := engineQueryState(555, 1)
+	rings := 0
+	for _, it := range items {
+		if it.Code == "rin" {
+			rings++
+		}
+	}
+	if !ok || rings != 1 {
+		t.Fatalf("Cain reward rings %d", rings)
+	}
 	interact(locate(28, 108)[108], 2, engEventStage, 3, 1)
 	interact(locate(1, 1154)[1154], 1, engEventQuest, 3, 0)
 	interact(locate(60, 354)[354], 2, engEventStage, 10, 1)

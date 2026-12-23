@@ -278,6 +278,7 @@ fn isTownLevel(level_id: u16) bool {
 fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
     if (hc.client.quests.isDone(slot)) return;
     hc.client.quests.setDone(slot, true);
+    hg.gi.questReward(hc.client, slot);
     const points: u16 = switch (slot) {
         1, 9 => 1,
         25 => 2,
@@ -524,8 +525,11 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
 }
 
 fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
-    var rec: [27]u8 = @splat(0);
+    var rec: [49]u8 = @splat(0);
     rec[26] = si.wear;
+    const d = si.drop;
+    const mods = d.rare_prefix_ids ++ d.rare_suffix_ids ++ [_]u16{ d.rare_prefix_name, d.rare_suffix_name, d.auto_prefix_id, d.quality_id, d.low_quality_id };
+    for (mods, 0..) |id, j| std.mem.writeInt(u16, rec[27 + j * 2 ..][0..2], id, .little);
     rec[0] = container;
     rec[1] = body_loc;
     rec[2] = si.x;
@@ -562,13 +566,14 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
         mb[15] = if (hc.client.merc_alive) 1 else 0;
         out.appendSlice(gpa, &mb) catch return;
     }
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.stash.items.len + hc.client.equipped.count()));
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.stash.items.len + hc.client.equipped.count()));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
     for (hc.client.inventory.items) |*si| {
         appendSerializedItem(gpa, &out, 0, 0, si) catch return;
     }
+    for (hc.client.belt.items) |*si| appendSerializedItem(gpa, &out, 2, 0, si) catch return;
     for (hc.client.stash.items) |*si| {
         appendSerializedItem(gpa, &out, 4, 0, si) catch return;
     }
@@ -788,6 +793,7 @@ pub fn main() !void {
                         u.set(.mana, @intCast(@min(mana, maxmana)));
                         u.set(.maxstamina, @intCast(@max(1, maxstamina)));
                         u.set(.stamina, @intCast(@max(1, @min(stamina, maxstamina))));
+                        hg.gi.adjustPassives(u, cl.learned.?, 1);
                     }
                 }
                 const hc = HostedClient{
@@ -977,7 +983,9 @@ pub fn main() !void {
                                     continue;
                                 };
                                 if (gs.online.canLearn(book, id, player.get(.level)) and rank < 20 and count == rank + 1) {
+                                    hg.gi.adjustPassives(player, book.*, -1);
                                     book.set(id, @intCast(count));
+                                    hg.gi.adjustPassives(player, book.*, 1);
                                     hc.skill_pts -= 1;
                                 }
                             }
@@ -1122,9 +1130,11 @@ pub fn main() !void {
                             const count = std.mem.readInt(u16, body[off..][0..2], .little);
                             off += 2;
                             var i: u16 = 0;
-                            while (i < count and off + 27 <= body.len) : (i += 1) {
-                                const rec = body[off .. off + 27];
-                                off += 27;
+                            while (i < count and off + 49 <= body.len) : (i += 1) {
+                                const rec = body[off .. off + 49];
+                                off += 49;
+                                var mods: [11]u16 = undefined;
+                                for (&mods, 0..) |*id, j| id.* = std.mem.readInt(u16, rec[27 + j * 2 ..][0..2], .little);
                                 var code: [4]u8 = undefined;
                                 @memcpy(&code, rec[4..8]);
                                 hg.gi.loadPersistedItem(
@@ -1143,6 +1153,7 @@ pub fn main() !void {
                                     std.mem.readInt(u16, rec[20..22], .little),
                                     std.mem.readInt(u32, rec[22..26], .little),
                                     rec[26],
+                                    mods,
                                 );
                             }
                         }

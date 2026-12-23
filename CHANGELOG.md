@@ -3,6 +3,14 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.14.0 — 2026-12-23
+
+- Persist belt contents and rare affixes through travel and reconnects. Validate belt swaps and shift potions in the same column.
+- Add equipment offers, affix pricing and table-driven gambling quality. Grant quest rings, runes and gems. Add Baal wave minions.
+- Correct utility skill dispatch. Apply learned passives, party healing, mana recovery and Redemption.
+- Compress unused level collision grids and support HTTPS club membership lookups.
+- Upgrade the gateway and engine together for 49-byte item records.
+
 ## v0.13.0 — 2026-12-23
 
 - Track quest steps by difficulty, fill missing campaign encounters, open the selected tomb and trigger Diablo on the fifth seal.

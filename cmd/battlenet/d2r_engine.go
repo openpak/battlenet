@@ -634,6 +634,8 @@ func engineClientHeal(gameID, connID uint32) {
 	_ = d2Engine.writeFrameLocked(engOpClientHeal, body[:])
 }
 
+const engineItemSize = 49
+
 func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc) bool {
 	if d2Engine == nil {
 		return false
@@ -648,7 +650,7 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 	if count > 512 {
 		return false
 	}
-	body := make([]byte, 9+mercBytes+2+count*27)
+	body := make([]byte, 9+mercBytes+2+count*engineItemSize)
 	binary.LittleEndian.PutUint32(body[0:4], gameID)
 	binary.LittleEndian.PutUint32(body[4:8], connID)
 	body[8] = hasMerc
@@ -669,7 +671,7 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 	off += 2
 	for i := 0; i < count; i++ {
 		it := items[i]
-		rec := body[off : off+27]
+		rec := body[off : off+engineItemSize]
 		rec[0] = it.Container
 		rec[1] = it.BodyLoc
 		rec[2] = it.X
@@ -688,7 +690,10 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		binary.LittleEndian.PutUint16(rec[20:22], it.SetID)
 		binary.LittleEndian.PutUint32(rec[22:26], it.ItemSeed)
 		rec[26] = it.Wear
-		off += 27
+		for j, id := range it.Modifiers {
+			binary.LittleEndian.PutUint16(rec[27+2*j:], id)
+		}
+		off += engineItemSize
 	}
 
 	d2Engine.mu.Lock()
@@ -756,18 +761,22 @@ func engineQueryState(gameID, connID uint32) ([]d2rSavedItem, *d2rMerc, bool) {
 	}
 	count := int(binary.LittleEndian.Uint16(rep[off : off+2]))
 	off += 2
-	if len(rep)-off != count*27 {
+	if len(rep)-off != count*engineItemSize {
 		return nil, nil, false
 	}
 	items := make([]d2rSavedItem, 0, count)
-	for i := 0; i < count && off+27 <= len(rep); i++ {
-		rec := rep[off : off+27]
-		off += 27
+	for i := 0; i < count && off+engineItemSize <= len(rep); i++ {
+		rec := rep[off : off+engineItemSize]
+		off += engineItemSize
 		end := 4
 		for end > 0 && (rec[4+end-1] == 0 || rec[4+end-1] == ' ') {
 			end--
 		}
-		items = append(items, d2rSavedItem{
+		var mods [11]uint16
+		for j := range mods {
+			mods[j] = binary.LittleEndian.Uint16(rec[27+2*j:])
+		}
+		items = append(items, d2rSavedItem{Modifiers: mods,
 			Container: rec[0],
 			BodyLoc:   rec[1],
 			X:         rec[2],

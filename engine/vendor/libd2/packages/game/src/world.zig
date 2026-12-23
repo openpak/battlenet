@@ -484,6 +484,8 @@ pub const World = struct {
     acts: std.AutoHashMapUnmanaged(i32, *ActData) = .empty,
     /// The live maps, by level id. Loaded per act alongside `acts`; owns every `Level`.
     map: wd.World,
+    cold: std.AutoHashMapUnmanaged(i32, []Run) = .empty,
+    const Run = struct { count: u16, value: u16 };
 
     pub fn init(gpa: std.mem.Allocator, seed: u32, difficulty: Difficulty) !World {
         return .{
@@ -504,6 +506,9 @@ pub const World = struct {
             self.gpa.destroy(ap.*);
         }
         self.acts.deinit(self.gpa);
+        var cold = self.cold.valueIterator();
+        while (cold.next()) |runs| self.gpa.free(runs.*);
+        self.cold.deinit(self.gpa);
         self.map.deinit();
         self.objtbl.deinit();
         self.montbl.deinit();
@@ -519,6 +524,7 @@ pub const World = struct {
                 i += 1;
                 continue;
             }
+            if (self.cold.fetchRemove(level.id)) |kv| self.gpa.free(kv.value);
             _ = self.map.by_id.remove(level.id);
             _ = self.map.levels.swapRemove(i);
             if (i < self.map.levels.items.len) self.map.by_id.getPtr(self.map.levels.items[i].id).?.* = @intCast(i);
@@ -672,14 +678,55 @@ pub const World = struct {
         try self.map.loadAct(&self.ctx, act_no);
         ad.* = .{ .act_no = act_no, .rooms = rooms, .objs = objs };
         try self.acts.put(self.gpa, act_no, ad);
+        for (self.map.levels.items) |lv| {
+            if (self.levelAct(@intCast(lv.id)) == act_no) self.parkLevel(lv.id);
+        }
         return ad;
+    }
+
+    // Only call for levels with no borrowers. Store exact collision words,
+    // including terrain edits, and skip compression unless it saves space.
+    pub fn parkLevel(self: *World, id: i32) void {
+        const lv = self.map.level(id) orelse return;
+        const cells = lv.cells;
+        if (cells.len < 256) return;
+        var runs: std.ArrayListUnmanaged(Run) = .empty;
+        defer runs.deinit(self.gpa);
+        var i: usize = 0;
+        while (i < cells.len) {
+            const start = i;
+            const value = cells[i];
+            while (i < cells.len and i - start < 65535 and cells[i] == value) i += 1;
+            if (runs.items.len >= cells.len / 3) return;
+            runs.append(self.gpa, .{ .value = value, .count = @intCast(i - start) }) catch return;
+        }
+        const saved = runs.toOwnedSlice(self.gpa) catch return;
+        self.cold.put(self.gpa, id, saved) catch {
+            self.gpa.free(saved);
+            return;
+        };
+        self.gpa.free(cells);
+        lv.cells = &.{};
     }
 
     /// The live map for `level_id`, generating its act on first ask. Null for a level the act
     /// generator produced no collision for.
     pub fn levelMap(self: *World, level_id: u16) !?*Level {
         _ = try self.ensureAct(self.levelAct(level_id));
-        return self.map.level(level_id);
+        const lv = self.map.level(level_id) orelse return null;
+        if (self.cold.get(level_id)) |runs| {
+            const cells = try self.gpa.alloc(u16, @intCast(lv.w * lv.h));
+            var pos: usize = 0;
+            for (runs) |run| {
+                @memset(cells[pos..][0..run.count], run.value);
+                pos += run.count;
+            }
+            std.debug.assert(pos == cells.len);
+            lv.cells = cells;
+            _ = self.cold.remove(level_id);
+            self.gpa.free(runs);
+        }
+        return lv;
     }
 
     /// Generate + populate `level_id` for this world, routing outdoor vs interior, and attach the

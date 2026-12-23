@@ -899,7 +899,7 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-27-byte records including wear. A successful load echoes the game and connection
+49-byte records including wear and modifiers. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -914,7 +914,7 @@ Gambling has a limited selection. Health and mana potions use the recovery amoun
 Party XP requires a living nearby member and a credited kill. Some indirect
 damage sources still lack attribution. Quest handling includes the Den clear
 check and selected boss rewards. Quest chains, environmental effects and
-controller inventory operations remain incomplete. Club rankings use the configured account membership file. Unknown command layouts
+controller inventory operations remain incomplete. Club rankings use the configured membership file or HTTPS feed. Unknown command layouts
 are unsupported. The social fallback cannot simulate combat.
 
 For integration tests, point BATTLENET_D2_ENGINE_BIN at the matching build
@@ -922,6 +922,38 @@ and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
 `GOWORK=off go test -race -count=1 ./...`. These tests check packet contents
 and state. Verify motion, audio, death, return to town and inventory actions
 on a Switch as a separate step.
+
+### Hosted gameplay in v0.14.0
+
+- C2S 0x23 places a belt item, 0x24 removes it, 0x25 swaps it and 0x53
+  handles controller placement or swap. The client sends the item GUID at
+  +1. The occupied-slot commands include the previous GUID at +5. The final
+  word in the placement commands is the slot. The engine validates the
+  previous occupant and uses Armor.txt and Belts.txt for capacity. The
+  sender stores are visible at 0x3c1f84 (`ea230039 e99300b8`), 0x3c1fb4
+  (`8a0240b9 eb230039`) and before 0x3c209c (`ea1301b8 eb5301b8 ed9301b8`).
+  The removal helper loads the slot at 0x4713a0 (`081140b9 882600b9`)
+  and stores the GUID at 0x4713d4 (`8a2a00b9`).
+- Internal item container 2 stores the belt index in X. Record bytes 27–48
+  hold eleven little-endian IDs for six rare affixes, two names, automagic,
+  superior and low-quality rows. Legacy JSON defaults these to zero. Missing
+  historical affixes cannot be reconstructed.
+- The server grants rings for Cain and the Gidbinn, three rescue runes and
+  forge drops. Quest completions and inventory use one character save.
+  Baal waves use SuperUniques.txt group sizes. Vendor equipment uses NPC
+  stock columns and item-level limits. Affix rows affect selling and repair.
+  Gambling uses DifficultyLevels.txt thresholds and item quality fallback.
+  Vendor stock counts, item upgrades and prices still need comparison with
+  retail. Imbuing, socketing and personalization are separate interactions.
+- Learned passive stats are applied on join and rank changes and excluded
+  from base saves. Prayer heals on a 50-frame pulse. Holy Bolt and Enchant
+  accept party targets. Find Potion and Find Item use skills 131 and 142.
+- The host compresses unused collision grids into runs until a level has a
+  borrower. Active grids remain addressable for pathfinding.
+- The Switch references the Rain column at 0x503604 (`4a052991`) and rain
+  overlay assets at 0x2cbc68 (`215c1191`). These references establish client
+  resources only. The server sends area IDs with rooms and the lighting
+  cycle separately. Precipitation timing has no confirmed server command.
 
 ### Switch gameplay changes in v0.12.0
 

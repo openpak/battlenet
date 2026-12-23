@@ -154,7 +154,8 @@ fn gatherAuraStats(skills: *const skillmod.Skills, isc: *const d2data.Table, ski
         const stat_col = std.fmt.comptimePrint("aurastat{d}", .{slot});
         const calc_col = std.fmt.comptimePrint("aurastatcalc{d}", .{slot});
         const stat = skills.table.get(row, stat_col);
-        if (stat.len != 0 and n < out.len) {
+        // Instant healing is handled by the aura pulse, never reversed on expiry.
+        if (stat.len != 0 and !std.mem.eql(u8, stat, "hitpoints") and n < out.len) {
             if (skillmod.statIdByName(isc, stat)) |sid| {
                 out[n] = .{ .id = sid, .value = skills.evalCalc(.{}, 0, skill_id, level, calc_col) };
                 n += 1;

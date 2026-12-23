@@ -81,7 +81,7 @@ type d2rCharacter struct {
 }
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
-// (Container=1, BodyLoc=1..12), or Personal Stash (Container=4, 10x10 grid).
+// (Container=1, BodyLoc=1..12), Belt (Container=2), or Personal Stash (Container=4, 10x10 grid).
 type d2rSavedItem struct {
 	Container uint8  `json:"container"`
 	BodyLoc   uint8  `json:"body_loc,omitempty"`
@@ -95,8 +95,10 @@ type d2rSavedItem struct {
 	SuffixID  uint16 `json:"suffix_id,omitempty"`
 	UniqueID  uint16 `json:"unique_id,omitempty"`
 	SetID     uint16 `json:"set_id,omitempty"`
-	Wear      uint8  `json:"wear,omitempty"`
-	ItemSeed  uint32 `json:"item_seed,omitempty"`
+	// Three rare prefixes, three suffixes, both name IDs, automagic, superior and low-quality IDs.
+	Modifiers [11]uint16 `json:"modifiers,omitempty"`
+	Wear      uint8      `json:"wear,omitempty"`
+	ItemSeed  uint32     `json:"item_seed,omitempty"`
 }
 
 // d2rMerc persists a character's hired mercenary across sessions.
@@ -456,6 +458,10 @@ func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minP
 
 // A nil items pointer means a progress-only update. An empty inventory is authoritative.
 func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte) bool {
+	return saveCharacterState(subject, id, snap, minProgression, items, merc, difficulty, nil)
+}
+
+func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -513,6 +519,18 @@ func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minPro
 				} else if difficulty <= 2 {
 					c.HigherActs[difficulty-1] = snap.CurrentAct
 				}
+			}
+		}
+		if quests != nil {
+			if difficulty > 2 {
+				return false
+			}
+			dest := &c.Quests
+			if difficulty != 0 {
+				dest = &c.HigherQuests[difficulty-1]
+			}
+			for i, flags := range quests {
+				dest[i] |= flags
 			}
 		}
 		if items != nil {

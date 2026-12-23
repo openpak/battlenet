@@ -34,7 +34,9 @@ OpenPak's Battle.net Server.
 Deploy the gateway and engine from the same release. The v0.13.0 join
 record carries difficulty-specific quest stages, Hardcore status and earned
 resistance rewards. The engine handles corpse recovery, spell costs, quest
-interactions, lighting, merchant rates and healing-well resets. See
+interactions, lighting, merchant rates and healing-well resets. Version
+0.14.0 adds persistent belt slots, rare item modifiers, merchant equipment,
+quest items and passive skill effects. See
 [gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for the packet
 layout, current limits and integration tests.
 
@@ -50,7 +52,7 @@ go run ./cmd/battlenet
 | `ACCOUNT_GRPC_ADDR`, `ACCOUNT_INTERNAL_KEY` | Account-core connection for identity |
 | `BATTLENET_D2_DATA_DIR`, `BATTLENET_D2_ENGINE_BIN` | Optional runtime directory holding operator-supplied D2 tables/blobs for `/d2engine` (Acts I–V DRLG, monsters, combat, skills, loot, warps); zero proprietary assets live in this repository or container image |
 | `BATTLENET_D2_SEASON` | Positive ladder season number, default 1. See [gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for limitations. |
-| `BATTLENET_D2_CLUBS_FILE` | Optional read-only JSON membership file for club rankings. See [deployment](docs/deploy.md). |
+| `BATTLENET_D2_CLUBS_FILE`, `BATTLENET_D2_CLUBS_URL`, `BATTLENET_D2_CLUBS_TOKEN` | Optional local or HTTPS membership source for club rankings. See [deployment](docs/deploy.md). |
 
 The full list of variables is in [docs/deploy.md](docs/deploy.md).
 
