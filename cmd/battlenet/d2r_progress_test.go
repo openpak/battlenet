@@ -34,6 +34,10 @@ func startProgressGame(t *testing.T, c d2rCharacter) {
 
 func startProgressGameSeed(t *testing.T, c d2rCharacter, seed uint32) {
 	t.Helper()
+	startProgressMode(t, c, seed, 0, 0)
+}
+func startProgressMode(t *testing.T, c d2rCharacter, seed uint32, difficulty, act byte) {
+	t.Helper()
 	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
 	if dir == "" {
 		t.Skip("requires engine tables")
@@ -45,7 +49,7 @@ func startProgressGameSeed(t *testing.T, c d2rCharacter, seed uint32) {
 	prev := d2Engine
 	d2Engine = proc
 	t.Cleanup(func() { proc.close(); d2Engine = prev })
-	if !engineCreateGame(555, seed, 0, 0) {
+	if !engineCreateGame(555, seed, difficulty, act) {
 		t.Fatal("create")
 	}
 	if _, ok := engineAddClient(555, 1, c); !ok {

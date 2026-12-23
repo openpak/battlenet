@@ -202,6 +202,7 @@ pub const LevelState = struct {
     /// Game frame this level last went player-empty (0 = a player is present / never emptied). FreeDungeons
     /// frees the level once it has been empty past the idle timeout (nActiveCount==0 in the engine); the
     /// layout regenerates from the seed on re-entry.
+    cube_portal: bool = false,
     empty_since: u64 = 0,
 
     /// Baal Throne-of-Destruction wave cursor: the next of the 5 minion waves to spawn (0..5); 5 = all

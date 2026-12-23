@@ -52,6 +52,9 @@ pub const Drop = struct {
     /// rolled at the tail of ITEM_ApplyQualityAndAffixes. Independent of prefix_id.
     auto_prefix_id: u16 = 0,
     sockets: u8 = 0,
+    craft_recipe: u16 = 0, // one-based CubeMain row for the fixed craft bonuses
+    level_penalty: u8 = 0,
+    recharged: bool = false,
     /// ITEMFLAG_ETHEREAL — rolled for every expansion item by ITEM_ApplyEthereal.
     ethereal: bool = false,
     quantity: i32 = 0, // gold amount / quiver count

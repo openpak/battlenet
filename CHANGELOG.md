@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.17.0 — 2026-12-23
+
+- Select loot by monster and difficulty, including Countess, Summoner and Nihlathak keys. Preserve empty drop rolls.
+- Add Wirt's Leg, paired Cow and Pandemonium portals, organ drops and a single Hellfire Torch for the final encounter.
+- Support crafting, equipment tier upgrades and recharge recipes. Save the modifiers and enforce equipment level requirements.
+
 ## v0.16.0 — 2026-12-23
 
 - Validate the Cube grid and transmute supported runtime recipes. Grant staff and flail components and clear them on quest completion.

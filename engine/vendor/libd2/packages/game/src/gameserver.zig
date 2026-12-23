@@ -168,6 +168,7 @@ pub const Client = struct {
     last_hp: i32 = -1,
     last_mana: i32 = -1,
     starter_received: bool = false,
+    expansion: bool = false,
     hardcore: bool = false,
     ladder: bool = false,
     corpse_id: u32 = 0,
@@ -501,6 +502,7 @@ pub const GameInstance = struct {
     /// so shrine objects can be assigned their rolled effect.
     shrine_tables: ?sim.shrines.Table = null,
     tc_set: ?items.TCSet = null,
+    torch_dropped: bool = false,
     drop_seed: items.rng.Seed = .{},
     game_seed: items.rng.Seed = .{}, // per-item roll stream for rollDrop (distinct from the TC-walk drop_seed)
     combat_seed: sim.Seed = .{},
@@ -590,7 +592,7 @@ pub const GameInstance = struct {
         const objects: []const i32 = switch (ls.level_id) {
             4 => &.{ 17, 18, 19, 20, 21 },
             5 => &.{30},
-            38 => &.{ 26, 60 },
+            38 => &.{ 26, 60, 268 },
             109, 121 => &.{60},
             28 => &.{108},
             60 => &.{354},
@@ -627,6 +629,11 @@ pub const GameInstance = struct {
             120 => &.{ 540, 541, 542 },
             124 => &.{526},
             132 => &.{544},
+            39 => &.{391},
+            133 => &.{707},
+            134 => &.{708},
+            135 => &.{706},
+            136 => &.{ 704, 705, 709 },
             else => &.{},
         };
         for (objects, 0..) |id, i| {
@@ -652,7 +659,7 @@ pub const GameInstance = struct {
             if (count > if (id == 434) i else @as(usize, 0)) continue;
             const pt = objectivePoint(ls, i + 3, MONSTER_MASK);
             const guid = self.spawnHostileMonster(ls, ls.level_id, id, pt.x, pt.y);
-            if (ls.units.getPtr(guid)) |mob| mob.quest_unique = id != 434;
+            if (ls.units.getPtr(guid)) |mob| mob.quest_unique = id != 434 and id != 391;
         }
     }
 
@@ -1255,7 +1262,7 @@ pub const GameInstance = struct {
                 if (c.level_id == ls.level_id or c.corpse_level == ls.level_id or (c.tp_field_guid != 0 and (c.tp_field_level == ls.level_id or c.tp_town_level == ls.level_id))) break true;
             } else false;
             // Do not discard loot or a return portal while another level is active.
-            if (occupied or ls.ground_items.items.len != 0) {
+            if (occupied or ls.cube_portal or ls.ground_items.items.len != 0) {
                 ls.empty_since = 0;
                 continue;
             }
@@ -2345,8 +2352,8 @@ pub const GameInstance = struct {
     /// Every mode change is broadcast to the level via ObjectState 0x0E; the engine
     /// routes that through UNITFLAG_DOUPDATE -> PacketUpdateForClient @0x581ad0.
     pub fn questIngredient(self: *GameInstance, c: *Client, slot: u16, code: *const [3]u8) bool {
-        if (c.quests.isDone(slot)) return true;
-        const final: *const [3]u8 = if (slot == 10) "hst" else "qf2";
+        if (slot != 0 and c.quests.isDone(slot)) return true;
+        const final: *const [3]u8 = if (slot == 0) code else if (slot == 10) "hst" else "qf2";
         for ([_][]const StoredItem{ c.inventory.items, c.stash.items, c.cube.items }) |grid| {
             for (grid) |it| if (std.mem.eql(u8, it.code[0..3], code) or std.mem.eql(u8, it.code[0..3], final)) return true;
         }
@@ -2394,6 +2401,13 @@ pub const GameInstance = struct {
         const dy = player.y - o.y;
         if (dx * dx + dy * dy > OBJECT_INTERACT_RANGE * OBJECT_INTERACT_RANGE) return;
 
+        if (ls.level_id == 38 and o.class_id == 268) {
+            if (o.anim_mode != 2 and self.questIngredient(c, 0, "leg")) {
+                o.anim_mode = 2;
+                self.broadcastObjectState(ls, o);
+            }
+            return;
+        }
         // Blue Town Portal (class_id 59): travel bidirectionally to its linked destination.
         if (o.class_id == 59 and o.portal_dest_level != 0) {
             self.warpClientTo(c, o.portal_dest_level, o.portal_dest_x, o.portal_dest_y);
@@ -2407,7 +2421,7 @@ pub const GameInstance = struct {
 
         if (o.class_id == 60 and o.portal_dest_level != 0) {
             if (o.portal_dest_level == 121 and !c.quests.isDone(37)) return;
-            self.warpClient(c, o.portal_dest_level);
+            if (o.portal_dest_x != 0) self.warpClientTo(c, o.portal_dest_level, o.portal_dest_x, o.portal_dest_y) else self.warpClient(c, o.portal_dest_level);
             return;
         }
         if (ls.level_id == 54 and o.class_id == 298) {
@@ -3051,7 +3065,7 @@ pub const GameInstance = struct {
             131, 142 => {
                 const guid = if (ls.corpses.contains(target.guid)) target.guid else self.findCorpse(ls, player.x, player.y, 8) orelse return true;
                 const corpse = ls.units.getPtr(guid) orelse return true;
-                if (corpse.isPet() or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
+                if (corpse.isPet() or (corpse.class_id >= 704 and corpse.class_id <= 709) or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
                 const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
                 const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
                 if (self.combat_seed.pick(100) < chance) {
@@ -4879,6 +4893,17 @@ pub const GameInstance = struct {
                 if (!was_merc and !u.isPet()) {
                     if (ls.level_id == 8) ls.den_started = true;
                     self.rollMonsterDrops(ls, u.*);
+                    if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
+                        var bosses = ls.units.valueIterator();
+                        while (bosses.next()) |boss| {
+                            if (boss.isAlive() and (boss.class_id == 704 or boss.class_id == 705 or boss.class_id == 709)) break;
+                        } else if (self.item_tables) |*tables| {
+                            if (tables.unique_items.findByStr("index", "Hellfire Torch")) |row| {
+                                self.spawnItemDrop(ls, u.x, u.y, .{ .kind = .item, .quality = .unique, .item_code = "cm2".* ++ [_]u8{0}, .item_level = 99, .unique_id = @intCast(row + 1), .item_seed = self.game_seed.pick(0xffffffff) });
+                                self.torch_dropped = true;
+                            }
+                        }
+                    }
                     if (self.on_monster_death) |cb| {
                         cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, u.quest_unique);
                     }
@@ -4932,15 +4957,10 @@ pub const GameInstance = struct {
     }
 
     fn rollMonsterDrops(self: *GameInstance, ls: *LevelState, m: sim.Unit) void {
-        self.ensureItemTables() catch {
-            self.spawnGold(ls, m.x, m.y, 1);
-            return;
-        };
+        self.ensureItemTables() catch return;
         const mlvl = @max(1, m.get(.level));
-        var tc_buf: [24]u8 = undefined;
-        const tc = std.mem.print(&tc_buf, "Act {d} Equip A", .{@as(u16, self.act) + 1}) catch "Act 1 Equip A";
-
-        var any = false;
+        const tc = online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), m.quest_unique);
+        if (tc.len == 0) return;
         if (self.item_tables != null and self.tc_set != null) {
             if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{})) |drops| {
                 defer self.gpa.free(drops);
@@ -4950,11 +4970,9 @@ pub const GameInstance = struct {
                         .item, .quiver => self.spawnItemDrop(ls, m.x, m.y, d),
                         else => continue,
                     }
-                    any = true;
                 }
             } else |_| {}
         }
-        if (!any) self.spawnGold(ls, m.x, m.y, 1); // placeholder pile when the roll failed
     }
 
     fn spawnGold(self: *GameInstance, ls: *LevelState, x: i32, y: i32, amount: i32) void {
@@ -5069,6 +5087,12 @@ pub const GameInstance = struct {
         }
         const i = idx orelse return false;
         if (slot == 0 or slot > 12 or std.mem.eql(u8, c.inventory.items[i].code[0..3], "box")) return false;
+        const drop = &c.inventory.items[i].drop;
+        if (drop.quality != .invalid) {
+            self.ensureItemTables() catch return false;
+            const player = ls.units.getPtr(c.player_guid) orelse return false;
+            if (player.get(.level) < requiredItemLevel(&self.item_tables.?, drop)) return false;
+        }
         // Free the incoming item's cells before fitting the displaced gear.
         const si = c.inventory.orderedRemove(i);
         if (c.equipped.contains(slot) and !self.unequipItem(c, ls, slot)) {
@@ -5083,6 +5107,26 @@ pub const GameInstance = struct {
         if (c.cursor == guid) c.cursor = null;
         self.emitOwnedItem(c, 0x06, &si, 1, slot, 0);
         return true;
+    }
+
+    fn requiredItemLevel(t: *const items.Tables, drop: *const items.Drop) i64 {
+        const ref = t.itemRef(drop.code()) orelse return 1;
+        var level = t.itemTable(ref.table).int(ref.row, "levelreq");
+        if (drop.unique_id != 0) level = @max(level, t.unique_items.int(drop.unique_id - 1, "lvl req"));
+        if (drop.set_id != 0) level = @max(level, t.set_items.int(drop.set_id - 1, "lvl req"));
+        var affixes: i64 = 0;
+        for ([_]u16{drop.prefix_id} ++ drop.rare_prefix_ids) |id| {
+            if (id == 0) continue;
+            affixes += 1;
+            level = @max(level, t.magic_prefix.int(id - 1, "levelreq"));
+        }
+        for ([_]u16{drop.suffix_id} ++ drop.rare_suffix_ids) |id| {
+            if (id == 0) continue;
+            affixes += 1;
+            level = @max(level, t.magic_suffix.int(id - 1, "levelreq"));
+        }
+        if (drop.quality == .crafted) level += 10 + 3 * affixes;
+        return @min(99, level + drop.level_penalty);
     }
 
     fn emitOwnedItem(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16) void {
@@ -5325,6 +5369,8 @@ pub const GameInstance = struct {
         item_seed: u32,
         wear: u8,
         traits: u8,
+        recipe: u16,
+        level_penalty: u8,
         mods: [11]u16,
     ) void {
         self.ensureItemTables() catch {};
@@ -5340,6 +5386,9 @@ pub const GameInstance = struct {
                 .quality = q,
                 .sockets = traits & 7,
                 .ethereal = traits & 8 != 0,
+                .recharged = traits & 16 != 0,
+                .craft_recipe = recipe,
+                .level_penalty = level_penalty,
                 .rare_prefix_ids = mods[0..3].*,
                 .rare_suffix_ids = mods[3..6].*,
                 .rare_prefix_name = mods[6],
@@ -5408,7 +5457,7 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, @splat(0));
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0));
     }
 
     /// Belts.txt indexes the capacity by the equipped waist item.
@@ -5480,6 +5529,42 @@ pub const GameInstance = struct {
         }
     }
 
+    fn openCubePortal(self: *GameInstance, c: *Client, actor: *sim.Unit, kind: @import("cube.zig").Portal) bool {
+        const ls = self.levels.get(c.level_id) orelse return false;
+        if (kind == .cow) {
+            if (c.level_id != 1 or !c.quests.isDone(if (c.expansion) 40 else 26)) return false;
+        } else if (c.level_id != 109 or !c.expansion or @backingInt(self.difficulty) != 2) return false;
+        const target: u16 = choose: for (0..3) |i| {
+            const id: u16 = switch (kind) {
+                .cow => 39,
+                .keys => 133 + @as(u16, @intCast((self.seed % 3 + i) % 3)),
+                .organs => 136,
+            };
+            for (ls.objects.items) |o| {
+                if (o.portal_dest_level == id) continue :choose;
+            }
+            break id;
+        } else return false;
+        const source = place: for (0..12) |i| {
+            const x = actor.x + @as(i32, @intCast(i % 4)) * 4 - 6;
+            const y = actor.y + @as(i32, @intCast(i / 4)) * 4 - 4;
+            const pt = ls.freeNear(x, y, PLAYER_MASK, 3) orelse continue;
+            for (ls.objects.items) |o| {
+                if (@abs(o.x - pt.x) < 3 and @abs(o.y - pt.y) < 3) continue :place;
+            }
+            break pt;
+        } else return false;
+        const dest = self.ensureLevel(target) catch return false;
+        const arrival = dest.freeNear(dest.entry_x, dest.entry_y, PLAYER_MASK, 12) orelse return false;
+        ls.objects.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        dest.objects.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        ls.objects.appendAssumeCapacity(.{ .guid = self.allocGuid(), .class_id = 60, .x = source.x, .y = source.y, .portal_dest_level = target, .portal_dest_x = arrival.x, .portal_dest_y = arrival.y });
+        dest.objects.appendAssumeCapacity(.{ .guid = self.allocGuid(), .class_id = 60, .x = arrival.x, .y = arrival.y, .portal_dest_level = c.level_id, .portal_dest_x = source.x, .portal_dest_y = source.y });
+        ls.cube_portal = true;
+        dest.cube_portal = true;
+        return true;
+    }
+
     fn tryCube(self: *GameInstance, c: *Client, actor: *sim.Unit, guid: u32, packet: []const u8) bool {
         const cube = @import("cube.zig");
         const box = for (c.inventory.items) |it| {
@@ -5503,8 +5588,12 @@ pub const GameInstance = struct {
         output.guid = self.allocGuid();
         // Keep ownership unchanged until every check and allocation succeeds.
         c.pending.ensureUnusedCapacity(self.gpa, (c.cube.items.len + 1) * 160) catch return true;
+        if (result.portal) |kind| {
+            if (!self.openCubePortal(c, actor, kind)) return true;
+        }
         for (c.cube.items) |*it| self.emitOwnedItemPage(c, 0x05, it, 0, it.x, it.y, 4);
         c.cube.clearRetainingCapacity();
+        if (result.portal != null) return true;
         c.cube.appendAssumeCapacity(output.*);
         self.emitOwnedItemPage(c, 0x04, output, 0, 0, 0, 4);
         return true;
@@ -5923,14 +6012,14 @@ pub const GameInstance = struct {
         const flags = items.item.itemFlags(tables, drop.code());
         // A magic roll can miss both affixes and downgrade to a plain item.
         const original = drop.*;
-        const attempts: usize = if (original.quality == .magic or original.quality == .rare) 32 else 1;
+        const attempts: usize = if (original.quality == .magic or original.quality == .rare or original.quality == .crafted) 32 else 1;
         for (0..attempts) |_| {
             var candidate = original;
             var seeds = items.item.createItemSeeds(&self.drop_seed);
             candidate.item_seed = seeds.item.low;
             items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, &candidate, flags, .{}, 0) catch return false;
             switch (candidate.quality) {
-                .rare, .unique, .set, .magic => {
+                .rare, .unique, .set, .magic, .crafted => {
                     drop.* = candidate;
                     return true;
                 },
@@ -8355,4 +8444,59 @@ test "hostile Hellforge guardian and forge stay on the playable map when the act
         try std.testing.expect(inRange(ls.entry_x, ls.entry_y, m.x, m.y));
         break;
     } else return error.MissingGuardian;
+}
+
+test "Cube portal bosses drop keys, organs and one torch" {
+    @import("d2-drlg").ds1_data.bytes = @import("d2-data").blob("ds1_blob.bin");
+    @import("d2-formats").dt1_data.bytes = @import("d2-data").blob("dt1_blob.bin");
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 3689921436, 4, .hell);
+    defer gi.deinit();
+    const town = try gi.ensureLevel(109);
+    const client = try gi.addClient(1, "key", "hero");
+    client.expansion = true;
+    const player = town.units.getPtr(client.player_guid) orelse return error.NoPlayer;
+    for (0..3) |_| try std.testing.expect(gi.openCubePortal(client, player, .keys));
+    try std.testing.expect(!gi.openCubePortal(client, player, .keys));
+    for ([_]u16{ 25, 74, 124, 133, 134, 135 }, [_]u32{ 45, 250, 526, 707, 708, 706 }, [_]*const [3]u8{ "pk1", "pk2", "pk3", "dhn", "bey", "mbr" }) |level, id, code| {
+        const ls = try gi.ensureLevel(level);
+        var it = ls.units.valueIterator();
+        const mob = while (it.next()) |m| {
+            if (m.class_id == id and (id != 45 or m.quest_unique)) break m;
+        } else return error.MissingBoss;
+        const attempts: usize = if (level >= 133) 1 else 512;
+        for (0..attempts) |_| {
+            ls.ground_items.clearRetainingCapacity();
+            gi.rollMonsterDrops(ls, mob.*);
+            for (ls.ground_items.items) |drop| {
+                if (std.mem.eql(u8, drop.code[0..3], code)) break;
+            } else continue;
+            break;
+        } else {
+            std.debug.print("missing {s} for {d}\n", .{ code, level });
+            return error.MissingLoot;
+        }
+    }
+    const ls = try gi.ensureLevel(136);
+    for ([_]u32{ 704, 705, 709 }, 0..) |id, i| {
+        var it = ls.units.valueIterator();
+        while (it.next()) |m| {
+            if (m.class_id == id) m.set(.hitpoints, 0);
+        }
+        gi.sweepDeaths(ls);
+        gi.sweepDeaths(ls);
+        var count: usize = 0;
+        for (ls.ground_items.items) |drop| {
+            if (std.mem.eql(u8, drop.code[0..3], "cm2") and drop.drop.quality == .unique) count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, if (i == 2) 1 else 0), count);
+    }
+    var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+    defer stats.deinit(gpa);
+    var seed = items.rng.Seed.fromValue(1);
+    try items.properties.rollDropStats(gpa, &stats, &seed, &gi.item_tables.?, &.{ .kind = .item, .quality = .crafted, .item_code = .{ 'a', 'm', 'u', 0 }, .item_level = 45, .craft_recipe = 89 });
+    try std.testing.expect(stats.items.len >= 3);
+    const cap = items.Drop{ .kind = .item, .quality = .rare, .item_code = .{ 'x', 'a', 'p', 0 }, .item_level = 40, .level_penalty = 5 };
+    try std.testing.expectEqual(@as(i64, 27), GameInstance.requiredItemLevel(&gi.item_tables.?, &cap));
 }

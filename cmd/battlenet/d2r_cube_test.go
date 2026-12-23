@@ -66,6 +66,14 @@ func TestTransmute(t *testing.T) {
 		{"staff", []string{"vip", "msf"}, "hst", false},
 		{"flail", []string{"qhr", "qey", "qbr", "qf1"}, "qf2", false},
 		{"ethereal", []string{"r08", "cap"}, "", false},
+		{"craft", []string{"amu", "jew", "r08", "gpv"}, "amu", false},
+		{"upgrade", []string{"cap", "r08", "r10", "gpv"}, "xap", false},
+		{"elite", []string{"xap", "r18", "r21", "gpv"}, "uap", true},
+		{"recharge", []string{"cap", "r08", "gfv"}, "cap", false},
+		{"cow", []string{"leg", "tbk"}, "portal", false},
+		{"keys", []string{"pk1", "pk2", "pk3"}, "portal", false},
+		{"organs", []string{"dhn", "bey", "mbr"}, "portal", false},
+		{"wrongTown", []string{"pk1", "pk2", "pk3"}, "", false},
 		{"unsupported", []string{"leg", "tbk"}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,12 +81,28 @@ func TestTransmute(t *testing.T) {
 			if tc.ladder {
 				hero.Flags |= 64
 			}
-			startProgressGame(t, hero)
+			var act, diff byte
+			if tc.name == "cow" {
+				hero.Flags |= 32
+				hero.Quests[80] = 1
+			}
+			if tc.name == "keys" || tc.name == "organs" || tc.name == "wrongTown" {
+				hero.Flags |= 32
+				diff = 2
+				if tc.name != "wrongTown" {
+					act = 4
+				}
+			}
+			startProgressMode(t, hero, 0x01403123, diff, act)
 			engineTickAll(555)
 			gear := []d2rSavedItem{{Code: "box", Quality: 2, ItemLevel: 1}}
 			for i, code := range tc.inputs {
 				it := d2rSavedItem{Code: code, Quality: 2, ItemLevel: 40, Container: 3, X: uint8(i % 3), Y: uint8(i / 3)}
-				if code == "rin" {
+				if i == 0 && (tc.name == "upgrade" || tc.name == "elite") {
+					it.Quality = 6
+					it.ItemSeed = 123
+				}
+				if code == "rin" || code == "amu" {
 					it.Quality = 4
 					it.PrefixID = 1
 				}
@@ -125,9 +149,53 @@ func TestTransmute(t *testing.T) {
 			}
 			send(packet)
 			send(packet)
+			if tc.want == "portal" {
+				town := byte(1)
+				if act == 4 {
+					town = 109
+				}
+				use := func(packets [][]byte, back bool) [][]byte {
+					for _, b := range packets {
+						if b[0] != 0x51 || binary.LittleEndian.Uint16(b[6:]) != 60 {
+							continue
+						}
+						to := b[13]
+						if back && to != town || !back && !(tc.name == "cow" && to == 39 || tc.name == "keys" && to >= 133 && to <= 135 || tc.name == "organs" && to == 136) {
+							continue
+						}
+						engineClientPos(555, 1, binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:]))
+						engineClientCmd(555, 1, append([]byte{0x13, 2, 0, 0, 0}, b[2:6]...))
+						pkts, rooms, _ := engineTickAll(555)
+						if len(rooms) == 0 || rooms[0].LevelID != uint16(to) || len(rooms[0].Rooms) == 0 {
+							t.Fatalf("missing destination %d", to)
+						}
+						var result [][]byte
+						for _, p := range pkts {
+							for raw := p.Raw114d; len(raw) > 0; {
+								n := s2cPacketLen114d(raw)
+								if n <= 0 || n > len(raw) {
+									t.Fatal("portal framing")
+								}
+								result = append(result, raw[:n])
+								raw = raw[n:]
+							}
+						}
+						return result
+					}
+					t.Fatalf("no portal (return=%v)", back)
+					return nil
+				}
+				use(use(collectGamePackets(t), false), true)
+			}
 			snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
 			if !ok || snap == nil {
 				t.Fatal("checkpoint")
+			}
+			if tc.want == "portal" {
+				if len(items) != 1 || items[0].Code != "box" {
+					t.Fatal("portal inputs")
+				}
+				return
 			}
 			if tc.want == "" {
 				if len(items) != len(gear) {
@@ -139,6 +207,15 @@ func TestTransmute(t *testing.T) {
 				t.Fatalf("got %+v", items)
 			}
 			out := items[1]
+			if tc.name == "craft" && (out.CraftRecipe != 89 || out.Quality != 8 || out.ItemLevel != 45) {
+				t.Fatalf("craft %+v", out)
+			}
+			if tc.name == "recharge" && (!out.Recharged || out.Wear != 0) {
+				t.Fatal("recharge")
+			}
+			if (tc.name == "upgrade" || tc.name == "elite") && (out.ItemSeed != 123 || out.Quality != 6 || out.LevelPenalty != map[string]uint8{"upgrade": 5, "elite": 7}[tc.name]) {
+				t.Fatalf("tier %+v", out)
+			}
 			if tc.name == "socket" && (out.Sockets == 0 || out.Sockets > 2) {
 				t.Fatalf("socket count %d", out.Sockets)
 			}

@@ -5,6 +5,14 @@ const Training = struct { level: u8 = 1, requires: [3]u16 = @splat(0) };
 var training: [512]Training = @splat(.{});
 var thresholds: [100]u32 = @splat(0xffffffff);
 var xpBase: [256][3]u32 = @splat(@splat(0));
+const Loot = struct { normal: [64]u8 = @splat(0), unique: [64]u8 = @splat(0) };
+var loot: [1024][3]Loot = @splat(@splat(.{}));
+pub fn treasureClass(level: u16, id: u32, diff: usize, unique: bool) []const u8 {
+    if (id >= loot.len or diff >= 3) return "";
+    if (level == 25 and id == 45 and unique) return ([_][]const u8{ "Countess", "Countess (N)", "Countess (H)" })[diff];
+    const tc = &loot[@intCast(id)][diff];
+    return std.mem.sliceTo(if (unique and tc.unique[0] != 0) &tc.unique else &tc.normal, 0);
+}
 var xpScale: [1024][3]u32 = @splat(@splat(0));
 pub var attackSound: [1024]u16 = @splat(0);
 var hirePrices: [6][3]u32 = @splat(@splat(0));
@@ -98,6 +106,16 @@ pub fn init(gpa: std.mem.Allocator) !void {
     for (0..monsters.rowCount()) |row| {
         const id = monsters.getInt(u16, row, "hcIdx") orelse continue;
         if (id >= xpScale.len) continue;
+        inline for (.{ "", "(N)", "(H)" }, 0..) |suffix, i| {
+            const tc = &loot[id][i];
+            @memset(&tc.normal, 0);
+            @memset(&tc.unique, 0);
+            const normal = monsters.get(row, "TreasureClass1" ++ suffix);
+            const unique = monsters.get(row, "TreasureClass3" ++ suffix);
+            if (normal.len >= tc.normal.len or unique.len >= tc.unique.len) return error.InvalidTreasureClass;
+            @memcpy(tc.normal[0..normal.len], normal);
+            @memcpy(tc.unique[0..unique.len], unique);
+        }
         for ([_][]const u8{ "Exp", "Exp(N)", "Exp(H)" }, 0..) |key, i| xpScale[id][i] = monsters.getInt(u32, row, key) orelse 0;
         const name = monsters.get(row, "MonSound");
         if (name.len == 0) continue;

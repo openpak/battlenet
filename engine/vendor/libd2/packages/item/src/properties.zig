@@ -530,7 +530,7 @@ pub fn rollDropStats(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Rolled
             try rollAffixStats(gpa, out, seed, t, &t.magic_prefix, d.prefix_id, ctx);
             try rollAffixStats(gpa, out, seed, t, &t.magic_suffix, d.suffix_id, ctx);
         },
-        .rare => {
+        .rare, .crafted => {
             for (d.rare_prefix_ids) |id| try rollAffixStats(gpa, out, seed, t, &t.magic_prefix, id, ctx);
             for (d.rare_suffix_ids) |id| try rollAffixStats(gpa, out, seed, t, &t.magic_suffix, id, ctx);
         },
@@ -539,8 +539,24 @@ pub fn rollDropStats(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Rolled
         .superior => try rollQualityItemStats(gpa, out, seed, t, d.quality_id, ctx),
         else => {},
     }
+    if (d.quality == .crafted and d.craft_recipe > 0) {
+        const row = d.craft_recipe - 1;
+        var buf: [16]u8 = undefined;
+        for (1..6) |i| {
+            const prop = t.cube.str(row, try std.mem.print(&buf, "mod {d}", .{i}));
+            if (prop.len == 0) break;
+            const param: i32 = @intCast(t.cube.int(row, try std.mem.print(&buf, "mod {d} param", .{i})));
+            const lo: i32 = @intCast(t.cube.int(row, try std.mem.print(&buf, "mod {d} min", .{i})));
+            const hi: i32 = @intCast(t.cube.int(row, try std.mem.print(&buf, "mod {d} max", .{i})));
+            try applyProperty(gpa, out, seed, t, prop, param, lo, hi, ctx);
+        }
+    }
+    if (d.level_penalty != 0) try emit(gpa, out, 92, 0, d.level_penalty);
     // The automagic affix is independent of quality — it rides along on nearly every tier.
     try rollAffixStats(gpa, out, seed, t, &t.magic_prefix, d.auto_prefix_id, ctx);
+    if (d.recharged) for (out.items) |*rs| {
+        if (rs.stat == 204) rs.value = (rs.value & 0xff00) | ((rs.value >> 8) & 255);
+    };
 }
 
 /// The superior bonus: ApplyRuneAndGemStats(1) walks the chosen QualityItems.txt row's TWO mod slots.

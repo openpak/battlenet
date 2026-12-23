@@ -473,6 +473,9 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 	if c.Flags&0x40 != 0 {
 		body[len(body)-1] |= 32
 	}
+	if c.Flags&0x20 != 0 || c.Field4 == 2 {
+		body[len(body)-1] |= 64
+	}
 	body = append(body, c.Quests[:]...)
 	body = append(body, c.QuestStages[c.activeDifficulty][:]...)
 	for id, rank := range c.Skills {
@@ -653,7 +656,7 @@ func engineClientHeal(gameID, connID uint32) {
 	_ = d2Engine.writeFrameLocked(engOpClientHeal, body[:])
 }
 
-const engineItemSize = 50
+const engineItemSize = 53
 
 func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc) bool {
 	if d2Engine == nil {
@@ -710,6 +713,11 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		binary.LittleEndian.PutUint32(rec[22:26], it.ItemSeed)
 		rec[26] = it.Wear
 		rec[49] = it.Sockets & 7
+		if it.Recharged {
+			rec[49] |= 16
+		}
+		binary.LittleEndian.PutUint16(rec[50:52], it.CraftRecipe)
+		rec[52] = it.LevelPenalty
 		if it.Ethereal {
 			rec[49] |= 8
 		}
@@ -832,7 +840,7 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 			SuffixID:  binary.LittleEndian.Uint16(rec[16:18]),
 			UniqueID:  binary.LittleEndian.Uint16(rec[18:20]),
 			SetID:     binary.LittleEndian.Uint16(rec[20:22]),
-			ItemSeed:  binary.LittleEndian.Uint32(rec[22:26]), Wear: rec[26], Sockets: rec[49] & 7, Ethereal: rec[49]&8 != 0,
+			ItemSeed:  binary.LittleEndian.Uint32(rec[22:26]), Wear: rec[26], Sockets: rec[49] & 7, Ethereal: rec[49]&8 != 0, Recharged: rec[49]&16 != 0, CraftRecipe: binary.LittleEndian.Uint16(rec[50:52]), LevelPenalty: rec[52],
 		})
 	}
 	return items, merc, true

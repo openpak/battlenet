@@ -899,7 +899,7 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-50-byte records including wear, modifiers, sockets and ethereal status. A successful load echoes the game and connection
+53-byte records including wear, modifiers, sockets and ethereal status. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -936,13 +936,21 @@ requires a complete one-to-one match with the occupied grid.
 CubeMain rows use item codes, equivalent item types, qualities, quantities,
 difficulty and the Ladder join flag (bit 5). Supported outputs include
 gem and rune upgrades, rejuvenation potions, magic and rare rerolls,
-repairs, socket rolls and the two campaign assemblies. Portal creation,
-crafted modifiers, tier changes and charge restoration are unsupported.
+repairs, socket rolls and the two campaign assemblies. Version 0.17.0
+adds crafting, equipment tier upgrades, charge restoration and portals.
 Unrecognized recipes leave the grid intact. Act II and III objectives
 supply ingredients. Stage credit still allows the final interaction for
 characters that progressed without physical ingredients.
 
 Item record byte 49 stores socket count in bits 0–2 and ethereal in bit 3.
+Bit 4 requests full charges when reconstructing stat 204. Bytes 50–51
+hold the one-based CubeMain recipe row in little endian. Byte 52 holds
+the cumulative level penalty. Deploy the host and engine together and keep
+CubeMain row ordering stable for saved crafts. The engine rolls fixed
+modifiers after the affixes using the saved seed. Equip checks include the
+base type, quality, affixes, crafting and tier penalties. Removing socket
+contents is unsupported.
+
 The 108-byte snapshot extends the 54-byte stats prefix with 48 stage bytes
 and a six-byte quest completion bitset. Inventory and snapshot requests
 hold one engine lock across both replies and verify the game and connection
@@ -957,6 +965,24 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Portal and loot handling in v0.17.0
+
+Join bit 6 marks expansion characters. Wirt's body in level 38 supplies
+the leg. The cow recipe requires town 1 and completion of slot 26 for
+Classic or 40 for expansion. Expansion characters in Hell town 109 can
+open levels 133–135 once each with keys, then level 136 with organs.
+The engine allocates both class 60 endpoints before consuming inputs.
+Both levels stay resident until the game ends. TestTransmute follows
+the 0x51 object announcements and 0x13 interactions in both directions.
+
+Monster rolls use MonStats TreasureClass1 or TreasureClass3 for flagged
+unique encounters, with the difficulty suffix and a Countess override.
+An empty roll leaves no loot. The Cube combat test exercises all three
+key sources and organ bosses. In 136 the last death among classes 704,
+705 and 709 awards one unique cm2 per game.
+
+### Cube commands
+
 Recipe handling arrived in v0.16.0. C2S 0x1D and 0x57 normalize to a 13-byte hosted command
 carrying the incoming GUID, equipped GUID and slot as little-endian u32s.
 The host checks that the slot contains that GUID before dispatch.

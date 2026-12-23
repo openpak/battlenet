@@ -29,6 +29,7 @@ pub const Tables = struct {
     sets: txt.Table,
     gems: txt.Table,
     skills: txt.Table,
+    cube: txt.Table,
 
     /// TreasureClass name -> row index (built once at load).
     tc_by_name: std.StringHashMapUnmanaged(usize) = .{},
@@ -66,7 +67,6 @@ pub const Tables = struct {
         quest: bool = false,
     };
 
-
     pub fn load(gpa: std.mem.Allocator) !Tables {
         var t = Tables{
             .treasure = try txt.Table.parse(gpa, d2data.current("TreasureClassEx")),
@@ -88,6 +88,7 @@ pub const Tables = struct {
             .properties = try txt.Table.parse(gpa, d2data.current("Properties")),
             .sets = try txt.Table.parse(gpa, d2data.current("Sets")),
             .gems = try txt.Table.parse(gpa, d2data.current("Gems")),
+            .cube = try txt.Table.parse(gpa, d2data.current("CubeMain")),
             .skills = try txt.Table.parse(gpa, d2data.current("Skills")),
             .arena = std.heap.ArenaAllocator.init(gpa),
         };
@@ -212,6 +213,7 @@ pub const Tables = struct {
         self.sets.deinit();
         self.gems.deinit();
         self.skills.deinit();
+        self.cube.deinit();
         self.arena.deinit();
     }
 
@@ -228,11 +230,11 @@ pub const Tables = struct {
     /// Order matches quality.Ratio: Unique,UniqueDivisor,UniqueMin,Rare,...,NormalDivisor.
     pub fn ratioRow(self: *const Tables, version: i64, uber: i64, class_specific: i64) ?[16]i32 {
         const cols = [16][]const u8{
-            "Unique",    "UniqueDivisor",    "UniqueMin",
-            "Rare",      "RareDivisor",      "RareMin",
-            "Set",       "SetDivisor",       "SetMin",
-            "Magic",     "MagicDivisor",     "MagicMin",
-            "HiQuality", "HiQualityDivisor", "Normal",
+            "Unique",        "UniqueDivisor",    "UniqueMin",
+            "Rare",          "RareDivisor",      "RareMin",
+            "Set",           "SetDivisor",       "SetMin",
+            "Magic",         "MagicDivisor",     "MagicMin",
+            "HiQuality",     "HiQualityDivisor", "Normal",
             "NormalDivisor",
         };
         for (0..self.item_ratio.rowCount()) |r| {

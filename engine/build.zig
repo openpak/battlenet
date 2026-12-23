@@ -104,6 +104,6 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
-    const combat_tests = b.addTest(.{ .root_module = game_mod, .filters = &.{ "Poison", "poison", "hostile", "pet" } });
-    b.step("test-combat", "Run poison and faction tests").dependOn(&b.addRunArtifact(combat_tests).step);
+    const combat_tests = b.addTest(.{ .root_module = game_mod, .filters = &.{ "Poison", "poison", "hostile", "pet", "Cube" } });
+    b.step("test-combat", "Run combat, loot and Cube tests").dependOn(&b.addRunArtifact(combat_tests).step);
 }
