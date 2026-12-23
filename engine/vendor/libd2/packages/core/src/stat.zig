@@ -66,6 +66,7 @@ pub const Stat = enum(u16) {
     // allskills(127) bumps every skill. The host reads these summed totals to raise a build's
     // effective skill levels. addclassskills carries a class id in its stat param (unused here).
     addclassskills = 83,
+    item_reducedprices = 87,
     allskills = 127,
     // Flat +elemental-damage stats (ItemStatCost 1.14d). Skills add these to their base
     // element damage; combat reads them when resolving an elemental hit. min/max pairs.

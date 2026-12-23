@@ -15,7 +15,7 @@
 //!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
 //!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
 //!                        u16 stat_pts, u16 skill_pts, u8 name_len, name[],
-//!                        u8 flags, quests[96], stages[48], (u16 skill, u8 rank)[]
+//!                        u8 flags, quests[96], stages[48], optional u32 stash_gold (flag 128), (u16 skill, u8 rank)[]
 //!   0x04 REMOVE_CLIENT : u32 game_id, u32 conn_id
 //!   0x05 CLIENT_CMD    : u32 game_id, u32 conn_id, raw 1.14d C2S bytes[]
 //!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y
@@ -36,7 +36,7 @@
 //!                        u16 str, u16 dex, u16 vit, u16 ene,
 //!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
 //!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
-//!                        u16 stat_pts, u16 skill_pts, u8 current_act
+//!                        u16 stat_pts, u16 skill_pts, u8 current_act, stages[48], completed[6], u32 stash_gold
 //!   0x89 TICK_DONE     : u32 game_id
 //!   0x8B PONG          : u32 version
 //!   0x90 S2C_PACKETS   : u32 game_id, u32 conn_id, raw 1.14d S2C bytes[]
@@ -598,7 +598,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
-    var payload: [108]u8 = @splat(0);
+    var payload: [112]u8 = @splat(0);
     std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
     std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
     var lvl: u8 = 1;
@@ -646,6 +646,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     for (0..48) |slot| {
         if (hc.client.quests.isDone(@intCast(slot))) payload[102 + slot / 8] |= @as(u8, 1) << @intCast(slot % 8);
     }
+    std.mem.writeInt(u32, payload[108..112], hc.client.stash_gold, .little);
     writeFrame(REP_CLIENT_SNAP, &payload);
 }
 
@@ -798,6 +799,10 @@ pub fn main() !void {
                                 off += 48;
                             }
                         }
+                        if (off + 4 <= body.len and body[55 + name_len] & 128 != 0) {
+                            cl.stash_gold = std.mem.readInt(u32, body[off..][0..4], .little);
+                            off += 4;
+                        }
                         while (off + 3 <= body.len) : (off += 3) {
                             cl.learned.?.set(std.mem.readInt(u16, body[off..][0..2], .little), body[off + 2]);
                         }
@@ -893,9 +898,11 @@ pub fn main() !void {
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         const prev_lvl = hc.client.level_id;
-                        // Hosted equipment swaps include the requested slot after both GUIDs.
-                        // Validate it before passing the legacy nine-byte command to the engine.
-                        if (cmd_bytes.len > 0 and cmd_bytes[0] == 0x1d) {
+                        // Hosted gold commands retain the Switch balance fields.
+                        if (cmd_bytes[0] == 0x27 or cmd_bytes[0] == 0x47) {
+                            hg.gi.goldCommand(hc.client, cmd_bytes);
+                        } else if (cmd_bytes[0] == 0x1d) {
+                            // Validate the requested slot before forwarding the two GUIDs.
                             if (cmd_bytes.len != 13) continue;
                             const slot = std.mem.readInt(u32, cmd_bytes[9..13], .little);
                             if (slot == 0 or slot > 12) continue;

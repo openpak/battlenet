@@ -526,6 +526,9 @@ func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgre
 			}
 			if snap.Level != 0 {
 				c.Gold = snap.Gold
+				if snap.HasStashGold {
+					c.StashGold = snap.StashGold
+				}
 				c.XP = snap.XP
 				c.StatPts = snap.StatPts
 				c.SkillPts = snap.SkillPts

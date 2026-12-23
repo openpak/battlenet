@@ -38,7 +38,7 @@ func startProgressGameSeed(t *testing.T, c d2rCharacter, seed uint32) {
 	t.Helper()
 	startProgressMode(t, c, seed, 0, 0)
 }
-func startProgressMode(t *testing.T, c d2rCharacter, seed uint32, difficulty, act byte) {
+func startProgressMode(t *testing.T, c d2rCharacter, seed uint32, difficulty, act byte) *engineJoinResult {
 	t.Helper()
 	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
 	if dir == "" {
@@ -54,9 +54,11 @@ func startProgressMode(t *testing.T, c d2rCharacter, seed uint32, difficulty, ac
 	if !engineCreateGame(555, seed, difficulty, act) {
 		t.Fatal("create")
 	}
-	if _, ok := engineAddClient(555, 1, c); !ok {
+	join, ok := engineAddClient(555, 1, c)
+	if !ok {
 		t.Fatal("add")
 	}
+	return join
 }
 
 func checkBloodMoorWalk(t *testing.T, b []byte) {

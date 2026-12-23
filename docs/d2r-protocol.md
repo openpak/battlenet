@@ -1065,6 +1065,34 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Personal gold and shops in v0.18.11
+
+- C2S 0x47 is nine bytes. At 0xc55760 (`e8088052`) the sender selects
+  0x47. Stores at 0xc55764 (`e01301b8`) and 0xc55774 (`f55301b8`)
+  put the current carried gold and requested drop at offsets 1 and 5.
+  Reserve space for the ground pile before charging. Encode large gold
+  amounts with all 32 bits.
+- C2S 0x27 uses 17 bytes. The stores at 0xc55b74 (`e81301b8`),
+  0xc55b6c (`f85301b8`) and 0xc55b84 (`fa9301b8`) correspond to
+  player GUID, stash balance and carried balance at offsets 1, 5 and 9.
+  The conditional negation at 0xc55b78 (`48159b5a`) and final store at
+  0xc55b88 (`e8d301b8`) encode deposits as negative amounts and withdrawals
+  as amount minus one. This interpretation comes from the client sender
+  and engine tests. Require the current balances and a nearby town bank
+  (object 267). Only the personal balance is supported.
+- ADD_CLIENT flag 128 adds u32 stash gold after stages and before skill
+  records. CLIENT_SNAP adds the balance at offset 108. Old 54 and 108 byte
+  snapshots leave the saved stash balance unchanged. Send absolute stat
+  14 and 15 updates and checkpoint both balances together.
+- Spending uses carried gold first. Stat 87 reduces buying, repair and
+  gambling costs separately from quest discounts. Gambling renews the
+  purchased offer with a fresh GUID. Expansion equipment uses the
+  [gambling formulas](https://classic.battle.net/Diablo2exp/basics/gambling.shtml)
+  and GambleUber and GambleUltra in DifficultyLevels.txt. The engine
+  allocates exceptional and elite chances to adjacent ranges of one roll.
+  Exact roll order and retail prices remain unverified. See also
+  [vendor discounts](https://theamazonbasin.com/wiki/index.php/Reduces_All_Vendor_Prices).
+
 ### Movement and attacks in v0.18.10
 
 Resolve hostile spawns against terrain and occupied cells before sending

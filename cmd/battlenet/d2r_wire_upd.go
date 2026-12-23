@@ -439,6 +439,11 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		return nil
 	}
 	switch pkt[0] {
+	case 0x27, 0x47: // Hosted balance-checked transfer and gold drop.
+		if len(pkt) != clientPacketSizes[pkt[0]] {
+			return nil
+		}
+		return pkt
 	case 0x01, 0x03: // Walk/Run to point (210B -> 5B)
 		if len(pkt) < 5 {
 			return nil

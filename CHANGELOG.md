@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.11 — 2026-12-23
+
+- Persist personal stash gold, validate transfers and handle ground gold above 65,535.
+- Pay town merchants from carried gold and personal savings. Apply equipped vendor discounts.
+- Refresh purchased gambling offers and roll eligible exceptional and elite bases in Expansion.
+
 ## v0.18.10 — 2026-12-23
 
 - Place monsters on open terrain and pace ranged attacks.

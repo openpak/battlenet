@@ -366,12 +366,18 @@ func TestCharactersPostgresRestart(t *testing.T) {
 	if c.ID != 3 {
 		t.Fatalf("id %d", c.ID)
 	}
+	if !saveCharacterSnapshot("200", c.ID, &charSnapshot{Level: 1, Gold: 41, StashGold: 65000, HasStashGold: true}, 0, nil, nil, 0) {
+		t.Fatal("balances")
+	}
 	// Second start: the file is not imported again, the DB wins.
 	os.WriteFile(file, []byte(`{"next_id":1,"accounts":{}}`), 0o600)
 	resetCharacters()
 	loadCharacters()
 	if len(accountCharacters("100")) != 1 || len(accountCharacters("200")) != 1 || charNext != 4 {
 		t.Fatalf("after restart: %v %v next=%d", charRosters, charUnowned, charNext)
+	}
+	if loaded, ok := findCharacter("200", 3); !ok || loaded.Gold != 41 || loaded.StashGold != 65000 {
+		t.Fatal("balances lost across restart")
 	}
 	if ok, _ := removeCharacter("200", 3); !ok {
 		t.Fatal("remove")

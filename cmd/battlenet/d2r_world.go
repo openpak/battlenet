@@ -691,6 +691,9 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 		p.char.Stamina = snap.Stamina
 	}
 	p.char.Gold = snap.Gold
+	if snap.HasStashGold {
+		p.char.StashGold = snap.StashGold
+	}
 	p.char.XP = snap.XP
 	p.char.StatPts = snap.StatPts
 	p.char.SkillPts = snap.SkillPts

@@ -111,7 +111,7 @@ pub const Item = struct {
     /// The low-quality / superior sub-type (3 bits).
     file_index: u8 = 0,
     /// Stack size of a stackable base (arrows, bolts, keys, javelins ...), 0 when not stackable.
-    quantity: u16 = 0,
+    quantity: u32 = 0, // Large ground gold piles carry a 32-bit amount.
     /// The personalised name, NUL-padded (flag `PLAYERNAME`).
     owner: [16]u8 = @splat(0),
     /// An ear's class, level and name.

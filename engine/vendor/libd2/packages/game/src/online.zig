@@ -29,6 +29,7 @@ pub var merchants: [1024]Merchant = @splat(.{});
 pub var gambleCodes: [512][4]u8 = undefined;
 pub var gambleCount: usize = 0;
 
+pub var gambleTierRates: [3][2]i32 = @splat(.{ 90, 33 });
 pub var gambleOdds: [3][3]u32 = @splat(.{ 50, 100, 10000 });
 pub var waveSizes: [5]u8 = @splat(0);
 pub var beltSlots: [7]u8 = @splat(4);
@@ -37,6 +38,9 @@ pub fn init(gpa: std.mem.Allocator) !void {
     defer diffTbl.deinit();
     for (0..3) |i| for ([_][]const u8{ "GambleUnique", "GambleSet", "GambleRare" }, 0..) |key, j| {
         gambleOdds[i][j] = diffTbl.getInt(u32, i, key) orelse gambleOdds[i][j];
+    };
+    for (0..3) |i| for ([_][]const u8{ "GambleUber", "GambleUltra" }, 0..) |key, j| {
+        gambleTierRates[i][j] = diffTbl.getInt(i32, i, key) orelse gambleTierRates[i][j];
     };
     var uniques = try data.open(gpa, "SuperUniques");
     defer uniques.deinit();

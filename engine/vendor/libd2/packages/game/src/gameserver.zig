@@ -187,6 +187,7 @@ pub const Client = struct {
     pending_quests: u64 = 0,
     dirty_stages: u64 = 0,
 
+    stash_gold: u32 = 0,
     active_npc: u32 = 0,
     stock: [16]StoredItem = undefined,
     shop: [16]u32 = @splat(0),
@@ -1725,7 +1726,7 @@ pub const GameInstance = struct {
                     .y = clampU16(gi.y),
                     .code = gi.code,
                     .compact = true,
-                    .quantity = @intCast(@max(1, @min(65535, gi.quantity))),
+                    .quantity = @intCast(@max(1, gi.quantity)),
                     .d2r_v105 = true,
                 };
                 var cl: u8 = 0;
@@ -2045,7 +2046,7 @@ pub const GameInstance = struct {
                     154, 178, 253, 405, 511 => {},
                     else => return n,
                 }
-                var cost: i32 = 0;
+                var total_cost: i64 = 0;
                 var it = c.equipped.valueIterator();
                 while (it.next()) |si| {
                     if (si.wear == 0 or (item_id != 0xffffffff and item_id != si.guid)) continue;
@@ -2055,8 +2056,9 @@ pub const GameInstance = struct {
                     const tbl = tables.itemTable(ref.table);
                     const denom = 1024 * @max(@as(i64, 1), tbl.int(ref.row, "durability"));
                     const amount = merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * online.merchants[smith.class_id].repair * si.wear;
-                    cost += @intCast(@max(1, @divTrunc(amount + denom - 1, denom)));
+                    total_cost += @max(1, @divTrunc(amount + denom - 1, denom));
                 }
+                const cost = discountedPrice(actor, total_cost);
                 const paid = cost == 0 or self.spendGold(c, ls, cost);
                 if (paid) {
                     var gear = c.equipped.iterator();
@@ -6353,6 +6355,37 @@ pub const GameInstance = struct {
         return false;
     }
 
+    fn discountedPrice(player: *const sim.Unit, amount: i64) i32 {
+        if (amount <= 0) return 0;
+        const percent = std.math.clamp(player.get(.item_reducedprices), 0, 100);
+        return @intCast(std.math.clamp(amount - @divTrunc(amount * percent, 100), 1, std.math.maxInt(i32)));
+    }
+
+    // One roll in basis points. Resolve the new base before rolling
+    // affixes so eligibility, stats and the saved item all use that base.
+    fn gambleTier(tables: *const items.Tables, si: *StoredItem, rates: [2]i32, roll: u32) void {
+        const name = std.mem.sliceTo(&si.code, 0);
+        const ref = tables.itemRef(name) orelse return;
+        if (ref.table == .misc) return;
+        const tbl = tables.itemTable(ref.table);
+        var threshold: i64 = 0;
+        for ([_][]const u8{ "ubercode", "ultracode" }, rates) |column, rate| {
+            const code = tbl.str(ref.row, column);
+            if (code.len != 3 or std.mem.eql(u8, name, code)) continue;
+            const candidate = tables.itemRef(code) orelse continue;
+            if (candidate.table != ref.table or tbl.int(candidate.row, "spawnable") == 0) continue;
+            const qlvl = tbl.int(candidate.row, "level");
+            threshold += @max(0, 100 + (@as(i64, si.drop.item_level) - qlvl) * rate);
+            if (roll >= threshold) continue;
+            const dims = tables.itemDims(code) orelse return;
+            si.w = dims[0];
+            si.h = dims[1];
+            si.code = code[0..3].* ++ [_]u8{0};
+            si.drop.item_code = si.code;
+            return;
+        }
+    }
+
     fn trade(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, guid: u32, sell: bool) u8 {
         if (!isTownLevelId(ls.level_id) or guid == 0) return 0x0c;
         const npc = ls.units.getPtr(c.active_npc) orelse return 0x0c;
@@ -6366,7 +6399,7 @@ pub const GameInstance = struct {
                 const tbl = tables.itemTable(ref.table);
                 if (tbl.int(ref.row, "quest") != 0 or tbl.int(ref.row, "cost") <= 0) return 0x0c;
                 const price: i32 = @intCast(std.math.clamp(@divTrunc(merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * vendor.buy, 1024), 1, vendor.cap[@backingInt(self.difficulty)]));
-                if (p.get(.gold) + price > 10000 * p.get(.level)) return 0x0c;
+                if (@as(i64, p.get(.gold)) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
                 if (c.cursor == guid) c.cursor = null;
                 self.emitOwnedItemPage(c, 0x05, &sold, 0, sold.x, sold.y, 1);
@@ -6389,33 +6422,41 @@ pub const GameInstance = struct {
                     if (q != 0 and c.quests.isDone(q)) amount = @divTrunc(amount * mult, 1024);
                 }
             }
-            const price: i32 = @intCast(amount);
-            if (price <= 0 or p.get(.gold) < price) return 0x0c;
+            const price = discountedPrice(p, amount);
+            if (!canPay(c, p, price)) return 0x0c;
             if (!c.gambling and self.refillBook(c, name, null)) {
-                self.setGold(c, p, p.get(.gold) - price);
+                self.pay(c, p, price);
                 return 0;
             }
-            const dims = tables.itemDims(name) orelse return 0x0c;
-            const slot = c.invFindSlot(dims[0], dims[1]) orelse return 0x0c;
             const ilvl = @max(1, p.get(.level));
             var si = offer_item;
-            si.guid = self.allocGuid();
-            si.x = slot[0];
-            si.y = slot[1];
+            if (c.invFindSlot(si.w, si.h) == null) return 0x0c;
             if (c.gambling) {
                 const odds = online.gambleOdds[@backingInt(self.difficulty)];
                 const roll = self.drop_seed.pick(100000);
                 si.drop.item_level = std.math.clamp(ilvl + @as(i32, @intCast(self.drop_seed.pick(10))) - 5, 1, 99);
+                if (c.expansion and ref.table != .misc) gambleTier(tables, &si, online.gambleTierRates[@backingInt(self.difficulty)], self.drop_seed.pick(10000));
                 si.drop.quality = if (roll < odds[0]) .unique else if (roll < odds[0] + odds[1]) .set else if (roll < odds[0] + odds[1] + odds[2]) .rare else .magic;
                 if (!self.rollMerchandise(&si.drop)) return 0x0c;
                 si.item_seed = si.drop.item_seed;
             }
+            const slot = c.invFindSlot(si.w, si.h) orelse return 0x0c;
+            si.guid = self.allocGuid();
+            si.x = slot[0];
+            si.y = slot[1];
             c.inventory.append(self.gpa, si) catch return 0x0c;
             if (c.gambling or index >= 6) {
                 c.shop[index] = 0;
                 self.shopEntry(c, &offer_item, 0x0c);
+                if (c.gambling) {
+                    // A fresh offer at the same cell can be bought again.
+                    // Never let a delayed purchase spend gold a second time.
+                    c.stock[index].guid = self.allocGuid();
+                    c.shop[index] = c.stock[index].guid;
+                    self.shopEntry(c, &c.stock[index], 0x0b);
+                }
             }
-            self.setGold(c, p, p.get(.gold) - price);
+            self.pay(c, p, price);
             self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
             return 0;
         }
@@ -6424,9 +6465,58 @@ pub const GameInstance = struct {
 
     fn spendGold(self: *GameInstance, c: *Client, ls: *LevelState, cost: i32) bool {
         const p = ls.units.getPtr(c.player_guid) orelse return false;
-        if (cost <= 0 or p.get(.gold) < cost) return false;
-        self.setGold(c, p, p.get(.gold) - cost);
+        if (!canPay(c, p, cost)) return false;
+        self.pay(c, p, cost);
         return true;
+    }
+
+    fn canPay(c: *Client, p: *sim.Unit, cost: i32) bool {
+        return cost > 0 and @as(i64, p.get(.gold)) + c.stash_gold >= cost;
+    }
+
+    fn setBank(self: *GameInstance, c: *Client, total: u32) void {
+        c.stash_gold = total;
+        var buf: [sc.SetDWordAttr.SIZE]u8 = undefined;
+        self.queueToClient(c, (sc.SetDWordAttr{ .attr = @intCast(@backingInt(sim.Stat.goldbank)), .value = total }).encode(&buf));
+    }
+
+    // Spend carried gold before debiting the personal stash.
+    fn pay(self: *GameInstance, c: *Client, p: *sim.Unit, cost: i32) void {
+        const carried = p.get(.gold);
+        if (cost > carried) self.setBank(c, c.stash_gold - @as(u32, @intCast(cost - carried)));
+        self.setGold(c, p, @max(0, carried - cost));
+    }
+
+    pub fn goldCommand(self: *GameInstance, c: *Client, cmd: []const u8) void {
+        const ls = self.levels.get(c.level_id) orelse return;
+        const p = ls.units.getPtr(c.player_guid) orelse return;
+        if (!p.isAlive()) return;
+        const carried: u32 = @intCast(@max(0, p.get(.gold)));
+        if (cmd.len == 9 and cmd[0] == 0x47) {
+            const amount = std.mem.readInt(u32, cmd[5..9], .little);
+            if (std.mem.readInt(u32, cmd[1..5], .little) != carried or amount == 0 or amount > carried) return;
+            ls.ground_items.ensureUnusedCapacity(self.gpa, 1) catch return;
+            self.spawnGold(ls, p.x, p.y, @intCast(amount));
+            self.setGold(c, p, @intCast(carried - amount));
+            return;
+        }
+        if (cmd.len != 17 or cmd[0] != 0x27 or !isTownLevelId(c.level_id)) return;
+        if (std.mem.readInt(u32, cmd[1..5], .little) != c.player_guid or
+            std.mem.readInt(u32, cmd[5..9], .little) != c.stash_gold or
+            std.mem.readInt(u32, cmd[9..13], .little) != carried) return;
+        for (ls.objects.items) |o| {
+            if (o.class_id != 267) continue;
+            const dx: i64 = p.x - o.x;
+            const dy: i64 = p.y - o.y;
+            if (dx * dx + dy * dy <= OBJECT_INTERACT_RANGE * OBJECT_INTERACT_RANGE and ls.hasLineOfSight(p.x, p.y, o.x, o.y)) break;
+        } else return;
+        const encoded: i64 = std.mem.readInt(i32, cmd[13..17], .little);
+        const delta = if (encoded < 0) encoded else encoded + 1;
+        const next_gold = @as(i64, carried) + delta;
+        const bank = @as(i64, c.stash_gold) - delta;
+        if (next_gold < 0 or bank < 0 or (delta > 0 and next_gold > 10000 * p.get(.level)) or (delta < 0 and bank > 2500000)) return;
+        self.setBank(c, @intCast(bank));
+        self.setGold(c, p, @intCast(next_gold));
     }
 
     fn setGold(self: *GameInstance, c: *Client, p: *sim.Unit, total: i32) void {
@@ -7432,6 +7522,32 @@ fn bareLevel(gpa: std.mem.Allocator, w: i32, h: i32) !drlg.Level {
     @memset(cells, 0);
     errdefer gpa.free(cells);
     return drlg.Level.initBare(gpa, w, h, cells);
+}
+
+test "merchant discounts and gamble tier boundaries" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const tables = &gi.item_tables.?;
+    var hero = testPlayer(1, 0, 0, 100);
+    hero.set(.item_reducedprices, 30);
+    try std.testing.expectEqual(@as(i32, 63), GameInstance.discountedPrice(&hero, 90));
+    const base = StoredItem{ .guid = 2, .code = "cap".* ++ [_]u8{0}, .x = 0, .y = 0, .w = 2, .h = 2, .drop = .{ .kind = .item, .quality = .normal, .item_code = "cap".* ++ [_]u8{0}, .item_level = 99 } };
+    const exceptional = tables.itemRef("xap").?;
+    const elite = tables.itemRef("uap").?;
+    const rate: u32 = @intCast(100 + (99 - tables.armor.int(exceptional.row, "level")) * 90);
+    const top: u32 = @intCast(100 + (99 - tables.armor.int(elite.row, "level")) * 33);
+    for ([_]u32{ rate - 1, rate, rate + top - 1, rate + top }, [_][]const u8{ "xap", "uap", "uap", "cap" }) |roll, expected| {
+        var si = base;
+        GameInstance.gambleTier(tables, &si, .{ 90, 33 }, roll);
+        try std.testing.expectEqualStrings(expected, si.drop.code());
+        try std.testing.expectEqual(si.code, si.drop.item_code);
+    }
+    var low = base;
+    low.drop.item_level = 1;
+    GameInstance.gambleTier(tables, &low, .{ 90, 33 }, 0);
+    try std.testing.expectEqualStrings("cap", low.drop.code());
 }
 
 test "blocked movement respects walls, step budgets, occupants and death" {

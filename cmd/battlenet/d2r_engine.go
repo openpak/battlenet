@@ -110,26 +110,28 @@ type engineEvent struct {
 }
 
 type charSnapshot struct {
-	GameID     uint32
-	ConnID     uint32
-	Level      uint64
-	Strength   uint16
-	Dexterity  uint16
-	Vitality   uint16
-	Energy     uint16
-	HP         uint32
-	MaxHP      uint32
-	Mana       uint32
-	MaxMana    uint32
-	Stamina    uint32
-	MaxStamina uint32
-	Gold       uint32
-	XP         uint32
-	StatPts    uint16
-	SkillPts   uint16
-	CurrentAct byte
-	Stages     [48]byte
-	Completed  [6]byte
+	GameID       uint32
+	ConnID       uint32
+	Level        uint64
+	Strength     uint16
+	Dexterity    uint16
+	Vitality     uint16
+	Energy       uint16
+	HP           uint32
+	MaxHP        uint32
+	Mana         uint32
+	MaxMana      uint32
+	Stamina      uint32
+	MaxStamina   uint32
+	Gold         uint32
+	StashGold    uint32
+	HasStashGold bool
+	XP           uint32
+	StatPts      uint16
+	SkillPts     uint16
+	CurrentAct   byte
+	Stages       [48]byte
+	Completed    [6]byte
 }
 
 type d2EngineProc struct {
@@ -389,7 +391,7 @@ func parseLevelRoomsFrame(body []byte) (engineLevelRooms, bool) {
 }
 
 func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
-	if len(body) != 54 && len(body) != 108 {
+	if len(body) != 54 && len(body) != 108 && len(body) != 112 {
 		return nil, false
 	}
 	snap := &charSnapshot{
@@ -412,9 +414,13 @@ func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
 		SkillPts:   binary.LittleEndian.Uint16(body[51:53]),
 		CurrentAct: body[53],
 	}
-	if len(body) == 108 {
+	if len(body) == 112 {
+		snap.StashGold = binary.LittleEndian.Uint32(body[108:])
+		snap.HasStashGold = true
+	}
+	if len(body) >= 108 {
 		copy(snap.Stages[:], body[54:102])
-		copy(snap.Completed[:], body[102:])
+		copy(snap.Completed[:], body[102:108])
 	}
 	return snap, true
 }
@@ -503,6 +509,8 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 	}
 	body = append(body, c.Quests[:]...)
 	body = append(body, c.QuestStages[c.activeDifficulty][:]...)
+	body[55+len(name)] |= 128 // Personal stash balance precedes skill ranks.
+	body = binary.LittleEndian.AppendUint32(body, c.StashGold)
 	for id, rank := range c.Skills {
 		body = append(body, byte(id), byte(id>>8), rank)
 	}

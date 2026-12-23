@@ -1,0 +1,203 @@
+package main
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func goldRequest(op byte, words ...uint32) []byte {
+	b := []byte{op}
+	for _, v := range words {
+		b = binary.LittleEndian.AppendUint32(b, v)
+	}
+	return b
+}
+
+func TestPersonalGold(t *testing.T) {
+	seedJoinRoster(t)
+	hero, _ := addCharacter("bank", d2rCharacter{Name: "Bank", Gold: 90000, StashGold: 2499990})
+	hero.Level = 10
+	player := startProgressMode(t, hero, 0x01403123, 0, 0).PlayerGUID
+	var x, y uint32
+	for _, b := range collectGamePackets(t) {
+		switch b[0] {
+		case 0x51:
+			if binary.LittleEndian.Uint16(b[6:]) == 267 {
+				x = uint32(binary.LittleEndian.Uint16(b[8:]))
+				y = uint32(binary.LittleEndian.Uint16(b[10:]))
+			}
+		}
+	}
+	if player == 0 || x == 0 {
+		t.Fatalf("missing player %d or stash %d", player, x)
+	}
+	engineClientPos(555, 1, uint16(x+1), uint16(y))
+	check := func(gold, bank uint32) {
+		t.Helper()
+		s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+		if !ok || !s.HasStashGold || s.Gold != gold || s.StashGold != bank {
+			t.Fatalf("expected %d / %d got %+v", gold, bank, s)
+		}
+	}
+	send := func(op byte, values ...uint32) {
+		t.Helper()
+		cmd := translateC2SUPDTo114d(goldRequest(op, values...))
+		if cmd == nil {
+			t.Fatal("untranslated gold request")
+		}
+		engineClientCmd(555, 1, cmd)
+	}
+	deposit := func(id uint32, n int32) { send(0x27, id, 2499990, 90000, uint32(-n)) }
+	deposit(player+1, 1)
+	deposit(player, 11)
+	send(0x27, player, 2499990, 90000, 10000)
+	send(0x27, player, 2499990, 90000, 0x80000000)
+	send(0x27, player, 2499990, 90000, 0x7fffffff)
+	check(90000, 2499990)
+	deposit(player, 10)
+	deposit(player, 10)
+	check(89990, 2500000)
+	send(0x27, player, 2500000, 89990, 0)
+	check(89991, 2499999)
+	send(0x27, player, 2499999, 89991, 10008)
+	check(100000, 2489990)
+	send(0x47, 100000, 0)
+	send(0x47, 99999, 1)
+	send(0x47, 100000, 100001)
+	check(100000, 2489990)
+	send(0x47, 100000, 80000)
+	send(0x47, 100000, 80000)
+	check(20000, 2489990)
+	var pile uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9c && b[1] == 0 && readBitsLE(b[8:], 77, 24) == 0x646c67 {
+			if pile != 0 || readBitsLE(b[8:], 109, 1) != 1 || readBitsLE(b[8:], 110, 32) != 80000 {
+				t.Fatal("duplicate or truncated gold")
+			}
+			pile = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if pile == 0 {
+		t.Fatal("missing pile")
+	}
+	send(0x43, 4, pile)
+	check(100000, 2489990)
+	engineClientWarp(555, 1, 2)
+	send(0x27, player, 2489990, 100000, ^uint32(0))
+	check(100000, 2489990)
+	s, ok := engineRemoveClient(555, 1)
+	if !ok || !saveCharacterSnapshot("bank", hero.ID, s, 0, nil, nil, 0) {
+		t.Fatal("save")
+	}
+	resetCharacters()
+	loadCharacters()
+	saved, ok := findCharacter("bank", hero.ID)
+	if !ok || saved.Gold != 100000 || saved.StashGold != 2489990 {
+		t.Fatal("balances lost on reload")
+	}
+}
+
+func TestStashPayment(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Buyer", Level: 5, Gold: 10, StashGold: 29})
+	var npc, offer uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
+			npc = binary.LittleEndian.Uint32(b[1:])
+		}
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, npc)))
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x38, 1, npc)))
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9c && b[1] == 0xb {
+			offer = binary.LittleEndian.Uint32(b[4:])
+			break
+		}
+	}
+	if offer == 0 {
+		t.Fatal("no offer")
+	}
+	trade := make([]byte, 24)
+	trade[0] = 0x32
+	binary.LittleEndian.PutUint32(trade[5:], offer)
+	binary.LittleEndian.PutUint32(trade[9:], npc)
+	for range 2 {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(trade))
+	}
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 1 {
+		t.Fatalf("purchases %d", len(items))
+	}
+	snap, ok := engineRemoveClient(555, 1)
+	if !ok || snap.Gold != 0 || snap.StashGold != 9 {
+		t.Fatalf("payment %+v", snap)
+	}
+}
+
+func TestGambleRefresh(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Gambler", Level: 90, Field4: 2, StashGold: 100000, StarterReceived: true})
+	var gheed uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 147 {
+			gheed = binary.LittleEndian.Uint32(b[1:])
+		}
+	}
+	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+	send(goldRequest(0x2f, gheed))
+	send(goldRequest(0x38, 2, gheed))
+	ring := func() uint32 {
+		t.Helper()
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9c && b[1] == 11 {
+				return binary.LittleEndian.Uint32(b[4:])
+			}
+		}
+		t.Fatal("no available ring")
+		return 0
+	}
+	buy := func(id uint32) {
+		b := make([]byte, 24)
+		b[0] = 0x32
+		binary.LittleEndian.PutUint32(b[5:], id)
+		binary.LittleEndian.PutUint32(b[9:], gheed)
+		send(b)
+	}
+	first := ring()
+	buy(first)
+	second := ring()
+	if first == second {
+		t.Fatal("stale offer")
+	}
+	buy(first)
+	buy(second)
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 2 {
+		t.Fatalf("expected two rings, got %d", len(items))
+	}
+	for _, it := range items {
+		if it.Code != "rin" || it.ItemLevel < 85 || it.ItemLevel > 94 || it.Quality < 4 {
+			t.Fatalf("gamble %+v", it)
+		}
+	}
+	snap, ok := engineRemoveClient(555, 1)
+	if !ok || snap.Gold != 0 || snap.StashGold != 0 {
+		t.Fatal("gambling payment")
+	}
+}
+
+func TestLegacyGold(t *testing.T) {
+	for _, size := range []int{54, 108} {
+		s, ok := parseSnapshotFrame(make([]byte, size))
+		if !ok || s.HasStashGold {
+			t.Fatal("legacy snapshot overwrites personal stash")
+		}
+	}
+	for _, op := range []byte{0x27, 0x47} {
+		for _, n := range []int{clientPacketSizes[op] - 1, clientPacketSizes[op] + 1} {
+			b := make([]byte, n)
+			b[0] = op
+			if translateC2SUPDTo114d(b) != nil {
+				t.Fatalf("bad frame %x", op)
+			}
+		}
+	}
+}
