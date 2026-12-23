@@ -965,6 +965,17 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Game admission in v0.17.1
+
+The server sends AF 00 and the initial 0x8F immediately. It waits for a
+complete 13-byte 0x6D heartbeat, optionally preceded by the 45-byte 0x68
+logon, before taking a pending GameJoin and creating a world. The buffered
+packets then follow the ordinary command path. Missing or expired reservations
+close the connection. A retry by the same subject and character replaces the
+previous reservation. Different characters still use FIFO order. Heartbeats
+do not identify the account, so overlapping joins arriving out of order
+cannot be disambiguated by this check.
+
 ### Portal and loot handling in v0.17.0
 
 Join bit 6 marks expansion characters. Wirt's body in level 38 supplies

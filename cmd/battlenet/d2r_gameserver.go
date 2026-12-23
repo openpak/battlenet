@@ -90,7 +90,29 @@ func serveGame(conn net.Conn) {
 		return
 	}
 
+	// Keep probes and incomplete connections out of the pending character queue.
+	// Peek leaves the first heartbeat for the normal pong and load sequence.
+	r := bufio.NewReader(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(pendingJoinTTL))
+	first, err := r.Peek(1)
+	if err != nil {
+		return
+	}
+	offset := 0
+	if first[0] == 0x68 {
+		offset = clientPacketSizes[0x68]
+	}
+	header, err := r.Peek(offset + 1)
+	if err != nil || header[offset] != 0x6d {
+		return
+	}
+	if _, err := r.Peek(offset + clientPacketSizes[0x6d]); err != nil {
+		return
+	}
 	join := takePendingJoin()
+	if join.at.IsZero() {
+		return
+	}
 	player, engJoin, ok := joinWorld(join, conn)
 	if !ok {
 		log.Printf("D2GS %s: game %d is full", remote, join.gameID)
@@ -117,7 +139,6 @@ func serveGame(conn net.Conn) {
 	flags[7] = join.ladder
 	burstSent := false
 
-	r := bufio.NewReader(conn)
 	for {
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		id, err := r.ReadByte()
@@ -435,7 +456,17 @@ func rememberPendingJoin(subject string, characterID uint64, gameID uint32, diff
 		}
 	}
 	pendingMu.Lock()
-	pendingJoins = append(pendingJoins, j)
+	// A retry replaces the old reservation. Leaving it queued can seat the
+	// next connection in a game the previous player abandoned.
+	live := pendingJoins[:0]
+	for _, old := range pendingJoins {
+		if !old.at.After(j.at.Add(-pendingJoinTTL)) || (subject != "" && old.subject == subject && old.charID == characterID) {
+			continue
+		}
+		live = append(live, old)
+	}
+	clear(pendingJoins[len(live):])
+	pendingJoins = append(live, j)
 	pendingMu.Unlock()
 }
 

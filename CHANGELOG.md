@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.17.1 — 2026-12-23
+
+- Wait for a complete opening heartbeat before claiming a pending character. Reject unreserved connections and replace stale retries for the same character.
+
 ## v0.17.0 — 2026-12-23
 
 - Select loot by monster and difficulty, including Countess, Summoner and Nihlathak keys. Preserve empty drop rolls.

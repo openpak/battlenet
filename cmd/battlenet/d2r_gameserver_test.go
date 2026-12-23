@@ -5,7 +5,57 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
+
+func TestInterruptedHandshakePreservesJoin(t *testing.T) {
+	pendingMu.Lock()
+	saved := pendingJoins
+	pendingJoins = nil
+	pendingMu.Unlock()
+	defer func() { pendingMu.Lock(); pendingJoins = saved; pendingMu.Unlock() }()
+	rememberPendingJoin("", 999, 7, 0)
+	for _, packet := range [][]byte{nil, []byte("GET / HTTP/1.1"), {0x6d, 1}, append(append([]byte{0x68}, make([]byte, 44)...), 0x6d)} {
+		server, client := net.Pipe()
+		done := make(chan struct{})
+		go func() { defer close(done); serveGame(server) }()
+		client.SetDeadline(time.Now().Add(2 * time.Second))
+		readN(t, client, 35)
+		if len(packet) > 0 {
+			if _, err := client.Write(packet); err != nil {
+				t.Fatal(err)
+			}
+		}
+		client.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handshake did not exit")
+		}
+	}
+	if j := takePendingJoin(); j.gameID != 7 {
+		t.Fatal("incomplete connection consumed a queued join")
+	}
+}
+
+func TestHandshakeWithoutPendingCharacter(t *testing.T) {
+	pendingMu.Lock()
+	saved := pendingJoins
+	pendingJoins = nil
+	pendingMu.Unlock()
+	defer func() { pendingMu.Lock(); pendingJoins = saved; pendingMu.Unlock() }()
+	server, client := net.Pipe()
+	defer client.Close()
+	go serveGame(server)
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	readN(t, client, 35)
+	if _, err := client.Write(append([]byte{0x6d}, make([]byte, 12)...)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected close before creating a character, got %v", err)
+	}
+}
 
 // The one check: the server speaks first, accepts the logon, answers flags with
 // bit 0x4, then `00`, then `02` after the first ping and pongs it.
