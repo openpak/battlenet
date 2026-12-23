@@ -360,14 +360,20 @@ pub const LevelState = struct {
             const guid = e.key_ptr.*;
             const dot = e.value_ptr;
             const u = self.units.getPtr(guid);
-            if (u == null or !u.?.isAlive()) {
+            if (u == null or !u.?.isAlive() or dot.frames <= 0) {
                 if (ne < expired.len) {
                     expired[ne] = guid;
                     ne += 1;
                 }
                 continue;
             }
-            u.?.setLife(@max(0, u.?.life() - dot.per_frame));
+            // Carry the remainder so even weak poison deals its full resisted damage.
+            const damage = @divTrunc(dot.total, dot.frames);
+            dot.total -= damage;
+            if (damage > 0) {
+                u.?.setLife(@max(0, u.?.life() - damage));
+                if (dot.owner != 0) u.?.last_attacker = dot.owner;
+            }
             dot.frames -= 1;
             if (dot.frames <= 0 and ne < expired.len) {
                 expired[ne] = guid;
@@ -451,6 +457,24 @@ test "tickPoison deals per_frame each frame and drops the DoT when its duration 
     ls.tickPoison();
     try testing.expectEqual(@as(i32, 90), ls.units.getPtr(1).?.life());
     try testing.expect(!ls.poison_dots.contains(1)); // expired -> reaped
+}
+
+test "weak poison credits the caster only on damaging frames and preserves the remainder" {
+    const gpa = std.testing.allocator;
+    var ls = emptyLevelState();
+    defer ls.deinit(gpa);
+    var mon = Unit.init(.monster);
+    mon.setLife(2);
+    mon.last_attacker = 8;
+    try ls.units.put(gpa, 7, mon);
+    try ls.poison_dots.put(gpa, 7, .{ .owner = 42, .total = 2, .frames = 3 });
+    ls.tickPoison();
+    try std.testing.expectEqual(@as(u32, 8), ls.units.getPtr(7).?.last_attacker);
+    ls.tickPoison();
+    ls.tickPoison();
+    try std.testing.expectEqual(@as(i32, 0), ls.units.getPtr(7).?.life());
+    try std.testing.expectEqual(@as(u32, 42), ls.units.getPtr(7).?.last_attacker);
+    try std.testing.expect(!ls.poison_dots.contains(7));
 }
 
 test "tickPoison reaps the DoT when its target dies" {

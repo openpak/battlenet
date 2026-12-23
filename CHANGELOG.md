@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.14.2 — 2026-12-23
+
+- Preserve poison damage remainders and credit the attacker on damaging ticks. Attribute Static Field and summoned attacks. Keep summoned area and radial spells from hitting allies.
+- Load operator-supplied tables and blobs for the Zig combat tests.
+
 ## v0.14.1 — 2026-12-23
 
 - Retry empty affix rolls on magic and rare items. Keep quest credit pending if ring generation fails. Cover the missed Cain reward on map seed 65535.

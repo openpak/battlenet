@@ -666,7 +666,7 @@ pub fn applyElementalHit(hit: ElementalHit, target: *Unit) void {
 /// server frame. Poison is NOT instant — Poison Nova / Poison Dagger / poison gear apply their
 /// (poison-resist-reduced) damage over the skill's ELen. Re-poisoning refreshes rather than stacks
 /// (the host tracks the active poison per unit, like a buff).
-pub const PoisonDot = struct { total: i32 = 0, frames: i32 = 0, per_frame: i32 = 0 };
+pub const PoisonDot = struct { owner: u32 = 0, total: i32 = 0, frames: i32 = 0, per_frame: i32 = 0 };
 
 /// Turn a POISON elemental hit into a DoT spread over `length_frames` (the skill's ELen). A
 /// non-poison hit, or zero length, is returned as an instant lump (frames 1). The host ticks
@@ -866,7 +866,7 @@ pub fn corpseExplosionFor(skills: *const Skills, ce: u16, book: SkillBook, level
 
 /// Static Field's AREA sweep: apply staticField to every unit within `radius` subtiles of the cast
 /// point (the engine's SKILLS_ApplyAreaEffect). The host supplies the candidate units + radius.
-pub fn castStaticFieldArea(skills: *const Skills, book: SkillBook, level: i32, cx: i32, cy: i32, radius: i32, diff: difficulty.Difficulty, targets: []const *Unit) usize {
+pub fn castStaticFieldArea(skills: *const Skills, book: SkillBook, level: i32, cx: i32, cy: i32, radius: i32, diff: difficulty.Difficulty, targets: []const *Unit, owner: u32) usize {
     const r2: i64 = @as(i64, radius) * radius;
     var n: usize = 0;
     for (targets) |t| {
@@ -874,7 +874,9 @@ pub fn castStaticFieldArea(skills: *const Skills, book: SkillBook, level: i32, c
         const dx: i64 = t.x - cx;
         const dy: i64 = t.y - cy;
         if (dx * dx + dy * dy > r2) continue;
+        const before = t.life();
         _ = staticField(skills, book, t, level, diff);
+        if (t.life() < before) t.last_attacker = owner;
         n += 1;
     }
     return n;

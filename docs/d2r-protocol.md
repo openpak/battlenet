@@ -923,6 +923,15 @@ and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
 and state. Verify motion, audio, death, return to town and inventory actions
 on a Switch as a separate step.
 
+### Combat in v0.14.2
+
+Poison stores its source and divides remaining damage by remaining frames.
+Only damaging frames update the last attacker. Static Field credits each
+affected target separately. Summoned casters use their owner's faction for
+area spells and radial missiles. With BATTLENET_D2_DATA_DIR set to an
+absolute path containing the runtime tables and blobs, run
+`zig build test-combat` from the engine directory for the focused Zig tests.
+
 ### Hosted gameplay in v0.14.0
 
 - C2S 0x23 places a belt item, 0x24 removes it, 0x25 swaps it and 0x53

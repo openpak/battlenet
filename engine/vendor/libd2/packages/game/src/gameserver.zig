@@ -2590,7 +2590,10 @@ pub const GameInstance = struct {
                 const sk = &self.skills.?;
                 const hit = sim.skill.castDirectElemental(sk, c.skillBook(sk), pd.skill_id, pd.level, tu, &self.combat_seed);
                 const sd = sk.byId(pd.skill_id) orelse return;
-                ls.poison_dots.put(self.gpa, pd.target_guid, sim.skill.poisonOverTime(hit, sd.e_len)) catch {};
+                if (hit.applied <= 0) return;
+                var dot = sim.skill.poisonOverTime(hit, sd.e_len);
+                dot.owner = c.player_guid;
+                ls.poison_dots.put(self.gpa, pd.target_guid, dot) catch {};
             },
             .charge_up_strike => |cu| {
                 if (self.skills == null) return;
@@ -2783,7 +2786,7 @@ pub const GameInstance = struct {
                 }
                 if (ea.static) {
                     const cdiff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
-                    _ = sim.skill.castStaticFieldArea(sk, book, ea.level, ea.x, ea.y, ea.radius, cdiff, tgts.items);
+                    _ = sim.skill.castStaticFieldArea(sk, book, ea.level, ea.x, ea.y, ea.radius, cdiff, tgts.items, c.player_guid);
                 } else {
                     _ = sim.skill.castAreaOwned(sk, book, ea.skill_id, ea.level, ea.x, ea.y, ea.radius, tgts.items, &self.combat_seed, c.player_guid);
                 }
@@ -3547,6 +3550,7 @@ pub const GameInstance = struct {
                 if (h.element == .poison and h.e_len > 1) {
                     if (h.applied > 0) {
                         self.ls.poison_dots.put(self.gi.gpa, victim.unit_id, .{
+                            .owner = m.owner_id,
                             .total = h.applied,
                             .frames = h.e_len,
                             .per_frame = @divTrunc(h.applied, h.e_len),
@@ -4461,7 +4465,7 @@ pub const GameInstance = struct {
                 }
                 const cst = sim.skill.castElemental(&self.skills.?, mc.book, cast_id, lvl, &syn);
                 var ring: [8]sim.Missile = undefined;
-                const n = sim.skill.castRadialMissiles(&self.skills.?, &self.missile_data.?, m.unit_id, cast_id, m.x, m.y, 8, cst, &ring);
+                const n = sim.skill.castRadialMissiles(&self.skills.?, &self.missile_data.?, if (m.isPet()) m.owner_id else m.unit_id, cast_id, m.x, m.y, 8, cst, &ring);
                 for (ring[0..n]) |rm| {
                     var x = rm;
                     x.guid = self.allocGuid();
@@ -4478,9 +4482,9 @@ pub const GameInstance = struct {
                 defer tgts.deinit(self.gpa);
                 var it = ls.units.valueIterator();
                 while (it.next()) |u| {
-                    if (sim.select.isMonsterEnemy(u)) tgts.append(self.gpa, u) catch {};
+                    if (sim.select.isEnemyOfCaster(m, u)) tgts.append(self.gpa, u) catch {};
                 }
-                _ = sim.skill.castDirectAreaElemental(&self.skills.?, mc.book, cast_id, lvl, t.x, t.y, MONSTER_AOE_RADIUS, tgts.items, &self.combat_seed);
+                _ = sim.skill.castAreaOwned(&self.skills.?, mc.book, cast_id, lvl, t.x, t.y, MONSTER_AOE_RADIUS, tgts.items, &self.combat_seed, if (m.isPet()) m.owner_id else m.unit_id);
                 return true;
             }
         }
@@ -4498,7 +4502,9 @@ pub const GameInstance = struct {
                 return true;
             },
             else => {
-                _ = sim.skill.applyOutcome(out, t); // direct-elemental / melee arm applies to the target
+                const before = t.life();
+                _ = sim.skill.applyOutcome(out, t);
+                if (m.isPet() and t.life() < before) t.last_attacker = m.owner_id;
                 return true;
             },
         }

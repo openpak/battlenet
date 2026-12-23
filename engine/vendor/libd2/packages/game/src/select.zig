@@ -60,6 +60,10 @@ pub fn isMonsterEnemy(u: *const Unit) bool {
     return isLivePlayer(u) or isPet(u);
 }
 
+pub fn isEnemyOfCaster(caster: *const Unit, target: *const Unit) bool {
+    return if (caster.isPet()) isHostileMonster(target) else isMonsterEnemy(target);
+}
+
 const testing = std.testing;
 
 test "owner_id tells friend from foe: hostile-monster / pet / monster-enemy predicates" {
@@ -85,6 +89,12 @@ test "owner_id tells friend from foe: hostile-monster / pet / monster-enemy pred
     try testing.expect(isMonsterEnemy(&player));
     try testing.expect(isMonsterEnemy(&pet));
     try testing.expect(!isMonsterEnemy(&enemy));
+
+    try testing.expect(isEnemyOfCaster(&pet, &enemy));
+    try testing.expect(!isEnemyOfCaster(&pet, &player));
+    try testing.expect(!isEnemyOfCaster(&pet, &pet));
+    try testing.expect(isEnemyOfCaster(&enemy, &pet));
+    try testing.expect(isEnemyOfCaster(&enemy, &player));
 
     // A dead pet is neither a valid target nor counted as a pet.
     pet.setLife(0);
