@@ -566,7 +566,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
         mb[15] = if (hc.client.merc_alive) 1 else 0;
         out.appendSlice(gpa, &mb) catch return;
     }
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.stash.items.len + hc.client.equipped.count()));
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + hc.client.equipped.count()));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
@@ -574,6 +574,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
         appendSerializedItem(gpa, &out, 0, 0, si) catch return;
     }
     for (hc.client.belt.items) |*si| appendSerializedItem(gpa, &out, 2, 0, si) catch return;
+    for (hc.client.cube.items) |*si| appendSerializedItem(gpa, &out, 3, 0, si) catch return;
     for (hc.client.stash.items) |*si| {
         appendSerializedItem(gpa, &out, 4, 0, si) catch return;
     }
@@ -874,7 +875,16 @@ pub fn main() !void {
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         const prev_lvl = hc.client.level_id;
-                        _ = hg.gi.handleCommand(hc.client, cmd_bytes);
+                        // Hosted equipment swaps include the requested slot after both GUIDs.
+                        // Validate it before passing the legacy nine-byte command to the engine.
+                        if (cmd_bytes.len > 0 and cmd_bytes[0] == 0x1d) {
+                            if (cmd_bytes.len != 13) continue;
+                            const slot = std.mem.readInt(u32, cmd_bytes[9..13], .little);
+                            if (slot == 0 or slot > 12) continue;
+                            const worn = hc.client.equipped.get(@intCast(slot)) orelse continue;
+                            if (worn.guid != std.mem.readInt(u32, cmd_bytes[5..9], .little)) continue;
+                            _ = hg.gi.handleCommand(hc.client, cmd_bytes[0..9]);
+                        } else _ = hg.gi.handleCommand(hc.client, cmd_bytes);
                         if (hc.client.level_id != prev_lvl) {
                             if (prev_lvl == 120) hc.ancients = 0;
                             hc.last_level_id = hc.client.level_id;

@@ -923,6 +923,18 @@ and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
 and state. Verify motion, audio, death, return to town and inventory actions
 on a Switch as a separate step.
 
+### Storage in v0.15.0
+
+Object 354 in area 60 grants one 2×2 `box` before advancing the staff
+quest. A full inventory leaves the chest available for another attempt.
+Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
+target container 3, saved as container 3 and serialized as raw page 4.
+The Cube cannot contain itself or be discarded while holding items.
+Storage is implemented independently of recipe execution, which remains
+unsupported. C2S 0x1D and 0x57 normalize to a 13-byte hosted command
+carrying the incoming GUID, equipped GUID and slot as little-endian u32s.
+The host checks that the slot contains that GUID before dispatch.
+
 ### Level entry in v0.14.3
 
 If the original entry has no free subtile within eight tiles, the engine

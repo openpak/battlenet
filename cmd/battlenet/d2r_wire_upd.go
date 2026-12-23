@@ -517,7 +517,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		if slot == 0 || slot > 12 {
 			return nil
 		}
-		return append([]byte{0x1d}, pkt[1:9]...)
+		return binary.LittleEndian.AppendUint32(append([]byte{0x1d}, pkt[1:9]...), slot)
 	case 0x17: // Drop an inventory item by GUID.
 		if len(pkt) != 5 {
 			return nil

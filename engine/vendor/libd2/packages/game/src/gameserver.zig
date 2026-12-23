@@ -234,7 +234,8 @@ pub const Client = struct {
     /// footprint until moved/dropped, instead of vanishing.
     belt: std.ArrayListUnmanaged(StoredItem) = .empty,
     inventory: std.ArrayListUnmanaged(StoredItem) = .empty,
-    /// Server-side personal stash (the STASH_W x STASH_H 10x10 grid), persisted across sessions.
+    /// Cube (3x4) and personal stash (10x10) are independent persisted grids.
+    cube: std.ArrayListUnmanaged(StoredItem) = .empty,
     stash: std.ArrayListUnmanaged(StoredItem) = .empty,
     /// Worn gear keyed by BodyLocs slot id (head 1, torso 3, r-arm/weapon 4, …). An equipped item's
     /// rolled mods are added to the player unit's stats on equip and removed on unequip.
@@ -366,6 +367,7 @@ pub const Client = struct {
         self.belt.deinit(gpa);
         self.inventory.deinit(gpa);
         self.stash.deinit(gpa);
+        self.cube.deinit(gpa);
         self.equipped.deinit(gpa);
         self.pending.deinit(gpa);
         gpa.free(self.outbuf);
@@ -401,23 +403,29 @@ pub const Client = struct {
         return null;
     }
 
-    fn stashCellOccupied(self: *const Client, cx: u8, cy: u8) bool {
-        for (self.stash.items) |it| {
-            if (cx >= it.x and cx < it.x + it.w and cy >= it.y and cy < it.y + it.h) return true;
-        }
+    fn hasCube(self: *const Client) bool {
+        for (self.inventory.items) |it| if (std.mem.eql(u8, it.code[0..3], "box")) return true;
+        for (self.stash.items) |it| if (std.mem.eql(u8, it.code[0..3], "box")) return true;
         return false;
     }
 
-    fn stashFitsAt(self: *const Client, x: u8, y: u8, w: u8, h: u8) bool {
-        if (w == 0 or h == 0 or @as(u16, x) + w > STASH_W or @as(u16, y) + h > STASH_H) return false;
-        var dy: u8 = 0;
-        while (dy < h) : (dy += 1) {
-            var dx: u8 = 0;
-            while (dx < w) : (dx += 1) {
-                if (self.stashCellOccupied(x + dx, y + dy)) return false;
+    fn storageSlot(self: *const Client, page: u32, si: StoredItem, x: u8, y: u8) ?[2]u8 {
+        const width: u8 = if (page == 3) 3 else STASH_W;
+        const height: u8 = if (page == 3) 4 else STASH_H;
+        const contents = if (page == 3) self.cube.items else self.stash.items;
+        if (si.w == 0 or si.h == 0 or si.w > width or si.h > height) return null;
+        // Try the requested cell first, then scan in row order for quick moves.
+        var index: u8 = 0;
+        cell: while (index <= width * height) : (index += 1) {
+            const col = if (index == 0) x else (index - 1) % width;
+            const row = if (index == 0) y else (index - 1) / width;
+            if (col > width - si.w or row > height - si.h) continue;
+            for (contents) |other| {
+                if (col < other.x + other.w and other.x < col + si.w and row < other.y + other.h and other.y < row + si.h) continue :cell;
             }
+            return .{ col, row };
         }
-        return true;
+        return null;
     }
 
     fn invFitsAt(self: *const Client, x: u8, y: u8, w: u8, h: u8) bool {
@@ -432,24 +440,6 @@ pub const Client = struct {
         return true;
     }
 
-    fn stashFindSlot(self: *const Client, w: u8, h: u8) ?[2]u8 {
-        if (w == 0 or h == 0 or w > STASH_W or h > STASH_H) return null;
-        var y: u8 = 0;
-        while (y + h <= STASH_H) : (y += 1) {
-            var x: u8 = 0;
-            cell: while (x + w <= STASH_W) : (x += 1) {
-                var dy: u8 = 0;
-                while (dy < h) : (dy += 1) {
-                    var dx: u8 = 0;
-                    while (dx < w) : (dx += 1) {
-                        if (self.stashCellOccupied(x + dx, y + dy)) continue :cell;
-                    }
-                }
-                return .{ x, y };
-            }
-        }
-        return null;
-    }
     fn skillBook(self: *const Client, sk: *const sim.skill.Skills) sim.skill.SkillBook {
         return self.learned orelse self.build.book(sk);
     }
@@ -1451,6 +1441,7 @@ pub const GameInstance = struct {
             for (c.stash.items) |*si| {
                 self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 5);
             }
+            for (c.cube.items) |*si| self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 4);
             for (c.belt.items) |*si| self.emitOwnedItemPage(c, 0x0e, si, 2, si.x, 0, 0);
             c.light_phase = 255;
             c.corpse_visible = false;
@@ -1962,6 +1953,7 @@ pub const GameInstance = struct {
                 if (!player.isAlive()) return n;
                 for (c.inventory.items, 0..) |si, i| {
                     if (si.guid != guid) continue;
+                    if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return n;
                     // Publish first. A failed allocation must leave ownership intact.
                     ls.ground_items.append(self.gpa, .{ .guid = guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return n;
                     const removed = c.inventory.orderedRemove(i);
@@ -2212,6 +2204,7 @@ pub const GameInstance = struct {
             if (gi.guid == cmd.guid) break i;
         } else return;
         const gi = ls.ground_items.items[idx];
+        if (std.mem.eql(u8, gi.code[0..3], "box") and c.hasCube()) return;
 
         // Adjacency: engine requires distance < 5 (reject at >= 5).
         const dx = player.x - gi.x;
@@ -2392,6 +2385,13 @@ pub const GameInstance = struct {
             o.anim_mode = 2;
             self.broadcastObjectState(ls, o);
             return;
+        }
+        if (ls.level_id == 60 and o.class_id == 354 and !c.hasCube()) {
+            const slot = c.invFindSlot(2, 2) orelse return;
+            const code = [4]u8{ 'b', 'o', 'x', 0 };
+            const box = StoredItem{ .guid = self.allocGuid(), .code = code, .x = slot[0], .y = slot[1], .w = 2, .h = 2, .drop = .{ .kind = .item, .item_code = code, .quality = .normal, .item_level = 1 } };
+            c.inventory.append(self.gpa, box) catch return;
+            self.emitOwnedItemPage(c, 0x04, &box, 0, box.x, box.y, 1);
         }
         c.questObject(o.class_id);
         if (o.class_id == 152 and (c.quests.isDone(10) or c.stages[10] & 7 == 7)) {
@@ -5012,7 +5012,7 @@ pub const GameInstance = struct {
             }
         }
         const i = idx orelse return false;
-        if (slot == 0 or slot > 12) return false;
+        if (slot == 0 or slot > 12 or std.mem.eql(u8, c.inventory.items[i].code[0..3], "box")) return false;
         // Free the incoming item's cells before fitting the displaced gear.
         const si = c.inventory.orderedRemove(i);
         if (c.equipped.contains(slot) and !self.unequipItem(c, ls, slot)) {
@@ -5123,22 +5123,26 @@ pub const GameInstance = struct {
         return items.wire.writeItemInto(out, &it);
     }
 
-    /// Move an owned item between Inventory (`container=0`, `page_raw=1`) and Personal Stash
+    /// Move an owned item between inventory (0), Cube (3) and personal stash
     /// (`container=4`, `page_raw=5`), or reposition it inside the same grid (C2S 0x18 / 0x54).
     pub fn moveItemToBuffer(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, req_x: u8, req_y: u8, container: u32) bool {
-        if (container != 0 and container != 4) return false;
-        if (container == 4) {
+        if (container != 0 and container != 3 and container != 4) return false;
+        if (container == 3) {
+            if (!c.hasCube()) return false;
+            c.cube.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        } else if (container == 4) {
             c.stash.ensureUnusedCapacity(self.gpa, 1) catch return false;
         } else {
             c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return false;
         }
         var found: ?StoredItem = null;
-        var src_kind: u8 = 0; // 0=inv, 4=stash, 1=equipped
+        var src_kind: u8 = 0; // 0=inv, 1=equipped, 2=belt, 3=cube, 4=stash
         var src_slot: u8 = 0;
         var src_page: u8 = 1;
 
         for (c.inventory.items, 0..) |it, i| {
             if (it.guid == guid) {
+                if (container == 3 and std.mem.eql(u8, it.code[0..3], "box")) return false;
                 found = c.inventory.orderedRemove(i);
                 src_kind = 0;
                 src_page = 1;
@@ -5148,6 +5152,7 @@ pub const GameInstance = struct {
         if (found == null) {
             for (c.stash.items, 0..) |it, i| {
                 if (it.guid == guid) {
+                    if (container == 3 and std.mem.eql(u8, it.code[0..3], "box")) return false;
                     found = c.stash.orderedRemove(i);
                     src_kind = 4;
                     src_page = 5;
@@ -5162,6 +5167,15 @@ pub const GameInstance = struct {
                     src_kind = 2;
                     break;
                 }
+            }
+        }
+        if (found == null) {
+            for (c.cube.items, 0..) |it, i| {
+                if (it.guid != guid) continue;
+                found = c.cube.orderedRemove(i);
+                src_kind = 3;
+                src_page = 4;
+                break;
             }
         }
         if (found == null and c.corpse_id == 0) {
@@ -5183,11 +5197,7 @@ pub const GameInstance = struct {
         const orig_x = si.x;
         const orig_y = si.y;
 
-        const dst_is_stash = (container == 4);
-        const placed: ?[2]u8 = if (dst_is_stash) blk: {
-            if (c.stashFitsAt(req_x, req_y, si.w, si.h)) break :blk .{ req_x, req_y };
-            break :blk c.stashFindSlot(si.w, si.h);
-        } else blk: {
+        const placed: ?[2]u8 = if (container != 0) c.storageSlot(container, si, req_x, req_y) else blk: {
             if (c.invFitsAt(req_x, req_y, si.w, si.h)) break :blk .{ req_x, req_y };
             break :blk c.invFindSlot(si.w, si.h);
         };
@@ -5205,7 +5215,10 @@ pub const GameInstance = struct {
             }
             si.x = pos[0];
             si.y = pos[1];
-            if (dst_is_stash) {
+            if (container == 3) {
+                c.cube.appendAssumeCapacity(si);
+                self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 4);
+            } else if (container == 4) {
                 c.stash.append(self.gpa, si) catch return false;
                 self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 5);
             } else {
@@ -5218,6 +5231,8 @@ pub const GameInstance = struct {
         // Destination full: restore item to its source container.
         if (src_kind == 2) {
             c.belt.appendAssumeCapacity(si);
+        } else if (src_kind == 3) {
+            c.cube.appendAssumeCapacity(si);
         } else if (src_kind == 4) {
             c.stash.append(self.gpa, si) catch {};
         } else if (src_kind == 1) {
@@ -5230,7 +5245,7 @@ pub const GameInstance = struct {
     }
 
     /// Restore a persisted item (from Postgres via Go IPC) into Inventory (0), Equipped (1),
-    /// or Personal Stash (4) and queue the corresponding S2C 0x9D packet for the client.
+    /// Belt (2), Cube (3) or Personal Stash (4) and queue the corresponding S2C 0x9D packet for the client.
     pub fn loadPersistedItem(
         self: *GameInstance,
         c: *Client,
@@ -5300,14 +5315,13 @@ pub const GameInstance = struct {
             }
             c.belt.append(self.gpa, si) catch return;
             self.emitOwnedItemPage(c, 0x0e, &si, 2, si.x, 0, 0);
-        } else if (container == 4) {
-            if (!c.stashFitsAt(si.x, si.y, si.w, si.h)) {
-                const slot = c.stashFindSlot(si.w, si.h) orelse return;
-                si.x = slot[0];
-                si.y = slot[1];
-            }
-            c.stash.append(self.gpa, si) catch return;
-            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 5);
+        } else if (container == 3 or container == 4) {
+            const slot = c.storageSlot(container, si, si.x, si.y) orelse return;
+            si.x = slot[0];
+            si.y = slot[1];
+            const storage = if (container == 3) &c.cube else &c.stash;
+            storage.append(self.gpa, si) catch return;
+            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, container + 1);
         } else {
             if (!c.invFitsAt(si.x, si.y, si.w, si.h)) {
                 const slot = c.invFindSlot(si.w, si.h) orelse return;

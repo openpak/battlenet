@@ -507,6 +507,17 @@ func TestControllerSwap(t *testing.T) {
 	packet[0] = 0x57
 	binary.LittleEndian.PutUint32(packet[1:], bag)
 	binary.LittleEndian.PutUint32(packet[5:], worn)
+	binary.LittleEndian.PutUint32(packet[21:], 4)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(packet))
+	before, _, ok := engineQueryState(555, 1)
+	if !ok || len(before) != 2 {
+		t.Fatal("missing gear after invalid swap")
+	}
+	for _, it := range before {
+		if it.Code == "lea" && it.Container != 0 {
+			t.Fatal("accepted wrong equipment slot")
+		}
+	}
 	binary.LittleEndian.PutUint32(packet[21:], 3)
 	engineClientCmd(555, 1, translateC2SUPDTo114d(packet))
 	engineClientCmd(555, 1, translateC2SUPDTo114d(packet)) // replay must not reverse the swap

@@ -214,3 +214,84 @@ func TestBeltReloadAndShift(t *testing.T) {
 		t.Fatalf("restore %+v", loaded)
 	}
 }
+
+func TestCubeStorage(t *testing.T) {
+	hero := d2rCharacter{Name: "Cube", Level: 20, HP: 100, MaxHP: 100, StarterReceived: true}
+	startProgressGame(t, hero)
+	engineTickAll(555)
+	load := func(items []d2rSavedItem) []uint32 {
+		t.Helper()
+		if !engineLoadState(555, 1, items, nil) {
+			t.Fatal("load")
+		}
+		var ids []uint32
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9d && b[1] == 4 {
+				ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+			}
+		}
+		if len(ids) != len(items) {
+			t.Fatalf("expected %d items got %v", len(items), ids)
+		}
+		return ids
+	}
+	move := func(id, page uint32, x, y uint16) {
+		p := make([]byte, 21)
+		p[0] = 0x54
+		binary.LittleEndian.PutUint32(p[1:], id)
+		binary.LittleEndian.PutUint32(p[13:], page)
+		binary.LittleEndian.PutUint16(p[17:], x)
+		binary.LittleEndian.PutUint16(p[19:], y)
+		engineClientCmd(555, 1, translateC2SUPDTo114d(p))
+	}
+	check := func(count, n int) []d2rSavedItem {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		cells := map[[2]byte]bool{}
+		for _, it := range items {
+			if it.Container != 3 {
+				continue
+			}
+			cell := [2]byte{it.X, it.Y}
+			if it.Code != "rin" || it.X >= 3 || it.Y >= 4 || cells[cell] {
+				t.Fatalf("invalid Cube contents %+v", it)
+			}
+			cells[cell] = true
+		}
+		if !ok || len(items) != count || len(cells) != n {
+			t.Fatalf("items=%d Cube=%d, expected %d/%d", len(items), len(cells), count, n)
+		}
+		return items
+	}
+	ring := d2rSavedItem{Code: "rin", Quality: 2, ItemLevel: 2}
+	first := load([]d2rSavedItem{ring})[0]
+	move(first, 3, 2, 3)
+	check(1, 0)
+	gear := []d2rSavedItem{{Code: "box", Quality: 2, ItemLevel: 1}}
+	for i := 0; i < 12; i++ {
+		gear = append(gear, ring)
+	}
+	ids := load(gear)
+	move(ids[0], 3, 0, 0)
+	check(14, 0)
+	move(first, 3, 2, 3)
+	saved := check(14, 1)
+	if it := saved[len(saved)-1]; it.X != 2 || it.Y != 3 {
+		t.Fatal("requested slot lost")
+	}
+	for _, id := range ids[1:] {
+		move(id, 3, 2, 3)
+	}
+	engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{0x17}, ids[0]))
+	saved = check(14, 12)
+	if _, ok := engineRemoveClient(555, 1); !ok {
+		t.Fatal("leave")
+	}
+	if _, ok := engineAddClient(555, 1, hero); !ok {
+		t.Fatal("rejoin")
+	}
+	ids = load(saved)
+	check(14, 12)
+	move(ids[len(ids)-1], 0, 9, 3)
+	check(14, 11)
+}

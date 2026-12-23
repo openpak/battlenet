@@ -205,7 +205,20 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	}
 	interact(locate(28, 108)[108], 2, engEventStage, 3, 1)
 	interact(locate(1, 1154)[1154], 1, engEventQuest, 3, 0)
-	interact(locate(60, 354)[354], 2, engEventStage, 10, 1)
+	chest := locate(60, 354)[354]
+	interact(chest, 2, engEventStage, 10, 1)
+	engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{0x13, 2, 0, 0, 0}, chest.guid))
+	engineTickAll(555)
+	owned, _, ok := engineQueryState(555, 1)
+	boxes := 0
+	for _, it := range owned {
+		if it.Code == "box" && it.Container == 0 {
+			boxes++
+		}
+	}
+	if !ok || boxes != 1 {
+		t.Fatalf("expected one Cube, got %d", boxes)
+	}
 	interact(locate(64, 356)[356], 2, engEventStage, 10, 3)
 	interact(locate(61, 149)[149], 2, engEventStage, 10, 7)
 	interact(locate(tomb, 152)[152], 2, engEventQuest, 10, 0)
