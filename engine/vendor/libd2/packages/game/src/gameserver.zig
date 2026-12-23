@@ -1968,22 +1968,7 @@ pub const GameInstance = struct {
                     break;
                 }
             },
-            .drop_item => {
-                const guid = std.mem.readInt(u32, buf[1..5], .little);
-                const player = ls.units.getPtr(c.player_guid) orelse return n;
-                if (!player.isAlive()) return n;
-                for (c.inventory.items, 0..) |si, i| {
-                    if (si.guid != guid) continue;
-                    if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return n;
-                    // Publish first. A failed allocation must leave ownership intact.
-                    ls.ground_items.append(self.gpa, .{ .guid = guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return n;
-                    const removed = c.inventory.orderedRemove(i);
-                    if (c.cursor == guid) {
-                        c.cursor = null;
-                    } else self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
-                    break;
-                }
-            },
+            .drop_item => self.dropOwned(c, ls, actor, buf),
             .item_to_buffer => {
                 if (buf.len >= 17) {
                     const item_guid = std.mem.readInt(u32, buf[1..5], .little);
@@ -5638,6 +5623,49 @@ pub const GameInstance = struct {
             return true;
         }
         return false;
+    }
+
+    fn dropOwned(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, packet: []const u8) void {
+        if (packet.len != 5 and packet.len != 17) return;
+        const id = std.mem.readInt(u32, packet[1..5], .little);
+        if (c.cursor != null and c.cursor != id) return;
+        // The controller sends the source page and packed position. The
+        // short cursor command can only release an inventory item.
+        const page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
+        const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
+        const grid = switch (page) {
+            0 => &c.inventory,
+            3 => &c.cube,
+            4 => &c.stash,
+            255 => {
+                if (pos == 0 or pos > 12 or c.corpse_id != 0) return;
+                const slot: u8 = @intCast(pos);
+                const si = c.equipped.get(slot) orelse return;
+                if (si.guid != id or !self.publishDrop(c, ls, player, si)) return;
+                _ = c.equipped.remove(slot);
+                self.applyItemMods(player, &si, false);
+                self.emitOwnedItem(c, 8, &si, 1, slot, 0);
+                c.cursor = null;
+                return;
+            },
+            else => return,
+        };
+        for (grid.items, 0..) |si, i| {
+            if (si.guid != id) continue;
+            if (packet.len == 17 and pos != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
+            if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
+            if (!self.publishDrop(c, ls, player, si)) return;
+            _ = grid.orderedRemove(i);
+            if (c.cursor == id) c.cursor = null else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, @intCast(page + 1));
+            return;
+        }
+    }
+
+    fn publishDrop(self: *GameInstance, c: *Client, ls: *LevelState, player: *const sim.Unit, si: StoredItem) bool {
+        // Reserve both outputs before relinquishing ownership.
+        c.pending.ensureUnusedCapacity(self.gpa, 252) catch return false;
+        ls.ground_items.append(self.gpa, .{ .guid = si.guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return false;
+        return true;
     }
 
     fn itemToCube(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {

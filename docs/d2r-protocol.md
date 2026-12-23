@@ -906,7 +906,13 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C and cues
 use 0x2C when the data pack maps a sound. Player death and revival use 0x0D.
-Ground drops use client command 0x17 with the owned item GUID. A repeated
+The controller Y action sends 17-byte C2S 0x5C. Two presses over a
+Tome of Town Portal in Harbor produced two unhandled 0x5C messages
+on v0.18.0. The Switch sender at 0x3b9e1c writes the GUID at 1, an
+auxiliary field at 5, source page at 9 and packed position at 13.
+Stored items pack u16 x and y. Equipment uses page 255 and a body slot.
+Normalize to the hosted 0x17 command with the source fields preserved.
+The short 5-byte 0x17 command still releases inventory items by GUID. A repeated
 request cannot create a second copy. Vendor actions use 0x38 with buy, sell
 and repair on 0x32, 0x33 and 0x35. Prices and repair costs are approximate.
 Gambling has a limited selection. Health and mana potions use the recovery amount and frame count from Misc.txt. Rejuvenation applies immediately.

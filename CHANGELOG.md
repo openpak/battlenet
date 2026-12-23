@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.2 — 2026-12-23
+
+- Handle the controller Y drop command, validate the source page and position, and reject stale drops.
+
 ## v0.18.1 — 2026-12-23
 
 - Preserve full event batches, show current monster health on entry and apply life regeneration to living players.

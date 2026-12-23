@@ -116,14 +116,37 @@ func TestSkillSpendAndItemDrop(t *testing.T) {
 	if guid == 0 {
 		t.Fatal("missing starter tome")
 	}
-	drop := binary.LittleEndian.AppendUint32([]byte{0x17}, guid)
+	drop := binary.LittleEndian.AppendUint32([]byte{0x5c}, guid)
+	drop = append(drop, make([]byte, 12)...)
+	if translateC2SUPDTo114d(drop[:16]) != nil {
+		t.Fatal("truncated drop")
+	}
+	drop[13] = 1
+	engineClientCmd(555, 1, translateC2SUPDTo114d(drop))
+	if a, _, ok := engineQueryState(555, 1); !ok || len(a) != 1 {
+		t.Fatal("wrong cell accepted")
+	}
+	drop[13] = 0
 	engineClientCmd(555, 1, translateC2SUPDTo114d(drop))
 	engineClientCmd(555, 1, translateC2SUPDTo114d(drop))
 	items, _, ok := engineQueryState(555, 1)
 	if !ok || len(items) != 0 {
 		t.Fatalf("drop: %+v", items)
 	}
-	engineTickAll(555)
+	var removed, ground int
+	for _, b := range collectGamePackets(t) {
+		if (b[0] == 0x9c || b[0] == 0x9d) && binary.LittleEndian.Uint32(b[4:]) == guid {
+			if b[0] == 0x9d && b[1] == 5 {
+				removed++
+			}
+			if b[0] == 0x9c && b[1] == 0 {
+				ground++
+			}
+		}
+	}
+	if removed != 1 || ground != 1 {
+		t.Fatalf("drop removed %d, ground %d", removed, ground)
+	}
 	pick := binary.LittleEndian.AppendUint32([]byte{0x16, 4, 0, 0, 0}, guid)
 	engineClientCmd(555, 1, append(pick, 0, 0, 0, 0))
 	items, _, ok = engineQueryState(555, 1)

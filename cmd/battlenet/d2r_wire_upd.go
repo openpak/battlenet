@@ -518,6 +518,15 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return binary.LittleEndian.AppendUint32(append([]byte{0x1d}, pkt[1:9]...), slot)
+	case 0x5C: // Controller Y drop. Keep the page and cell for the hosted ownership check.
+		if len(pkt) != 17 {
+			return nil
+		}
+		guid := binary.LittleEndian.Uint32(pkt[1:])
+		if guid == 0 || guid == 0xffffffff {
+			return nil
+		}
+		return append([]byte{0x17}, pkt[1:]...)
 	case 0x17: // Drop an inventory item by GUID.
 		if len(pkt) != 5 {
 			return nil
