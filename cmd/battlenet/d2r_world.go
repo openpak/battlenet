@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"log"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -34,18 +35,25 @@ const (
 
 const noPartyID = uint16(0xFFFF)
 
+// Serialize join and final teardown for a game without holding worldsMu during IPC.
+var gameLifecycle [64]sync.Mutex
+
 type gsPlayer struct {
-	id         uint32
-	connID     uint32
-	charID     uint64
-	subject    string
-	class      byte
-	level      uint16
-	name       string
-	char       d2rCharacter
-	act        byte
-	levelID    uint16
-	x, y       uint16
+	sendMu        sync.Mutex
+	closed        bool
+	id            uint32
+	connID        uint32
+	charID        uint64
+	subject       string
+	class         byte
+	level         uint16
+	name          string
+	char          d2rCharacter
+	act           byte
+	levelID       uint16
+	x, y          uint16
+	dead          bool
+	waypointOpen  bool
 	partyID       uint16
 	invitedBy     map[uint32]bool     // sender unit ids that invited this player
 	knownRooms    map[engineRoom]bool // rooms received from d2engine for current act
@@ -53,8 +61,8 @@ type gsPlayer struct {
 	ready         bool                // join burst queued: may receive and be seen
 	pendingEngine [][]byte            // engine S2C/room frames queued before enterTown()
 	out           chan []byte
-	conn       net.Conn
-	world      *gsWorld
+	conn          net.Conn
+	world         *gsWorld
 }
 
 type gsWorld struct {
@@ -89,6 +97,7 @@ func randomSeed() uint32 {
 // writer. ok=false when the game is full.
 func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, bool) {
 	c := join.char.withDefaults()
+	c.Skills = maps.Clone(c.Skills)
 	if c.Name == "" {
 		c.Name = join.name
 	}
@@ -96,6 +105,9 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		c.Name = "Player"
 	}
 
+	lock := &gameLifecycle[join.gameID%64]
+	lock.Lock()
+	defer lock.Unlock()
 	worldsMu.Lock()
 	w := worlds[join.gameID]
 	created := false
@@ -146,26 +158,36 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		useEng := w.engineBacked
 		worldsMu.Unlock()
 		if useEng {
-			if res, ok := engineAddClient(w.gameID, connID, c); ok {
-				engJoin = res
-				engineLoadState(w.gameID, connID, c.Items, c.Merc)
+			res, ok := engineAddClient(w.gameID, connID, c)
+			if !ok || !engineLoadState(w.gameID, connID, c.Items, c.Merc) {
+				if ok {
+					engineRemoveClient(w.gameID, connID)
+				}
+				if created {
+					worldsMu.Lock()
+					delete(worlds, w.gameID)
+					worldsMu.Unlock()
+					engineDestroyGame(w.gameID)
+				}
+				return nil, nil, false
 			}
+			engJoin = res
 		}
 	}
 
 	p := &gsPlayer{
-		id:        fallbackID,
-		connID:    connID,
-		charID:    join.charID,
-		subject:   join.subject,
-		class:     join.class,
-		level:     uint16(c.Level),
-		name:      c.Name,
-		char:      c,
-		act:       c.CurrentAct,
-		levelID:   townArea,
-		x:         spawnX,
-		y:         spawnY,
+		id:          fallbackID,
+		connID:      connID,
+		charID:      join.charID,
+		subject:     join.subject,
+		class:       join.class,
+		level:       uint16(c.Level),
+		name:        c.Name,
+		char:        c,
+		act:         c.CurrentAct,
+		levelID:     townArea,
+		x:           spawnX,
+		y:           spawnY,
 		partyID:     noPartyID,
 		invitedBy:   map[uint32]bool{},
 		knownRooms:  map[engineRoom]bool{},
@@ -211,6 +233,11 @@ func (p *gsPlayer) send(b []byte) {
 	if len(b) == 0 {
 		return
 	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return
+	}
 	select {
 	case p.out <- b:
 	default:
@@ -253,6 +280,9 @@ func (p *gsPlayer) enterTown() {
 // other players to drop its unit (0A) and roster entry (5C), and tears down
 // empty engine worlds.
 func (p *gsPlayer) leave() {
+	lock := &gameLifecycle[p.world.gameID%64]
+	lock.Lock()
+	defer lock.Unlock()
 	worldsMu.Lock()
 	engineBacked := p.world.engineBacked
 	gameID := p.world.gameID
@@ -271,15 +301,16 @@ func (p *gsPlayer) leave() {
 		o.send([]byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)})
 		o.send(buildPlayerLeft5C(p.id))
 	}
+	p.sendMu.Lock()
+	p.closed = true
 	close(p.out)
+	p.sendMu.Unlock()
 	worldsMu.Unlock()
 
 	if engineBacked {
-		if items, merc, ok := engineQueryState(gameID, connID); ok {
-			updateCharacterState(p.subject, p.charID, items, merc)
-		}
-		if snap, ok := engineRemoveClient(gameID, connID); ok {
-			updateCharacterProgress(p.subject, p.charID, snap, 0)
+		items, merc, loaded := engineQueryState(gameID, connID)
+		if snap, ok := engineRemoveClient(gameID, connID); ok && loaded {
+			saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc)
 		}
 		if empty {
 			engineDestroyGame(gameID)
@@ -428,8 +459,8 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 	case 0x04: // invite
 		if target != nil && target != p && target.ready {
 			target.invitedBy[p.id] = true
-			target.send(buildPartyRelation8B(p.id, 2))      // 2 = they invited you (ACCEPT)
-			p.send(buildPartyRelation8B(target.id, 4))      // 4 = you invited them (CANCEL)
+			target.send(buildPartyRelation8B(p.id, 2)) // 2 = they invited you (ACCEPT)
+			p.send(buildPartyRelation8B(target.id, 4)) // 4 = you invited them (CANCEL)
 		}
 	case 0x05: // cancel invite
 		if target != nil && target != p {
@@ -491,7 +522,17 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 			}
 		}
 	}
+	var parties map[uint32]uint16
+	if w.engineBacked {
+		parties = make(map[uint32]uint16)
+		for _, member := range w.players {
+			parties[member.connID] = member.partyID
+		}
+	}
 	worldsMu.Unlock()
+	for conn, party := range parties {
+		engineParty(gameID, conn, party)
+	}
 
 	for _, subj := range partyEmit {
 		emitD2RPartySession(subj, gameID, createdNano)
@@ -505,6 +546,9 @@ func (p *gsPlayer) handleStatAlloc(pkt []byte) {
 	}
 	statID := binary.LittleEndian.Uint16(pkt[1:3])
 	count := binary.LittleEndian.Uint16(pkt[3:5])
+	if statID > 3 {
+		return
+	}
 	if count == 0 {
 		count = 1
 	}
@@ -517,7 +561,10 @@ func (p *gsPlayer) handleStatAlloc(pkt []byte) {
 		if snap, ok := engineClientStat(p.world.gameID, p.connID, statID, count); ok {
 			p.applySnapshot(snap)
 			updateCharacterProgress(p.subject, p.charID, snap, 0)
-			p.send(buildCharacterStats(p.char))
+			worldsMu.Lock()
+			c := p.char
+			worldsMu.Unlock()
+			p.send(buildCharacterStats(c))
 		}
 		return
 	}
@@ -589,7 +636,6 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 	p.char.XP = snap.XP
 	p.char.StatPts = snap.StatPts
 	p.char.SkillPts = snap.SkillPts
-	p.act = snap.CurrentAct
 	p.char.CurrentAct = snap.CurrentAct
 }
 
@@ -848,6 +894,8 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	sameActWarp := lr.Act == prevAct && !seamless
 
 	p.act = lr.Act
+	p.char.CurrentAct = lr.Act
+	p.waypointOpen = false
 	p.levelID = lr.LevelID
 	p.x = lr.X
 	p.y = lr.Y
@@ -1012,7 +1060,30 @@ func dispatchEngineS2C(msg engineS2C) {
 		return
 	}
 	var addedRooms, droppedUnits int
+	var unlock bool
 	worldsMu.Lock()
+	// The engine validates interaction distance. Only a successful activation
+	// can open a travel menu or discover this level's waypoint.
+	for raw := msg.Raw114d; len(raw) > 0; {
+		n := s2cPacketLen114d(raw)
+		if n <= 0 || n > len(raw) {
+			break
+		}
+		switch raw[0] {
+		case 0x63:
+			p.waypointOpen = true
+			unlock = discoverWaypoint(&p.char.Waypoints, p.levelID) || unlock
+			copy(raw[5:17], p.char.Waypoints[:])
+		case 0x28:
+			copy(raw[7:103], p.char.Quests[:])
+		case 0x18:
+			p.char.HP = readBitsLE(raw, 8, 15)
+			p.char.Mana = readBitsLE(raw, 23, 15)
+			p.dead = p.char.HP == 0
+		}
+		raw = raw[n:]
+	}
+	wp := p.char.Waypoints
 	upd := translateS2C114dToUPDGuarded(msg.Raw114d, p.id, false, func(x, y uint16) ([]byte, bool) {
 		addPkt, ok := p.ensureRoomForSubtileLocked(x, y)
 		if !ok {
@@ -1042,6 +1113,9 @@ func dispatchEngineS2C(msg engineS2C) {
 		off += n
 	}
 	worldsMu.Unlock()
+	if unlock {
+		saveWaypoints(p.subject, p.charID, wp)
+	}
 	if addedRooms > 0 || droppedUnits > 0 {
 		log.Printf("D2GS: room guard player=%d auto_added=%d dropped_oob=%d", p.id, addedRooms, droppedUnits)
 	}
@@ -1057,59 +1131,43 @@ func dispatchEngineEvent(ev engineEvent) {
 	}
 	switch ev.Kind {
 	case engEventMonsterKill:
-		mlvl := int(ev.Arg2)
-		xpGain := uint32(25)
-		if g := mlvl * mlvl * 18; g > 25 {
-			xpGain = uint32(g)
-		}
 		worldsMu.Lock()
-		p.char.XP += xpGain
-		totalXP := p.char.XP
+		p.char.XP = ev.Arg2
 		worldsMu.Unlock()
-		p.send(buildStatU32(statExperience, totalXP))
-		log.Printf("D2GS game %d player %d: monster slain (class=%d mlvl=%d xp=%d)", ev.GameID, p.id, ev.Arg1, ev.Arg2, totalXP)
+		p.send(buildStatU32(statExperience, ev.Arg2))
 	case engEventBossKill:
 		log.Printf("D2GS game %d player %d: boss slain (class=%d act=%d)", ev.GameID, p.id, ev.Arg1, ev.Arg2)
 		emitD2RBossSlain(p.subject, ev.Arg1)
 	case engEventLevelUp:
 		newLvl := ev.Arg1
-		totalXP := ev.Arg2
+		snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap)
+		if !ok {
+			return
+		}
+		p.applySnapshot(snap)
 		worldsMu.Lock()
-		p.level = uint16(newLvl)
-		p.char.Level = uint64(newLvl)
-		p.char.XP = totalXP
-		p.char.StatPts += 5
-		p.char.SkillPts += 1
-		p.char.MaxHP += 2
-		p.char.HP = p.char.MaxHP
-		p.char.MaxMana += 2
-		p.char.Mana = p.char.MaxMana
-		p.char.MaxStamina += 1
-		p.char.Stamina = p.char.MaxStamina
-		c := p.char
+		c, level, party := p.char, p.level, p.partyID
 		worldsMu.Unlock()
 		p.send(buildCharacterStats(c))
-		// Refresh roster level for everyone in the game.
-		p.broadcastGame(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID), true)
-		updateCharacterProgress(p.subject, p.charID, &charSnapshot{
-			Level:      c.Level,
-			Strength:   c.Strength,
-			Dexterity:  c.Dexterity,
-			Vitality:   c.Vitality,
-			Energy:     c.Energy,
-			HP:         c.HP,
-			MaxHP:      c.MaxHP,
-			Mana:       c.Mana,
-			MaxMana:    c.MaxMana,
-			Stamina:    c.Stamina,
-			MaxStamina: c.MaxStamina,
-			Gold:       c.Gold,
-			XP:         c.XP,
-			StatPts:    c.StatPts,
-			SkillPts:   c.SkillPts,
-			CurrentAct: p.act,
-		}, 0)
+		p.broadcastGame(buildPlayerInGame5B(p.id, p.class, p.name, level, party), true)
+		updateCharacterProgress(p.subject, p.charID, snap, 0)
 		emitD2RLevelUp(p.subject, p.charID, newLvl)
+	case engEventQuest:
+		if ev.Arg1 >= 48 || ev.Arg2 > 65535 {
+			return
+		}
+		worldsMu.Lock()
+		p.char.Quests[ev.Arg1*2] |= 1
+		p.char.SkillPts = uint16(ev.Arg2)
+		c := p.char
+		worldsMu.Unlock()
+		updateCharacterQuests(p.subject, p.charID, c.Quests, c.Progression)
+		if snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap); ok {
+			updateCharacterProgress(p.subject, p.charID, snap, 0)
+		}
+		p.send(buildQuestList52(c.Quests))
+		p.send(buildQuestUpdate28(c.Quests))
+		p.send(buildCharacterStats(c))
 	case engEventActClear:
 		actNum := ev.Arg1
 		diff := ev.Arg2
@@ -1126,7 +1184,12 @@ func dispatchEngineEvent(ev engineEvent) {
 			p.char.Progression = prog
 		}
 		q := p.char.Quests
+		if actNum < 5 && (actNum < 4 || step == 5) {
+			discoverWaypoint(&p.char.Waypoints, townLevelForAct(byte(actNum)))
+		}
+		wp := p.char.Waypoints
 		worldsMu.Unlock()
+		saveWaypoints(p.subject, p.charID, wp)
 		updateCharacterQuests(p.subject, p.charID, q, prog)
 		p.send(buildQuestList52(q))
 		p.send(buildQuestUpdate28(q))

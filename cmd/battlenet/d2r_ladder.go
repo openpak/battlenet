@@ -30,19 +30,26 @@ const (
 	d2rLeaderboardSetSeason  = uint32(0xa723d9ac) // SetSeasonInfo (server push)
 
 	bgsLeaderboardHash = uint32(0x90f1f83d) // bgs.protocol.leaderboard.v1.client.LeaderboardService
-
-	currentLadderSeason = uint64(1)
 )
+
+func currentLadderSeason() uint64 {
+	season, err := strconv.ParseUint(env("BATTLENET_D2_SEASON", "1"), 10, 32)
+	if err != nil || season == 0 {
+		return 1
+	}
+	return season
+}
 
 // pushSeasonInfo pushes classic.protocol.v1.leaderboard.SetSeasonInfoRequest to
 // inform the client of the active Ladder season (Season 1).
 func pushSeasonInfo(s *gatewaySession) {
+	season := currentLadderSeason()
 	// SeasonInfo { 1: uint64 seasonId, 2: string name }
-	season1 := append(pbVarint(1, currentLadderSeason), pbBytes(2, []byte("Season 1"))...)
+	info := append(pbVarint(1, season), pbBytes(2, []byte(fmt.Sprintf("Season %d", season)))...)
 	// SetSeasonInfoRequest { 1: repeated SeasonInfo, 2: uint64 currentSeason }
-	req := append(pbBytes(1, season1), pbVarint(2, currentLadderSeason)...)
+	req := append(pbBytes(1, info), pbVarint(2, season)...)
 	s.send(d2rPush(d2rLeaderboardHash, d2rLeaderboardSetSeason, 4, req))
-	log.Printf("D2RSVC %s: pushed SetSeasonInfo (season=%d)", s.remote, currentLadderSeason)
+	log.Printf("D2RSVC %s: pushed SetSeasonInfo (season=%d)", s.remote, season)
 }
 
 // handleD2RLeaderboardRPC answers classic.protocol.v1.leaderboard.Leaderboard RPCs.
@@ -55,10 +62,12 @@ func handleD2RLeaderboardRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		// The client parses each string for "seasonid-N" and the prefix before '~',
 		// storing non-class entries as overall prefix and "class-" entries as per-class prefix.
 		var out []byte
-		for i, name := range []string{
-			"d2r~gamemode-expansion.platform-nintendo.seasonid-1",
-			"d2r~class-amazon.gamemode-expansion.platform-nintendo.seasonid-1",
-		} {
+		suffix := fmt.Sprintf("gamemode-expansion.platform-nintendo.seasonid-%d", currentLadderSeason())
+		names := []string{"d2r~" + suffix}
+		for _, class := range []string{"amazon", "sorceress", "necromancer", "paladin", "barbarian", "druid", "assassin"} {
+			names = append(names, "d2r~class-"+class+"."+suffix)
+		}
+		for i, name := range names {
 			idMsg := append(pbVarint(1, uint64(i+1)), pbBytes(2, []byte(name))...)
 			out = append(out, pbBytes(1, idMsg)...)
 		}
@@ -149,13 +158,17 @@ func parseLeaderboardFilter(leaderboardID string) ladderFilter {
 
 func rankedLadderEntries(leaderboardID string) []d2rLadderChar {
 	f := parseLeaderboardFilter(leaderboardID)
-	if f.hasSeason && f.season != currentLadderSeason {
+	season := currentLadderSeason()
+	if f.hasSeason && f.season != season {
 		return nil
 	}
 	all := listAllLadderCharacters()
 	out := make([]d2rLadderChar, 0, len(all))
 	for _, entry := range all {
 		c := entry.Char
+		if max(c.Season, 1) != season {
+			continue
+		}
 		if f.classFilter >= 0 && int(c.Class) != f.classFilter {
 			continue
 		}
@@ -452,15 +465,10 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 		}
 		return out
 
-	case 16: // GetRanksByClubId -> { 1: repeated Rank, 2: continuation }
-		var out []byte
-		for i, e := range entries {
-			if i >= 100 {
-				break
-			}
-			out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, uint64(i), e))...)
-		}
-		return out
+	case 16:
+		// No Battle.net club membership provider is configured. A global
+		// ranking must never masquerade as the requested club's roster.
+		return nil
 	}
 	return nil
 }

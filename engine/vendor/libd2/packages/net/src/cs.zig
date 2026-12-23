@@ -22,10 +22,16 @@ pub const Op = enum(u8) {
     right_skill_on_entity = 0x0D, // D2GSPacketClt0x0D (9)
     interact_with_entity = 0x13, // D2GSPacketClt0x13_InteractWithEntity (9)
     pick_up_item = 0x16, // D2GSPacketClt0x16_PickUpItem (13)  <- SCMD_0x16 pick/interact-ext
+    drop_item = 0x17,
     item_to_buffer = 0x18, // D2GSPacketClt0x18_ItemToBuffer (17) <- move item to inv/stash/cube
     equip_item = 0x1A, // D2GSPacketClt0x1A ItemToBody (9)   <- equip: item GUID -> body slot @0x54ad90
     unequip_item = 0x1C, // D2GSPacketClt0x1C BodyToInventory (3) <- unequip a body slot @0x54aec0
     use_item = 0x20, // D2GSPacketClt0x20_UseItem (13) <- consume scroll/tome/potion
+    close_npc = 0x30,
+    repair = 0x35,
+    vendor_buy = 0x32,
+    vendor_sell = 0x33,
+    npc_menu = 0x38,
     hire_merc = 0x36, // D2GSPacketClt0x36_HireMerc (9) <- hire mercenary from town captain
     select_skill = 0x3C, // D2GSPacketClt0x3C_SetSkill (9)  <- picks the hand's active skill
     resurrect_merc = 0x62, // D2GSPacketClt0x62_ResurrectMerc (5) <- revive dead mercenary
@@ -47,20 +53,20 @@ const DecodeError = error{ ShortBuffer, WrongOpcode };
 /// Do NOT hand-edit individual values: they are the exact bytes from Game.exe. If the engine ever
 /// disagrees, re-dump `NET_D2GS_CLIENT_OUTGOING_SIZE` and replace the whole array.
 pub const OUTGOING_SIZE = [113]i16{
-    0,  5,  9,  5,  9,  5,  9,  9, // 0x00-0x07
-    5,  9,  9,  1,  5,  9,  9,  5, // 0x08-0x0F
-    9,  9,  1,  9,  -1, -1, 13, 5, // 0x10-0x17
-    17, 5,  9,  9,  3,  9,  9,  17, // 0x18-0x1F
-    13, 9,  5,  9,  5,  9,  13, 9, // 0x20-0x27
-    9,  9,  9,  0,  0,  1,  3,  9, // 0x28-0x2F
-    9,  9,  17, 17, 5,  17, 9,  5, // 0x30-0x37
-    13, 5,  3,  3,  9,  5,  5,  3, // 0x38-0x3F
-    1,  1,  1,  1,  17, 9,  13, 13, // 0x40-0x47
-    1,  9,  0,  9,  5,  3,  0,  7, // 0x48-0x4F
-    9,  9,  5,  1,  1,  0,  0,  0, // 0x50-0x57
-    3,  17, 0,  0,  0,  7,  6,  5, // 0x58-0x5F
-    1,  3,  5,  5,  0,  0,  -1, 46, // 0x60-0x67
-    37, 1,  1,  1,  -1, 13, 1,  0, // 0x68-0x6F
+    0, 5, 9, 5, 9, 5, 9, 9, // 0x00-0x07
+    5, 9, 9, 1, 5, 9, 9, 5, // 0x08-0x0F
+    9, 9, 1, 9, -1, -1, 13, 5, // 0x10-0x17
+    17, 5, 9, 9, 3, 9, 9, 17, // 0x18-0x1F
+    13, 9, 5, 9, 5, 9, 13, 9, // 0x20-0x27
+    9, 9, 9, 0, 0, 1, 3, 9, // 0x28-0x2F
+    9, 9, 17, 17, 5, 17, 9, 5, // 0x30-0x37
+    13, 5, 3, 3, 9, 5, 5, 3, // 0x38-0x3F
+    1, 1, 1, 1, 17, 9, 13, 13, // 0x40-0x47
+    1, 9, 0, 9, 5, 3, 0, 7, // 0x48-0x4F
+    9, 9, 5, 1, 1, 0, 0, 0, // 0x50-0x57
+    3, 17, 0, 0, 0, 7, 6, 5, // 0x58-0x5F
+    1, 3, 5, 5, 0, 0, -1, 46, // 0x60-0x67
+    37, 1, 1, 1, -1, 13, 1, 0, // 0x68-0x6F
     1, // 0x70
 };
 

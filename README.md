@@ -27,7 +27,7 @@ OpenPak's Battle.net Server.
 | --- | --- | --- |
 | Web tier | Host-routed HTTP: `geo.battle.net` region answer, `telemetry-in.battle.net` sink, `account.battle.net` login | TCP 21500 |
 | Gateway | `v1.rpc.battle.net` WebSocket RPC logon (including `bgs.protocol.leaderboard.v1.client.LeaderboardService`), and D2R-services at `/OSI/v2/rpc/client` (character roster, Game List, GameCreate/Join/Detail, ConvertCharacter, Ladder seasons & leaderboard metadata, site ping list) | TCP 21501 |
-| Game server | Diablo II game server (`d2gs.battle.net`): full 5-act simulation via clean-room `/d2engine` (when `BATTLENET_D2_DATA_DIR` is mounted) with automatic social Act I town fallback, roster/party (`5B`/`4F`/`8B`-`8D`), emote shouts (`3D`->`2C`), Personal Stash & item persistence, bidirectional Town Portals (`51`/`60`/`82`), hireable/revivable Mercenaries (`4E`/`4F`/`81`/`9B`), and Postgres character progression | TCP 21503 |
+| Game server | Diablo II game server (`d2gs.battle.net`): five-act simulation via clean-room `/d2engine` (when `BATTLENET_D2_DATA_DIR` is mounted) with automatic social Act I town fallback, roster/party (`5B`/`4F`/`8B`-`8D`), emote shouts (`3D`->`2C`), Personal Stash & item persistence, bidirectional Town Portals (`51`/`60`/`82`), hireable/revivable Mercenaries (`4E`/`4F`/`81`/`9B`), and Postgres character progression | TCP 21503 |
 
 ## Run
 
@@ -40,6 +40,7 @@ go run ./cmd/battlenet
 | `BATTLENET_HTTP_ADDR` / `BATTLENET_GATEWAY_ADDR` / `BATTLENET_GAME_ADDR` | Listener addresses (`:21500` / `:21501` / `:21503`) |
 | `ACCOUNT_GRPC_ADDR`, `ACCOUNT_INTERNAL_KEY` | Account-core connection for identity |
 | `BATTLENET_D2_DATA_DIR`, `BATTLENET_D2_ENGINE_BIN` | Optional runtime directory holding operator-supplied D2 tables/blobs for `/d2engine` (Acts I–V DRLG, monsters, combat, skills, loot, warps); zero proprietary assets live in this repository or container image |
+| `BATTLENET_D2_SEASON` | Positive ladder season number, default 1. See [gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for limitations. |
 
 The full list of variables is in [docs/deploy.md](docs/deploy.md).
 

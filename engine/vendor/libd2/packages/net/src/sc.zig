@@ -19,18 +19,18 @@ const BitWriter = br.BitWriter;
 // NET_D2GS_CLIENT_INCOMING_SIZE @0x730AE8. >0 = fixed wire size (incl. the opcode byte); 0 =
 // invalid/stub with no bytes; -1 = variable (derived in packetSize).
 pub const SC_SIZE = [_]i16{
-    1,  8,  1,  12, 1,  1,  1,  6,  6,  11, 6,  6,  9,  13, 12, 16, // 0x00
-    16, 8,  26, 14, 18, 11, -1, 0,  15, 2,  2,  3,  5,  3,  4,  6, // 0x10
-    10, 12, 12, 13, 90, 90, -1, 40, 103, 97, 15, 0,  8,  0,  0,  0, // 0x20
-    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  -1, 8, // 0x30
-    13, 0,  6,  0,  0,  13, 0,  11, 11, 0,  0,  0,  16, 17, 7,  1, // 0x40
-    15, 14, 42, 10, 3,  0,  0,  14, 7,  26, 40, -1, 5,  6,  38, 5, // 0x50
-    7,  2,  7,  21, 0,  7,  7,  16, 21, 12, 12, 16, 16, 10, 1,  1, // 0x60
-    1,  1,  1,  32, 10, 13, 6,  2,  21, 6,  13, 8,  6,  18, 5,  10, // 0x70
-    0,  20, 29, 0,  0,  0,  0,  0,  0,  2,  6,  6,  11, 7,  10, 33, // 0x80
-    13, 26, 6,  8,  -1, 13, 9,  1,  7,  16, 17, 7,  -1, -1, 7,  8, // 0x90
-    10, 7,  8,  24, 3,  8,  -1, 7,  -1, 7,  -1, 7,  -1, 0,  -1, -1, // 0xA0
-    1,  0,  53, -1, 5, // 0xB0..0xB4
+    1, 8, 1, 12, 1, 1, 1, 6, 6, 11, 6, 6, 9, 13, 12, 16, // 0x00
+    16, 8, 26, 14, 18, 11, -1, 0, 15, 2, 2, 3, 5, 3, 4, 6, // 0x10
+    10, 12, 12, 13, 90, 90, -1, 40, 103, 97, 15, 0, 8, 0, 0, 0, // 0x20
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 8, // 0x30
+    13, 0, 6, 0, 0, 13, 0, 11, 11, 0, 0, 0, 16, 17, 7, 1, // 0x40
+    15, 14, 42, 10, 3, 0, 0, 14, 7, 26, 40, -1, 5, 6, 38, 5, // 0x50
+    7, 2, 7, 21, 0, 7, 7, 16, 21, 12, 12, 16, 16, 10, 1, 1, // 0x60
+    1, 1, 1, 32, 10, 13, 6, 2, 21, 6, 13, 8, 6, 18, 5, 10, // 0x70
+    0, 20, 29, 0, 0, 0, 0, 0, 0, 2, 6, 6, 11, 7, 10, 33, // 0x80
+    13, 26, 6, 8, -1, 13, 9, 1, 7, 16, 17, 7, -1, -1, 7, 8, // 0x90
+    10, 7, 8, 24, 3, 8, -1, 7, -1, 7, -1, 7, -1, 0, -1, -1, // 0xA0
+    1, 0, 53, -1, 5, // 0xB0..0xB4
 };
 
 pub const MAX_OPCODE = 0xB4;
@@ -85,7 +85,20 @@ fn scanChat(buf: []const u8) ?usize {
 
 /// Coarse category used to route a packet into a world model and decide how much to log.
 pub const Cat = enum {
-    control, level, unit_add, unit_remove, move, life, stat, state, skill, item, chat, roster, misc, unknown,
+    control,
+    level,
+    unit_add,
+    unit_remove,
+    move,
+    life,
+    stat,
+    state,
+    skill,
+    item,
+    chat,
+    roster,
+    misc,
+    unknown,
 };
 
 const Info = struct { name: []const u8, cat: Cat };
@@ -181,6 +194,12 @@ pub const PacketWriter = struct {
     pub fn add(self: *PacketWriter, pkt: anytype) void {
         const wire = pkt.encode(self.buf[self.len..]);
         self.len += wire.len;
+    }
+
+    pub fn appendBytes(self: *PacketWriter, bytes_in: []const u8) void {
+        if (self.remaining() < bytes_in.len) return;
+        @memcpy(self.buf[self.len..][0..bytes_in.len], bytes_in);
+        self.len += bytes_in.len;
     }
 
     /// The concatenated bytes written so far.

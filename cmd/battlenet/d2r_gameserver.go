@@ -141,14 +141,20 @@ func serveGame(conn net.Conn) {
 			if traceBodies {
 				log.Printf("D2GS %s: unknown packet rest: %x", remote, rest)
 			}
-			r.Discard(len(rest))
-			continue
+			// An unframed command has no safe resynchronization boundary.
+			return
 		}
 		pkt := make([]byte, total)
 		copy(pkt, hdr[:need])
 		if _, err := io.ReadFull(r, pkt[need:]); err != nil {
 			log.Printf("D2GS %s: short packet %#x: %v", remote, id, err)
 			return
+		}
+		worldsMu.Lock()
+		dead := player.dead
+		worldsMu.Unlock()
+		if dead && id != 0x6d && id != 0x69 && id != 0x3f && id != 0x6b {
+			continue
 		}
 		switch id {
 		case 0x6D:
@@ -180,23 +186,17 @@ func serveGame(conn net.Conn) {
 			log.Printf("D2GS %s: talk to npc %d", remote, npc)
 			if burstSent {
 				worldsMu.Lock()
-				player.char.HP = player.char.MaxHP
-				player.char.Mana = player.char.MaxMana
-				player.char.Stamina = player.char.MaxStamina
 				c := player.char
 				worldsMu.Unlock()
 				if engJoin != nil {
-					engineClientHeal(player.world.gameID, player.connID)
 					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 						engineClientCmd(player.world.gameID, player.connID, raw)
 					}
 				} else {
-					player.send(npcDialog(npc, player.char.Quests))
+					player.send(npcDialog(npc, c.Quests))
+					player.send(buildCharacterStats(c))
 				}
-				player.send(buildCharacterStats(c))
 			}
-		case 0x30:
-			log.Printf("D2GS %s: closed dialog with npc %d", remote, binary.LittleEndian.Uint32(pkt[1:5]))
 		case 0x42:
 			if burstSent {
 				player.analogMove(pkt)
@@ -206,70 +206,31 @@ func serveGame(conn net.Conn) {
 				player.walkTo(pkt)
 			}
 		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
-			0x16, 0x18, 0x1A, 0x1C, 0x20, 0x26, 0x36, 0x40, 0x54, 0x56, 0x58, 0x62:
+			0x16, 0x17, 0x18, 0x1A, 0x1C, 0x20, 0x26, 0x30, 0x32, 0x33, 0x35, 0x36, 0x38, 0x40, 0x54, 0x56, 0x58, 0x62:
 			if burstSent && engJoin != nil {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
-					if id >= 0x05 && id <= 0x11 {
-						log.Printf("D2GS %s: combat cmd %#x -> 1.14d %#x", remote, id, raw[0])
-					} else if id == 0x16 || id == 0x18 || id == 0x1A || id == 0x1C || id == 0x20 || id == 0x26 || id == 0x36 || id == 0x40 || id == 0x54 || id == 0x56 || id == 0x58 || id == 0x62 {
-						log.Printf("D2GS %s: item/merc/interact cmd %#x -> 1.14d %#x (%x)", remote, id, raw[0], raw)
-					}
 					engineClientCmd(player.world.gameID, player.connID, raw)
-					if id == 0x16 || id == 0x18 || id == 0x1A || id == 0x1C || id == 0x20 || id == 0x26 || id == 0x36 || id == 0x54 || id == 0x56 || id == 0x58 || id == 0x62 {
+					switch raw[0] {
+					case 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x32, 0x33, 0x35, 0x36, 0x62:
 						if items, merc, ok := engineQueryState(player.world.gameID, player.connID); ok {
 							worldsMu.Lock()
 							player.char.Items = items
 							player.char.Merc = merc
 							worldsMu.Unlock()
-							updateCharacterState(player.subject, player.charID, items, merc)
+
+							if snap, ok := engineSnapshot(player.world.gameID, player.connID, engOpQuerySnap); ok {
+								player.applySnapshot(snap)
+								saveCharacterSnapshot(player.subject, player.charID, snap, 0, &items, merc)
+							}
 						}
 					}
 				}
 			}
-		case 0x38: // NPC menu action (trade, heal, gamble, repair, resurrect merc)
-			if burstSent {
-				worldsMu.Lock()
-				player.char.HP = player.char.MaxHP
-				player.char.Mana = player.char.MaxMana
-				player.char.Stamina = player.char.MaxStamina
-				c := player.char
-				worldsMu.Unlock()
-				if engJoin != nil {
-					engineClientHeal(player.world.gameID, player.connID)
-					if len(pkt) >= 9 {
-						npcID := binary.LittleEndian.Uint32(pkt[5:9])
-						// Resurrect dead merc if the player triggered a merc-captain menu action.
-						revive := []byte{0x62, byte(npcID), byte(npcID >> 8), byte(npcID >> 16), byte(npcID >> 24)}
-						engineClientCmd(player.world.gameID, player.connID, revive)
-						if items, merc, ok := engineQueryState(player.world.gameID, player.connID); ok {
-							worldsMu.Lock()
-							player.char.Items = items
-							player.char.Merc = merc
-							worldsMu.Unlock()
-							updateCharacterState(player.subject, player.charID, items, merc)
-						}
-					}
-				}
-				player.send(buildCharacterStats(c))
-			}
-		case 0x4B: // Waypoint travel (4B | u32 destLevel)
-			if burstSent && len(pkt) >= 5 {
-				destLevel := binary.LittleEndian.Uint32(pkt[1:5])
-				if destLevel >= 1 && destLevel <= 136 {
-					log.Printf("D2GS %s: waypoint warp to level %d", remote, destLevel)
-					worldsMu.Lock()
-					player.char.CurrentAct = actForLevel(uint16(destLevel))
-					player.char.HP = player.char.MaxHP
-					player.char.Mana = player.char.MaxMana
-					player.char.Stamina = player.char.MaxStamina
-					c := player.char
-					worldsMu.Unlock()
-					if engJoin != nil {
-						engineClientWarp(player.world.gameID, player.connID, uint16(destLevel))
-					} else {
-						player.send(buildCharacterStats(c))
-					}
-					updateCharacterProgress(player.subject, player.charID, &charSnapshot{CurrentAct: c.CurrentAct}, 0)
+		case 0x4B:
+			if burstSent && engJoin != nil {
+				dest := binary.LittleEndian.Uint32(pkt[1:5])
+				if dest <= 136 && player.takeWaypoint(uint16(dest)) {
+					engineClientWarp(player.world.gameID, player.connID, uint16(dest))
 				}
 			}
 		case 0x41: // operate object (waypoint, stash, shrine, chest, door)
@@ -290,26 +251,7 @@ func serveGame(conn net.Conn) {
 		case 0x3B: // allocate skill point (3B | u16 skillId | u16 pad)
 			if burstSent && len(pkt) >= 3 {
 				skillID := binary.LittleEndian.Uint16(pkt[1:3])
-				var newLvl byte
-				var updated bool
-				worldsMu.Lock()
-				if player.char.SkillPts > 0 {
-					player.char.SkillPts--
-					if player.char.Skills == nil {
-						player.char.Skills = map[uint16]uint8{}
-					}
-					player.char.Skills[skillID]++
-					newLvl = player.char.Skills[skillID]
-					updated = true
-				}
-				c := player.char
-				worldsMu.Unlock()
-				if updated {
-					setCharacterSkill(player.subject, player.charID, skillID, newLvl, c.SkillPts)
-					player.send(buildUpdateSkill21(player.id, skillID, newLvl))
-					log.Printf("D2GS %s: learned skill %d -> lvl %d (%d pts left)", remote, skillID, newLvl, c.SkillPts)
-				}
-				player.send(buildCharacterStats(c))
+				player.learnSkill(skillID, engJoin != nil)
 			}
 		case 0x3C: // select active skill
 			if burstSent && len(pkt) >= 9 {
@@ -331,8 +273,10 @@ func serveGame(conn net.Conn) {
 				player.send(buildQuestUpdate28(player.char.Quests))
 			}
 		case 0x3F: // resurrect
-			if burstSent {
+			if burstSent && dead {
 				worldsMu.Lock()
+				player.dead = false
+				town := townLevelForAct(player.act)
 				player.char.HP = player.char.MaxHP
 				player.char.Mana = player.char.MaxMana
 				c := player.char
@@ -340,7 +284,7 @@ func serveGame(conn net.Conn) {
 				player.send(buildCharacterStats(c))
 				if engJoin != nil {
 					engineClientHeal(player.world.gameID, player.connID)
-					engineClientWarp(player.world.gameID, player.connID, townArea)
+					engineClientWarp(player.world.gameID, player.connID, town)
 				}
 			}
 		case 0x4F: // party action (invite/cancel/accept/leave)

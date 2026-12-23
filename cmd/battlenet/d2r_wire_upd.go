@@ -25,22 +25,22 @@ import (
 
 // Classic stat IDs (ItemStatCost.txt).
 const (
-	statStrength     = 0
-	statEnergy       = 1
-	statDexterity    = 2
-	statVitality     = 3
-	statStatPts      = 4
-	statNewSkills    = 5
-	statLife         = 6
-	statMaxLife      = 7
-	statMana         = 8
-	statMaxMana      = 9
-	statStamina      = 10
-	statMaxStamina   = 11
-	statLevel        = 12
-	statExperience   = 13
-	statGold         = 14
-	statGoldBank     = 15
+	statStrength   = 0
+	statEnergy     = 1
+	statDexterity  = 2
+	statVitality   = 3
+	statStatPts    = 4
+	statNewSkills  = 5
+	statLife       = 6
+	statMaxLife    = 7
+	statMana       = 8
+	statMaxMana    = 9
+	statStamina    = 10
+	statMaxStamina = 11
+	statLevel      = 12
+	statExperience = 13
+	statGold       = 14
+	statGoldBank   = 15
 )
 
 // s2cFixed114d maps 1.14d S2C opcodes emitted by d2engine to their fixed byte
@@ -83,6 +83,11 @@ func s2cPacketLen114d(buf []byte) int {
 		return 0
 	}
 	switch op {
+	case 0x67:
+		if len(buf) < 22 {
+			return 0
+		}
+		return 22 + 4*int(buf[20])
 	case 0x16:
 		if len(buf) < 4 {
 			return 0
@@ -162,6 +167,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 	for off < len(stream) {
 		n := s2cPacketLen114d(stream[off:])
 		if n <= 0 || off+n > len(stream) {
+			log.Printf("D2GS: incomplete engine batch opcode=%#x offset=%d remaining=%d", stream[off], off, len(stream)-off)
 			break
 		}
 		pkt := stream[off : off+n]
@@ -245,6 +251,19 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 					out = append(out, pkt...)
 				}
 			}
+		case 0x67, 0x6c:
+			if ensureRoom != nil {
+				off := 6
+				if op == 0x6c {
+					off = 12
+				}
+				add, ok := ensureRoom(binary.LittleEndian.Uint16(pkt[off:]), binary.LittleEndian.Uint16(pkt[off+2:]))
+				if !ok {
+					continue
+				}
+				out = append(out, add...)
+			}
+			out = append(out, pkt...)
 		case 0x15: // ReassignPlayer: suppress local walk echoes (flag==0), pass Teleport/Reposition snaps (flag==1).
 			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID && pkt[10] == 0 {
 				continue
@@ -481,6 +500,11 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			copy(out[5:9], pkt[1:5])
 		}
 		return out
+	case 0x17: // Drop an inventory item by GUID.
+		if len(pkt) != 5 {
+			return nil
+		}
+		return pkt
 	case 0x18: // PutItemInBuffer (17B UPD = 17B 1.14d: [18 | u32 itemId | u32 x | u32 y | u32 container])
 		if len(pkt) < 17 {
 			return nil
@@ -518,6 +542,35 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		out[0] = 0x20
 		copy(out[1:5], pkt[10:14])
 		return out
+	case 0x35:
+		if len(pkt) != 16 {
+			return nil
+		}
+		raw := make([]byte, 17)
+		raw[0] = 0x35
+		copy(raw[1:5], pkt[4:8])
+		copy(raw[5:9], pkt[12:16])
+		return raw
+	case 0x32, 0x33:
+		if len(pkt) != 24 {
+			return nil
+		}
+		raw := make([]byte, 17)
+		raw[0] = pkt[0]
+		copy(raw[1:5], pkt[9:13])
+		copy(raw[5:9], pkt[5:9])
+		return raw
+	case 0x38, 0x30:
+		if len(pkt) != 9 && len(pkt) != 5 {
+			return nil
+		}
+		size := 13
+		if pkt[0] == 0x30 {
+			size = 9
+		}
+		raw := make([]byte, size)
+		copy(raw, pkt)
+		return raw
 	case 0x36: // HireMerc (17B UPD: [36 | u32 npcId@1 | u16 mercId@5 | ...] -> 9B 1.14d: [36 | u32 npcId@1 | u32 mercId@5])
 		if len(pkt) < 7 {
 			return nil
@@ -889,8 +942,8 @@ func buildCharacterStats(c d2rCharacter) []byte {
 func buildPlayerAlignmentA8(playerID uint32) []byte {
 	b := make([]byte, 12)
 	b[0] = 0xA8
-	b[1] = 0x00 // UNIT_PLAYER
-	b[2] = 12   // UPD totalLen at byte 2 (0x2f02b8)
+	b[1] = 0x00                                   // UNIT_PLAYER
+	b[2] = 12                                     // UPD totalLen at byte 2 (0x2f02b8)
 	binary.LittleEndian.PutUint16(b[3:5], 0x0069) // STATE_ALIGNMENT = 105
 	binary.LittleEndian.PutUint32(b[5:9], playerID)
 	// 24-bit LSB-first bitstream: statId=172 (9b) | val=2 (2b) | end=0x1FF (9b) = 0x0FFCAC

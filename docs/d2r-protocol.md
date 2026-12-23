@@ -896,3 +896,32 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 - **Monster melee standoff (`v0.10.23`):** `moveUnitToward` stops chasing monsters 4 subtiles
   short of their target instead of snapping onto the player's exact `(x, y)` subtile, preventing
   large `3×3` monsters (Spiders, Tainted) from trapping the client inside `COLLIDE_MONSTER`.
+
+## Gameplay coverage
+
+The Go gateway and Zig engine must ship together. The engine now receives
+learned skill ranks, starter grant status and party changes. Saved items use
+27-byte records including wear. A successful load echoes the game and connection
+IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
+and character stats together after transactions and on exit.
+
+On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
+path entry). Position corrections use 0x15. Attack modes use 0x6C and cues
+use 0x2C when the data pack maps a sound. Player death and revival use 0x0D.
+Ground drops use client command 0x17 with the owned item GUID. A repeated
+request cannot create a second copy. Vendor actions use 0x38 with buy, sell
+and repair on 0x32, 0x33 and 0x35. Prices and repair costs are approximate.
+Gambling has a limited selection and potions apply immediately.
+
+Party XP requires a living nearby member and a credited kill. Some indirect
+damage sources still lack attribution. Quest handling includes the Den clear
+check and selected boss rewards. Quest chains, environmental effects and
+controller inventory operations remain incomplete. Club rankings return an
+empty list until membership data is available. Unknown command layouts
+are unsupported. The social fallback cannot simulate combat.
+
+For integration tests, point BATTLENET_D2_ENGINE_BIN at the matching build
+and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
+`GOWORK=off go test -race -count=1 ./...`. These tests check packet contents
+and state. Verify motion, audio, death, return to town and inventory actions
+on a Switch as a separate step.

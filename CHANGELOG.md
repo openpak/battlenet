@@ -3,6 +3,14 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.11.0 — 2026-12-23
+
+- Send monster movement, attack and sound events and handle player death and revival.
+- Restore inventory drops, charge for consumables and hirelings, and support basic vendor transactions and repairs.
+- Keep character progress across waypoint travel and reconnects. Validate learned skills and waypoint access.
+- Share credited kills with nearby party members, track selected quests and separate ladder seasons.
+- Reject failed inventory loads and guard against late sends during disconnect.
+
 ## v0.10.6 — 2026-12-21
 
 - **Prevent `d2engine` IPC deadlock on missing game/client or unassociated TCP probes (`openpak/prds#678`):**

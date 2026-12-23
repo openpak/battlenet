@@ -43,7 +43,7 @@
 //!                        u16 x, u16 y, u16 room_count,
 //!                        room_count*(u16 tileX, u16 tileY, u8 areaId)
 //!   0x92 GAME_EVENT    : u32 game_id, u32 conn_id, u8 event_kind, u32 arg1, u32 arg2
-//!                        event_kind: 1=monster_kill(class_id, mlvl),
+//!                        event_kind: 1=monster_kill(class_id, total_xp),
 //!                                    2=boss_kill(boss_class_id, act_num),
 //!                                    3=level_up(new_level, total_xp),
 //!                                    4=act_clear(act_num, diff)
@@ -82,6 +82,7 @@ const OP_PING: u8 = 0x0B;
 const OP_CLIENT_HEAL: u8 = 0x0C;
 const OP_LOAD_STATE: u8 = 0x0D;
 const OP_QUERY_STATE: u8 = 0x0E;
+const OP_PARTY: u8 = 0x0F;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
@@ -176,6 +177,7 @@ fn loadDataDir(gpa: std.mem.Allocator, dir: []const u8) !void {
     // Populate wire item decoders from loaded Excel tables.
     try d2core.itemstatcost.install(gpa);
     try d2core.itemtypes.install(gpa);
+    try gs.online.init(gpa);
     logErr("d2engine: loaded {d} excel tables + blobs from {s}\n", .{ loaded, dir });
 }
 
@@ -226,20 +228,11 @@ fn actBossAct(class_id: i32) ?u8 {
     };
 }
 
-/// Cumulative XP thresholds for levels 1..99 (standard D2 table progression).
-fn xpForNextLevel(level: i32) u32 {
-    if (level < 1) return 500;
-    if (level >= 99) return 0xFFFFFFFF;
-    // Smooth classic D2 experience curve (levels 1->2 = 500, 2->3 = 1500, 3->4 = 3750, etc.).
-    const lvl: u64 = @intCast(level);
-    const base: u64 = 500 * lvl * lvl * (lvl + 1) / 2;
-    return @intCast(@min(base, 0xE0000000));
-}
-
 const HostedClient = struct {
     conn_id: u32,
     client: *gs.Client,
     last_level_id: u16,
+    party: u16 = 0xffff,
     xp: u32 = 0,
     gold: u32 = 0,
     stat_pts: u16 = 0,
@@ -278,39 +271,94 @@ fn isTownLevel(level_id: u16) bool {
     return level_id == 1 or level_id == 40 or level_id == 75 or level_id == 103 or level_id == 109;
 }
 
-fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, _: i32, _: i32) void {
+fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
+    if (hc.client.quests.isDone(slot)) return;
+    hc.client.quests.setDone(slot, true);
+    const points: u16 = switch (slot) {
+        1, 9 => 1,
+        25 => 2,
+        else => 0,
+    };
+    hc.skill_pts +|= points;
+    emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.skill_pts);
+}
+
+fn denCleared(ctx: ?*anyopaque, conn: i32) void {
+    const hg: *HostedGame = @ptrCast(@alignCast(ctx orelse return));
+    if (hg.clients.getPtr(@intCast(conn))) |hc| completeQuest(hg, hc, 1);
+}
+
+fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32) void {
     if (isTownLevel(level_id)) return;
     const hg: *HostedGame = @ptrCast(@alignCast(ctx_opt orelse return));
     const ls = hg.gi.levels.get(level_id) orelse return;
     const boss_act = actBossAct(class_id);
-    const xp_gain: u32 = @intCast(@max(25, mlvl * mlvl * 18));
-
-    var it = hg.clients.iterator();
-    while (it.next()) |entry| {
-        var hc = entry.value_ptr;
-        if (hc.client.level_id != level_id) continue;
-        // Emit monster kill event.
-        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), @bitCast(mlvl));
+    const owner = ls.units.getPtr(attacker);
+    const killer = if (owner) |unit| (if (unit.isPet()) unit.owner_id else attacker) else attacker;
+    var leader: ?*HostedClient = null;
+    var it = hg.clients.valueIterator();
+    while (it.next()) |member| {
+        if (member.client.player_guid == killer and member.client.level_id == level_id) {
+            leader = member;
+            break;
+        }
+    }
+    const source = leader orelse return;
+    var eligible: [8]*HostedClient = undefined;
+    var count: usize = 0;
+    var weights: u64 = 0;
+    it = hg.clients.valueIterator();
+    while (it.next()) |member| {
+        if (member.client.level_id != level_id or count == eligible.len) continue;
+        if (member != source and (source.party == 0xffff or member.party != source.party)) continue;
+        const u = ls.units.getPtr(member.client.player_guid) orelse continue;
+        if (!u.isAlive()) continue;
+        const dx: i64 = u.x - x;
+        const dy: i64 = u.y - y;
+        if (member != source and dx * dx + dy * dy > 80 * 80) continue;
+        eligible[count] = member;
+        count += 1;
+        weights += @intCast(@max(1, u.get(.level)));
+    }
+    const base: u64 = gs.online.experience(@bitCast(class_id), mlvl, @backingInt(hg.gi.difficulty));
+    for (eligible[0..count]) |hc| {
+        const player = ls.units.getPtr(hc.client.player_guid) orelse continue;
+        const weight: u64 = @intCast(@max(1, player.get(.level)));
+        const xp_gain: u32 = @intCast(base * weight / weights);
+        hc.xp +|= xp_gain;
+        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);
+        const objective: u16 = switch (class_id) {
+            267 => if (level_id == 17) 2 else 0,
+            229 => if (level_id == 49) 9 else 0,
+            250 => if (level_id == 74) 13 else 0,
+            256 => if (level_id == 105) 25 else 0,
+            else => 0,
+        };
+        if (objective != 0) completeQuest(hg, hc, objective);
         if (boss_act) |act_num| {
             emitEvent(hg.game_id, hc.conn_id, EVENT_BOSS_KILL, @bitCast(class_id), act_num);
             emitEvent(hg.game_id, hc.conn_id, EVENT_ACT_CLEAR, act_num, @backingInt(hg.gi.difficulty));
         }
         // Award XP and check for level up.
         if (ls.units.getPtr(hc.client.player_guid)) |u| {
-            hc.xp +|= xp_gain;
             var cur_lvl = u.get(.level);
-            while (cur_lvl < 99 and hc.xp >= xpForNextLevel(cur_lvl)) {
+            while (cur_lvl < 99 and hc.xp >= gs.online.threshold(cur_lvl)) {
                 cur_lvl += 1;
                 u.set(.level, cur_lvl);
                 hc.stat_pts +|= 5;
                 hc.skill_pts +|= 1;
-                const new_maxhp = u.get(.maxhp) + 2;
-                const new_maxmana = u.get(.maxmana) + 2;
+                const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));
+                const old = d2game.derive.derive(class, cur_lvl - 1, u.get(.vitality), u.get(.energy));
+                const next = d2game.derive.derive(class, cur_lvl, u.get(.vitality), u.get(.energy));
+                const new_maxhp = u.get(.maxhp) + next.max_life - old.max_life;
+                const new_maxmana = u.get(.maxmana) + next.max_mana - old.max_mana;
                 u.set(.maxhp, new_maxhp);
                 u.setLife(new_maxhp);
                 u.set(.maxmana, new_maxmana);
                 u.set(.mana, new_maxmana);
-                hc.maxstamina += 1;
+                hc.maxstamina += @intCast(@max(0, next.max_stamina - old.max_stamina));
+                u.set(.maxstamina, @intCast(hc.maxstamina));
+                u.set(.stamina, @intCast(hc.maxstamina));
                 hc.stamina = hc.maxstamina;
                 emitEvent(hg.game_id, hc.conn_id, EVENT_LEVEL_UP, @intCast(cur_lvl), hc.xp);
             }
@@ -417,7 +465,8 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
 }
 
 fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
-    var rec: [26]u8 = @splat(0);
+    var rec: [27]u8 = @splat(0);
+    rec[26] = si.wear;
     rec[0] = container;
     rec[1] = body_loc;
     rec[2] = si.x;
@@ -480,18 +529,21 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     var dex: u16 = 20;
     var vit: u16 = 20;
     var ene: u16 = 20;
+    var gold = hc.gold;
     var hp: u32 = 50;
     var maxhp: u32 = 50;
     var mana: u32 = 20;
     var maxmana: u32 = 20;
     if (hg.gi.levels.get(hc.client.level_id)) |ls| {
-        if (ls.units.getPtr(hc.client.player_guid)) |u| {
+        if (ls.units.getPtr(hc.client.player_guid)) |live| {
+            const u = hg.gi.withoutEquipment(hc.client, live);
             lvl = @intCast(@max(1, @min(99, u.get(.level))));
             str = @intCast(@max(1, @min(65535, u.get(.strength))));
             dex = @intCast(@max(1, @min(65535, u.get(.dexterity))));
             vit = @intCast(@max(1, @min(65535, u.get(.vitality))));
             ene = @intCast(@max(1, @min(65535, u.get(.energy))));
-            hp = @intCast(@max(1, u.life()));
+            gold = @intCast(@max(0, u.get(.gold)));
+            hp = @intCast(@max(0, u.life()));
             maxhp = @intCast(@max(1, u.get(.maxhp)));
             mana = @intCast(@max(0, u.get(.mana)));
             maxmana = @intCast(@max(1, u.get(.maxmana)));
@@ -508,7 +560,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     std.mem.writeInt(u32, payload[29..33], maxmana, .little);
     std.mem.writeInt(u32, payload[33..37], hc.stamina, .little);
     std.mem.writeInt(u32, payload[37..41], hc.maxstamina, .little);
-    std.mem.writeInt(u32, payload[41..45], hc.gold, .little);
+    std.mem.writeInt(u32, payload[41..45], gold, .little);
     std.mem.writeInt(u32, payload[45..49], hc.xp, .little);
     std.mem.writeInt(u16, payload[49..51], hc.stat_pts, .little);
     std.mem.writeInt(u16, payload[51..53], hc.skill_pts, .little);
@@ -569,7 +621,7 @@ pub fn main() !void {
                 const seed = std.mem.readInt(u32, body[4..8], .little);
                 const diff_raw = @min(body[8], 2);
                 const act = @min(body[9], 4);
-                const diff: d2game.world.Difficulty = @enumFromInt(diff_raw);
+                const diff: d2game.world.Difficulty = @fromBackingInt(@intCast(diff_raw));
 
                 if (games.fetchRemove(game_id)) |old| {
                     old.value.deinit(gpa);
@@ -581,6 +633,7 @@ pub fn main() !void {
                 const hg = try gpa.create(HostedGame);
                 hg.* = .{ .game_id = game_id, .gi = gi };
                 gi.on_monster_death = onMonsterDeath;
+                gi.on_den_cleared = denCleared;
                 gi.event_ctx = hg;
 
                 var ok: u8 = 1;
@@ -628,7 +681,7 @@ pub fn main() !void {
                 const xp = std.mem.readInt(u32, body[46..50], .little);
                 const stat_pts = std.mem.readInt(u16, body[50..52], .little);
                 const skill_pts = std.mem.readInt(u16, body[52..54], .little);
-                const name_len = @min(body[54], @as(u8, @intCast(body.len - 55)));
+                const name_len = @min(@as(usize, body[54]), body.len - 55);
                 const charname = body[55 .. 55 + name_len];
 
                 const hg = games.get(game_id) orelse {
@@ -643,6 +696,20 @@ pub fn main() !void {
                 if (hg.gi.levels.get(cl.level_id)) |ls| {
                     if (ls.units.getPtr(cl.player_guid)) |u| {
                         u.class_id = class_id;
+                        u.set(.gold, @intCast(@min(gold, 0x7fffffff)));
+                        cl.learned = .{};
+                        var off: usize = 55 + name_len;
+                        if (off < body.len) {
+                            cl.starter_received = body[off] != 0;
+                            off += 1;
+                        }
+                        if (off + 96 <= body.len) {
+                            for (0..48) |slot| cl.quests.setDone(@intCast(slot), body[off + 2 * slot] & 1 != 0);
+                            off += 96;
+                        }
+                        while (off + 3 <= body.len) : (off += 3) {
+                            cl.learned.?.set(std.mem.readInt(u16, body[off..][0..2], .little), body[off + 2]);
+                        }
                         u.set(.level, level);
                         u.set(.strength, str);
                         u.set(.dexterity, dex);
@@ -716,6 +783,14 @@ pub fn main() !void {
                     }
                 }
                 if (!replied) writeFrame(REP_OK, body[0..4]);
+            },
+            OP_PARTY => {
+                if (body.len != 10) continue;
+                if (games.get(std.mem.readInt(u32, body[0..4], .little))) |hg| {
+                    if (hg.clients.getPtr(std.mem.readInt(u32, body[4..8], .little))) |hc| {
+                        hc.party = std.mem.readInt(u16, body[8..10], .little);
+                    }
+                }
             },
             OP_CLIENT_CMD => {
                 if (body.len < 9) continue;
@@ -815,23 +890,47 @@ pub fn main() !void {
                 var replied = false;
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
-                        const spend = @min(count, hc.stat_pts);
+                        if (stat_id >= 0x8000 and hc.skill_pts > 0) {
+                            const id = stat_id & 0x7fff;
+                            if (hc.client.learned) |*book| {
+                                const rank = book.get(id);
+                                const zone = hg.gi.levels.get(hc.client.level_id) orelse {
+                                    writeFrame(REP_OK, body[0..4]);
+                                    continue;
+                                };
+                                const player = zone.units.getPtr(hc.client.player_guid) orelse {
+                                    writeFrame(REP_OK, body[0..4]);
+                                    continue;
+                                };
+                                if (gs.online.canLearn(book, id, player.get(.level)) and rank < 20 and count == rank + 1) {
+                                    book.set(id, @intCast(count));
+                                    hc.skill_pts -= 1;
+                                }
+                            }
+                        }
+                        const spend = if (stat_id < 4) @min(count, hc.stat_pts) else 0;
                         if (spend > 0) {
                             if (hg.gi.levels.get(hc.client.level_id)) |ls| {
                                 if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                    const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));
+                                    const old = d2game.derive.derive(class, u.get(.level), u.get(.vitality), u.get(.energy));
                                     switch (stat_id) {
                                         0 => u.set(.strength, u.get(.strength) + spend),
                                         1 => {
                                             u.set(.energy, u.get(.energy) + spend);
-                                            u.set(.maxmana, u.get(.maxmana) + spend * 2);
+                                            const next = d2game.derive.derive(class, u.get(.level), u.get(.vitality), u.get(.energy));
+                                            u.set(.maxmana, u.get(.maxmana) + next.max_mana - old.max_mana);
                                             u.set(.mana, u.get(.maxmana));
                                         },
                                         2 => u.set(.dexterity, u.get(.dexterity) + spend),
                                         3 => {
                                             u.set(.vitality, u.get(.vitality) + spend);
-                                            u.set(.maxhp, u.get(.maxhp) + spend * 2);
+                                            const next = d2game.derive.derive(class, u.get(.level), u.get(.vitality), u.get(.energy));
+                                            u.set(.maxhp, u.get(.maxhp) + next.max_life - old.max_life);
                                             u.setLife(u.get(.maxhp));
-                                            hc.maxstamina += spend;
+                                            hc.maxstamina += @intCast(@max(0, next.max_stamina - old.max_stamina));
+                                            u.set(.maxstamina, @intCast(hc.maxstamina));
+                                            u.set(.stamina, @intCast(hc.maxstamina));
                                             hc.stamina = hc.maxstamina;
                                         },
                                         else => {},
@@ -948,9 +1047,9 @@ pub fn main() !void {
                             const count = std.mem.readInt(u16, body[off..][0..2], .little);
                             off += 2;
                             var i: u16 = 0;
-                            while (i < count and off + 26 <= body.len) : (i += 1) {
-                                const rec = body[off .. off + 26];
-                                off += 26;
+                            while (i < count and off + 27 <= body.len) : (i += 1) {
+                                const rec = body[off .. off + 27];
+                                off += 27;
                                 var code: [4]u8 = undefined;
                                 @memcpy(&code, rec[4..8]);
                                 hg.gi.loadPersistedItem(
@@ -968,13 +1067,16 @@ pub fn main() !void {
                                     std.mem.readInt(u16, rec[18..20], .little),
                                     std.mem.readInt(u16, rec[20..22], .little),
                                     std.mem.readInt(u32, rec[22..26], .little),
+                                    rec[26],
                                 );
                             }
                         }
-                        hg.gi.ensureStarterPortalTome(hc.client);
+                        if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
+                        writeFrame(REP_OK, body[0..8]);
+                        continue;
                     }
                 }
-                writeFrame(REP_OK, body[0..4]);
+                writeFrame(REP_OK, &.{});
             },
             OP_QUERY_STATE => {
                 if (body.len < 8) {

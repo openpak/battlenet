@@ -26,6 +26,7 @@ const MonsterAI = ai.MonsterAI;
 pub const MoveTarget = struct { x: i32, y: i32 };
 
 pub const GroundItem = struct {
+    wear: u8 = 0,
     guid: u32,
     x: i32,
     y: i32,
@@ -112,6 +113,8 @@ pub const GroundEffect = struct {
 
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
+    den_started: bool = false,
+    sleeping: std.AutoHashMapUnmanaged(u32, void) = .empty,
     level_id: u16,
     summary: world.LevelSummary,
     entry_x: i32,
@@ -212,6 +215,7 @@ pub const LevelState = struct {
         self.units.deinit(gpa);
         self.targets.deinit(gpa);
         self.moved.deinit(gpa);
+        self.sleeping.deinit(gpa);
         self.ai.deinit(gpa);
         self.regen_acc.deinit(gpa);
         self.hp_pct_sent.deinit(gpa);

@@ -278,7 +278,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	}
 	defer engineDestroyGame(gameID)
 
-	hero := d2rCharacter{Name: "PortalHero", Class: 1, Level: 5, Flags: 0x40, Field4: 2}.withDefaults()
+	hero := d2rCharacter{Name: "PortalHero", Gold: 10000, Class: 1, Level: 5, Flags: 0x40, Field4: 2}.withDefaults()
 	joinRes, ok := engineAddClient(gameID, 1, hero)
 	if !ok {
 		t.Fatal("engineAddClient failed")
@@ -440,6 +440,16 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	useTbk[0] = 0x20
 	binary.LittleEndian.PutUint32(useTbk[1:5], tbkGUID)
 	engineClientCmd(gameID, 1, useTbk)
+	items, _, ok = engineQueryState(gameID, 1)
+	charged := false
+	for _, item := range items {
+		if item.Code == "tbk" && item.Quantity == 19 {
+			charged = true
+		}
+	}
+	if !ok || !charged {
+		t.Fatalf("expected 19 portal charges after cast, got %+v", items)
+	}
 	pkts, _, _ = engineTickAll(gameID)
 
 	var portalGUID uint32

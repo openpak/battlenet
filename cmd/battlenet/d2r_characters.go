@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,7 @@ const (
 // classic class starting stats via withDefaults() so existing rows remain
 // backwards-compatible.
 type d2rCharacter struct {
+	Season uint64 `json:"season,omitempty"`
 	Name   string
 	Class  uint64
 	Flags  uint64
@@ -46,29 +48,30 @@ type d2rCharacter struct {
 	ID     uint64
 	Level  uint64
 
-	Strength    uint16   `json:"strength,omitempty"`
-	Dexterity   uint16   `json:"dexterity,omitempty"`
-	Vitality    uint16   `json:"vitality,omitempty"`
-	Energy      uint16   `json:"energy,omitempty"`
-	HP          uint32   `json:"hp,omitempty"`
-	MaxHP       uint32   `json:"max_hp,omitempty"`
-	Mana        uint32   `json:"mana,omitempty"`
-	MaxMana     uint32   `json:"max_mana,omitempty"`
-	Stamina     uint32   `json:"stamina,omitempty"`
-	MaxStamina  uint32   `json:"max_stamina,omitempty"`
-	Gold        uint32   `json:"gold,omitempty"`
-	StashGold   uint32   `json:"stash_gold,omitempty"`
-	XP          uint32   `json:"xp,omitempty"`
-	StatPts     uint16   `json:"stat_pts,omitempty"`
-	SkillPts    uint16   `json:"skill_pts,omitempty"`
-	CurrentAct  byte     `json:"current_act,omitempty"`
-	Progression uint64           `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
-	Quests      [96]byte         `json:"quests,omitempty"`
-	Waypoints   [12]byte         `json:"waypoints,omitempty"`
-	Skills      map[uint16]uint8 `json:"skills,omitempty"`
-	Items       []d2rSavedItem   `json:"items,omitempty"`
-	Merc        *d2rMerc         `json:"merc,omitempty"`
-	NSAID       string           `json:"nsa_id,omitempty"`
+	Strength        uint16           `json:"strength,omitempty"`
+	Dexterity       uint16           `json:"dexterity,omitempty"`
+	Vitality        uint16           `json:"vitality,omitempty"`
+	Energy          uint16           `json:"energy,omitempty"`
+	HP              uint32           `json:"hp,omitempty"`
+	MaxHP           uint32           `json:"max_hp,omitempty"`
+	Mana            uint32           `json:"mana,omitempty"`
+	MaxMana         uint32           `json:"max_mana,omitempty"`
+	Stamina         uint32           `json:"stamina,omitempty"`
+	MaxStamina      uint32           `json:"max_stamina,omitempty"`
+	Gold            uint32           `json:"gold,omitempty"`
+	StashGold       uint32           `json:"stash_gold,omitempty"`
+	XP              uint32           `json:"xp,omitempty"`
+	StatPts         uint16           `json:"stat_pts,omitempty"`
+	SkillPts        uint16           `json:"skill_pts,omitempty"`
+	CurrentAct      byte             `json:"current_act,omitempty"`
+	Progression     uint64           `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
+	Quests          [96]byte         `json:"quests,omitempty"`
+	Waypoints       [12]byte         `json:"waypoints,omitempty"`
+	Skills          map[uint16]uint8 `json:"skills,omitempty"`
+	StarterReceived bool             `json:"starter_received,omitempty"`
+	Items           []d2rSavedItem   `json:"items,omitempty"`
+	Merc            *d2rMerc         `json:"merc,omitempty"`
+	NSAID           string           `json:"nsa_id,omitempty"`
 }
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
@@ -86,6 +89,7 @@ type d2rSavedItem struct {
 	SuffixID  uint16 `json:"suffix_id,omitempty"`
 	UniqueID  uint16 `json:"unique_id,omitempty"`
 	SetID     uint16 `json:"set_id,omitempty"`
+	Wear      uint8  `json:"wear,omitempty"`
 	ItemSeed  uint32 `json:"item_seed,omitempty"`
 }
 
@@ -163,6 +167,12 @@ func (c d2rCharacter) withDefaults() d2rCharacter {
 		c.Waypoints[0] = 0x02
 		c.Waypoints[1] = 0x01
 		c.Waypoints[2] |= 0x01
+	}
+	discoverWaypoint(&c.Waypoints, townLevelForAct(c.CurrentAct))
+	for act, slot := range []int{7, 15, 23, 28} {
+		if c.Quests[slot*2]&1 != 0 {
+			discoverWaypoint(&c.Waypoints, townLevelForAct(byte(act+1)))
+		}
 	}
 	return c
 }
@@ -343,6 +353,9 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 	charMu.Lock()
 	defer charMu.Unlock()
 	c.ID = charNext
+	if c.Flags&0x40 != 0 {
+		c.Season = currentLadderSeason()
+	}
 	c.Level = 1 // a fresh character; the title never tells us a level
 	if c.NSAID == "" {
 		c.NSAID = subjectNSAIDs[subject]
@@ -413,6 +426,11 @@ func (c d2rCharacter) runtimeFlags() uint64 {
 // updateCharacterProgress merges a live engine snapshot (and optional act
 // progression floor) into the account's persisted character row.
 func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minProgression uint64) bool {
+	return saveCharacterSnapshot(subject, id, snap, minProgression, nil, nil)
+}
+
+// A nil items pointer means a progress-only update. An empty inventory is authoritative.
+func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -452,12 +470,23 @@ func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minP
 				c.MaxStamina = snap.MaxStamina
 				c.Stamina = snap.Stamina
 			}
-			c.Gold = snap.Gold
-			c.XP = snap.XP
-			c.StatPts = snap.StatPts
-			c.SkillPts = snap.SkillPts
+			if snap.Level != 0 {
+				c.Gold = snap.Gold
+				c.XP = snap.XP
+				c.StatPts = snap.StatPts
+				c.SkillPts = snap.SkillPts
+			}
 			if snap.CurrentAct <= 4 {
 				c.CurrentAct = snap.CurrentAct
+			}
+		}
+		if items != nil {
+			c.StarterReceived = true
+			c.Items = append([]d2rSavedItem(nil), (*items)...)
+			c.Merc = nil
+			if merc != nil && merc.Kind != 0 {
+				cp := *merc
+				c.Merc = &cp
 			}
 		}
 		if minProgression > c.Progression {
@@ -514,37 +543,9 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 		if c.Skills == nil {
 			c.Skills = map[uint16]uint8{}
 		}
+		c.Skills = maps.Clone(c.Skills)
 		c.Skills[skillID] = level
 		c.SkillPts = skillPts
-		roster[i] = c
-		charRosters[subject] = roster
-		saveCharactersLocked()
-		return true
-	}
-	return false
-}
-
-// updateCharacterState persists a character's owned items (inventory, equipped,
-// personal stash) and hired mercenary into Postgres / JSON store.
-func updateCharacterState(subject string, id uint64, items []d2rSavedItem, merc *d2rMerc) bool {
-	if subject == "" || id == 0 {
-		return false
-	}
-	charMu.Lock()
-	defer charMu.Unlock()
-	roster := charRosters[subject]
-	for i := range roster {
-		if roster[i].ID != id {
-			continue
-		}
-		c := roster[i].withDefaults()
-		c.Items = append([]d2rSavedItem(nil), items...)
-		if merc != nil && merc.Kind != 0 {
-			cp := *merc
-			c.Merc = &cp
-		} else {
-			c.Merc = nil
-		}
 		roster[i] = c
 		charRosters[subject] = roster
 		saveCharactersLocked()

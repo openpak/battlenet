@@ -1,0 +1,93 @@
+package main
+
+// Index in the saved waypoint bitmap, in Levels.txt Waypoint order.
+var waypointLevels = [...]uint16{
+	1, 3, 4, 5, 6, 27, 29, 32, 35,
+	40, 48, 42, 57, 43, 44, 52, 74, 46,
+	75, 76, 77, 78, 79, 80, 81, 83, 101,
+	103, 106, 107,
+	109, 111, 112, 113, 115, 123, 117, 118, 129,
+}
+
+func waypointBit(level uint16) (int, byte) {
+	for i, l := range waypointLevels {
+		if l == level {
+			return 2 + i/8, 1 << (i % 8)
+		}
+	}
+	return 0, 0
+}
+
+func discoverWaypoint(mask *[12]byte, level uint16) bool {
+	i, b := waypointBit(level)
+	if b == 0 || mask[i]&b != 0 {
+		return false
+	}
+	mask[i] |= b
+	return true
+}
+
+func saveWaypoints(subject string, id uint64, mask [12]byte) {
+	if subject == "" || id == 0 {
+		return
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	for i := range charRosters[subject] {
+		c := &charRosters[subject][i]
+		if c.ID == id {
+			for j, v := range mask {
+				c.Waypoints[j] |= v
+			}
+			saveCharactersLocked()
+			return
+		}
+	}
+}
+
+func (p *gsPlayer) takeWaypoint(level uint16) bool {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	i, b := waypointBit(level)
+	if !p.waypointOpen || p.dead || p.char.Waypoints[i]&b == 0 {
+		return false
+	}
+	p.waypointOpen = false
+	return true
+}
+
+func (p *gsPlayer) learnSkill(id uint16, engine bool) {
+	worldsMu.Lock()
+	rank, points := p.char.Skills[id], p.char.SkillPts
+	level, class := p.char.Level, p.class
+	worldsMu.Unlock()
+	if points == 0 || rank >= 20 || !canTrain(class, id, level, rank) {
+		return
+	}
+	if engine {
+		// The high bit distinguishes skill ranks from core attribute IDs.
+		snap, ok := engineClientStat(p.world.gameID, p.connID, id|0x8000, uint16(rank)+1)
+		if !ok || snap.SkillPts != points-1 {
+			return
+		}
+	}
+	worldsMu.Lock()
+	if p.char.Skills == nil {
+		p.char.Skills = map[uint16]uint8{}
+	}
+	p.char.SkillPts--
+	p.char.Skills[id] = rank + 1
+	c := p.char
+	worldsMu.Unlock()
+	setCharacterSkill(p.subject, p.charID, id, rank+1, c.SkillPts)
+	p.send(buildUpdateSkill21(p.id, id, rank+1))
+	p.send(buildCharacterStats(c))
+}
+
+func canTrain(class byte, id uint16, level uint64, rank uint8) bool {
+	starts := [...]uint16{6, 36, 66, 96, 126, 221, 251}
+	if int(class) >= len(starts) || id < starts[class] || id >= starts[class]+30 {
+		return false
+	}
+	return level > uint64(rank)
+}

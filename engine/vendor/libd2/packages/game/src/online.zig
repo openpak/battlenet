@@ -1,0 +1,87 @@
+// Lookup tables for online games. Built once from the server's runtime data.
+const std = @import("std");
+const data = @import("d2-data");
+const Training = struct { level: u8 = 1, requires: [3]u16 = @splat(0) };
+var training: [512]Training = @splat(.{});
+var thresholds: [100]u32 = @splat(0xffffffff);
+var xpBase: [256][3]u32 = @splat(@splat(0));
+var xpScale: [1024][3]u32 = @splat(@splat(0));
+pub var attackSound: [1024]u16 = @splat(0);
+var hirePrices: [6][3]u32 = @splat(@splat(0));
+
+pub fn init(gpa: std.mem.Allocator) !void {
+    var skills = try data.open(gpa, "Skills");
+    defer skills.deinit();
+    for (0..skills.rowCount()) |row| {
+        const id = skills.getInt(u16, row, "Id") orelse continue;
+        if (id >= training.len) continue;
+        training[id].level = skills.getInt(u8, row, "reqlevel") orelse 1;
+        for ([_][]const u8{ "reqskill1", "reqskill2", "reqskill3" }, 0..) |key, i| {
+            const name = skills.get(row, key);
+            if (name.len == 0) continue;
+            const r = skills.findRow("skill", name) orelse continue;
+            training[id].requires[i] = skills.getInt(u16, r, "Id") orelse 0;
+        }
+    }
+    var exp = try data.open(gpa, "Experience");
+    defer exp.deinit();
+    for (0..exp.rowCount()) |row| {
+        const lvl = exp.getInt(u8, row, "Level") orelse continue;
+        if (lvl < 99) thresholds[lvl] = exp.getInt(u32, row, "Amazon") orelse return error.InvalidExperience;
+    }
+    var levels = try data.open(gpa, "MonLvl");
+    defer levels.deinit();
+    for (0..levels.rowCount()) |row| {
+        const lvl = levels.getInt(u8, row, "Level") orelse continue;
+        for ([_][]const u8{ "XP", "XP(N)", "XP(H)" }, 0..) |key, i| xpBase[lvl][i] = levels.getInt(u32, row, key) orelse 0;
+    }
+    var monsters = try data.open(gpa, "MonStats");
+    defer monsters.deinit();
+    var voices = try data.open(gpa, "MonSounds");
+    defer voices.deinit();
+    var sounds = try data.open(gpa, "Sounds");
+    defer sounds.deinit();
+    for (0..monsters.rowCount()) |row| {
+        const id = monsters.getInt(u16, row, "hcIdx") orelse continue;
+        if (id >= xpScale.len) continue;
+        for ([_][]const u8{ "Exp", "Exp(N)", "Exp(H)" }, 0..) |key, i| xpScale[id][i] = monsters.getInt(u32, row, key) orelse 0;
+        const name = monsters.get(row, "MonSound");
+        if (name.len == 0) continue;
+        const voice = voices.findRow("Id", name) orelse continue;
+        for ([_][]const u8{ "Attack1", "Weapon1" }) |key| {
+            const sound = voices.get(voice, key);
+            if (sound.len == 0) continue;
+            const index = sounds.findRow("Sound", sound) orelse continue;
+            attackSound[id] = sounds.getInt(u16, index, "Index") orelse continue;
+            break;
+        }
+    }
+    var hire = try data.open(gpa, "Hireling");
+    defer hire.deinit();
+    for (0..hire.rowCount()) |row| {
+        const act = hire.getInt(u8, row, "Act") orelse continue;
+        const diff = hire.getInt(u8, row, "Difficulty") orelse continue;
+        if (act >= 6 or diff == 0 or diff > 3) continue;
+        const cost = hire.getInt(u32, row, "Gold") orelse continue;
+        if (cost > 0 and hirePrices[act][diff - 1] == 0) hirePrices[act][diff - 1] = cost;
+    }
+}
+pub fn hirePrice(act: u8, difficulty: usize) u32 {
+    const prices = hirePrices[act + 1];
+    return if (prices[difficulty] != 0) prices[difficulty] else prices[0];
+}
+pub fn canLearn(book: anytype, id: u16, level: i32) bool {
+    if (id >= training.len or level < training[id].level + book.get(id)) return false;
+    for (training[id].requires) |req| {
+        if (req != 0 and book.get(req) == 0) return false;
+    }
+    return true;
+}
+pub fn threshold(level: i32) u32 {
+    return thresholds[@intCast(std.math.clamp(level, 1, 99))];
+}
+pub fn experience(id: u32, level: i32, difficulty: usize) u32 {
+    if (id >= xpScale.len) return 0;
+    const base: u64 = xpBase[@intCast(std.math.clamp(level, 0, 255))][difficulty];
+    return @intCast(base * xpScale[id][difficulty] / 100);
+}
