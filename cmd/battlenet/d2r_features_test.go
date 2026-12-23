@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
@@ -65,7 +66,7 @@ func TestTranslateS2C114dToUPD(t *testing.T) {
 	in = append(in, p15Local...)
 
 	out := translateS2C114dToUPD(in, 7, false)
-	wantLen := 71 + 7 + 9 + 17 + 14
+	wantLen := 71 + 7 + 9 + 17 + 14 + 3*9
 	if len(out) != wantLen {
 		t.Fatalf("translated len = %d, want %d", len(out), wantLen)
 	}
@@ -87,6 +88,18 @@ func TestTranslateS2C114dToUPD(t *testing.T) {
 	off += 17
 	if out[off] != 0xAC || out[off+12] != 0x0E || out[off+13] != 0x01 {
 		t.Fatalf("translated 0xAC bad: %x", out[off:off+14])
+	}
+	rates := out[off+14:]
+	stats := buildCharacterStats(d2rCharacter{Level: 1})
+	for i, stat := range []byte{67, 68, 69} {
+		if !bytes.Equal(rates[i*9:][:9], []byte{0x9f, stat, 0, 0, 2, 0, 0, 100, 0}) || !bytes.Contains(stats, []byte{0x1e, stat, 0, 100, 0, 0, 0}) {
+			t.Fatalf("missing rate %d: %x", stat, rates)
+		}
+	}
+	for _, op := range []byte{0x9e, 0xa1} {
+		if b := translateS2C114dToUPD([]byte{op, 68, 1, 2, 3, 4, 99}, 7, false); !bytes.Equal(b, []byte{op, 99, 68, 0, 1, 2, 3, 4}) {
+			t.Fatalf("byte stat %x", b)
+		}
 	}
 }
 

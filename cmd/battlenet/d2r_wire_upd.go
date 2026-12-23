@@ -25,22 +25,25 @@ import (
 
 // Classic stat IDs (ItemStatCost.txt).
 const (
-	statStrength   = 0
-	statEnergy     = 1
-	statDexterity  = 2
-	statVitality   = 3
-	statStatPts    = 4
-	statNewSkills  = 5
-	statLife       = 6
-	statMaxLife    = 7
-	statMana       = 8
-	statMaxMana    = 9
-	statStamina    = 10
-	statMaxStamina = 11
-	statLevel      = 12
-	statExperience = 13
-	statGold       = 14
-	statGoldBank   = 15
+	statStrength        = 0
+	statEnergy          = 1
+	statDexterity       = 2
+	statVitality        = 3
+	statStatPts         = 4
+	statNewSkills       = 5
+	statLife            = 6
+	statMaxLife         = 7
+	statMana            = 8
+	statMaxMana         = 9
+	statStamina         = 10
+	statMaxStamina      = 11
+	statLevel           = 12
+	statExperience      = 13
+	statGold            = 14
+	statGoldBank        = 15
+	statVelocityPercent = 67
+	statAttackRate      = 68
+	statOtherAnimRate   = 69
 )
 
 // s2cFixed114d maps 1.14d S2C opcodes emitted by d2engine to their fixed byte
@@ -315,6 +318,11 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				// [op|unitType:u8|unitId:u32|state:u8] -> [op|unitType:u8|unitId:u32|state:u16]
 				copy(b[1:6], pkt[1:6])
 				binary.LittleEndian.PutUint16(b[6:8], uint16(pkt[6]))
+			} else if op == 0x9E || op == 0xA1 {
+				// Byte updates place the value before the widened stat and GUID.
+				b[1] = pkt[6]
+				b[2] = pkt[1]
+				copy(b[4:8], pkt[2:6])
 			} else {
 				// [op|stat:u8|unitId:u32|val...] -> [op|stat:u16|unitId:u32|val...]
 				binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
@@ -372,6 +380,13 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				out = append(out, b...)
 			} else {
 				out = append(out, pkt...)
+			}
+			// AssignMonster alone carries no base animation rates.
+			for _, stat := range animationRates {
+				out = append(out, 0x9f)
+				out = binary.LittleEndian.AppendUint16(out, stat)
+				out = append(out, pkt[1:5]...)
+				out = binary.LittleEndian.AppendUint16(out, 100)
 			}
 		case 0x9C: // ItemAction (ground/world): D2R v3.4 (saveVersion 0x69) wire bitstream
 			if len(pkt) < 18 || len(pkt) > 0xFC {
@@ -969,8 +984,9 @@ func buildStatU32(stat uint16, value uint32) []byte {
 	return b
 }
 
-// buildCharacterStats encodes a character's full persisted attribute sheet in
-// UPD 1E/1F packets. Must be sent after 0x0B SetLocalPlayer.
+var animationRates = [...]uint16{statVelocityPercent, statAttackRate, statOtherAnimRate}
+
+// buildCharacterStats encodes the base attribute sheet after 0x0B SetLocalPlayer.
 func buildCharacterStats(c d2rCharacter) []byte {
 	c = c.withDefaults()
 	var out []byte
@@ -981,6 +997,9 @@ func buildCharacterStats(c d2rCharacter) []byte {
 	out = append(out, buildStatU16(statLevel, uint16(c.Level))...)
 	out = append(out, buildStatU16(statStatPts, c.StatPts)...)
 	out = append(out, buildStatU16(statNewSkills, c.SkillPts)...)
+	for _, stat := range animationRates {
+		out = append(out, buildStatU16(stat, 100)...)
+	}
 	out = append(out, buildStatU32(statExperience, c.XP)...)
 	out = append(out, buildStatU32(statGold, c.Gold)...)
 	out = append(out, buildStatU32(statGoldBank, c.StashGold)...)

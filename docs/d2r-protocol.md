@@ -905,7 +905,10 @@ and character stats together after transactions and on exit.
 
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C and cues
-use 0x2C when the data pack maps a sound. Monster walk mode is 2 (WL). Mode 1 is neutral. For player death the
+use 0x2C when the data pack maps a sound. The client handler at 0x4bd710
+dispatches selected events and only takes the default branch for player
+units. A raw Sounds index on a monster does not establish audible playback.
+Monster walk mode is 2 (WL). Mode 1 is neutral. For player death the
 mode-zero callback at 0x49fc28 reads a unit type and GUID. The 0x0D
 stop handler supplied coordinates in these fields. Use the 16-byte 0x10
 unit-target handler at 0x2e6ff0 with player GUID at 2, mode zero at 6,
@@ -968,6 +971,16 @@ the cumulative level penalty. Deploy the host and engine together and keep
 CubeMain row ordering stable for saved crafts. The engine rolls fixed
 modifiers after the affixes using the saved seed. Equip checks include the
 base type, quality, affixes, crafting, socket contents and tier penalties.
+
+### Unit speeds (v0.18.5)
+
+Send the base percentages for ItemStatCost 67, 68 and 69 (movement,
+attack and other animation rates) as 100 on character initialization
+and after 0xAC monster assignment. Local 0x1E carries stat, value and
+parameter as u16 fields. For monsters 0x9F uses u16 stat at 1, GUID at 3
+and u16 value at 7. Byte variants 0x9E and 0xA1 put the value at 1,
+u16 stat at 2 and GUID at 4 (0x2eeaa8 and 0x2eead4). Only send these
+updates after the room guard has accepted the assignment.
 
 ### Frame delivery and life updates (v0.18.1)
 
