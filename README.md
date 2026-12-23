@@ -29,6 +29,15 @@ OpenPak's Battle.net Server.
 | Gateway | `v1.rpc.battle.net` WebSocket RPC logon (including `bgs.protocol.leaderboard.v1.client.LeaderboardService`), and D2R-services at `/OSI/v2/rpc/client` (character roster, Game List, GameCreate/Join/Detail, ConvertCharacter, Ladder seasons & leaderboard metadata, site ping list) | TCP 21501 |
 | Game server | Diablo II game server (`d2gs.battle.net`): five-act simulation via clean-room `/d2engine` (when `BATTLENET_D2_DATA_DIR` is mounted) with automatic social Act I town fallback, roster/party (`5B`/`4F`/`8B`-`8D`), emote shouts (`3D`->`2C`), Personal Stash & item persistence, bidirectional Town Portals (`51`/`60`/`82`), hireable/revivable Mercenaries (`4E`/`4F`/`81`/`9B`), and Postgres character progression | TCP 21503 |
 
+## Hosted gameplay
+
+Deploy the gateway and engine from the same release. The v0.13.0 join
+record carries difficulty-specific quest stages, Hardcore status and earned
+resistance rewards. The engine handles corpse recovery, spell costs, quest
+interactions, lighting, merchant rates and healing-well resets. See
+[gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for the packet
+layout, current limits and integration tests.
+
 ## Run
 
 ```sh

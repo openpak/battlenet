@@ -844,6 +844,10 @@ pub const CorpseExplosionHit = struct { min: i32 = 0, max: i32 = 0, rolled: i32 
 
 pub fn corpseExplosion(skills: *const Skills, book: SkillBook, level: i32, corpse_maxhp: i32, caster_level: i32, corpse_level: i32, seed: *Seed) CorpseExplosionHit {
     const ce = skills.idByName("Corpse Explosion") orelse return .{};
+    return corpseExplosionFor(skills, ce, book, level, corpse_maxhp, caster_level, corpse_level, seed);
+}
+
+pub fn corpseExplosionFor(skills: *const Skills, ce: u16, book: SkillBook, level: i32, corpse_maxhp: i32, caster_level: i32, corpse_level: i32, seed: *Seed) CorpseExplosionHit {
     var lo: i32 = @intCast(@divTrunc(@as(i64, corpse_maxhp) * skills.evalCalc(book, 0, ce, level, "calc1"), 100));
     var hi: i32 = @intCast(@divTrunc(@as(i64, corpse_maxhp) * skills.evalCalc(book, 0, ce, level, "calc2"), 100));
     var rolled = if (hi > lo) lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo)))) else lo;

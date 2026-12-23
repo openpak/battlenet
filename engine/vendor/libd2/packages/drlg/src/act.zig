@@ -767,6 +767,11 @@ fn placementSeed(act_no: i64, init_seed: u32) rng.Seed {
     return s;
 }
 
+// The last pre-roll in Act II selects the tomb containing the orifice.
+pub fn bossTomb(seed: u32) u16 {
+    return @intCast(66 + placementSeed(1, seed).low % 7);
+}
+
 // public API
 
 /// A built act: derived world coords for every graph-placed level, plus the

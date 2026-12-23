@@ -865,12 +865,10 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 ## Switch v3.4 (`v1.0.35.0`) wire adapter notes (`v0.10.18`–`v0.10.20`)
 
-- **Controller quick-equip / quick-unequip:** Switch D2R sends `C2S 0x56` (21 B: `itemId@1`,
-  `bodyLoc@17`) for hold-A quick-equip and `C2S 0x58` (21 B: `itemId@1`, `bodyLoc@9` or `@13`)
-  for hold-A quick-unequip instead of legacy `0x1A`/`0x1C`. The server translates them to
-  `1.14d 0x1A`/`0x1C` for `/d2engine` and emits v3.4 `S2C 0x9D` (`action=0x06` equip,
-  `action=0x08` unequip, `action=0x04` container placement). `C2S 0x43` (9 B) is a client
-  entity-refresh probe during `LoadAct` and must be ignored rather than forwarded as `0x13`.
+- **Controller equipment** uses 0x56 for quick equip and 0x58 for quick unequip.
+  At 0x3bc638 the Switch sender writes the item GUID at +1 and packed x/y at
+  +17. The gateway translates unequip to 0x18 with inventory coordinates.
+  The engine uses the GUID to locate equipment. 0x43 dispatches by unit type.
 - **Multi-act Waypoint tabs (`S2C 0x28`):** D2R's Waypoint UI gates Act II–V tabs on quest
   completion state delivered by `S2C 0x28` (`QuestUpdate`, 103 B) rather than `0x52` alone.
   Sending `0x28` alongside `0x52` in `engineJoinBurst`, `joinBurst`, and `dispatchEngineLevelRooms`
@@ -941,7 +939,39 @@ on a Switch as a separate step.
 - Leaderboard method 16 takes the board ID, club ID and continuation in fields
   1–3. The response carries up to 100 ranks in field 1 and a continuation in
   field 2. Positions remain relative to the global board.
-- The legacy darkness handler at Switch v1.0.34.0 address 0x2e95e0 returns
-  immediately (AArch64 bytes c0 03 5f d6). Lighting and weather remain
-  unverified. Idle monsters wake near players after movement and warps.
-  Map allocation remains level-based.
+- Idle monsters wake near players after movement and warps.
+
+### Hosted gameplay in v0.13.0
+
+- Switch v1.0.34.0 handles 0x53 at 0x2e9470. The earlier reference to
+  0x2e95e0 used the adjacent dispatch entry. The 10-byte message carries
+  little-endian phase and angle at +1 and +5 and a flag at +9. The engine
+  uses the six phase boundaries from 0x1dab370 and the alternate table at
+  0x1dab3b8 during Tainted Sun. The 1,500-frame cadence and eclipse timing
+  are approximations. No separate precipitation command has been confirmed.
+- The join flags after the name encode starter items in bit 0, Hardcore
+  in bit 1, presence of the 48-byte stage vector in bit 2 and the count of
+  rescued Anya rewards in bits 3–4. The 96 quest bytes precede the stage
+  vector. Skill triples follow it. Event 6 reports the slot and accumulated
+  stage bits. Existing saves start with empty stages and retain completions.
+- Cain uses the tree, Akara, five stones, the gibbet and Akara again. The
+  staff holder uses the Act II placement roll. Diablo appears after five
+  distinct seals. Clearing the throne opens the Worldstone Chamber. Missing
+  presets use fallback placement near the entrance. Quest items use stage
+  flags. Some item rewards, dialogue, minion packs and skill effects still
+  differ from retail.
+- Regular characters retain ownership of gear while a corpse is active.
+  Equipment bonuses return within four subtiles and line of sight or on
+  rejoin. The server tracks one corpse per character. Hardcore cannot revive.
+- NPC multipliers use units of 1/1024. Base cost and durability determine
+  repairs. Gambling uses six offers with magic affix rolls. Full equipment
+  stock, quality odds and affix-dependent prices remain approximate.
+- Distant monsters release their AI timers. Empty levels retain player drops,
+  corpses and portals. Generated gold expires after ten minutes and rolled
+  loot after thirty. The final level leaving an act releases its map cache.
+  Collision memory within an active act is still shared.
+- TestCampaignStages exercises generated maps with a synthetic character,
+  including repeated turn-in and seal activation. TestCastCostsAndLight,
+  TestRecoverGear, TestQuestVendorDiscount and TestEclipseAndDifficulty
+  cover hosted state and packet output. These tests do not check rendering
+  or audio playback.

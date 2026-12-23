@@ -258,6 +258,12 @@ func serveGame(conn net.Conn) {
 			if burstSent && len(pkt) >= 9 {
 				skillID := binary.LittleEndian.Uint16(pkt[1:3])
 				hand := pkt[4]
+				worldsMu.Lock()
+				known := skillID < 6 || player.char.Skills[skillID] != 0
+				worldsMu.Unlock()
+				if !known {
+					continue
+				}
 				if engJoin != nil {
 					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 						engineClientCmd(player.world.gameID, player.connID, raw)

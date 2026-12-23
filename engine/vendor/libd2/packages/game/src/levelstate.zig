@@ -115,6 +115,7 @@ pub const GroundEffect = struct {
 
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
+    seals: u5 = 0,
     den_started: bool = false,
     sleeping: std.AutoHashMapUnmanaged(u32, void) = .empty,
     level_id: u16,

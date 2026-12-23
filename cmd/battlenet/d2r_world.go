@@ -1173,6 +1173,23 @@ func dispatchEngineEvent(ev engineEvent) {
 		p.broadcastGame(buildPlayerInGame5B(p.id, p.class, p.name, level, party), true)
 		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 		emitD2RLevelUp(p.subject, p.charID, newLvl)
+	case engEventStage:
+		if ev.Arg1 >= 48 || ev.Arg2 > 255 {
+			return
+		}
+		worldsMu.Lock()
+		p.char.QuestStages[p.world.difficulty][ev.Arg1] |= byte(ev.Arg2)
+		worldsMu.Unlock()
+		charMu.Lock()
+		for i := range charRosters[p.subject] {
+			ch := &charRosters[p.subject][i]
+			if ch.ID == p.charID {
+				ch.QuestStages[p.world.difficulty][ev.Arg1] |= byte(ev.Arg2)
+				saveCharactersLocked()
+				break
+			}
+		}
+		charMu.Unlock()
 	case engEventQuest:
 		if ev.Arg1 >= 48 || ev.Arg2 > 65535 {
 			return
@@ -1184,6 +1201,10 @@ func dispatchEngineEvent(ev engineEvent) {
 		worldsMu.Unlock()
 		updateCharacterQuests(p.subject, p.charID, c.Quests, c.Progression, p.world.difficulty)
 		if snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap); ok {
+			p.applySnapshot(snap)
+			worldsMu.Lock()
+			c = p.char
+			worldsMu.Unlock()
 			saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 		}
 		p.send(buildQuestList52(c.Quests))

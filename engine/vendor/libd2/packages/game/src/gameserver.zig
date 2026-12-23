@@ -168,7 +168,23 @@ pub const Client = struct {
     last_hp: i32 = -1,
     last_mana: i32 = -1,
     starter_received: bool = false,
+    hardcore: bool = false,
+    corpse_id: u32 = 0,
+    corpse_level: u16 = 0,
+    corpse_x: i32 = 0,
+    corpse_y: i32 = 0,
+    corpse_visible: bool = false,
+    mana_fraction: i64 = 0,
+    next_cast: u64 = 0,
+    light_phase: u8 = 255,
+    pickup_target: u32 = 0,
+    pickup_until: u64 = 0,
+    stages: [48]u8 = @splat(0),
+    pending_quests: u64 = 0,
+    dirty_stages: u64 = 0,
+
     active_npc: u32 = 0,
+    shop_codes: [6][4]u8 = undefined,
     shop: [6]u32 = @splat(0),
     gambling: bool = false,
     pending_loadact: bool = false,
@@ -250,6 +266,88 @@ pub const Client = struct {
     charname_len: u8 = 0,
     quests: sim.QuestState = .{},
 
+    pub fn advance(self: *Client, slot: u6, bits: u8) void {
+        if (self.quests.isDone(slot) or self.stages[slot] & bits == bits) return;
+        self.stages[slot] |= bits;
+        self.dirty_stages |= @as(u64, 1) << slot;
+    }
+    fn finish(self: *Client, slot: u6, requires: u8) void {
+        if (!self.quests.isDone(slot) and self.stages[slot] & requires == requires) self.pending_quests |= @as(u64, 1) << slot;
+    }
+    fn questObject(self: *Client, id: i32) void {
+        switch (id) {
+            30 => if (self.level_id == 5) {
+                self.advance(4, 1);
+            },
+            17...21 => if (self.level_id == 4 and self.stages[4] & 3 == 3) {
+                self.advance(4, @as(u8, 4) << @intCast(id - 17));
+            },
+            26 => if (self.level_id == 38) {
+                self.advance(4, 128);
+            },
+            108 => if (self.level_id == 28) {
+                self.advance(3, 1);
+            },
+            354 => if (self.level_id == 60) {
+                self.advance(10, 1);
+            },
+            356 => if (self.level_id == 64) {
+                self.advance(10, 2);
+            },
+            149 => if (self.level_id == 61) {
+                self.advance(10, 4);
+                self.finish(11, 0);
+            },
+            152 => if (self.level_id >= 66 and self.level_id <= 72) {
+                self.finish(10, 7);
+            },
+            193 => if (self.level_id == 94) {
+                self.advance(17, 1);
+            },
+            251 => if (self.level_id == 78) {
+                self.advance(19, 1);
+            },
+            405...407 => switch (self.level_id) {
+                85 => self.advance(18, 1),
+                91 => self.advance(18, 2),
+                93 => self.advance(18, 4),
+                else => {},
+            },
+            404 => if (self.level_id == 83) {
+                self.finish(18, 15);
+            },
+            376 => if (self.level_id == 107) {
+                self.finish(27, 3);
+            },
+            558 => if (self.level_id == 114) {
+                if (self.stages[37] & 2 != 0) self.advance(37, 4) else self.advance(37, 1);
+            },
+            else => {},
+        }
+    }
+    fn questNpc(self: *Client, id: u32) void {
+        switch (id) {
+            148 => {
+                if (self.stages[4] & 1 != 0) self.advance(4, 2);
+                self.finish(4, 128);
+            },
+            154 => self.finish(3, 1),
+            254 => {
+                self.finish(17, 1);
+                self.finish(20, 2);
+            },
+            255 => self.finish(19, 3),
+            264 => if (self.stages[20] & 1 != 0) {
+                self.advance(20, 2);
+            },
+            513 => {
+                if (self.stages[37] & 1 != 0) self.advance(37, 2);
+                self.finish(37, 4);
+            },
+            515 => self.finish(36, 7),
+            else => {},
+        }
+    }
     pub fn account(self: *const Client) []const u8 {
         return self.account_buf[0..self.account_len];
     }
@@ -425,7 +523,7 @@ pub const GameInstance = struct {
 
     /// Optional hook fired whenever a monster dies (class_id, mlvl, level_id, x, y).
     on_den_cleared: ?*const fn (?*anyopaque, i32) void = null,
-    on_monster_death: ?*const fn (ctx: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32) void = null,
+    on_monster_death: ?*const fn (ctx: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32, unique: bool) void = null,
     event_ctx: ?*anyopaque = null,
 
     mutex: SpinLock = .{},
@@ -487,6 +585,84 @@ pub const GameInstance = struct {
         return &self.world.?;
     }
 
+    fn objectivePoint(ls: *LevelState, i: usize, mask: u16) drlg.Point {
+        const x = ls.entry_x + 10 + @as(i32, @intCast(i % 3)) * 6;
+        const y = ls.entry_y + 8 - @as(i32, @intCast(i / 3)) * 12;
+        return ls.freeNear(x, y, mask, 32) orelse ls.freeNear(ls.entry_x, ls.entry_y, mask, 16) orelse .{ .x = x, .y = y };
+    }
+
+    // Some generated layouts lack the preset room or its superunique placement.
+    // Keep native placements, filling only missing objectives on walkable subtiles.
+    fn ensureObjectives(self: *GameInstance, ls: *LevelState) !void {
+        const objects: []const i32 = switch (ls.level_id) {
+            4 => &.{ 17, 18, 19, 20, 21 },
+            5 => &.{30},
+            38 => &.{ 26, 60 },
+            109, 121 => &.{60},
+            28 => &.{108},
+            60 => &.{354},
+            61 => &.{149},
+            64 => &.{356},
+            54 => &.{298},
+            66...72 => if (ls.level_id == drlg.bossTomb(self.seed)) &.{152} else &.{},
+            74 => &.{357},
+            78 => &.{251},
+            83 => &.{404},
+            85 => &.{405},
+            91 => &.{406},
+            93 => &.{407},
+            94 => &.{193},
+            107 => &.{376},
+            108 => &.{ 392, 393, 394, 395, 396 },
+            114 => &.{558},
+            else => &.{},
+        };
+        const monsters: []const i32 = switch (ls.level_id) {
+            17 => &.{267},
+            25 => &.{45},
+            37 => &.{156},
+            49 => &.{229},
+            73 => &.{211},
+            74 => &.{250},
+            83 => &.{ 345, 346, 347 },
+            102 => &.{242},
+            105 => &.{256},
+            107 => &.{409},
+
+            110 => &.{479},
+            111 => &.{ 434, 434, 434 },
+            120 => &.{ 540, 541, 542 },
+            124 => &.{526},
+            132 => &.{544},
+            else => &.{},
+        };
+        for (objects, 0..) |id, i| {
+            for (ls.objects.items) |o| {
+                if ((o.class_id == id and id != 60) or (id >= 405 and id <= 407 and o.class_id >= 405 and o.class_id <= 407)) break;
+            } else {
+                const pt = objectivePoint(ls, i, PLAYER_MASK);
+                try ls.objects.append(self.gpa, .{ .guid = self.allocGuid(), .class_id = id, .x = pt.x, .y = pt.y, .portal_dest_level = if (id == 60) switch (ls.level_id) {
+                    109 => 121,
+                    121 => 109,
+                    else => 4,
+                } else 0 });
+            }
+        }
+        for (monsters, 0..) |id, i| {
+            var it = ls.units.valueIterator();
+            var count: usize = 0;
+            while (it.next()) |mob| {
+                if (mob.class_id != id) continue;
+                if ((id == 45 or id == 479 or (id >= 345 and id <= 347)) and !mob.quest_unique) continue;
+                count += 1;
+            }
+            if (count > if (id == 434) i else @as(usize, 0)) continue;
+            const pt = objectivePoint(ls, i + 3, MONSTER_MASK);
+            const guid = self.spawnHostileMonster(ls, ls.level_id, id, pt.x, pt.y);
+            if (ls.units.getPtr(guid)) |mob| mob.quest_unique = id != 434;
+        }
+    }
+
     pub fn ensureLevel(self: *GameInstance, level_id: u16) !*LevelState {
         if (self.levels.get(level_id)) |ls| return ls;
 
@@ -509,6 +685,7 @@ pub const GameInstance = struct {
         errdefer ls.deinit(self.gpa);
 
         for (pop.spawns) |spawn| {
+            if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue; // released by the fifth seal
             const guid = self.allocGuid();
             const u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
             try ls.units.put(self.gpa, guid, u);
@@ -563,8 +740,7 @@ pub const GameInstance = struct {
 
         // Instantiate this level's seeded objects (shrines/chests/wells/doors/waypoints).
         // Faithful class id + world-subtile position from the DRLG object population; their
-        // footprints are already stamped blocked in the path grid. State machines (object
-        // timers) are not armed yet — see the EVENT object-timer TODO.
+        // footprints are already blocked in the path grid. Interaction arms reset timers.
         self.ensureShrineTables() catch {};
         for (pop.objects) |o| {
             const guid = self.allocGuid();
@@ -592,6 +768,7 @@ pub const GameInstance = struct {
             try ls.objects.append(self.gpa, wo);
         }
 
+        try self.ensureObjectives(ls);
         try self.levels.put(self.gpa, level_id, ls);
         return ls;
     }
@@ -870,6 +1047,38 @@ pub const GameInstance = struct {
         self.tickPoison(); // deal each active poison DoT's per-frame damage; drop it when it runs out
         self.tickCurses(); // count down each enemy's curse; lift the debuff on expiry
 
+        for (self.clients.items) |c| {
+            const zone = self.levels.get(c.level_id) orelse continue;
+            const player = zone.units.getPtr(c.player_guid) orelse continue;
+            if (!player.isAlive()) {
+                c.pickup_target = 0;
+                if (!c.hardcore and c.learned != null and c.corpse_id == 0 and c.equipped.count() > 0 and !isTownLevelId(c.level_id)) {
+                    c.corpse_id = self.allocGuid();
+                    c.corpse_level = c.level_id;
+                    c.corpse_x = player.x;
+                    c.corpse_y = player.y;
+                    var gear = c.equipped.iterator();
+                    while (gear.next()) |eq| {
+                        self.applyItemMods(player, eq.value_ptr, false);
+                        self.emitOwnedItem(c, 0x08, eq.value_ptr, 1, eq.key_ptr.*, 0);
+                    }
+                    player.setLife(0);
+                }
+                continue;
+            }
+            if (c.learned != null and player.get(.mana) < player.get(.maxmana)) {
+                c.mana_fraction += @max(0, player.get(.maxmana));
+                const gain: i32 = @intCast(@divTrunc(c.mana_fraction, 3000));
+                c.mana_fraction = @rem(c.mana_fraction, 3000);
+                player.set(.mana, @min(player.get(.maxmana), player.get(.mana) + gain));
+            }
+            if (c.pickup_target != 0) {
+                const target = c.pickup_target;
+                c.pickup_target = 0;
+                if (self.tick_count < c.pickup_until) self.pickUpItem(c, zone, .{ .guid = target, .unit_type = 4 }) else _ = zone.targets.remove(c.player_guid);
+            }
+            if (c.corpse_id != 0 and c.corpse_level == c.level_id and @abs(player.x - c.corpse_x) <= 4 and @abs(player.y - c.corpse_y) <= 4 and zone.hasLineOfSight(player.x, player.y, c.corpse_x, c.corpse_y)) self.recoverGear(c, player);
+        }
         self.updateClients(writeFn); //     UpdateClients            @0x52d440
 
         lit = self.levels.valueIterator();
@@ -882,18 +1091,23 @@ pub const GameInstance = struct {
         self.freeUnusedItems(); //          FreeUnusedItems (self-gates ~1500f) @0x52d310
     }
 
-    // --- ServerGameLoop steps we do not model yet (stubs) --------------------
+    fn recoverGear(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        var gear = c.equipped.iterator();
+        while (gear.next()) |eq| {
+            self.applyItemMods(player, eq.value_ptr, true);
+            self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
+        }
+        if (c.corpse_visible) {
+            var buf: [6]u8 = undefined;
+            self.queueToClient(c, (sc.RemoveObject{ .unit_type = 0, .guid = c.corpse_id }).encode(&buf));
+        }
+        c.corpse_visible = false;
+        c.corpse_id = 0;
+        c.corpse_level = 0;
+    }
 
-    /// UpdateActEnvironments @0x52d7b0 — per-act weather / day-night / global light
-    /// advance. TODO: no environmental state modelled yet.
+    /// The client uses six lighting intervals. Synchronize on entry and transitions.
     fn updateActEnvironments(self: *GameInstance) void {
-        // DRLGENV_UpdateCycleIndex @0x61c040 advances the per-act environment cycle each tick; on a
-        // cycle transition the engine recalculates equipped-item states (ITEMS_RecalcEquippedItemStates
-        // @0x55dbc0 -> S->C 0x48) and sends the cosmetic 0x53 Darkness. For the standalone the recalc is
-        // a DETERMINISTIC net-zero re-application (no time-conditional stats and no requirement-disable
-        // model yet), and the light/darkness is client-cosmetic — so we advance the cycle and re-apply
-        // equipped mods on the cycle cadence to keep the structure faithful and safe. The exact day/night
-        // period + the 0x48/0x53 packets are documented follow-ups.
         self.env_ticks += 1;
         if (self.env_ticks % ENV_CYCLE_FRAMES != 0) return;
         for (self.clients.items) |c| self.recalcEquippedItems(c);
@@ -907,6 +1121,7 @@ pub const GameInstance = struct {
     /// the player. Deterministic (same item seed) so remove+re-add nets zero today; the structure is in
     /// place for when time-conditional stats / requirement-disabling arrive.
     fn recalcEquippedItems(self: *GameInstance, c: *Client) void {
+        if (c.corpse_id != 0) return;
         const ls = self.levels.get(c.level_id) orelse return;
         const player = ls.units.getPtr(c.player_guid) orelse return;
         var it = c.equipped.valueIterator();
@@ -922,6 +1137,12 @@ pub const GameInstance = struct {
         _ = self;
     }
 
+    fn wakeMonster(self: *GameInstance, ls: *LevelState, id: u32) void {
+        if (!ls.sleeping.contains(id)) return;
+        ls.timers.trigger(self.gpa, id, @backingInt(sim.UnitType.monster), .aithink) catch return;
+        _ = ls.sleeping.remove(id);
+    }
+
     /// Wake the destination immediately after a warp or a move across a room boundary.
     fn initNewRooms(self: *GameInstance, ls: *LevelState) void {
         if (ls.sleeping.count() == 0) return;
@@ -935,7 +1156,7 @@ pub const GameInstance = struct {
             var it = ls.ai.keyIterator();
             while (it.next()) |id| {
                 const m = ls.units.getPtr(id.*) orelse continue;
-                if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) _ = ls.sleeping.remove(id.*);
+                if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) self.wakeMonster(ls, id.*);
             }
         }
     }
@@ -1000,16 +1221,27 @@ pub const GameInstance = struct {
         var levels = self.levels.valueIterator();
         while (levels.next()) |entry| {
             const ls = entry.*;
-            ls.sleeping.clearRetainingCapacity();
+            // Sleeping monsters retain their health timers but release their AI timer.
             var mobs = ls.ai.keyIterator();
             while (mobs.next()) |guid| {
                 const m = ls.units.getPtr(guid.*) orelse continue;
-                if (m.isPet()) continue;
+                if (m.isPet() or !m.isAlive()) continue;
                 for (self.clients.items) |c| {
                     if (c.level_id != ls.level_id) continue;
                     const p = ls.units.getPtr(c.player_guid) orelse continue;
-                    if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) break;
+                    if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) {
+                        self.wakeMonster(ls, guid.*);
+                        break;
+                    }
                 } else ls.sleeping.put(self.gpa, guid.*, {}) catch {};
+            }
+            const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+            var i: usize = 0;
+            while (i < timers.items.len) {
+                const timer = timers.items[i];
+                if (timer.timer_type == .aithink and ls.sleeping.contains(timer.unit_guid)) {
+                    _ = timers.swapRemove(i);
+                } else i += 1;
             }
         }
     }
@@ -1027,7 +1259,7 @@ pub const GameInstance = struct {
         while (lit.next()) |e| {
             const ls = e.value_ptr.*;
             const occupied = for (self.clients.items) |c| {
-                if (c.level_id == ls.level_id or (c.tp_field_guid != 0 and (c.tp_field_level == ls.level_id or c.tp_town_level == ls.level_id))) break true;
+                if (c.level_id == ls.level_id or c.corpse_level == ls.level_id or (c.tp_field_guid != 0 and (c.tp_field_level == ls.level_id or c.tp_town_level == ls.level_id))) break true;
             } else false;
             // Do not discard loot or a return portal while another level is active.
             if (occupied or ls.ground_items.items.len != 0) {
@@ -1047,6 +1279,13 @@ pub const GameInstance = struct {
             if (self.levels.fetchRemove(lid)) |kv| {
                 kv.value.deinit(self.gpa);
                 self.gpa.destroy(kv.value);
+                if (self.world) |*world| {
+                    const act = world.actOf(lid);
+                    var keys = self.levels.keyIterator();
+                    while (keys.next()) |key| {
+                        if (world.actOf(key.*) == act) break;
+                    } else world.releaseAct(act);
+                }
             }
         }
     }
@@ -1101,11 +1340,7 @@ pub const GameInstance = struct {
                     .statregen => self.gi.statRegen(self.ls, u), // PLAYEREVENT STATREGEN
                     else => {},
                 },
-                // Object timers (OBJECTEVENT_DefaultCallback @0x586ad0): eD2ObjectAnimMode
-                // 0 Neutral/1 Operating/2 Opened/3-7 Special; trap 3-state (idle/armed/fired)
-                // reschedule +25 active / +15 idle; door toggle; day/night +1000/+600. TODO —
-                // no objects are spawned into the world yet (next increment surfaces them).
-                // Item/missile timers likewise route here once modelled.
+                // Object callbacks are handled before the unit lookup.
                 else => {},
             }
             return true;
@@ -1211,8 +1446,11 @@ pub const GameInstance = struct {
             for (c.stash.items) |*si| {
                 self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 5);
             }
+            c.light_phase = 255;
+            c.corpse_visible = false;
             var eq_it = c.equipped.iterator();
             while (eq_it.next()) |eq| {
+                if (c.corpse_id != 0) break;
                 self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
             }
         }
@@ -1220,6 +1458,38 @@ pub const GameInstance = struct {
         const px = if (ls.units.getPtr(c.player_guid)) |pu| pu.x else c.x;
         const py = if (ls.units.getPtr(c.player_guid)) |pu| pu.y else c.y;
 
+        if (c.learned != null) {
+            const phase: u8 = @intCast((self.env_ticks / ENV_CYCLE_FRAMES + 2) % 6);
+            if (ls.level_id == 44) c.advance(11, 1);
+            const eclipse = ls.level_id >= 40 and ls.level_id <= 74 and c.stages[11] != 0 and !c.quests.isDone(11);
+            const state = phase + @as(u8, if (eclipse) 6 else 0);
+            if (c.light_phase != state) {
+                const angle = if (eclipse) [_]u32{ 300, 0, 60, 120, 180, 240 } else [_]u32{ 320, 340, 0, 160, 180, 200 };
+                var light: [10]u8 = @splat(0);
+                light[0] = 0x53;
+                std.mem.writeInt(u32, light[1..5], phase, .little);
+                std.mem.writeInt(u32, light[5..9], angle[phase], .little);
+                light[9] = @intFromBool(eclipse);
+                pw.appendBytes(&light);
+                c.light_phase = state;
+            }
+        }
+        if (c.corpse_id != 0 and c.corpse_level == c.level_id and !c.corpse_visible and inRange(px, py, c.corpse_x, c.corpse_y)) {
+            if (ls.units.getPtr(c.player_guid)) |p| {
+                if (p.isAlive()) {
+                    var body = sc.CreatePlayer{ .guid = c.corpse_id, .class_id = @intCast(std.math.clamp(p.class_id, 0, 6)), .x = clampU16(c.corpse_x), .y = clampU16(c.corpse_y) };
+                    body.setName(c.charname());
+                    pw.add(body);
+                    var link: [10]u8 = @splat(0);
+                    link[0] = 0x74;
+                    link[1] = 1;
+                    std.mem.writeInt(u32, link[2..6], c.player_guid, .little);
+                    std.mem.writeInt(u32, link[6..10], c.corpse_id, .little);
+                    pw.appendBytes(&link);
+                    c.corpse_visible = true;
+                }
+            }
+        }
         // Exits: known units gone/dead/out of range.
         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
         defer to_remove.deinit(self.gpa);
@@ -1350,6 +1620,7 @@ pub const GameInstance = struct {
         for (ls.objects.items) |*o| {
             if (o.class_id < 1 or o.class_id > 572) continue;
             if (!inRange(px, py, o.x, o.y)) continue;
+            if (o.portal_dest_level == 121 and !c.quests.isDone(37)) continue;
             if (c.known_objects.contains(o.guid)) continue;
             if (o.class_id == 59 and o.portal_dest_level != 0) {
                 self.emitPortalPackets(pw, o);
@@ -1360,7 +1631,8 @@ pub const GameInstance = struct {
                     .class_id = @truncate(@as(u32, @bitCast(o.class_id))),
                     .x = clampU16(o.x),
                     .y = clampU16(o.y),
-                    .state = if (o.operate_fn == 23) 2 else o.anim_mode,
+                    .state = if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
+                    .interaction = @truncate(o.portal_dest_level),
                 });
             }
             c.known_objects.put(self.gpa, o.guid, {}) catch {};
@@ -1537,6 +1809,11 @@ pub const GameInstance = struct {
         const ls = self.levels.get(c.level_id) orelse return n;
         const actor = ls.units.getPtr(c.player_guid) orelse return n;
         if (!actor.isAlive()) return n;
+        if (c.corpse_id != 0) switch (op) {
+            .equip_item, .unequip_item, .swap_body, .repair => return n,
+            else => {},
+        };
+        if (op == .walk_to_location or op == .run_to_location or op == .walk_to_entity or op == .run_to_entity) c.pickup_target = 0;
 
         switch (op) {
             .walk_to_location, .run_to_location => {
@@ -1557,6 +1834,9 @@ pub const GameInstance = struct {
             },
             .select_skill => {
                 const cmd = cs.SelectSkill.decode(buf) catch return n;
+                if (c.learned) |book| {
+                    if (cmd.skill_id >= 6 and book.get(cmd.skill_id) == 0) return n;
+                }
                 if (cmd.left) c.left_skill = cmd.skill_id else c.right_skill = cmd.skill_id;
             },
             .left_skill_on_entity, .right_skill_on_entity => {
@@ -1605,6 +1885,7 @@ pub const GameInstance = struct {
                 const cmd = cs.InteractWithEntity.decode(buf) catch return n;
                 for (ls.warps.items) |w| {
                     if (w.guid == cmd.guid) {
+                        if (ls.level_id == 131 and w.dest_level == 132 and !ls.baal_spawned) return n;
                         self.warpClient(c, w.dest_level);
                         return n;
                     }
@@ -1613,6 +1894,7 @@ pub const GameInstance = struct {
                     c.active_npc = cmd.guid;
                     c.shop = @splat(0);
                     if (ls.units.getPtr(cmd.guid)) |npc| {
+                        if (@abs(actor.x - npc.x) <= 24 and @abs(actor.y - npc.y) <= 24) c.questNpc(npc.class_id);
                         switch (npc.class_id) {
                             148, 178, 255, 405, 513 => {
                                 actor.setLife(actor.get(.maxhp));
@@ -1633,6 +1915,7 @@ pub const GameInstance = struct {
             },
             .pick_up_item => {
                 const cmd = cs.PickUpItem.decode(buf) catch return n;
+                c.pickup_until = self.tick_count + 125;
                 self.pickUpItem(c, ls, cmd);
             },
             .to_cursor => {
@@ -1709,7 +1992,14 @@ pub const GameInstance = struct {
                 var cost: i32 = 0;
                 var it = c.equipped.valueIterator();
                 while (it.next()) |si| {
-                    if (item_id == 0xffffffff or item_id == si.guid) cost += si.wear;
+                    if (si.wear == 0 or (item_id != 0xffffffff and item_id != si.guid)) continue;
+                    self.ensureItemTables() catch return n;
+                    const tables = &self.item_tables.?;
+                    const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return n;
+                    const tbl = tables.itemTable(ref.table);
+                    const denom = 1024 * @max(@as(i64, 1), tbl.int(ref.row, "durability"));
+                    const amount = tbl.int(ref.row, "cost") * online.merchants[smith.class_id].repair * si.wear;
+                    cost += @intCast(@max(1, @divTrunc(amount + denom - 1, denom)));
                 }
                 const paid = cost == 0 or self.spendGold(c, ls, cost);
                 if (paid) {
@@ -1863,7 +2153,9 @@ pub const GameInstance = struct {
             }
         }
 
+        c.pickup_target = 0;
         c.level_id = dest_level;
+        if (dest_level == 74) c.finish(12, 0);
         c.awake_level = 0;
         c.x = dest_x;
         c.y = dest_y;
@@ -1875,8 +2167,8 @@ pub const GameInstance = struct {
 
     /// Pickup adjacency in subtiles. SERVER_InteractOrPick @0x548b00's UNIT_ITEM branch
     /// only picks up when GetDistanceBetweenUnits < 5 AND no wall/door between; the outer
-    /// <0x33 gate just means "walk toward it first" (that path-then-pick chain is TODO —
-    /// we apply immediately when already within 5). Our distance is Euclidean over
+    /// gate allows a bounded approach. The hosted pickup tolerance is wider to
+    /// accommodate position updates. Our distance is Euclidean over
     /// subtiles, an approximation of the engine's metric.
     const PICKUP_RANGE: i32 = 12;
 
@@ -1897,7 +2189,16 @@ pub const GameInstance = struct {
         // Adjacency: engine requires distance < 5 (reject at >= 5).
         const dx = player.x - gi.x;
         const dy = player.y - gi.y;
-        if (@as(i64, dx) * dx + @as(i64, dy) * dy >= PICKUP_RANGE * PICKUP_RANGE) return;
+        const dist = @as(i64, dx) * dx + @as(i64, dy) * dy;
+        if (dist >= PICKUP_RANGE * PICKUP_RANGE) {
+            if (dist < 51 * 51 and ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) {
+                ls.targets.put(self.gpa, c.player_guid, .{ .x = gi.x, .y = gi.y }) catch return;
+                c.pickup_target = gi.guid;
+            }
+            return;
+        }
+        if (dist > 0 and !ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) return;
+        if (c.pickup_target == cmd.guid) c.pickup_target = 0;
 
         var scratch: [16]u8 = undefined;
         if (gi.is_gold) {
@@ -2018,7 +2319,7 @@ pub const GameInstance = struct {
     /// Objects.txt OperateFn. Modelled families: lootables (1 casket / 3 urn / 4 chest)
     /// open once and roll their drop; doors (8) toggle open/close; shrines (2) grant their
     /// rolled Shrines.txt effect (Refill tops life+mana) and schedule a reset event
-    /// nResetTimeInMins later; wells (22) flip to Operating (their refill is still TODO).
+    /// nResetTimeInMins later; wells (22) reset after 750 frames.
     /// Every mode change is broadcast to the level via ObjectState 0x0E; the engine
     /// routes that through UNITFLAG_DOUPDATE -> PacketUpdateForClient @0x581ad0.
     fn operateObject(self: *GameInstance, c: *Client, ls: *LevelState, o: *WorldObject) void {
@@ -2038,6 +2339,51 @@ pub const GameInstance = struct {
         // (walls block sight too), so we ray-cast walkability between the two — a faithful approximation.
         if (!ls.hasLineOfSight(player.x, player.y, o.x, o.y)) return;
 
+        if (o.class_id == 60 and o.portal_dest_level != 0) {
+            if (o.portal_dest_level == 121 and !c.quests.isDone(37)) return;
+            self.warpClient(c, o.portal_dest_level);
+            return;
+        }
+        if (ls.level_id == 54 and o.class_id == 298) {
+            self.warpClient(c, 74);
+            return;
+        }
+        if (ls.level_id == 74 and o.class_id == 357 and c.quests.isDone(13)) {
+            self.warpClient(c, 46);
+            return;
+        }
+        if (o.class_id == 152 and ls.level_id != drlg.bossTomb(self.seed)) return;
+        if (ls.level_id == 108 and o.class_id >= 392 and o.class_id <= 396) {
+            const bit = @as(u5, 1) << @intCast(o.class_id - 392);
+            if (ls.seals & bit != 0) return;
+            if (ls.seals | bit == 31) {
+                const pt = objectivePoint(ls, 4, MONSTER_MASK);
+                if (self.spawnHostileMonster(ls, 108, 243, pt.x, pt.y) == 0) return;
+            }
+            ls.seals |= bit;
+            o.anim_mode = 2;
+            self.broadcastObjectState(ls, o);
+            return;
+        }
+        c.questObject(o.class_id);
+        if (o.class_id == 152 and (c.quests.isDone(10) or c.stages[10] & 7 == 7)) {
+            self.warpClient(c, 73);
+            return;
+        }
+        if (ls.level_id == 4 and o.class_id >= 17 and o.class_id <= 21 and (c.quests.isDone(4) or c.stages[4] & 127 == 127)) {
+            self.warpClient(c, 38);
+            return;
+        }
+        if (ls.level_id == 78 and o.class_id == 251 and o.anim_mode == 0) {
+            if (ls.freeNear(o.x + 6, o.y, MONSTER_MASK, 10)) |pt| {
+                const guid = self.spawnHostileMonster(ls, 78, 143, pt.x, pt.y);
+                if (ls.units.getPtr(guid)) |mob| {
+                    mob.quest_unique = true;
+                    o.anim_mode = 1;
+                }
+            }
+            return;
+        }
         // Resolve the interaction to Effects (sim.object.operate) and apply each. The decision logic
         // (which OperateFn does what) lives in the pure sim resolver; the host just mutates state.
         var buf: [4]sim.effect.Effect = undefined;
@@ -2067,6 +2413,12 @@ pub const GameInstance = struct {
             .set_anim_mode => |a| {
                 if (objectByGuid(ls, a.guid)) |o| {
                     o.anim_mode = a.mode;
+                    if (o.operate_fn == 22 and a.mode == 1) {
+                        // Objects.txt Parm0 for healing wells is 750 frames.
+                        ls.timers.setEvent(self.gpa, @intCast(self.tick_count), o.guid, @backingInt(sim.UnitType.object), .activestate, 750, 0, 0) catch {
+                            o.anim_mode = 0;
+                        };
+                    }
                     self.broadcastObjectState(ls, o);
                 }
             },
@@ -2616,6 +2968,17 @@ pub const GameInstance = struct {
 
         if (c.learned) |book| {
             if (skill_id >= 6 and book.get(skill_id) == 0) return;
+            if (skill_id >= 6) {
+                const skill = self.skills.?.byId(skill_id) orelse return;
+                if (skill.kind() == .passive) return;
+                if (skill.delay > 0 and self.tick_count < c.next_cast) return;
+                if (skill.kind() != .teleport and !skill.is_aura) {
+                    const cost = @max(0, skill.manaCostAt(book.get(skill_id)));
+                    if (caster.get(.mana) < cost) return;
+                    caster.set(.mana, caster.get(.mana) - cost);
+                }
+                if (skill.delay > 0) c.next_cast = self.tick_count + @as(u64, @intCast(skill.delay));
+            }
         }
         if (self.utilitySkill(c, ls, skill_id, target)) return;
 
@@ -3046,7 +3409,14 @@ pub const GameInstance = struct {
         const landing = ls.freeNear(tx, ty, PLAYER_MASK, TELEPORT_LANDING_RADIUS) orelse return .blocked;
 
         // Mana gate: read the per-cast cost from the table-driven Skills.txt Teleport row.
-        const cost = if (self.skills) |*sk| (sk.byId(SKILL_TELEPORT) orelse return .no_mana).manaCost() else return .no_mana;
+        var rank: i32 = 1;
+        for (self.clients.items) |c| {
+            if (c.player_guid == guid) {
+                if (c.learned) |book| rank = book.get(SKILL_TELEPORT);
+                break;
+            }
+        }
+        const cost = if (self.skills) |*sk| @max(1, (sk.byId(SKILL_TELEPORT) orelse return .no_mana).manaCostAt(rank)) else return .no_mana;
         if (caster.get(.mana) < cost) return .no_mana;
         caster.set(.mana, caster.get(.mana) - cost);
 
@@ -3252,6 +3622,7 @@ pub const GameInstance = struct {
         u.y = y;
         u.set(.dexterity, 20);
         const world = &self.world.?;
+        u.quest_unique = unique;
         u.collision = world.monCollision(class_id, false);
         // MonLvl-scaled HP (MONSTER_CalculateLevelScaledStats 0x6538a0): faithful HP for this
         // difficulty at the AREA monster level; fall back to the class' default when the area has none.
@@ -3524,11 +3895,11 @@ pub const GameInstance = struct {
     };
 
     /// Drive the Throne-of-Destruction wave sequence (AI_Function1_BaalThrone @0x5ef320): spawn the next
-    /// wave boss once the room is clear of live hostile monsters, and after the fifth wave bring out Baal.
+    /// wave boss once the room is clear of live hostile monsters, and after the fifth wave open the chamber.
     /// State lives on the LevelState (baal_wave / baal_spawned). A spawn mutates ls.units, so the room
     /// scan finishes before any spawn.
     fn driveBaalWaves(self: *GameInstance, ls: *LevelState) void {
-        if (ls.level_id != THRONE_LEVEL) return;
+        if (ls.level_id != THRONE_LEVEL or ls.baal_spawned) return;
         var alive = false;
         var it = ls.units.valueIterator();
         while (it.next()) |u| {
@@ -3545,8 +3916,9 @@ pub const GameInstance = struct {
                 ls.baal_wave = n + 1;
             },
             .spawn_baal => {
-                if (sim.skill.monClassByName(self.gpa, "baalcrab")) |cls|
-                    _ = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
+                // Open the Worldstone Chamber. Its own population owns Baal.
+                const pt = objectivePoint(ls, 1, PLAYER_MASK);
+                ls.objects.append(self.gpa, .{ .guid = self.allocGuid(), .class_id = 60, .x = pt.x, .y = pt.y, .portal_dest_level = 132 }) catch return;
                 ls.baal_spawned = true;
             },
         }
@@ -3586,11 +3958,10 @@ pub const GameInstance = struct {
     /// `aurarangecalc` — the same binary-faithful helper the player CE uses; the corpse is consumed.
     /// The aip3 roll gate is applied only after a corpse is found (matching the binary's order).
     /// NOTE: mutates ls.units (corpse removed) — callers must not touch `m` after a true return.
-    /// TODO: Nihlathak's calc[0]% self-heal of the damage dealt (srvdofunc 127) is a follow-up — it
-    /// needs his Skill3 row's calc[0] resolved; the damage half is the player-facing threat.
+    /// MonStats Skill3 uses NihlathakCorpseExplosion (srvdofunc 55, skill level 1).
     fn nihlathakCorpseExplode(self: *GameInstance, ls: *LevelState, m: *sim.Unit) bool {
         const sk = if (self.skills) |*s| s else return false;
-        const ce_id = sk.idByName("Corpse Explosion") orelse return false;
+        const ce_id = sk.idByName("NihlathakCorpseExplosion") orelse return false;
         const corpse_guid = self.findCorpse(ls, m.x, m.y, NIH_CORPSE_RANGE) orelse return false;
         if (!sim.monai.nihlathakCorpseExplodes(true, &self.combat_seed, self.aip(@intCast(m.class_id), 3))) return false;
         const corpse = ls.units.getPtr(corpse_guid).?;
@@ -3598,8 +3969,8 @@ pub const GameInstance = struct {
         const cy = corpse.y;
         const clvl = corpse.get(.level);
         const my_level = @max(1, m.get(.level));
-        const hit = sim.skill.corpseExplosion(sk, .{}, my_level, corpse.get(.maxhp), my_level, clvl, &self.combat_seed);
-        const radius = sk.evalCalc(.{}, 0, ce_id, my_level, "aurarangecalc");
+        const hit = sim.skill.corpseExplosionFor(sk, ce_id, .{}, 1, corpse.get(.maxhp), my_level, clvl, &self.combat_seed);
+        const radius = sk.evalCalc(.{}, 0, ce_id, 1, "aurarangecalc");
         const r2: i64 = @as(i64, radius) * radius;
         const half = @divTrunc(hit.rolled, 2);
         var it = ls.units.valueIterator();
@@ -4357,7 +4728,7 @@ pub const GameInstance = struct {
                     if (ls.level_id == 8) ls.den_started = true;
                     self.rollMonsterDrops(ls, u.*);
                     if (self.on_monster_death) |cb| {
-                        cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker);
+                        cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, u.quest_unique);
                     }
                 }
                 // A corpse still marks where it lies so Corpse Explosion / Revive can find it, but
@@ -4435,7 +4806,7 @@ pub const GameInstance = struct {
     }
 
     fn spawnGold(self: *GameInstance, ls: *LevelState, x: i32, y: i32, amount: i32) void {
-        ls.ground_items.append(self.gpa, .{ .guid = self.allocGuid(), .x = x, .y = y, .code = .{ 'g', 'l', 'd', 0 }, .is_gold = true, .quantity = @max(1, amount) }) catch {};
+        ls.ground_items.append(self.gpa, .{ .guid = self.allocGuid(), .x = x, .y = y, .code = .{ 'g', 'l', 'd', 0 }, .is_gold = true, .expire_frame = self.tick_count + 15000, .quantity = @max(1, amount) }) catch {};
     }
     fn spawnItem(self: *GameInstance, ls: *LevelState, x: i32, y: i32, code: [4]u8) void {
         ls.ground_items.append(self.gpa, .{ .guid = self.allocGuid(), .x = x, .y = y, .code = code }) catch {};
@@ -4451,6 +4822,7 @@ pub const GameInstance = struct {
             .x = x,
             .y = y,
             .code = code,
+            .expire_frame = self.tick_count + 45000,
             .quantity = @max(1, d.quantity),
             .drop = d,
         }) catch {};
@@ -4524,6 +4896,7 @@ pub const GameInstance = struct {
         var base = unit.*;
         var temporary = c.buffs;
         temporary.clearAll(&base);
+        if (c.corpse_id != 0) return base;
         var gear = c.equipped.valueIterator();
         while (gear.next()) |si| self.applyItemMods(&base, si, false);
         return base;
@@ -4683,7 +5056,7 @@ pub const GameInstance = struct {
                 }
             }
         }
-        if (found == null) {
+        if (found == null and c.corpse_id == 0) {
             var eq_it = c.equipped.iterator();
             while (eq_it.next()) |e| {
                 if (e.value_ptr.guid == guid) {
@@ -5082,16 +5455,33 @@ pub const GameInstance = struct {
         const npc = ls.units.getPtr(c.active_npc) orelse return;
         if (!isTownLevelId(ls.level_id)) return;
         switch (npc.class_id) {
-            147, 177, 254, 405, 512 => {},
-            148, 154, 178, 199, 253, 255, 257, 511, 513 => if (gamble) return,
+            147, 199, 254, 405, 512 => {},
+            148, 154, 177, 178, 202, 252, 253, 255, 257, 511, 513 => if (gamble) return,
             else => return,
         }
         self.ensureItemTables() catch return;
         const tables = &self.item_tables.?;
         c.gambling = gamble;
         c.shop = @splat(0);
-        const codes = if (gamble) gambles else supplies;
-        for (codes, 0..) |code, i| {
+        c.shop_codes = if (gamble) gambles else supplies;
+        const p = ls.units.getPtr(c.player_guid) orelse return;
+        if (!gamble) {
+            const tier: u8 = if (self.difficulty == .normal) actForLevelId(ls.level_id) else 4;
+            c.shop_codes[0][2] = '1' + tier;
+            c.shop_codes[1][2] = '1' + tier;
+        }
+        for (&c.shop_codes, 0..) |*entry, i| {
+            if (gamble and i >= 2 and online.gambleCount > 0) {
+                for (0..128) |_| {
+                    const candidate = online.gambleCodes[self.drop_seed.pick(@intCast(online.gambleCount))];
+                    const key = std.mem.sliceTo(&candidate, 0);
+                    const ref = tables.itemRef(key) orelse continue;
+                    if (tables.itemTable(ref.table).int(ref.row, "level") > p.get(.level) + 4 or tables.itemDims(key) == null) continue;
+                    entry.* = candidate;
+                    break;
+                }
+            }
+            const code = entry.*;
             const name = std.mem.sliceTo(&code, 0);
             const dims = tables.itemDims(name) orelse continue;
             const si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast(i % 3 * 3), .y = @intCast(i / 3 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
@@ -5108,7 +5498,10 @@ pub const GameInstance = struct {
     }
 
     fn trade(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, guid: u32, sell: bool) u8 {
-        if (!isTownLevelId(ls.level_id) or guid == 0 or c.shop[0] == 0) return 0x0c;
+        if (!isTownLevelId(ls.level_id) or guid == 0) return 0x0c;
+        const npc = ls.units.getPtr(c.active_npc) orelse return 0x0c;
+        if (npc.class_id >= online.merchants.len or std.mem.allEqual(u32, &c.shop, 0)) return 0x0c;
+        const vendor = online.merchants[npc.class_id];
         const tables = &self.item_tables.?;
         if (sell) {
             for (c.inventory.items, 0..) |si, index| {
@@ -5116,7 +5509,7 @@ pub const GameInstance = struct {
                 const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return 0x0c;
                 const tbl = tables.itemTable(ref.table);
                 if (tbl.int(ref.row, "quest") != 0 or tbl.int(ref.row, "cost") <= 0) return 0x0c;
-                const price: i32 = @intCast(std.math.clamp(@divTrunc(tbl.int(ref.row, "cost"), 2), 1, 25000));
+                const price: i32 = @intCast(std.math.clamp(@divTrunc(tbl.int(ref.row, "cost") * vendor.buy, 1024), 1, vendor.cap[@backingInt(self.difficulty)]));
                 if (p.get(.gold) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
                 if (c.cursor == guid) c.cursor = null;
@@ -5128,11 +5521,18 @@ pub const GameInstance = struct {
         }
         for (c.shop, 0..) |offer, index| {
             if (offer != guid) continue;
-            const code = if (c.gambling) gambles[index] else supplies[index];
+            const code = c.shop_codes[index];
             const name = std.mem.sliceTo(&code, 0);
             const ref = tables.itemRef(name) orelse return 0x0c;
             const tbl = tables.itemTable(ref.table);
-            const price: i32 = @intCast(tbl.int(ref.row, if (c.gambling) "gamble cost" else "cost"));
+            var amount: i64 = tbl.int(ref.row, if (c.gambling) "gamble cost" else "cost");
+            if (!c.gambling) {
+                amount = @divTrunc(amount * vendor.sell, 1024);
+                for (vendor.quests, vendor.discounts) |q, mult| {
+                    if (q != 0 and c.quests.isDone(q)) amount = @divTrunc(amount * mult, 1024);
+                }
+            }
+            const price: i32 = @intCast(amount);
             if (price <= 0 or p.get(.gold) < price) return 0x0c;
             const dims = tables.itemDims(name) orelse return 0x0c;
             const slot = c.invFindSlot(dims[0], dims[1]) orelse return 0x0c;
@@ -5150,6 +5550,11 @@ pub const GameInstance = struct {
                 si.drop.item_seed = si.item_seed;
             }
             c.inventory.append(self.gpa, si) catch return 0x0c;
+            if (c.gambling) {
+                c.shop[index] = 0;
+                const old = StoredItem{ .guid = guid, .code = code, .w = dims[0], .h = dims[1], .x = @intCast(index % 3 * 3), .y = @intCast(index / 3 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
+                self.shopEntry(c, &old, 0x0c);
+            }
             self.setGold(c, p, p.get(.gold) - price);
             self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
             return 0;
@@ -5895,7 +6300,7 @@ test "behavior e2e: Baal's weighted action table eventually spawns a clone" {
     try std.testing.expect(saw_clone);
 }
 
-test "behavior e2e: Baal's throne spawns 5 waves in sequence, then Baal" {
+test "behavior e2e: Baal's throne spawns 5 waves in sequence, then opens the chamber" {
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x1, 0, .normal);
     defer gi.deinit();
@@ -5925,20 +6330,17 @@ test "behavior e2e: Baal's throne spawns 5 waves in sequence, then Baal" {
         try std.testing.expectEqual(wave + 1, ls.baal_wave);
         if (ls.units.count() > before) total_spawned += ls.units.count() - before;
     }
-    // All five waves cleared -> Baal comes out (once).
+    // Clearing all five waves opens the chamber once.
     var cit = ls.units.valueIterator();
     while (cit.next()) |u| u.setLife(0);
     try std.testing.expect(!ls.baal_spawned);
     gi.driveBaalWaves(&ls);
     try std.testing.expect(ls.baal_spawned);
     try std.testing.expect(total_spawned > 0); // waves actually spawned monsters
-    // A live BaalCrab now exists.
-    var found_baal = false;
-    var bit = ls.units.valueIterator();
-    while (bit.next()) |u| {
-        if (u.isAlive() and std.ascii.eqlIgnoreCase(gi.mon_combat.?.aiName(@intCast(@max(0, u.class_id))), "BaalCrab")) found_baal = true;
-    }
-    try std.testing.expect(found_baal);
+    try std.testing.expectEqual(@as(usize, 1), ls.objects.items.len);
+    try std.testing.expectEqual(@as(u16, 132), ls.objects.items[0].portal_dest_level);
+    gi.driveBaalWaves(&ls);
+    try std.testing.expectEqual(@as(usize, 1), ls.objects.items.len);
 }
 
 test "behavior e2e: an aura_chill boss chills a nearby enemy" {

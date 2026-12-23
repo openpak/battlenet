@@ -21,6 +21,7 @@ pub const Difficulty = enum(u8) { normal = 0, nightmare = 1, hell = 2 };
 /// into its way and a door that opens is passable for everything at once.
 pub const Level = wd.Level;
 pub const Point = wd.Point;
+pub const bossTomb = realdrlg.gen.act.bossTomb;
 
 /// A room's placement in world (tile) space, as the real generator reports it.
 pub const RoomRect = struct {
@@ -507,6 +508,27 @@ pub const World = struct {
         self.objtbl.deinit();
         self.montbl.deinit();
         self.ctx.deinit();
+    }
+
+    // LevelState borrows map levels. Only evict an act after its last borrower leaves.
+    pub fn releaseAct(self: *World, act: i32) void {
+        var i: usize = 0;
+        while (i < self.map.levels.items.len) {
+            const level = self.map.levels.items[i];
+            if (self.levelAct(@intCast(level.id)) != act) {
+                i += 1;
+                continue;
+            }
+            _ = self.map.by_id.remove(level.id);
+            _ = self.map.levels.swapRemove(i);
+            if (i < self.map.levels.items.len) self.map.by_id.getPtr(self.map.levels.items[i].id).?.* = @intCast(i);
+            level.deinit();
+            self.gpa.destroy(level);
+        }
+        if (self.acts.fetchRemove(act)) |kv| {
+            kv.value.deinit(self.gpa);
+            self.gpa.destroy(kv.value);
+        }
     }
 
     /// Levels.txt area monster level for a level at a difficulty (MonLvlNEx).

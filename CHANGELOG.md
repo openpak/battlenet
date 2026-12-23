@@ -3,6 +3,15 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.13.0 — 2026-12-23
+
+- Track quest steps by difficulty, fill missing campaign encounters, open the selected tomb and trigger Diablo on the fifth seal.
+- Suspend regular characters’ equipment on death and restore it on recovery or rejoin.
+- Apply learned skill costs, casting delays, mana regeneration and Nihlathak’s own explosion formula.
+- Use merchant multipliers, difficulty caps, quest discounts and wear-based repair prices. Rotate gambling offers.
+- Send lighting phases, reset healing wells, release idle act maps and suspend distant AI timers.
+- Use the selected item ID for controller unequip and limit pickup pursuit.
+
 ## v0.12.0 — 2026-12-23
 
 - Persist Hardcore deaths and separate quest, waypoint and act progress by difficulty.

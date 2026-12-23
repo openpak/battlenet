@@ -60,6 +60,7 @@ const (
 	engEventLevelUp     = 3
 	engEventActClear    = 4
 	engEventQuest       = 5
+	engEventStage       = 6
 )
 
 type engineRoom struct {
@@ -457,7 +458,12 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 	if c.StarterReceived {
 		body[len(body)-1] = 1
 	}
+	if c.Flags&4 != 0 {
+		body[len(body)-1] |= 2
+	}
+	body[len(body)-1] |= 4 | c.anyaRewards<<3
 	body = append(body, c.Quests[:]...)
+	body = append(body, c.QuestStages[c.activeDifficulty][:]...)
 	for id, rank := range c.Skills {
 		body = append(body, byte(id), byte(id>>8), rank)
 	}

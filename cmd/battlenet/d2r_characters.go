@@ -48,33 +48,36 @@ type d2rCharacter struct {
 	ID     uint64
 	Level  uint64
 
-	Strength        uint16           `json:"strength,omitempty"`
-	Dexterity       uint16           `json:"dexterity,omitempty"`
-	Vitality        uint16           `json:"vitality,omitempty"`
-	Energy          uint16           `json:"energy,omitempty"`
-	HP              uint32           `json:"hp,omitempty"`
-	MaxHP           uint32           `json:"max_hp,omitempty"`
-	Mana            uint32           `json:"mana,omitempty"`
-	MaxMana         uint32           `json:"max_mana,omitempty"`
-	Stamina         uint32           `json:"stamina,omitempty"`
-	MaxStamina      uint32           `json:"max_stamina,omitempty"`
-	Gold            uint32           `json:"gold,omitempty"`
-	StashGold       uint32           `json:"stash_gold,omitempty"`
-	XP              uint32           `json:"xp,omitempty"`
-	StatPts         uint16           `json:"stat_pts,omitempty"`
-	SkillPts        uint16           `json:"skill_pts,omitempty"`
-	CurrentAct      byte             `json:"current_act,omitempty"`
-	Progression     uint64           `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
-	HigherActs      [2]byte          `json:"higherActs,omitempty"`
-	HigherQuests    [2][96]byte      `json:"higherQuests,omitempty"`
-	HigherWaypoints [2][12]byte      `json:"higherWaypoints,omitempty"`
-	Quests          [96]byte         `json:"quests,omitempty"`
-	Waypoints       [12]byte         `json:"waypoints,omitempty"`
-	Skills          map[uint16]uint8 `json:"skills,omitempty"`
-	StarterReceived bool             `json:"starter_received,omitempty"`
-	Items           []d2rSavedItem   `json:"items,omitempty"`
-	Merc            *d2rMerc         `json:"merc,omitempty"`
-	NSAID           string           `json:"nsa_id,omitempty"`
+	Strength         uint16      `json:"strength,omitempty"`
+	Dexterity        uint16      `json:"dexterity,omitempty"`
+	Vitality         uint16      `json:"vitality,omitempty"`
+	Energy           uint16      `json:"energy,omitempty"`
+	HP               uint32      `json:"hp,omitempty"`
+	MaxHP            uint32      `json:"max_hp,omitempty"`
+	Mana             uint32      `json:"mana,omitempty"`
+	MaxMana          uint32      `json:"max_mana,omitempty"`
+	Stamina          uint32      `json:"stamina,omitempty"`
+	MaxStamina       uint32      `json:"max_stamina,omitempty"`
+	Gold             uint32      `json:"gold,omitempty"`
+	StashGold        uint32      `json:"stash_gold,omitempty"`
+	XP               uint32      `json:"xp,omitempty"`
+	StatPts          uint16      `json:"stat_pts,omitempty"`
+	SkillPts         uint16      `json:"skill_pts,omitempty"`
+	CurrentAct       byte        `json:"current_act,omitempty"`
+	Progression      uint64      `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
+	QuestStages      [3][48]byte `json:"questStages,omitempty"`
+	anyaRewards      byte
+	activeDifficulty byte
+	HigherActs       [2]byte          `json:"higherActs,omitempty"`
+	HigherQuests     [2][96]byte      `json:"higherQuests,omitempty"`
+	HigherWaypoints  [2][12]byte      `json:"higherWaypoints,omitempty"`
+	Quests           [96]byte         `json:"quests,omitempty"`
+	Waypoints        [12]byte         `json:"waypoints,omitempty"`
+	Skills           map[uint16]uint8 `json:"skills,omitempty"`
+	StarterReceived  bool             `json:"starter_received,omitempty"`
+	Items            []d2rSavedItem   `json:"items,omitempty"`
+	Merc             *d2rMerc         `json:"merc,omitempty"`
+	NSAID            string           `json:"nsa_id,omitempty"`
 }
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
@@ -413,6 +416,11 @@ func (c d2rCharacter) fallen() bool { return c.Flags&0x0c == 0x0c }
 
 // Keep Normal in the original fields for existing rosters.
 func (c d2rCharacter) forDifficulty(d byte) d2rCharacter {
+	c.activeDifficulty = d
+	c.anyaRewards = 0
+	for _, q := range [3][96]byte{c.Quests, c.HigherQuests[0], c.HigherQuests[1]} {
+		c.anyaRewards += q[37*2] & 1
+	}
 	if d == 1 || d == 2 {
 		c.Quests = c.HigherQuests[d-1]
 		c.Waypoints = c.HigherWaypoints[d-1]
@@ -546,7 +554,7 @@ func markActClearedQuests(q *[96]byte, actCleared uint32) {
 		q[23*2] |= 0x01 // Able to go to Act IV
 	}
 	if actCleared >= 4 {
-		q[27*2] |= 0x01 // Act IV Q3 (Diablo)
+		q[26*2] |= 0x01 // Terror's End
 		q[28*2] |= 0x01 // Able to go to Act V
 	}
 	if actCleared >= 5 {

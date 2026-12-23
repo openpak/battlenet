@@ -14,7 +14,8 @@
 //!                        u16 str, u16 dex, u16 vit, u16 ene,
 //!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
 //!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
-//!                        u16 stat_pts, u16 skill_pts, u8 name_len, name[]
+//!                        u16 stat_pts, u16 skill_pts, u8 name_len, name[],
+//!                        u8 flags, quests[96], stages[48], (u16 skill, u8 rank)[]
 //!   0x04 REMOVE_CLIENT : u32 game_id, u32 conn_id
 //!   0x05 CLIENT_CMD    : u32 game_id, u32 conn_id, raw 1.14d C2S bytes[]
 //!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y
@@ -46,7 +47,9 @@
 //!                        event_kind: 1=monster_kill(class_id, total_xp),
 //!                                    2=boss_kill(boss_class_id, act_num),
 //!                                    3=level_up(new_level, total_xp),
-//!                                    4=act_clear(act_num, diff)
+//!                                    4=act_clear(act_num, diff),
+//!                                    5=quest(slot, skill_points),
+//!                                    6=stage(slot, accumulated_bits)
 
 const std = @import("std");
 
@@ -281,7 +284,41 @@ fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
         else => 0,
     };
     hc.skill_pts +|= points;
+    if (slot == 17) hc.stat_pts +|= 5;
+    if (slot == 37) {
+        if (hg.gi.levels.get(hc.client.level_id)) |zone| {
+            if (zone.units.getPtr(hc.client.player_guid)) |p| {
+                for ([_]d2game.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| p.set(stat, p.get(stat) + 10);
+            }
+        }
+    }
+    if (slot == 20) {
+        if (hg.gi.levels.get(hc.client.level_id)) |zone| {
+            if (zone.units.getPtr(hc.client.player_guid)) |p| {
+                p.set(.maxhp, p.get(.maxhp) + 20);
+                if (p.isAlive()) p.setLife(p.life() + 20);
+            }
+        }
+    }
     emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.skill_pts);
+}
+
+fn tickHosted(hg: *HostedGame) void {
+    hg.gi.tick(tickWriteSink);
+    var clients = hg.clients.valueIterator();
+    while (clients.next()) |hc| {
+        const c = hc.client;
+        while (c.dirty_stages != 0) {
+            const slot: u6 = @intCast(@ctz(c.dirty_stages));
+            c.dirty_stages &= c.dirty_stages - 1;
+            emitEvent(hg.game_id, hc.conn_id, 6, slot, c.stages[slot]);
+        }
+        while (c.pending_quests != 0) {
+            const slot: u6 = @intCast(@ctz(c.pending_quests));
+            c.pending_quests &= c.pending_quests - 1;
+            completeQuest(hg, hc, slot);
+        }
+    }
 }
 
 fn denCleared(ctx: ?*anyopaque, conn: i32) void {
@@ -289,7 +326,7 @@ fn denCleared(ctx: ?*anyopaque, conn: i32) void {
     if (hg.clients.getPtr(@intCast(conn))) |hc| completeQuest(hg, hc, 1);
 }
 
-fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32) void {
+fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32, unique: bool) void {
     if (isTownLevel(level_id)) return;
     const hg: *HostedGame = @ptrCast(@alignCast(ctx_opt orelse return));
     const ls = hg.gi.levels.get(level_id) orelse return;
@@ -333,7 +370,22 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             hc.ancients |= @as(u3, 1) << @intCast(class_id - 540);
             if (hc.ancients == 7) completeQuest(hg, hc, 39);
         }
+        const client = hc.client;
+        if (level_id == 107 and class_id == 409) client.advance(27, 1);
+        if (level_id == 102 and class_id == 242) client.advance(27, 2);
+        if (level_id >= 76 and level_id <= 102 and unique) client.advance(20, 1);
+        if (level_id == 78 and class_id == 143 and client.stages[19] & 1 != 0 and unique) client.advance(19, 2);
+        if (level_id == 83 and class_id >= 345 and class_id <= 347 and unique) {
+            client.advance(18, 8);
+            var remaining = ls.units.valueIterator();
+            while (remaining.next()) |mob| {
+                if (mob.isAlive() and mob.class_id >= 345 and mob.class_id <= 347 and mob.quest_unique) break;
+            } else completeQuest(hg, hc, 21);
+        }
+        if (level_id == 111 and class_id == 434) client.advance(36, if (client.stages[36] & 1 == 0) 1 else if (client.stages[36] & 2 == 0) 2 else 4);
         const objective: u16 = switch (class_id) {
+            45 => if (level_id == 25 and unique) 5 else 0,
+            479 => if (level_id == 110 and unique) 35 else 0,
             526 => if (level_id == 124) 38 else 0,
             267 => if (level_id == 17) 2 else 0,
             229 => if (level_id == 49) 9 else 0,
@@ -707,12 +759,20 @@ pub fn main() !void {
                         cl.learned = .{};
                         var off: usize = 55 + name_len;
                         if (off < body.len) {
-                            cl.starter_received = body[off] != 0;
+                            cl.starter_received = body[off] & 1 != 0;
+                            cl.hardcore = body[off] & 2 != 0;
+                            const reward: i32 = @as(i32, (body[off] >> 3) & 3) * 10;
+                            const resist = reward + d2game.resistPenalty(@fromBackingInt(@intCast(@backingInt(hg.gi.difficulty))));
+                            for ([_]d2game.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| u.set(stat, resist);
                             off += 1;
                         }
                         if (off + 96 <= body.len) {
                             for (0..48) |slot| cl.quests.setDone(@intCast(slot), body[off + 2 * slot] & 1 != 0);
                             off += 96;
+                            if (body[55 + name_len] & 4 != 0 and off + 48 <= body.len) {
+                                @memcpy(&cl.stages, body[off..][0..48]);
+                                off += 48;
+                            }
                         }
                         while (off + 3 <= body.len) : (off += 3) {
                             cl.learned.?.set(std.mem.readInt(u16, body[off..][0..2], .little), body[off + 2]);
@@ -829,6 +889,10 @@ pub fn main() !void {
                             if (ls.units.getPtr(hc.client.player_guid)) |u| {
                                 u.x = x;
                                 u.y = y;
+                                if (hc.client.pickup_target != 0) {
+                                    hc.client.pickup_target = 0;
+                                    _ = ls.targets.remove(hc.client.player_guid);
+                                }
                                 hc.client.x = x;
                                 hc.client.y = y;
                                 ls.settle(hc.client.player_guid, u);
@@ -1001,14 +1065,14 @@ pub fn main() !void {
                 if (target_game != 0) {
                     if (games.get(target_game)) |hg| {
                         g_active_game_id = hg.game_id;
-                        hg.gi.tick(tickWriteSink);
+                        tickHosted(hg);
                     }
                 } else {
                     var git = games.valueIterator();
                     while (git.next()) |hp| {
                         const hg = hp.*;
                         g_active_game_id = hg.game_id;
-                        hg.gi.tick(tickWriteSink);
+                        tickHosted(hg);
                     }
                 }
                 var rep: [4]u8 = undefined;

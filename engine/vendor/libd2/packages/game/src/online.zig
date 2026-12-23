@@ -9,6 +9,18 @@ var xpScale: [1024][3]u32 = @splat(@splat(0));
 pub var attackSound: [1024]u16 = @splat(0);
 var hirePrices: [6][3]u32 = @splat(@splat(0));
 
+const Merchant = struct {
+    buy: i64 = 512,
+    sell: i64 = 1024,
+    repair: i64 = 128,
+    cap: [3]i64 = @splat(25000),
+    quests: [3]u16 = @splat(0),
+    discounts: [3]i64 = @splat(1024),
+};
+pub var merchants: [1024]Merchant = @splat(.{});
+pub var gambleCodes: [512][4]u8 = undefined;
+pub var gambleCount: usize = 0;
+
 pub fn init(gpa: std.mem.Allocator) !void {
     var skills = try data.open(gpa, "Skills");
     defer skills.deinit();
@@ -37,6 +49,31 @@ pub fn init(gpa: std.mem.Allocator) !void {
     }
     var monsters = try data.open(gpa, "MonStats");
     defer monsters.deinit();
+    var npc = try data.open(gpa, "NPC");
+    defer npc.deinit();
+    for (0..npc.rowCount()) |row| {
+        const mon = monsters.findRow("Id", npc.get(row, "npc")) orelse continue;
+        const id = monsters.getInt(u16, mon, "hcIdx") orelse continue;
+        if (id >= merchants.len) continue;
+        const m = &merchants[id];
+        m.buy = npc.getInt(u16, row, "buy mult") orelse 512;
+        m.sell = npc.getInt(u16, row, "sell mult") orelse 1024;
+        m.repair = npc.getInt(u16, row, "rep mult") orelse 128;
+        inline for (.{ "A", "B", "C" }, .{ "max buy", "max buy (N)", "max buy (H)" }, 0..) |suffix, cap, i| {
+            m.cap[i] = npc.getInt(u32, row, cap) orelse 25000;
+            m.quests[i] = npc.getInt(u16, row, "questflag " ++ suffix) orelse 0;
+            m.discounts[i] = npc.getInt(u16, row, "questsellmult " ++ suffix) orelse 1024;
+        }
+    }
+    var gamble = try data.open(gpa, "Gamble");
+    defer gamble.deinit();
+    gambleCount = 0;
+    for (0..gamble.rowCount()) |row| {
+        const code = gamble.get(row, "code");
+        if (code.len != 3 or gambleCount == gambleCodes.len) continue;
+        gambleCodes[gambleCount] = .{ code[0], code[1], code[2], 0 };
+        gambleCount += 1;
+    }
     var voices = try data.open(gpa, "MonSounds");
     defer voices.deinit();
     var sounds = try data.open(gpa, "Sounds");
