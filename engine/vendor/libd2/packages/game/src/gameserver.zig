@@ -8225,3 +8225,24 @@ test "runHeadless drives a game with a buffer sink and captures the join burst +
     try std.testing.expect(run.flushes.items[0].bytes.len > 0); // a real join burst went out
     try std.testing.expectEqual(@as(u32, 3), run.flushes.items[3].tick);
 }
+
+test "hostile Hellforge guardian and forge stay on the playable map when the act entry falls outside" {
+    @import("d2-drlg").ds1_data.bytes = @import("d2-data").blob("ds1_blob.bin");
+    @import("d2-formats").dt1_data.bytes = @import("d2-data").blob("dt1_blob.bin");
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 3689921436, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(107);
+    try std.testing.expect(ls.passable(ls.entry_x, ls.entry_y, GameInstance.PLAYER_MASK));
+    for (ls.objects.items) |o| {
+        if (o.class_id != 376) continue;
+        try std.testing.expect(inRange(ls.entry_x, ls.entry_y, o.x, o.y));
+        break;
+    } else return error.MissingForge;
+    var it = ls.units.valueIterator();
+    while (it.next()) |m| {
+        if (m.class_id != 409) continue;
+        try std.testing.expect(inRange(ls.entry_x, ls.entry_y, m.x, m.y));
+        break;
+    } else return error.MissingGuardian;
+}

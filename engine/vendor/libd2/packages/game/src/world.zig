@@ -787,7 +787,18 @@ pub const World = struct {
             // asks GetFreeCoordinates — so resolve it here rather than dropping the player inside a
             // wall and letting every collision test downstream disagree about where they are.
             const local = lv.fromWorld(.{ .x = pop.entry_x, .y = pop.entry_y });
-            if (lv.nearestFree(local.x, local.y, .point, wd.Colmask.player_path, ENTRY_SNAP_RADIUS)) |free| {
+            var entry = lv.nearestFree(local.x, local.y, .point, wd.Colmask.player_path, ENTRY_SNAP_RADIUS);
+            // The whole-act room graph can extend outside the playable level.
+            // Anchor fallback objectives in a room sent to the client.
+            if (entry == null) {
+                for (lv.rooms.rooms) |room| {
+                    const x = room.x * SUBTILES_PER_TILE + @divTrunc(room.w * SUBTILES_PER_TILE, 2);
+                    const y = room.y * SUBTILES_PER_TILE + @divTrunc(room.h * SUBTILES_PER_TILE, 2);
+                    entry = lv.nearestFree(x, y, .point, wd.Colmask.player_path, ENTRY_SNAP_RADIUS);
+                    if (entry != null) break;
+                }
+            }
+            if (entry) |free| {
                 const wp = lv.toWorld(free);
                 pop.entry_x = wp.x;
                 pop.entry_y = wp.y;

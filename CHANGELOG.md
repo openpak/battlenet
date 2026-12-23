@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.14.3 — 2026-12-23
+
+- Recover a walkable level entry when the act graph starts outside the playable rooms. Keep the Hellforge and its guardian accessible on seed 3689921436.
+
 ## v0.14.2 — 2026-12-23
 
 - Preserve poison damage remainders and credit the attacker on damaging ticks. Attribute Static Field and summoned attacks. Keep summoned area and radial spells from hitting allies.

@@ -95,6 +95,11 @@ func TestCainRewardReroll(t *testing.T) {
 	testCampaignStages(t, 65535, 71)
 }
 
+func TestHellforgePlacement(t *testing.T) {
+	// The act graph puts the original entry west of the playable rooms.
+	testCampaignStages(t, 3689921436, 66)
+}
+
 func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	t.Helper()
 	startProgressGameSeed(t, d2rCharacter{Name: "Journey", Level: 70, MaxHP: 9999, HP: 9999}, seed)

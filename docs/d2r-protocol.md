@@ -923,6 +923,13 @@ and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
 and state. Verify motion, audio, death, return to town and inventory actions
 on a Switch as a separate step.
 
+### Level entry in v0.14.3
+
+If the original entry has no free subtile within eight tiles, the engine
+checks generated room centers for a walkable entry before placing missing
+quest objectives. TestHellforgePlacement covers seed 3689921436, where
+the Act IV graph placed the entry 140 subtiles west of the level origin.
+
 ### Combat in v0.14.2
 
 Poison stores its source and divides remaining damage by remaining frames.
