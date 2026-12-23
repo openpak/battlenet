@@ -130,6 +130,7 @@ func TestTranslateC2SUPDTo114d(t *testing.T) {
 
 func TestPartyShoutAndLiveGameDetail(t *testing.T) {
 	resetGameRegistry()
+	seedJoinRoster(t)
 	a := joinTestGame(t, 5151, "HostHero")
 	b := joinTestGame(t, 5151, "JoinHero")
 	defer a.Close()
@@ -757,7 +758,8 @@ func TestUnavailableEngineRefusesGame(t *testing.T) {
 	prev := d2Engine
 	d2Engine = &d2EngineProc{binPath: filepath.Join(t.TempDir(), "absent")}
 	defer func() { d2Engine.close(); d2Engine = prev }()
-	j := pendingJoin{subject: "failed", charID: 15, gameID: 88888}
+	seedJoinRoster(t, "failed")
+	j := newPendingJoin("failed", 1, 88888, 0)
 	if _, _, ok := joinWorld(j, nil); ok {
 		t.Fatal("silently started social world")
 	}

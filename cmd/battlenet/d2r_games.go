@@ -105,12 +105,11 @@ type gameRecord struct {
 	EverSeated bool
 	Players    int // seat count in a listedGames snapshot; unused on live records
 
-	// CharFlags are the owner's character flags (hardcore 0x4, expansion
-	// 0x20, ladder 0x40), stamped when the owner GameJoins its own game with
-	// that character; CharKnown is false until then and the Game List's
-	// hardcore/ladder/game-type filters pass the game.
-	CharFlags uint64
-	CharKnown bool
+	// The first seat fixes the character modes. Keep the creator's starting
+	// level stable even if the creator leaves while other players remain.
+	CreatorLevel uint64
+	CharFlags    uint64
+	CharKnown    bool
 	// Desecrated is GameListInfo field 13. No GameCreate field is known to
 	// carry it, so OpenPak games are never desecrated.
 	Desecrated bool
@@ -129,10 +128,18 @@ func (rec *gameRecord) liveLocked(now time.Time) bool {
 	return now.Sub(rec.CreatedAt) < staleGameAfter
 }
 
-// fullLocked reports whether every seat is taken. Max players 0 (never sent
-// by the title) means no limit. Call with gameMu held.
+func (rec *gameRecord) playersLocked() int {
+	n := 0
+	for _, count := range rec.Seated {
+		n += count
+	}
+	return n
+}
+
+// Zero uses the same eight-player limit as the simulation and game list.
 func (rec *gameRecord) fullLocked() bool {
-	return rec.MaxPlayers > 0 && uint64(len(rec.Seated)) >= rec.MaxPlayers
+	n := rec.playersLocked()
+	return n >= maxPlayersPerGame || rec.MaxPlayers > 0 && uint64(n) >= rec.MaxPlayers
 }
 
 var (
@@ -302,15 +309,20 @@ func allocateGameIDLocked() uint32 {
 // is refused (ok=false) instead of silently replacing that game, which would
 // hand its seats and its GameJoins to whoever created second. The same account
 // re-creating its own name replaces the old record. Callers must hold no locks;
-// this takes gameMu.
+// this takes pendingMu before gameMu, as seat claims do.
 func createGameRecord(remote, owner, version string, req gameCreateRequest) (*gameRecord, bool) {
 	host, port := gameMasterEndpoint(remote)
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
 	gameMu.Lock()
 	defer gameMu.Unlock()
 	key := normalizeGameKey(req.Key)
 	now := time.Now().UTC()
-	if old, ok := gamesByKey[key]; ok && old.Owner != owner && old.liveLocked(now) {
-		return old, false
+	if old := gamesByKey[key]; old != nil {
+		if old.Owner != owner && old.liveLocked(now) {
+			return old, false
+		}
+		removeGameReservationsLocked(old)
 	}
 	rec := &gameRecord{
 		ID:          allocateGameIDLocked(),
@@ -344,27 +356,69 @@ func lookupGame(name string) (*gameRecord, bool) {
 	return rec, true
 }
 
-// gameIsFull reports whether a game has no free seat for this account (an
-// account already seated keeps its seat on a rejoin).
-func gameIsFull(rec *gameRecord, subject string) bool {
+func gameIsFull(rec *gameRecord) bool {
 	gameMu.Lock()
 	defer gameMu.Unlock()
-	if _, seated := rec.Seated[subject]; seated {
+	return rec.fullLocked()
+}
+
+// Older saves may have difficulty-specific progress from before the
+// progression counter was recorded. Preserve access to those games.
+func (c d2rCharacter) canPlayDifficulty(d uint64) bool {
+	if d > 2 {
 		return false
 	}
-	return rec.fullLocked()
+	if c.Progression >= d*c.actsPerDifficulty() {
+		return true
+	}
+	for i := int(d) - 1; i < len(c.HigherActs); i++ {
+		if c.HigherActs[i] != 0 || c.HigherQuests[i] != [96]byte{} || c.HigherWaypoints[i] != [12]byte{} || c.QuestStages[i+1] != [48]byte{} {
+			return true
+		}
+	}
+	return false
+}
+
+func (c d2rCharacter) actsPerDifficulty() uint64 {
+	if c.runtimeFlags()&0x20 != 0 {
+		return 5
+	}
+	return 4
 }
 
 // Revalidate the exact record on admission and again when taking a seat.
 // The owner can replace a game, or its last player can leave, while waiting.
 func canSeatReservation(j pendingJoin, claim bool) bool {
+	c, ok := findCharacter(j.subject, j.charID)
+	if !ok || c.ID == 0 || !c.canPlayDifficulty(uint64(j.difficulty)) || c.fallen() || c.runtimeFlags()&0x64 != j.char.runtimeFlags()&0x64 {
+		return false
+	}
+	if _, busy := playingCharacters.Load(characterKey{j.subject, j.charID}); busy {
+		return false
+	}
 	gameMu.Lock()
 	defer gameMu.Unlock()
 	rec := j.record
-	if rec == nil || rec.ID != j.gameID || gamesByKey[rec.Key] != rec || !rec.liveLocked(time.Now()) || (rec.Seated[j.subject] == 0 && rec.fullLocked()) {
+	if rec == nil || rec.ID != j.gameID || gamesByKey[rec.Key] != rec || !rec.liveLocked(time.Now()) || rec.fullLocked() {
 		return false
 	}
+	flags := c.runtimeFlags()
+	if rec.CharKnown && (rec.CharFlags^flags)&0x64 != 0 {
+		return false
+	}
+	if rec.CreatorLevel > 0 && rec.LevelDiff > 0 && j.subject != rec.Owner {
+		lo, hi := min(rec.CreatorLevel, c.Level), max(rec.CreatorLevel, c.Level)
+		if hi-lo > rec.LevelDiff {
+			return false
+		}
+	}
 	if claim {
+		if !rec.CharKnown {
+			rec.CharFlags, rec.CharKnown = flags, true
+		}
+		if j.subject == rec.Owner && rec.CreatorLevel == 0 {
+			rec.CreatorLevel = c.Level
+		}
 		rec.Seated[j.subject]++
 		rec.EverSeated = true
 	}
@@ -432,7 +486,7 @@ func listedGames(viewerVersion string) []gameRecord {
 		}
 		cp := *rec
 		cp.Seated = nil
-		cp.Players = len(rec.Seated)
+		cp.Players = rec.playersLocked()
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -590,10 +644,9 @@ func gameDetailBody(name string) ([]byte, gameDetailTune) {
 				elapsed = 1
 			}
 			players := liveWorldPlayers(rec.ID)
-			creatorLvl := uint64(1)
-			if len(players) > 0 && players[0].Level > 0 {
-				creatorLvl = uint64(players[0].Level)
-			}
+			gameMu.Lock()
+			creatorLvl := max(uint64(1), rec.CreatorLevel)
+			gameMu.Unlock()
 			levelDiff := rec.LevelDiff
 			if levelDiff == 0 {
 				levelDiff = 99
@@ -671,11 +724,15 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			log.Printf("D2RSVC %s: GameCreate refused: session has no account", s.remote)
 			return nil, false
 		}
+		if req.Difficulty > 2 || strings.TrimSpace(req.Key) == "" {
+			return nil, false
+		}
 		rec, ok := createGameRecord(s.remote, s.subject, s.gameVersion, req)
 		if !ok {
 			log.Printf("D2RSVC %s: GameCreate %s refused: another account's game has that name", s.remote, redact.Tag(req.Key))
 			return nil, false
 		}
+		s.createdGame = rec
 		body := gameCreateBody(rec.ID)
 		log.Printf("D2RSVC %s: GameCreate %s -> id=%d host=%s port=%d max=%d private=%v (%d-byte body)",
 			s.remote, redact.Tag(req.Key), rec.ID, rec.Host, rec.Port, rec.MaxPlayers, rec.Password != "", len(body))
@@ -701,24 +758,19 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			log.Printf("D2RSVC %s: GameJoin %s -> password mismatch", s.remote, redact.Tag(req.Key))
 			return nil, false
 		}
-		if gameIsFull(rec, s.subject) {
+		if gameIsFull(rec) {
 			log.Printf("D2RSVC %s: GameJoin %s -> full (%d players)", s.remote, redact.Tag(req.Key), rec.MaxPlayers)
-			return nil, false
-		}
-		if c, ok := findCharacter(s.subject, req.CharacterID); ok && c.fallen() {
 			return nil, false
 		}
 		body := gameJoinBody(rec.Host, rec.ID)
 		if !reserveGameJoin(s, req.CharacterID, rec) {
 			return nil, false
 		}
-		if c, ok := findCharacter(s.subject, req.CharacterID); ok {
-			stampGameCharacter(rec, s.subject, c.runtimeFlags())
-		}
 		log.Printf("D2RSVC %s: GameJoin %s -> host=%s port=%d id=%d diff=%d (%d-byte body)",
 			s.remote, redact.Tag(req.Key), rec.Host, rec.Port, rec.ID, rec.Difficulty, len(body))
 		return body, true
 	case gameCreateCan:
+		cancelCreatedGame(s)
 		log.Printf("D2RSVC %s: GameCreateCancel acknowledged", s.remote)
 		return []byte{}, true
 	case gameGetSitePings:
@@ -929,12 +981,30 @@ func filterGameList(games []gameRecord, f gameListFilter) []gameRecord {
 	return out
 }
 
-// stampGameCharacter records the owner's character flags on its game.
-func stampGameCharacter(rec *gameRecord, subject string, flags uint64) {
+// A delayed cancel must never delete a replacement or a game already in play.
+// Match the same lock order as seat claims and notify the next waiting join.
+func cancelCreatedGame(s *gatewaySession) {
+	rec := s.createdGame
+	s.createdGame = nil
+	if rec == nil {
+		return
+	}
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
 	gameMu.Lock()
 	defer gameMu.Unlock()
-	if rec.Owner == subject {
-		rec.CharFlags, rec.CharKnown = flags, true
+	if rec.Owner != s.subject || rec.EverSeated || gamesByKey[rec.Key] != rec {
+		return
+	}
+	delete(gamesByKey, rec.Key)
+	removeGameReservationsLocked(rec)
+}
+
+func removeGameReservationsLocked(rec *gameRecord) {
+	for i := len(pendingJoins) - 1; i >= 0; i-- {
+		if pendingJoins[i].record == rec {
+			removePendingLocked(i)
+		}
 	}
 }
 

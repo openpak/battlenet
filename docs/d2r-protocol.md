@@ -492,8 +492,9 @@ diagnostic (0x1685080), not to the join path. Traced end to end (full report wit
   (0x163b750) returns 0. Neither nn::ssl nor the OpenPak system-store CA is consulted. DigiCert
   stopped issuing under that root in 2023 (G2 hierarchy) and the root is distrusted from April
   2026, so no public CA can issue a certificate the title will accept.
-- On that stream the SERVER speaks first: `AF 00`; client `68` logon (45 bytes: f3, f4, class,
-  constants, character id, name); server `01` game flags (bit 0x4 set, difficulty/expansion/ladder
+- Early handshake hypothesis, superseded by the admission notes below. The server
+  speaks first with `AF 00`. The client may send `68` logon (85 bytes).
+  Server `01` game flags (bit 0x4 set, difficulty/expansion/ladder
   bits self-consistent); server `00`; client `6D` ping; server `02`; then pongs `8F` and in-game
   packets. "Creating game" ends only when a complete in-game packet arrives and they keep coming
   every < 15 s: that is a Diablo II game server (world simulation), not a relay.
@@ -1064,6 +1065,32 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Game admission in v0.18.9
+
+GameJoin requires an owned, playable character. Recheck the roster at seat
+claim and after taking the character lock. Direct joins enforce matching
+versions when both are supplied. The first seat fixes Classic or Expansion,
+Hardcore and Ladder. Once the creator seats, field 9 limits the absolute
+level difference from their starting level for guests (zero disables it).
+GameDetail field 6 retains that starting level. Count connections up to
+field 10 or eight, whichever is smaller. Zero uses eight.
+
+Difficulty 0–2 requires four cleared acts per prior Classic difficulty or
+five per Expansion difficulty. Preserve recorded higher-difficulty play
+on legacy saves. Conversion maps each completed four-act block to five
+once. GameCreateCancel removes only the creating session's latest game
+if still current and never seated. Replacing or cancelling it releases
+its queued joins.
+
+The optional 0x68 sender at 0x2cdb50 starts the name buffer at offset 24
+and limits the copy to 60 bytes. The end pointer at 0x2cdcdc and length
+increment at 0x2cdcfc both use 0x55 (85 bytes). The old 45-byte estimate
+could split the name into commands. Wait for the complete optional frame
+and 13-byte heartbeat even if TCP splits them. Ordinary observed joins
+send the heartbeat alone. No heartbeat field has been verified as a
+character identifier. An old dial beginning after another reservation
+is advertised remains ambiguous.
+
 ### Game admission and process recovery in v0.17.2
 
 The lobby advertises one reservation at a time across the shared game
@@ -1086,7 +1113,7 @@ checkpoint. It does not reconstruct the lost world or unsaved changes.
 ### Game admission in v0.17.1
 
 The server sends AF 00 and the initial 0x8F immediately. It waits for a
-complete 13-byte 0x6D heartbeat, optionally preceded by the 45-byte 0x68
+complete 13-byte 0x6D heartbeat, optionally preceded by the 0x68 (size corrected in v0.18.9)
 logon, before taking a pending GameJoin and creating a world. The buffered
 packets then follow the ordinary command path. Missing or expired reservations
 close the connection. A retry by the same subject and character replaces the

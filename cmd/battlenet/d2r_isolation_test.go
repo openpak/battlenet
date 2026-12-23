@@ -261,13 +261,14 @@ func TestPendingJoinsQueuePerAccount(t *testing.T) {
 	if !takePendingJoin().at.IsZero() {
 		t.Fatal("duplicate reservation")
 	}
-	if j := newPendingJoin("1002", ca.ID, id, 0); j.name != "Player" || j.class != 0 {
+	if j := newPendingJoin("1002", ca.ID, id, 0); j.name != "" || j.char.ID != 0 {
 		t.Fatal("another account's character leaked")
 	}
 }
 
 func TestPendingJoinCancellationCapacityAndReplacement(t *testing.T) {
 	testGameEnv(t)
+	seedJoinRoster(t, "100", "200")
 	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
 	a.subject = "100"
 	b.subject = "200"
@@ -290,10 +291,15 @@ func TestPendingJoinCancellationCapacityAndReplacement(t *testing.T) {
 	if takePendingJoin().subject != "100" || <-result {
 		t.Fatal("overfilled game")
 	}
+	if reserveGameJoin(a, 1, rec) {
+		t.Fatal("already seated account overfilled game")
+	}
+	rec = mustCreateGame(t, "proxy", gameCreateRequest{Key: "one", MaxPlayers: 1})
 	if !reserveGameJoin(a, 1, rec) {
-		t.Fatal("rejoin")
+		t.Fatal("new game")
 	}
 	mustCreateGame(t, "proxy", gameCreateRequest{Key: "one", MaxPlayers: 1})
+	waitForReservations(t, 0)
 	if !takePendingJoin().at.IsZero() {
 		t.Fatal("admitted into replaced game")
 	}
@@ -338,6 +344,7 @@ func createGameAs(t *testing.T, s *gatewaySession, name, password string, maxPla
 // join it by the name the list gave.
 func TestGameListShowsAnotherAccountsGame(t *testing.T) {
 	testGameEnv(t)
+	seedJoinRoster(t, "1002")
 	host := signIn(t, "10.89.0.7:5000", d2rSessionToken("1001"))
 	joiner := signIn(t, "10.89.0.7:5001", d2rSessionToken("1002"))
 	d2rCall(t, host, gameVersionHash, gameSetGameVersion, pbBytes(1, []byte("1.0.34.0")))
@@ -371,6 +378,7 @@ func TestGameListShowsAnotherAccountsGame(t *testing.T) {
 // a full or closed game cannot be joined either.
 func TestFullOrClosedGameNotListed(t *testing.T) {
 	testGameEnv(t)
+	seedJoinRoster(t, "1002")
 	host := signIn(t, "10.89.0.7:5000", d2rSessionToken("1001"))
 	other := signIn(t, "10.89.0.7:5002", d2rSessionToken("1003"))
 	joiner := signIn(t, "10.89.0.7:5001", d2rSessionToken("1002"))
@@ -456,7 +464,7 @@ func TestGameListAppliesRequestFilters(t *testing.T) {
 	joiner := signIn(t, "10.89.0.7:5001", d2rSessionToken("1002"))
 
 	mk := func(name string, difficulty, charFlags uint64) {
-		c, _ := addCharacter("1001", d2rCharacter{Name: "Hosta", Class: 4, Flags: charFlags})
+		c, _ := addCharacter("1001", d2rCharacter{Name: "Hosta", Class: 4, Flags: charFlags, Progression: difficulty * 5})
 		req := append(append(pbBytes(2, []byte(name)), pbVarint(10, 8)...), pbVarint(14, difficulty)...)
 		v, _ := decodeTestFields(t, d2rCall(t, host, gameManagementHash, gameCreate, req))
 		join := append(pbVarint(1, c.ID), pbBytes(2, []byte(name))...)
@@ -536,5 +544,147 @@ func TestGameListShowsExpansionCreateAsExpansion(t *testing.T) {
 	}
 	if got := gameListWith(t, joiner, pbVarint(12, 1)); len(got) != 0 {
 		t.Fatalf("classic viewer's list = %v, want none", got)
+	}
+}
+
+func TestGameAdmissionRechecksRosterAndMode(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t)
+	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+	a.subject, b.subject = "owner", "guest"
+	a.gameVersion, b.gameVersion = "1", "1"
+	host, _ := addCharacter(a.subject, d2rCharacter{Name: "Host", Field4: 2})
+	guest, _ := addCharacter(b.subject, d2rCharacter{Name: "Guest", Flags: 0x20})
+	rec, _ := createGameRecord("proxy", a.subject, a.gameVersion, gameCreateRequest{Key: "room", MaxPlayers: 2, LevelDiff: 3})
+	join := func(s *gatewaySession, id uint64) bool {
+		_, ok := handleGameRPC(s, d2rHeader{method: gameJoin, body: append(pbVarint(1, id), pbBytes(2, []byte("room"))...)})
+		return ok
+	}
+	if join(b, 0) || join(b, host.ID) || join(b, 999) {
+		t.Fatal("missing or foreign character admitted")
+	}
+	b.gameVersion = "2"
+	if join(b, guest.ID) {
+		t.Fatal("version mismatch")
+	}
+	b.gameVersion = "1"
+	if !join(a, host.ID) || takePendingJoin().subject != a.subject {
+		t.Fatal("host")
+	}
+	for _, flags := range []uint64{0, 0x24, 0x60, 0x2c} {
+		c, _ := addCharacter(b.subject, d2rCharacter{Name: "Wrong", Flags: flags})
+		if join(b, c.ID) {
+			t.Fatalf("incompatible flags %#x", flags)
+		}
+	}
+	if !join(b, guest.ID) {
+		t.Fatal("compatible character rejected")
+	}
+	if removed, _ := removeCharacter(b.subject, guest.ID); !removed {
+		t.Fatal("delete")
+	}
+	if !takePendingJoin().at.IsZero() || rec.Seated[b.subject] != 0 {
+		t.Fatal("deleted character claimed seat")
+	}
+	guest, _ = addCharacter(b.subject, d2rCharacter{Name: "Guest", Field4: 2})
+	if !join(b, guest.ID) {
+		t.Fatal("second join")
+	}
+	charMu.Lock()
+	roster := charRosters[b.subject]
+	roster[len(roster)-1].Level = 5
+	charMu.Unlock()
+	if !takePendingJoin().at.IsZero() || join(b, guest.ID) {
+		t.Fatal("level gap not checked")
+	}
+	charMu.Lock()
+	roster[len(roster)-1].Level = 4
+	charMu.Unlock()
+	if !join(b, guest.ID) || takePendingJoin().subject != b.subject {
+		t.Fatal("inclusive level boundary")
+	}
+}
+
+func TestDifficultyAdmission(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t)
+	s := newGatewaySession("proxy")
+	s.subject = "owner"
+	for _, flags := range []uint64{0, 0x20} {
+		for d := uint64(1); d <= 2; d++ {
+			rec, _ := createGameRecord("proxy", s.subject, "", gameCreateRequest{Key: "difficulty", Difficulty: d})
+			c := d2rCharacter{Flags: flags, Name: "Host"}
+			c.Progression = d*c.actsPerDifficulty() - 1
+			locked, _ := addCharacter(s.subject, c)
+			if reserveGameJoin(s, locked.ID, rec) {
+				t.Fatal("joined early")
+			}
+			c.Progression++
+			ready, _ := addCharacter(s.subject, c)
+			if !reserveGameJoin(s, ready.ID, rec) || takePendingJoin().charID != ready.ID {
+				t.Fatal("unlocked difficulty refused")
+			}
+			if !convertCharacterToExpansion(s.subject, ready.ID) || !convertCharacterToExpansion(s.subject, ready.ID) {
+				t.Fatal("convert")
+			}
+			converted, _ := findCharacter(s.subject, ready.ID)
+			if converted.Progression != 5*d {
+				t.Fatal("conversion changed difficulty")
+			}
+		}
+	}
+	var legacy d2rCharacter
+	legacy.HigherWaypoints[0][0] = 1
+	if !legacy.canPlayDifficulty(1) || legacy.canPlayDifficulty(2) || legacy.canPlayDifficulty(3) {
+		t.Fatal("legacy difficulty access")
+	}
+}
+
+func TestCancelOnlyOwnUnclaimedGame(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "owner", "guest")
+	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+	a.subject, b.subject = "owner", "guest"
+	create := func(s *gatewaySession, name string) *gameRecord {
+		if _, ok := handleGameRPC(s, d2rHeader{method: gameCreate, body: encodeGameCreate(name, "")}); !ok {
+			t.Fatal("create")
+		}
+		return s.createdGame
+	}
+	cancel := func(s *gatewaySession) { handleGameRPC(s, d2rHeader{method: gameCreateCan}) }
+	old := create(a, "old")
+	next := create(b, "next")
+	if !reserveGameJoin(a, 1, old) {
+		t.Fatal("first join")
+	}
+	done := make(chan bool, 1)
+	go func() { done <- reserveGameJoin(b, 2, next) }()
+	waitForReservations(t, 2)
+	cancel(a)
+	if _, ok := lookupGame("old"); ok {
+		t.Fatal("abandoned game left listed")
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("waiting join rejected")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not wake queue")
+	}
+	if j := takePendingJoin(); j.record != next {
+		t.Fatal("wrong seat after cancel")
+	}
+	cancel(b)
+	if r, _ := lookupGame("next"); r != next {
+		t.Fatal("cancel removed live game")
+	}
+	create(a, "new")
+	replacement := newGatewaySession("proxy")
+	replacement.subject = a.subject
+	current := create(replacement, "new")
+	cancel(a)
+	if r, _ := lookupGame("new"); r != current {
+		t.Fatal("late cancel removed replacement")
 	}
 }

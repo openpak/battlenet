@@ -697,6 +697,11 @@ func convertCharacterToExpansion(subject string, id uint64) bool {
 		if roster[i].ID != id {
 			continue
 		}
+		// Preserve the act within each difficulty as the stride grows
+		// from four acts to five. An existing expansion save is unchanged.
+		if roster[i].actsPerDifficulty() == 4 {
+			roster[i].Progression += roster[i].Progression / 4
+		}
 		roster[i].Field4 = 2
 		roster[i].Flags |= 0x20
 		charRosters[subject] = roster

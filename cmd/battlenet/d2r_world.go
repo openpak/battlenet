@@ -117,25 +117,25 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		return nil, nil, false
 	}
 	key := characterKey{join.subject, join.charID}
-	held := false
-	if key.subject != "" && key.id != 0 {
-		if _, busy := playingCharacters.LoadOrStore(key, struct{}{}); busy {
-			return nil, nil, false
-		}
-		held = true
-		defer func() {
-			if held {
-				playingCharacters.Delete(key)
-			}
-		}()
+	if key.subject == "" || key.id == 0 {
+		return nil, nil, false
 	}
-	if saved, ok := findCharacter(join.subject, join.charID); ok {
+	if _, busy := playingCharacters.LoadOrStore(key, struct{}{}); busy {
+		return nil, nil, false
+	}
+	held := true
+	defer func() {
+		if held {
+			playingCharacters.Delete(key)
+		}
+	}()
+	if saved, ok := findCharacter(join.subject, join.charID); ok && saved.runtimeFlags()&0x64 == join.char.runtimeFlags()&0x64 {
 		join.char = saved
-	} else if join.char.ID != 0 {
+	} else {
 		return nil, nil, false
 	}
 	c := join.char.forDifficulty(join.difficulty)
-	if c.fallen() {
+	if c.fallen() || !c.canPlayDifficulty(uint64(join.difficulty)) {
 		return nil, nil, false
 	}
 	c.Skills = maps.Clone(c.Skills)
@@ -1368,10 +1368,7 @@ func dispatchEngineEvent(ev engineEvent) {
 		// Update character progression (4 acts/diff classic, 5 acts/diff expansion)
 		// and quest completion bits so the next Act's Waypoint & Quest tabs unlock.
 		worldsMu.Lock()
-		step := uint64(4)
-		if p.char.Field4 == 2 || p.char.Flags&0x20 != 0 {
-			step = 5
-		}
+		step := p.char.actsPerDifficulty()
 		prog := uint64(diff)*step + uint64(actNum)
 		markActClearedQuests(&p.char.Quests, actNum)
 		if prog > p.char.Progression {

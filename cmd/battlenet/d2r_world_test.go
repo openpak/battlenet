@@ -16,11 +16,15 @@ func joinTestGame(t *testing.T, gameID uint32, name string) net.Conn {
 	rec := &gameRecord{ID: gameID, Key: normalizeGameKey(name), DisplayName: name, CreatedAt: time.Now().UTC(), Seated: map[string]int{}}
 	gamesByKey[rec.Key] = rec
 	gameMu.Unlock()
+
+	c, _ := addCharacter(name, d2rCharacter{Name: name, Class: 1, Field4: 2})
+	j := newPendingJoin(name, c.ID, gameID, 0)
+	j.record = rec
 	pendingMu.Lock()
-	pendingJoins = append(pendingJoins[:0], pendingJoin{record: rec, name: name, class: 1, edition: 2, gameID: gameID, subject: name, at: time.Now()})
+	pendingJoins = append(pendingJoins[:0], j)
 	pendingMu.Unlock()
 	server, client := net.Pipe()
-	go serveGame(server)
+	serveTestPipe(t, server, client)
 	readN(t, client, 35)
 	ping := make([]byte, 13)
 	ping[0] = 0x6D
@@ -55,6 +59,7 @@ func readN(t *testing.T, c net.Conn, n int) []byte {
 // Two players in one game: each is assigned to the other, movement reaches
 // the other one only, and leaving removes the unit.
 func TestTwoPlayersShareTown(t *testing.T) {
+	seedJoinRoster(t)
 	a := joinTestGame(t, 4242, "Alpha")
 	b := joinTestGame(t, 4242, "Bravo")
 

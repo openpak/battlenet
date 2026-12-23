@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.9 — 2026-12-23
+
+- Recheck character ownership, difficulty unlocks, game modes, level limits and capacity on admission.
+- Preserve difficulty progress on conversion and count each connected player.
+- Cancel unclaimed games and release queued joins on cancellation or replacement.
+- Read the complete optional 85-byte logon before the first heartbeat.
+
 ## v0.18.8 — 2026-12-23
 
 - Confirm the town position after revival and ignore stale movement from the death site.

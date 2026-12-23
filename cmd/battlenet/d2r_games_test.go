@@ -16,6 +16,15 @@ func testGameEnv(t *testing.T) {
 	resetGameRegistry()
 }
 
+func seedJoinRoster(t *testing.T, subjects ...string) {
+	t.Helper()
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	for _, subject := range subjects {
+		addCharacter(subject, d2rCharacter{Name: "Player"})
+	}
+}
+
 // mustCreateGame records a game for a fixed test account.
 func mustCreateGame(t *testing.T, remote string, req gameCreateRequest) *gameRecord {
 	t.Helper()
@@ -161,6 +170,7 @@ func TestGameJoinResponseFields(t *testing.T) {
 
 func TestDynamicCreateJoinFlow(t *testing.T) {
 	testGameEnv(t)
+	seedJoinRoster(t, "200")
 	creator := &gatewaySession{remote: "10.90.90.92:51234", subject: "100"}
 	createBody, ok := handleGameRPC(creator, d2rHeader{
 		service: gameManagementHash, method: gameCreate, body: encodeGameCreate("hansolo's game", "abc123"),
@@ -223,6 +233,7 @@ func TestRawHexOverridePrecedence(t *testing.T) {
 
 func TestConcurrentCreateJoin(t *testing.T) {
 	testGameEnv(t)
+	seedJoinRoster(t, "200")
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(1)

@@ -195,7 +195,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 				}
 			}
 		case 0x68:
-			log.Printf("D2GS %s: logon packet (unexpected on this build): class=%d", remote, pkt[7])
+			log.Printf("D2GS %s: received optional logon", remote)
 		case 0x6B:
 			log.Printf("D2GS %s: client reports loaded", remote)
 		case 0x69:
@@ -328,7 +328,7 @@ var clientPacketSizes = map[byte]int{
 	0x41: 13, 0x42: 7, 0x43: 9, 0x44: 5, 0x47: 9, 0x49: 1, 0x4A: 1, 0x4B: 5, 0x4C: 3, 0x4D: 5,
 	0x4F: 6, 0x50: 30, 0x51: 17, 0x52: 13, 0x53: 21, 0x54: 21, 0x55: 29, 0x56: 21, 0x57: 29,
 	0x58: 21, 0x5A: 37, 0x5B: 25, 0x5C: 17, 0x5D: 98, 0x5E: 33, 0x5F: 25, 0x62: 5, 0x63: 25, 0x65: 13,
-	0x68: 45, 0x69: 1, 0x6B: 1, 0x6D: 13, 0x6F: 5,
+	0x68: 85, 0x69: 1, 0x6B: 1, 0x6D: 13, 0x6F: 5,
 }
 
 // clientPacketLen returns the total length of a client packet given its id and
@@ -426,7 +426,6 @@ var (
 
 func newPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) pendingJoin {
 	j := pendingJoin{
-		name:       "Player",
 		edition:    1,
 		difficulty: difficulty,
 		gameID:     gameID,
@@ -451,6 +450,9 @@ func newPendingJoin(subject string, characterID uint64, gameID uint32, difficult
 // carries no account ID, so two outstanding responses would be ambiguous.
 func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) bool {
 	j := newPendingJoin(s.subject, characterID, rec.ID, byte(rec.Difficulty))
+	if j.char.ID == 0 || j.char.fallen() || rec.Difficulty > 2 || (s.gameVersion != "" && rec.Version != "" && s.gameVersion != rec.Version) {
+		return false
+	}
 	j.record = rec
 	j.wake = make(chan struct{}, 1)
 	j.at = time.Time{}

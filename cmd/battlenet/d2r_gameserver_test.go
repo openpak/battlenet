@@ -9,6 +9,20 @@ import (
 )
 
 func serveGame(c net.Conn) { serveGameAt(c, time.Now()) }
+func serveTestPipe(t *testing.T, server, client net.Conn) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); serveGame(server) }()
+	t.Cleanup(func() {
+		client.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("game connection failed to drain")
+		}
+	})
+}
+
 func rememberPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) {
 	j := newPendingJoin(subject, characterID, gameID, difficulty)
 	j.record = &gameRecord{ID: gameID, Key: "fixture", CreatedAt: time.Now(), Seated: map[string]int{}}
@@ -27,8 +41,9 @@ func TestInterruptedHandshakePreservesJoin(t *testing.T) {
 	pendingJoins = nil
 	pendingMu.Unlock()
 	defer func() { pendingMu.Lock(); pendingJoins = saved; pendingMu.Unlock() }()
-	rememberPendingJoin("", 999, 7, 0)
-	for _, packet := range [][]byte{nil, []byte("GET / HTTP/1.1"), {0x6d, 1}, append(append([]byte{0x68}, make([]byte, 44)...), 0x6d)} {
+	seedJoinRoster(t, "partial")
+	rememberPendingJoin("partial", 1, 7, 0)
+	for _, packet := range [][]byte{nil, []byte("GET / HTTP/1.1"), {0x6d, 1}, append(append([]byte{0x68}, make([]byte, 84)...), 0x6d)} {
 		server, client := net.Pipe()
 		done := make(chan struct{})
 		go func() { defer close(done); serveGame(server) }()
@@ -59,7 +74,7 @@ func TestHandshakeWithoutPendingCharacter(t *testing.T) {
 	defer func() { pendingMu.Lock(); pendingJoins = saved; pendingMu.Unlock() }()
 	server, client := net.Pipe()
 	defer client.Close()
-	go serveGame(server)
+	serveTestPipe(t, server, client)
 	client.SetDeadline(time.Now().Add(2 * time.Second))
 	readN(t, client, 35)
 	if _, err := client.Write(append([]byte{0x6d}, make([]byte, 12)...)); err != nil {
@@ -70,12 +85,35 @@ func TestHandshakeWithoutPendingCharacter(t *testing.T) {
 	}
 }
 
-// The one check: the server speaks first, accepts the logon, answers flags with
-// bit 0x4, then `00`, then `02` after the first ping and pongs it.
-func TestGameServerHandshake(t *testing.T) {
-	rememberPendingJoin("", 999, 7, 0) // unknown character: falls back to "Player"
+func TestOptionalLogonThenPing(t *testing.T) {
+	seedJoinRoster(t, "logon")
+	rememberPendingJoin("logon", 1, 7, 0)
 	server, client := net.Pipe()
-	go serveGame(server)
+	serveTestPipe(t, server, client)
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	readN(t, client, 35)
+	wire := make([]byte, 85+13)
+	wire[0] = 0x68
+	copy(wire[24:], "Player")
+	wire[45] = 0x6d // a false header inside the name buffer
+	wire[85] = 0x6d
+	binary.LittleEndian.PutUint32(wire[86:], 2345)
+	for _, part := range [][]byte{wire[:45], wire[45:84], wire[84:90], wire[90:]} {
+		if _, err := client.Write(part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pong := readN(t, client, 33); pong[0] != 0x8f || binary.LittleEndian.Uint32(pong[1:]) != 2345 {
+		t.Fatal("misaligned heartbeat")
+	}
+}
+
+// The normal path begins directly with the ping.
+func TestGameServerHandshake(t *testing.T) {
+	seedJoinRoster(t, "handshake")
+	rememberPendingJoin("handshake", 1, 7, 0)
+	server, client := net.Pipe()
+	serveTestPipe(t, server, client)
 
 	hello := make([]byte, 2+33)
 	if _, err := io.ReadFull(client, hello); err != nil || hello[0] != 0xAF || hello[1] != 0x00 || hello[2] != 0x8F {
