@@ -928,7 +928,12 @@ can request revival with C2S 0x3F. After ten seconds without that
 request the gateway initiates the same town return. Both paths check
 the live connection and Hardcore flag under the game lifecycle lock.
 The engine heals on town entry. The gateway waits for destination
-rooms to send action 7 and resume input.
+rooms to send action 7 and resume input. Harbor on v0.18.6 showed
+the death prompt and restored full life but left the player at the
+death site. The 0x15 handler calls 0x45fa10 and 0x4b63c0, which
+skip position updates for modes 0 and 17 at 0x45fc70 and 0x4b645c.
+From v0.18.7, same-act recovery adds town rooms, sends action 7,
+reassigns the local player with 0x15 and then removes old rooms.
 
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages

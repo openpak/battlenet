@@ -169,6 +169,23 @@ func TestDeathReturn(t *testing.T) {
 		t.Fatalf("town updates %d", len(rooms))
 	}
 	dispatchEngineLevelRooms(rooms[0])
+	select {
+	case warp := <-p.out:
+		for len(warp) >= 6 && warp[0] == 7 {
+			warp = warp[6:] // AddRoom
+		}
+		stand := playerStopMode(p.id, rooms[0].X, rooms[0].Y, 7, 128)
+		if !bytes.HasPrefix(warp, stand) {
+			t.Fatal("local player must be standing before reassignment")
+		}
+		snap := warp[len(stand):]
+		if len(snap) < 11 || snap[0] != 0x15 || snap[1] != 0 || binary.LittleEndian.Uint32(snap[2:]) != p.id ||
+			binary.LittleEndian.Uint16(snap[6:]) != rooms[0].X || binary.LittleEndian.Uint16(snap[8:]) != rooms[0].Y || snap[10] != 1 {
+			t.Fatal("expected a snap to the town spawn immediately after revival")
+		}
+	default:
+		t.Fatal("missing recovery warp")
+	}
 	for _, msg := range pkts {
 		dispatchEngineS2C(msg)
 	}

@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.7 — 2026-12-23
+
+- Revive regular characters before moving them to town so the client accepts the new position.
+
 ## v0.18.6 — 2026-12-23
 
 - Send the Switch actions for monster walking and targeted attacks, player death and return to town.

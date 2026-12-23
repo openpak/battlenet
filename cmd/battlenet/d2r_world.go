@@ -1074,10 +1074,11 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		binary.LittleEndian.PutUint16(reassign[6:8], lr.X)
 		binary.LittleEndian.PutUint16(reassign[8:10], lr.Y)
 		reassign[10] = 0x01 // warp / teleport snap
-		out = append(out, reassign...)
 		if returned {
+			// The client ignores position changes while dying or dead (0x45fc70).
 			out = append(out, playerStopMode(p.id, lr.X, lr.Y, 7, 128)...)
 		}
+		out = append(out, reassign...)
 		out = append(out, remBuf...)
 		out = append(out, buildCharacterStats(c)...)
 		for _, o := range peersOnLevel {
