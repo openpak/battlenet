@@ -609,7 +609,7 @@ func TestD2EngineCatacombsWarpOffsets(t *testing.T) {
 	if dataDir == "" {
 		t.Skip("BATTLENET_D2_DATA_DIR not set")
 	}
-	bin := filepath.Join("..", "..", "engine", "zig-out", "bin", "d2engine")
+	bin := resolveEngineBin()
 	if _, err := os.Stat(bin); err != nil {
 		t.Skipf("d2engine binary missing at %s: %v", bin, err)
 	}

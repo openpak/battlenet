@@ -439,7 +439,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		return nil
 	}
 	switch pkt[0] {
-	case 0x27, 0x47, 0x2e: // Hosted gold and quest service requests.
+	case 0x27, 0x47, 0x2e, 0x37: // Hosted gold, quest service and NPC travel requests.
 		if len(pkt) != clientPacketSizes[pkt[0]] {
 			return nil
 		}
@@ -644,7 +644,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		copy(raw[5:9], pkt[5:9])
 		return raw
 	case 0x38, 0x30:
-		if len(pkt) != 9 && len(pkt) != 5 {
+		if len(pkt) != clientPacketSizes[pkt[0]] {
 			return nil
 		}
 		size := 13

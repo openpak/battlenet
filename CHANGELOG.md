@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.13 — 2026-12-23
+
+- Enable travel with Warriv, Meshif and Tyrael after closing their dialogs.
+- Check route, proximity, quest completion and expansion eligibility.
+- Run the Catacombs warp test with the configured engine binary.
+
 ## v0.18.12 — 2026-12-23
 
 - Handle Charsi, Larzuk and Anya item rewards once per difficulty.

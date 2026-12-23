@@ -161,3 +161,103 @@ func TestQuestService(t *testing.T) {
 		})
 	}
 }
+
+func TestNPCTravel(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		act              byte
+		npc, dest        uint16
+		completion       byte
+		classic, blocked bool
+	}{
+		{"east", 0, 155, 40, 6, true, false},
+		{"west", 1, 175, 1, 0, true, false},
+		{"sail", 1, 210, 75, 14, false, false},
+		{"return", 2, 264, 40, 0, false, false},
+		{"harrogath", 3, 367, 109, 26, false, false},
+		{"classic", 3, 367, 109, 26, true, true},
+		{"beforeAndariel", 0, 155, 40, 0, false, true},
+		{"beforeDuriel", 1, 210, 75, 0, false, true},
+		{"beforeDiablo", 3, 367, 109, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := d2rCharacter{Name: "Travel", Level: 32, StarterReceived: true}
+			if !tc.classic {
+				c.Flags = 32
+			}
+			if tc.completion != 0 {
+				c.Quests[tc.completion*2] = 1
+			}
+			join := startProgressMode(t, c, 0x01403123, 0, tc.act)
+			var id uint32
+			var x, y uint16
+			for i := -1; i < len(join.Rooms) && id == 0; i++ {
+				if i >= 0 {
+					r := join.Rooms[i]
+					if uint16(r.Area) != join.LevelID {
+						continue
+					}
+					engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+				}
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == tc.npc {
+						id = binary.LittleEndian.Uint32(b[1:])
+						x = binary.LittleEndian.Uint16(b[7:])
+						y = binary.LittleEndian.Uint16(b[9:])
+					}
+				}
+			}
+			if id == 0 {
+				t.Fatalf("missing NPC %d in %d", tc.npc, join.LevelID)
+			}
+			send := func(op byte, v ...uint32) {
+				cmd := translateC2SUPDTo114d(goldRequest(op, v...))
+				if cmd == nil {
+					t.Fatalf("untranslated %x", op)
+				}
+				engineClientCmd(555, 1, cmd)
+			}
+			trip := func() { send(0x37, id, uint32(tc.dest)) }
+			talk := func() { send(0x2f, id); send(0x30, id) }
+			engineClientPos(555, 1, x+1, y)
+			trip()
+			talk()
+			send(0x37, id, uint32(tc.dest)+65536)
+			trip()
+			talk()
+			engineClientPos(555, 1, x+30, y)
+			trip()
+			engineClientPos(555, 1, x+1, y)
+			if _, lr, _ := engineTickAll(555); len(lr) != 0 {
+				t.Fatal("invalid route or remote transit")
+			}
+			if tc.name == "east" {
+				talk()
+				for range 51 {
+					engineTickAll(555)
+				}
+				trip()
+				if _, lr, _ := engineTickAll(555); len(lr) != 0 {
+					t.Fatal("expired travel request")
+				}
+			}
+			talk()
+			trip()
+			trip()
+			_, lr, _ := engineTickAll(555)
+			if tc.blocked {
+				if len(lr) != 0 {
+					t.Fatal("locked route")
+				}
+				return
+			}
+			if len(lr) != 1 || lr[0].LevelID != tc.dest || len(lr[0].Rooms) == 0 {
+				t.Fatalf("expected one arrival in %d, received %d room sets", tc.dest, len(lr))
+			}
+			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || s.CurrentAct != lr[0].Act || s.CurrentAct == tc.act {
+				t.Fatal("act snapshot")
+			}
+		})
+	}
+}

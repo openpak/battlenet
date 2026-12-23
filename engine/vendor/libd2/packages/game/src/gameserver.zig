@@ -189,6 +189,8 @@ pub const Client = struct {
 
     stash_gold: u32 = 0,
     active_npc: u32 = 0,
+    travel_npc: u32 = 0,
+    travel_until: u64 = 0,
     stock: [16]StoredItem = undefined,
     shop: [16]u32 = @splat(0),
     gambling: bool = false,
@@ -1960,6 +1962,7 @@ pub const GameInstance = struct {
                 if (ls.npcs.contains(cmd.guid)) {
                     const target = ls.units.getPtr(cmd.guid) orelse return n;
                     if (!c.visibleInTown(target)) return n;
+                    c.travel_npc = 0;
                     c.active_npc = cmd.guid;
                     c.shop = @splat(0);
                     if (ls.units.getPtr(cmd.guid)) |npc| {
@@ -2040,6 +2043,10 @@ pub const GameInstance = struct {
                 }
             },
             .close_npc => {
+                // The Switch closes the dialog immediately before requesting passage.
+                const guid = std.mem.readInt(u32, buf[1..5], .little);
+                c.travel_npc = if (guid == c.active_npc) guid else 0;
+                c.travel_until = self.tick_count + 50;
                 c.active_npc = 0;
                 c.shop = @splat(0);
             },
@@ -2229,6 +2236,7 @@ pub const GameInstance = struct {
         c.x = dest_x;
         c.y = dest_y;
         c.active_npc = 0;
+        c.travel_npc = 0;
         c.last_hp = -1; // force a fresh Life packet
         c.pending_loadact = true;
         _ = c.known.remove(c.player_guid); // re-emit CreatePlayer after LoadAct
@@ -6309,6 +6317,29 @@ pub const GameInstance = struct {
         const n = self.serializeItemPage(&body, si, 0, si.x, si.y, 1);
         var buf: [255]u8 = undefined;
         self.queueToClient(c, (sc.ItemAction{ .action = action, .guid = si.guid, .body = body[0..n] }).encode(&buf));
+    }
+
+    /// Switch 0x37 follows 0x30. Match the closed dialog once and treat
+    /// the supplied destination as a check against the NPC's own route.
+    pub fn npcTravel(self: *GameInstance, c: *Client, cmd: []const u8) void {
+        const guid = c.travel_npc;
+        c.travel_npc = 0;
+        if (guid == 0 or self.tick_count > c.travel_until or c.cursor != null) return;
+        if (cmd.len != 9 or cmd[0] != 0x37 or std.mem.readInt(u32, cmd[1..5], .little) != guid) return;
+        const ls = self.levels.get(c.level_id) orelse return;
+        if (!ls.npcs.contains(guid)) return;
+        const npc = ls.units.getPtr(guid) orelse return;
+        const p = ls.units.getPtr(c.player_guid) orelse return;
+        if (!p.isAlive() or @abs(p.x - npc.x) > 24 or @abs(p.y - npc.y) > 24) return;
+        const dest: u16 = switch (npc.class_id) {
+            155 => if (c.level_id == 1 and c.quests.isDone(6)) 40 else return,
+            175 => if (c.level_id == 40) 1 else return,
+            210 => if (c.level_id == 40 and c.quests.isDone(14)) 75 else return,
+            264 => if (c.level_id == 75) 40 else return,
+            367 => if (c.level_id == 103 and c.expansion and c.quests.isDone(26)) 109 else return,
+            else => return,
+        };
+        if (std.mem.readInt(u32, cmd[5..9], .little) == dest) self.warpClient(c, dest);
     }
 
     /// Switch 0x2e. The cursor item still owns its inventory rectangle until

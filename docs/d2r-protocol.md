@@ -1065,6 +1065,30 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### NPC travel in v0.18.13
+
+The Switch calls 0x4320d0 to close the NPC dialog with 0x30, then
+0x42cda0 sends the travel request. At 0x42cec4 (`e9068052`) and
+0x42ced4 (`21018052`) it selects 0x37 and length 9. The stores at
+0x42cedc and 0x42cee0 (`e85300b8 e91300b8`) write the destination
+level at +5 and NPC GUID at +1. Both fields are little-endian u32.
+The destination is at offset 12 in the 28-byte rows at 0x2097fa8.
+
+| NPC class | Source | Destination | Required completed quest slot |
+| --- | --- | --- | --- |
+| 155 Warriv | 1 | 40 | 6 |
+| 175 Warriv | 40 | 1 | None |
+| 210 Meshif | 40 | 75 | 14 |
+| 264 Meshif | 75 | 40 | None |
+| 367 Tyrael | 103 | 109 | 26 and Expansion |
+
+Keep the closed NPC GUID for one request within 50 game frames.
+This server-side window allows the two packets to arrive separately.
+Reject remote requests, dead players, occupied cursors, mismatched
+destinations and expired dialogs. Use the existing cross-act room
+reload and snapshot paths. The original 1.14d packet size table
+does not apply to the hosted 0x37.
+
 ### Quest item services in v0.18.12
 
 The Switch panel at 0x3ae530 submits through 0x431600. The 28-byte

@@ -903,6 +903,8 @@ pub fn main() !void {
                         // Hosted gold commands retain the Switch balance fields.
                         if (cmd_bytes[0] == 0x27 or cmd_bytes[0] == 0x47) {
                             hg.gi.goldCommand(hc.client, cmd_bytes);
+                        } else if (cmd_bytes[0] == 0x37) {
+                            hg.gi.npcTravel(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x2e) {
                             hg.gi.questService(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x1d) {
