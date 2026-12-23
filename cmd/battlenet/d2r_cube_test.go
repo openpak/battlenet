@@ -426,6 +426,15 @@ func TestSocketContents(t *testing.T) {
 			engineClientCmd(555, 1, selectItemDrop(ids[0]))
 			collectGamePackets(t)
 			engineClientCmd(555, 1, translateC2SUPDTo114d(binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, ids[0])))
+			var attachments int
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 0x13 && b[8] == 4 && binary.LittleEndian.Uint32(b[9:]) == ids[0] {
+					attachments++
+				}
+			}
+			if attachments != 2 {
+				t.Fatalf("pickup attachments %d", attachments)
+			}
 			_, saved, _, ok := d2Engine.checkpoint(555, 1, true)
 			if !ok || len(saved) != 3 || saved[2].Fillers != cap.Fillers || saved[2].Runeword != cap.Runeword {
 				t.Fatal("dropped gear changed")
@@ -452,8 +461,8 @@ func TestSocketContents(t *testing.T) {
 				}
 				id := binary.LittleEndian.Uint32(b[4:])
 				body := b[13:]
-				if b[1] == 4 && (binary.LittleEndian.Uint32(body[7:])>>4)&0xffffff == 0x706163 {
-					if body[11]>>4&7 != 2 {
+				if b[1] == 4 && readBitsLE(body, 60, 24) == 0x706163 {
+					if readBitsLE(body, 92, 3) != 2 {
 						t.Fatal("missing socket count")
 					}
 					owner = id
@@ -469,5 +478,54 @@ func TestSocketContents(t *testing.T) {
 				t.Fatalf("children %v", children)
 			}
 		})
+	}
+}
+
+func TestStackAndCubeController(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Stacks", Level: 10, StarterReceived: true})
+	engineTickAll(555)
+	gear := []d2rSavedItem{
+		{Code: "key", Quality: 2, Quantity: 5},
+		{Code: "key", Quality: 2, Quantity: 10, X: 1},
+		{Code: "box", Quality: 2, Quantity: 1, X: 2},
+		{Code: "key", Quality: 2, Quantity: 1, X: 4},
+	}
+	if !engineLoadState(555, 1, gear, nil) {
+		t.Fatal("load")
+	}
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if len(ids) != len(gear) {
+		t.Fatal(ids)
+	}
+	send := func(op byte, src, dst int, boxX, x, y byte) {
+		b := binary.LittleEndian.AppendUint32([]byte{op}, ids[src])
+		b = binary.LittleEndian.AppendUint32(b, ids[dst])
+		b = append(b, make([]byte, 12)...)
+		b[13], b[17], b[19] = boxX, x, y
+		engineClientCmd(555, 1, translateC2SUPDTo114d(b))
+	}
+	send(0x21, 0, 1, 0, 2, 0)
+	send(0x21, 2, 1, 0, 1, 0)
+	send(0x2a, 1, 2, 3, 1, 1)
+	send(0x2a, 1, 0, 0, 1, 1)
+	if a, _, ok := engineQueryState(555, 1); !ok || len(a) != 4 || a[0].Quantity != 5 || a[1].Quantity != 10 || a[1].Container != 0 {
+		t.Fatal("bad target accepted")
+	}
+	send(0x21, 0, 1, 0, 1, 0)
+	send(0x21, 0, 1, 0, 1, 0)
+	if a, _, ok := engineQueryState(555, 1); !ok || len(a) != 4 || a[0].Quantity != 3 || a[1].Quantity != 12 {
+		t.Fatalf("partial merge %+v", a)
+	}
+	send(0x21, 0, 3, 0, 4, 0)
+	send(0x2a, 3, 2, 2, 1, 1)
+	send(0x2a, 3, 2, 2, 0, 0)
+	a, _, ok := engineQueryState(555, 1)
+	if !ok || len(a) != 3 || a[2].Container != 3 || a[2].X != 1 || a[2].Y != 1 || a[2].Quantity != 4 {
+		t.Fatalf("cube move %+v", a)
 	}
 }

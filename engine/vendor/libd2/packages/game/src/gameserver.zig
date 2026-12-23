@@ -407,6 +407,22 @@ pub const Client = struct {
         return null;
     }
 
+    fn socketOrStackTarget(c: *Client, packet: []const u8, dst: u32, slot: u32, page: u32) ?*StoredItem {
+        return if (page == 255 and slot >= 1 and slot <= 12) c.equipped.getPtr(@intCast(slot)) else find: {
+            if (slot != 0) return null;
+            const grid = switch (page) {
+                0 => c.inventory.items,
+                3 => c.cube.items,
+                4 => c.stash.items,
+                else => return null,
+            };
+            for (grid) |*it| {
+                if (it.guid == dst and it.x == std.mem.readInt(u16, packet[17..19], .little) and it.y == std.mem.readInt(u16, packet[19..21], .little)) break :find it;
+            }
+            return null;
+        };
+    }
+
     fn hasCube(self: *const Client) bool {
         for (self.inventory.items) |it| if (std.mem.eql(u8, it.code[0..3], "box")) return true;
         for (self.stash.items) |it| if (std.mem.eql(u8, it.code[0..3], "box")) return true;
@@ -1010,7 +1026,7 @@ pub const GameInstance = struct {
         self.tick_count += 1; // pGame->dwGameFrame++
 
         self.updateActEnvironments(); //    UpdateActEnvironments    @0x52d7b0
-        self.updatePerformanceMetrics(); // UpdatePerformanceMetrics @0x52d720
+        // The gateway measures the frame across IPC and fan-out.
 
         // Each engine step is ONE game-wide pass over pGame's unit lists (which span all hosted
         // acts/levels). We loop our per-level worlds once PER step — never interleaved — so the
@@ -1068,6 +1084,9 @@ pub const GameInstance = struct {
                 }
                 continue;
             }
+            // Player units have no monster timer registration. Apply gear
+            // regeneration once per living player, including after warps.
+            self.statRegen(zone, player);
             if (c.learned != null and player.get(.mana) < player.get(.maxmana)) {
                 c.mana_fraction += @as(i64, @max(0, player.get(.maxmana))) * std.math.clamp(100 + player.get(.manarecoverybonus), 0, 10000);
                 const gain: i32 = @intCast(@divTrunc(c.mana_fraction, 300000));
@@ -1133,12 +1152,6 @@ pub const GameInstance = struct {
         }
     }
 
-    /// UpdatePerformanceMetrics @0x52d720 — engine frame-time accounting. The host does
-    /// its own metrics; nothing to mirror.
-    fn updatePerformanceMetrics(self: *GameInstance) void {
-        _ = self;
-    }
-
     fn wakeMonster(self: *GameInstance, ls: *LevelState, id: u32) void {
         if (!ls.sleeping.contains(id)) return;
         ls.timers.trigger(self.gpa, id, @backingInt(sim.UnitType.monster), .aithink) catch return;
@@ -1175,6 +1188,13 @@ pub const GameInstance = struct {
         self.sweepDeaths(ls);
     }
 
+    fn monsterHealth(u: *const sim.Unit) u8 {
+        const maximum = u.get(.maxhp);
+        if (maximum <= 0) return 128;
+        if (u.life() <= 0) return 0;
+        return @intCast(std.math.clamp(@divTrunc(@as(i64, u.life()) * 128, maximum), 1, 128));
+    }
+
     /// Emit 0xAB UnitHpPercent for any live monster whose hp% (128-scale) has moved more
     /// than 4 from the value last sent (seeded 0x80), to every client on this level that
     /// knows the unit — mirroring the engine's last_sent_hp_pct gate + per-viewer send.
@@ -1186,7 +1206,7 @@ pub const GameInstance = struct {
             if (u.unit_type != .monster or !u.isAlive()) continue;
             const maxhp = u.get(.maxhp);
             if (maxhp <= 0) continue;
-            const pct: u8 = @intCast(std.math.clamp(@divTrunc(u.life() * 128, maxhp), 0, 128));
+            const pct = monsterHealth(u);
             const last = ls.hp_pct_sent.get(guid) orelse 0x80;
             if (@abs(@as(i32, pct) - @as(i32, last)) <= 4) continue;
             ls.hp_pct_sent.put(self.gpa, guid, pct) catch {};
@@ -1341,10 +1361,7 @@ pub const GameInstance = struct {
                     .statregen => self.gi.statRegen(self.ls, u), //             MONSTEREVENT STATREGEN
                     else => {}, // other monster timer types not modelled yet
                 },
-                .player => switch (t.timer_type) {
-                    .statregen => self.gi.statRegen(self.ls, u), // PLAYEREVENT STATREGEN
-                    else => {},
-                },
+                // Player recovery runs in the per-client pass.
                 // Object callbacks are handled before the unit lookup.
                 else => {},
             }
@@ -1380,14 +1397,8 @@ pub const GameInstance = struct {
         for (reached.items) |guid| _ = ls.targets.remove(guid);
     }
 
-    /// UNITEVENTCALLBACK_STATREGEN — periodic life regen for a unit. Faithful to
-    /// RegenAndPsnDecreaser @0x5a6920: read the unit's UNITSTAT_hpregen (id 74) per-frame
-    /// delta — kept <<8 by the engine — and add it to hitpoints (also <<8), clamped to
-    /// maxhp. Our units track WHOLE hp, so the sub-1 remainder banks in `regen_acc` and a
-    /// whole HP is added when it overflows 256; the average rate is exact. Skipped when the
-    /// delta is <= 0 (0 = no regen; negative = poison, which the engine suppresses in town
-    /// — both TODO). The STATREGEN timer reschedules every +1 frame, matching our immediate
-    /// registration. STATE_preventheal and the 0xAB hp% broadcast (threshold 4/128) are TODO.
+    /// Life regeneration uses 1/256 HP per frame. Poison is tracked by tickPoison.
+    /// broadcastHpChanges sends the health delta to existing viewers.
     fn statRegen(self: *GameInstance, ls: *LevelState, u: *sim.Unit) void {
         const delta = u.get(.hpregen); // <<8 per-frame life delta
         if (delta <= 0) return;
@@ -1411,9 +1422,9 @@ pub const GameInstance = struct {
             // Event packets queued by command handlers go out first (chronologically
             // earlier than this frame's diff) — FlushAllClientPackets @0x52e440 order.
             if (c.pending.items.len > 0) {
-                const n = @min(c.pending.items.len, c.outbuf.len);
-                @memcpy(c.outbuf[0..n], c.pending.items[0..n]);
-                pw.len = n;
+                // Keep the entire visibility buffer available. A partial
+                // event would shift every subsequent opcode on the raw stream.
+                _ = writeFn(c.conn, c.pending.items);
                 c.pending.clearRetainingCapacity();
             }
             self.diffClient(c, ls, &pw);
@@ -1775,7 +1786,7 @@ pub const GameInstance = struct {
                     .monster_class = @intCast(@as(u16, @truncate(@as(u32, @bitCast(u.class_id))))),
                     .x = clampU16(u.x),
                     .y = clampU16(u.y),
-                    .hp_pct = 128,
+                    .hp_pct = monsterHealth(u),
                 });
                 for (self.clients.items) |cl| {
                     if (cl.merc_guid == guid and cl.merc_alive and cl.merc_kind != 0) {
@@ -1990,6 +2001,8 @@ pub const GameInstance = struct {
                     break;
                 }
             },
+            .merge_stacks => self.mergeStacks(c, buf),
+            .item_to_cube => self.itemToCube(c, ls, buf),
             .socket_item => self.socketItem(c, ls, buf),
             .scroll_to_book => self.scrollToBook(c, buf),
             .belt_move => self.placeBelt(c, std.mem.readInt(u32, buf[1..5], .little), std.mem.readInt(u32, buf[5..9], .little), std.mem.readInt(u32, buf[9..13], .little)),
@@ -2297,6 +2310,7 @@ pub const GameInstance = struct {
             }
             var abuf: [255]u8 = undefined;
             self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = gi.guid, .body = body[0..n] }).encode(&abuf));
+            self.emitSocketContents(c, &c.inventory.items[c.inventory.items.len - 1]);
             // The ItemAction moves it off the ground client-side; drop it from the picker's known set so
             // the exit pass doesn't also RemoveObject.
             _ = c.known_items.remove(gi.guid);
@@ -2321,7 +2335,7 @@ pub const GameInstance = struct {
     const MISSILE_MASK: u16 = pf.Colmask.missile_flight;
 
     /// Interact range for objects — SERVER_InteractOrPick @0x548b00 gates the OBJECT
-    /// branch at distance < 0x33 subtiles (then LOS via IsObjectInInteractRange — TODO).
+    /// branch at distance < 0x33 subtiles and checks line of sight.
     const OBJECT_INTERACT_RANGE: i32 = 0x33;
 
     /// Stamp or clear an object's collision on the terrain grid. A door that opens stops blocking
@@ -3719,11 +3733,6 @@ pub const GameInstance = struct {
 
     // --- monster AI + combat ------------------------------------------------
 
-    /// UNITEVENTCALLBACK_AITHINK for one monster — the per-unit callback the timer ring
-    /// fires (armed at spawn via MONSTER_StartAiAndRegenTimers @0x5738d0). Picks the
-    /// nearest live player and runs one aggro/approach/melee decision. TODO: fleeing,
-    /// ranged/caster behaviours, packs; the self-reschedule cadence (currently every
-    /// frame via the immediate list) awaits the AI-think callback's own delay.
     /// Instantly move a player to the nearest passable cell of (tx,ty) and stream it like a teleport —
     /// the reposition shared by Whirlwind / Leap / Leap Attack (the skill already paid its cost, so no
     /// range/mana gate). No-op without a grid or a passable landing.
@@ -5201,7 +5210,12 @@ pub const GameInstance = struct {
             .owner_guid = c.player_guid,
             .body = body[0..n],
         }).encode(&abuf));
-        if (action != 4 and action != 6) return;
+        if (action == 4 or action == 6) self.emitSocketContents(c, si);
+    }
+
+    fn emitSocketContents(self: *GameInstance, c: *Client, si: *const StoredItem) void {
+        var body: [239]u8 = @splat(0);
+        var abuf: [252]u8 = undefined;
         // The socket attachment uses the host item as its owner. Keep child
         // GUIDs stable when the same host is moved or refreshed.
         for (si.drop.fillers[0..si.drop.filled()], 0..) |*part, i| {
@@ -5626,6 +5640,62 @@ pub const GameInstance = struct {
         return false;
     }
 
+    fn itemToCube(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
+        if (packet.len != 21 or c.corpse_id != 0) return;
+        const id = std.mem.readInt(u32, packet[1..5], .little);
+        const box = std.mem.readInt(u32, packet[5..9], .little);
+        if (id == box or (c.cursor != null and c.cursor != id)) return;
+        const grid = switch (std.mem.readInt(u32, packet[9..13], .little)) {
+            0 => c.inventory.items,
+            4 => c.stash.items,
+            else => return,
+        };
+        const x = std.mem.readInt(u16, packet[17..19], .little);
+        const y = std.mem.readInt(u16, packet[19..21], .little);
+        if (x >= 3 or y >= 4) return;
+        for (grid) |it| {
+            if (it.guid == box and std.mem.eql(u8, it.code[0..3], "box") and
+                it.x == std.mem.readInt(u16, packet[13..15], .little) and it.y == std.mem.readInt(u16, packet[15..17], .little)) break;
+        } else return;
+        for (c.cube.items) |it| if (it.guid == id) return;
+        _ = self.moveItemToBuffer(c, ls, id, @intCast(x), @intCast(y), 3);
+    }
+
+    fn mergeStacks(self: *GameInstance, c: *Client, packet: []const u8) void {
+        if (packet.len != 21 or c.corpse_id != 0) return;
+        const id = std.mem.readInt(u32, packet[1..5], .little);
+        const dst = std.mem.readInt(u32, packet[5..9], .little);
+        if (id == dst or (c.cursor != null and c.cursor != id)) return;
+        const index = for (c.inventory.items, 0..) |it, i| {
+            if (it.guid == id) break i;
+        } else return;
+        const src = &c.inventory.items[index];
+        const slot = std.mem.readInt(u32, packet[9..13], .little);
+        const page = std.mem.readInt(u32, packet[13..17], .little);
+        const target = c.socketOrStackTarget(packet, dst, slot, page) orelse return;
+        if (target.guid != dst or !std.mem.eql(u8, &src.code, &target.code) or src.quantity <= 0 or target.quantity < 0) return;
+        // Never discard modifiers by combining distinct rolled gear.
+        for ([_]*StoredItem{ src, target }) |it| {
+            if ((it.drop.quality != .normal and it.drop.quality != .invalid) or it.drop.sockets != 0 or it.drop.ethereal != src.drop.ethereal or it.drop.auto_prefix_id != src.drop.auto_prefix_id) return;
+        }
+        self.ensureItemTables() catch return;
+        const t = &self.item_tables.?;
+        const ref = t.itemRef(std.mem.sliceTo(&src.code, 0)) orelse return;
+        const tbl = t.itemTable(ref.table);
+        if (tbl.int(ref.row, "stackable") != 1) return;
+        const limit = tbl.int(ref.row, "maxstack");
+        if (limit <= target.quantity or limit > 511) return;
+        const amount: i32 = @intCast(@min(src.quantity, limit - target.quantity));
+        c.pending.ensureUnusedCapacity(self.gpa, 504) catch return;
+        target.quantity += amount;
+        target.drop.quantity = target.quantity;
+        src.quantity -= amount;
+        src.drop.quantity = src.quantity;
+        if (slot != 0) self.emitOwnedItem(c, 6, target, 1, @intCast(slot), 0) else self.emitOwnedItemPage(c, 4, target, 0, target.x, target.y, @intCast(page + 1));
+        c.cursor = null;
+        if (src.quantity == 0) self.consumeOwned(c, false, index) else self.emitOwnedItem(c, 4, src, 0, src.x, src.y);
+    }
+
     fn socketItem(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
         if (packet.len != 21 or c.corpse_id != 0) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
@@ -5642,19 +5712,7 @@ pub const GameInstance = struct {
         var types = items.itemtype.typesForItem(self.gpa, t, src.code[0..3]) catch return;
         defer types.deinit(self.gpa);
         if (!types.has("sock")) return;
-        const target = if (page == 255 and slot >= 1 and slot <= 12) c.equipped.getPtr(@intCast(slot)) orelse return else find: {
-            if (slot != 0) return;
-            const grid = switch (page) {
-                0 => c.inventory.items,
-                3 => c.cube.items,
-                4 => c.stash.items,
-                else => return,
-            };
-            for (grid) |*it| {
-                if (it.guid == dst and it.x == std.mem.readInt(u16, packet[17..19], .little) and it.y == std.mem.readInt(u16, packet[19..21], .little)) break :find it;
-            }
-            return;
-        };
+        const target = c.socketOrStackTarget(packet, dst, slot, page) orelse return;
         if (target.guid != dst or target.drop.quality == .invalid or target.drop.sockets > 6) return;
         const filled = target.drop.filled();
         if (filled >= target.drop.sockets) return;
@@ -8703,4 +8761,40 @@ test "Cube sockets apply and remove rune and word bonuses together" {
     gi.applyItemMods(&player, &cap, false);
     try std.testing.expectEqual(@as(i32, 0), player.get(.energy));
     try std.testing.expectEqual(@as(i32, 0), player.get(.lightresist));
+}
+
+test "hostile reentry shows actual life and pending events never split" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 3689921436, 0, .normal);
+    defer gi.deinit();
+    var monster = sim.Unit.init(.monster);
+    monster.set(.maxhp, 100000000);
+    monster.setLife(50000000);
+    var buf: [32]u8 = undefined;
+    var pw = sc.PacketWriter.init(&buf);
+    gi.emitCreate(&pw, 42, &monster);
+    try std.testing.expectEqual(@as(u8, 64), (try sc.AssignMonster.decode(pw.bytes())).hp_pct);
+    monster.setLife(1);
+    try std.testing.expectEqual(@as(u8, 1), GameInstance.monsterHealth(&monster));
+    const ls = try gi.ensureLevel(1);
+    const c = try gi.addClient(1, "health", "hero");
+    const player = ls.units.getPtr(c.player_guid).?;
+    player.set(.maxhp, 100);
+    player.setLife(50);
+    player.set(.hpregen, 128);
+    const Sink = struct {
+        var first: usize = 0;
+        fn write(_: i32, b: []const u8) isize {
+            if (first == 0) first = b.len;
+            return @intCast(b.len);
+        }
+    };
+    const batch = OUT_BUF / 7 + 1;
+    c.pending.clearRetainingCapacity();
+    for (0..batch) |_| gi.queueToClient(c, (sc.UnitHpPercent{ .unit_type = 1, .guid = 42, .hp_pct = 64 }).encode(&buf));
+    gi.tick(&Sink.write);
+    try std.testing.expectEqual(batch * 7, Sink.first);
+    try std.testing.expectEqual(@as(i32, 50), player.life());
+    gi.tick(&Sink.write);
+    try std.testing.expectEqual(@as(i32, 51), player.life());
 }

@@ -966,7 +966,9 @@ func engineTickAll(gameID uint32) ([]engineS2C, []engineLevelRooms, []engineEven
 }
 
 func runEngineTicker(ctx context.Context) {
-	ticker := time.NewTicker(40 * time.Millisecond) // 25 fps Diablo II game loop
+	const frame = 40 * time.Millisecond
+	var nextReport time.Time
+	ticker := time.NewTicker(frame) // 25 fps Diablo II game loop
 	defer ticker.Stop()
 	for {
 		select {
@@ -976,6 +978,7 @@ func runEngineTicker(ctx context.Context) {
 			if !hasActiveEngineWorlds() {
 				continue
 			}
+			started := time.Now()
 			pkts, rooms, events := engineTickAll(0)
 			for _, lr := range rooms {
 				dispatchEngineLevelRooms(lr)
@@ -985,6 +988,10 @@ func runEngineTicker(ctx context.Context) {
 			}
 			for _, ev := range events {
 				dispatchEngineEvent(ev)
+			}
+			if elapsed := time.Since(started); elapsed > frame && !started.Before(nextReport) {
+				log.Printf("D2ENGINE: slow frame %s (%d batches, %d rooms, %d events)", elapsed, len(pkts), len(rooms), len(events))
+				nextReport = started.Add(10 * time.Second)
 			}
 		}
 	}

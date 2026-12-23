@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.1 — 2026-12-23
+
+- Preserve full event batches, show current monster health on entry and apply life regeneration to living players.
+- Report frames that exceed the 40 ms simulation budget at most once per ten seconds.
+- Send socket contents after picking up dropped equipment.
+- Support stack merging and direct controller placement onto the Horadric Cube.
+
 ## v0.18.0 — 2026-12-23
 
 - Handle controller socket insertion, ordered rune words, jewel modifiers and Cube socket removal.

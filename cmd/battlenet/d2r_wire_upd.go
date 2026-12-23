@@ -544,7 +544,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		}
 		binary.LittleEndian.PutUint32(out[13:17], dstContainer)
 		return out
-	case 0x28, 0x29: // Socket filler or scroll to book. Engine checks both owned IDs and the destination.
+	case 0x21, 0x28, 0x29, 0x2a: // Two owned items and destination information.
 		if len(pkt) != 21 {
 			return nil
 		}

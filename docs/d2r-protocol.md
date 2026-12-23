@@ -950,6 +950,29 @@ CubeMain row ordering stable for saved crafts. The engine rolls fixed
 modifiers after the affixes using the saved seed. Equip checks include the
 base type, quality, affixes, crafting, socket contents and tier penalties.
 
+### Frame delivery and life updates (v0.18.1)
+
+Pass queued events to the host before the visibility update in a separate
+IPC message. The old combined frame could truncate a packet at 64 KiB or
+leave insufficient space for visibility changes. Keep both messages in
+order. The gateway reports simulation and dispatch time above 40 ms with
+a ten-second rate limit. S2C 0xAC byte 11 uses the current 128-scale life
+fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
+the same calculation. Apply player hpregen at 1/256 HP per point per frame
+in the living player loop. Monster regeneration stays on the timer queue.
+
+### Controller stack and Cube targets (v0.18.1)
+
+Both 21-byte commands carry the source GUID at offset 1 and target GUID at
+5. C2S 0x21 (sender 0x3b48e0) shares the slot, page and packed cell fields
+of 0x28. For plain matching stacks, transfer only up to the base item's
+maxstack value. Leave excess on the source. C2S 0x2A (sender 0x3b5150)
+uses the Cube page at 9, Cube cell at 13 and requested destination at 17.
+Each cell packs x and y as little-endian u16 values. Verify the Cube GUID
+and position before placing the item. Reject replays from inside the Cube.
+After a ground pickup, follow the inventory placement with child records
+for occupied sockets, just as on reload.
+
 ### Controller sockets and tomes (v0.18.0)
 
 On Switch v1.0.34.0 both commands are 21 bytes. Offsets include the opcode.
