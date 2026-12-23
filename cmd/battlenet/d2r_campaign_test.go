@@ -87,7 +87,17 @@ func TestRecoverGear(t *testing.T) {
 }
 
 func TestCampaignStages(t *testing.T) {
-	startProgressGame(t, d2rCharacter{Name: "Journey", Level: 70, MaxHP: 9999, HP: 9999})
+	testCampaignStages(t, 0x01403123, 66)
+}
+
+func TestCainRewardReroll(t *testing.T) {
+	// Both affix rolls miss on the first attempt for this seed.
+	testCampaignStages(t, 65535, 71)
+}
+
+func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
+	t.Helper()
+	startProgressGameSeed(t, d2rCharacter{Name: "Journey", Level: 70, MaxHP: 9999, HP: 9999}, seed)
 	engineTickAll(555)
 	type unit struct {
 		guid uint32
@@ -193,8 +203,7 @@ func TestCampaignStages(t *testing.T) {
 	interact(locate(60, 354)[354], 2, engEventStage, 10, 1)
 	interact(locate(64, 356)[356], 2, engEventStage, 10, 3)
 	interact(locate(61, 149)[149], 2, engEventStage, 10, 7)
-	// Seed 0x01403123 selects the first of the seven tombs.
-	interact(locate(66, 152)[152], 2, engEventQuest, 10, 0)
+	interact(locate(tomb, 152)[152], 2, engEventQuest, 10, 0)
 	if len(travel) == 0 || travel[0].LevelID != 73 {
 		t.Fatal("missing Duriel chamber")
 	}

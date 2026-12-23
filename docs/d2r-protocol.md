@@ -938,6 +938,8 @@ on a Switch as a separate step.
   hold eleven little-endian IDs for six rare affixes, two names, automagic,
   superior and low-quality rows. Legacy JSON defaults these to zero. Missing
   historical affixes cannot be reconstructed.
+- Magic and rare merchandise rolls get up to 32 attempts when the result
+  drops below magic quality. A failed quest ring roll leaves the quest open.
 - The server grants rings for Cain and the Gidbinn, three rescue runes and
   forge drops. Quest completions and inventory use one character save.
   Baal waves use SuperUniques.txt group sizes. Vendor equipment uses NPC

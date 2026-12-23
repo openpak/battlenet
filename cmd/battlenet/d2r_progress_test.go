@@ -29,6 +29,11 @@ func TestWaypointProgress(t *testing.T) {
 
 func startProgressGame(t *testing.T, c d2rCharacter) {
 	t.Helper()
+	startProgressGameSeed(t, c, 0x01403123)
+}
+
+func startProgressGameSeed(t *testing.T, c d2rCharacter, seed uint32) {
+	t.Helper()
 	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
 	if dir == "" {
 		t.Skip("requires engine tables")
@@ -40,7 +45,7 @@ func startProgressGame(t *testing.T, c d2rCharacter) {
 	prev := d2Engine
 	d2Engine = proc
 	t.Cleanup(func() { proc.close(); d2Engine = prev })
-	if !engineCreateGame(555, 0x01403123, 0, 0) {
+	if !engineCreateGame(555, seed, 0, 0) {
 		t.Fatal("create")
 	}
 	if _, ok := engineAddClient(555, 1, c); !ok {

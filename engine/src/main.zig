@@ -277,8 +277,8 @@ fn isTownLevel(level_id: u16) bool {
 
 fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
     if (hc.client.quests.isDone(slot)) return;
+    if (!hg.gi.questReward(hc.client, slot)) return;
     hc.client.quests.setDone(slot, true);
-    hg.gi.questReward(hc.client, slot);
     const points: u16 = switch (slot) {
         1, 9 => 1,
         25 => 2,

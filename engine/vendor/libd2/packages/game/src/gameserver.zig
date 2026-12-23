@@ -5765,15 +5765,16 @@ pub const GameInstance = struct {
         self.queueToClient(c, (sc.ItemAction{ .action = action, .guid = si.guid, .body = body[0..n] }).encode(&buf));
     }
 
-    pub fn questReward(self: *GameInstance, c: *Client, slot: u16) void {
-        const ls = self.levels.get(c.level_id) orelse return;
-        const p = ls.units.getPtr(c.player_guid) orelse return;
+    pub fn questReward(self: *GameInstance, c: *Client, slot: u16) bool {
+        const ls = self.levels.get(c.level_id) orelse return false;
+        const p = ls.units.getPtr(c.player_guid) orelse return false;
         const diff: usize = @backingInt(self.difficulty);
         switch (slot) {
             4, 19 => {
                 var ring = items.Drop{ .kind = .item, .item_code = .{ 'r', 'i', 'n', 0 }, .quality = if (slot == 4 and diff == 0) .magic else .rare, .item_level = @min(99, p.get(.level) + 5) };
-                self.ensureItemTables() catch return;
-                if (self.rollMerchandise(&ring)) self.giveReward(c, ls, p, ring);
+                self.ensureItemTables() catch return false;
+                if (!self.rollMerchandise(&ring)) return false;
+                self.giveReward(c, ls, p, ring);
             },
             27 => {
                 const first = [_]u32{ 1, 12, 15 };
@@ -5788,6 +5789,7 @@ pub const GameInstance = struct {
             36 => for ("798") |digit| self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', '0', digit, 0 }, .quality = .normal, .item_level = 1 }),
             else => {},
         }
+        return true;
     }
 
     fn giveReward(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, drop: items.Drop) void {
@@ -5803,13 +5805,23 @@ pub const GameInstance = struct {
         const tables = &self.item_tables.?;
         const ratio = items.quality.Ratio{ .v = tables.ratioRow(1, 0, 0) orelse return false };
         const flags = items.item.itemFlags(tables, drop.code());
-        var seeds = items.item.createItemSeeds(&self.drop_seed);
-        drop.item_seed = seeds.item.low;
-        items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, drop, flags, .{}, 0) catch return false;
-        return switch (drop.quality) {
-            .rare, .unique, .set, .magic => true,
-            else => false,
-        };
+        // A magic roll can miss both affixes and downgrade to a plain item.
+        const original = drop.*;
+        const attempts: usize = if (original.quality == .magic or original.quality == .rare) 32 else 1;
+        for (0..attempts) |_| {
+            var candidate = original;
+            var seeds = items.item.createItemSeeds(&self.drop_seed);
+            candidate.item_seed = seeds.item.low;
+            items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, &candidate, flags, .{}, 0) catch return false;
+            switch (candidate.quality) {
+                .rare, .unique, .set, .magic => {
+                    drop.* = candidate;
+                    return true;
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn trade(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, guid: u32, sell: bool) u8 {

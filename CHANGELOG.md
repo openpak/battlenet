@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.14.1 — 2026-12-23
+
+- Retry empty affix rolls on magic and rare items. Keep quest credit pending if ring generation fails. Cover the missed Cain reward on map seed 65535.
+
 ## v0.14.0 — 2026-12-23
 
 - Persist belt contents and rare affixes through travel and reconnects. Validate belt swaps and shift potions in the same column.
