@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestWaypointProgress(t *testing.T) {
@@ -93,6 +94,86 @@ func TestCombatAndDeath(t *testing.T) {
 	s, ok := engineRemoveClient(555, 1)
 	if !ok || s.HP != 0 {
 		t.Fatalf("dead player snapshot %+v", s)
+	}
+}
+
+func TestDeathReturn(t *testing.T) {
+	hero := d2rCharacter{Name: "Return", Class: 1, Level: 1, HP: 1, MaxHP: 40}
+	startProgressGame(t, hero)
+	w := &gsWorld{gameID: 555, engineBacked: true}
+	p := &gsPlayer{world: w, connID: 1, ready: true, levelID: 2, char: hero, out: make(chan []byte, 512), knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+	w.players = map[uint32]*gsPlayer{1: p}
+	w.byConn = map[uint32]*gsPlayer{1: p}
+	worldsMu.Lock()
+	old := worlds[555]
+	worlds[555] = w
+	worldsMu.Unlock()
+	defer func() {
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		delete(worlds, 555)
+		if old != nil {
+			worlds[555] = old
+		}
+	}()
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	placed := false
+	for i := 0; i < 500 && !p.dead; i++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0xac && !placed {
+				p.x = binary.LittleEndian.Uint16(b[7:]) + 1
+				p.y = binary.LittleEndian.Uint16(b[9:])
+				engineClientPos(555, 1, p.x, p.y)
+				placed = true
+			}
+			if b[0] == 0x10 {
+				p.id = binary.LittleEndian.Uint32(b[2:])
+			}
+			if b[0] == 0x18 {
+				dispatchEngineS2C(engineS2C{GameID: 555, ConnID: 1, Raw114d: b})
+			}
+		}
+	}
+	if !p.dead || p.id == 0 || p.diedAt.IsZero() {
+		t.Fatal("death missing")
+	}
+	for len(p.out) > 0 {
+		<-p.out
+	}
+	advanceDeaths(p.diedAt.Add(2 * time.Second))
+	advanceDeaths(p.diedAt.Add(3 * time.Second))
+	if len(p.out) != 1 {
+		t.Fatal("expected one final death mode")
+	}
+	if b := <-p.out; b[0] != 13 || b[6] != 17 {
+		t.Fatalf("mode %x", b)
+	}
+	p.char.Flags |= 4
+	advanceDeaths(p.diedAt.Add(11 * time.Second))
+	p.returnAfterDeath()
+	if p.returning {
+		t.Fatal("hardcore respawn")
+	}
+	p.char.Flags &^= 4
+	advanceDeaths(p.diedAt.Add(11 * time.Second))
+	p.returnAfterDeath()
+	if !p.returning {
+		t.Fatal("no return")
+	}
+	pkts, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 || rooms[0].LevelID != 1 {
+		t.Fatalf("town updates %d", len(rooms))
+	}
+	dispatchEngineLevelRooms(rooms[0])
+	for _, msg := range pkts {
+		dispatchEngineS2C(msg)
+	}
+	if p.dead || p.returning || p.levelID != 1 || p.char.HP == 0 {
+		t.Fatal("still dead")
+	}
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.HP != s.MaxHP || s.HP == 0 {
+		t.Fatal("host did not heal")
 	}
 }
 

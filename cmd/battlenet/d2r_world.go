@@ -65,6 +65,9 @@ type gsPlayer struct {
 	levelID       uint16
 	x, y          uint16
 	dead          bool
+	diedAt        time.Time
+	deathFinal    bool
+	returning     bool
 	waypointOpen  bool
 	partyID       uint16
 	invitedBy     map[uint32]bool     // sender unit ids that invited this player
@@ -938,7 +941,15 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	// sending 0x03 LoadAct mid-act tears down pAct while pLocalPlayer still
 	// references its previous room/warp). Cross-act transitions perform a full
 	// 0x03 LoadAct reload.
-	seamless := lr.Act == prevAct && dx <= 32 && dy <= 32 && isOutdoorLevel(prevLevelID) && isOutdoorLevel(lr.LevelID)
+	returned := p.returning && lr.LevelID == townLevelForAct(lr.Act)
+	if returned {
+		p.char.HP = p.char.MaxHP
+		p.char.Mana = p.char.MaxMana
+		p.returning = false
+		p.dead = false
+		p.diedAt = time.Time{}
+	}
+	seamless := !returned && lr.Act == prevAct && dx <= 32 && dy <= 32 && isOutdoorLevel(prevLevelID) && isOutdoorLevel(lr.LevelID)
 	fullReload := lr.Act != prevAct
 	sameActWarp := lr.Act == prevAct && !seamless
 
@@ -1064,6 +1075,9 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		binary.LittleEndian.PutUint16(reassign[8:10], lr.Y)
 		reassign[10] = 0x01 // warp / teleport snap
 		out = append(out, reassign...)
+		if returned {
+			out = append(out, playerStopMode(p.id, lr.X, lr.Y, 1, 128)...)
+		}
 		out = append(out, remBuf...)
 		out = append(out, buildCharacterStats(c)...)
 		for _, o := range peersOnLevel {
@@ -1103,6 +1117,66 @@ func (p *gsPlayer) sendOrQueueEngine(b []byte) {
 	}
 }
 
+func playerStopMode(id uint32, x, y uint16, mode, life byte) []byte {
+	b := binary.LittleEndian.AppendUint32([]byte{0x0d, 0}, id)
+	b = append(b, mode)
+	b = binary.LittleEndian.AppendUint16(b, x)
+	b = binary.LittleEndian.AppendUint16(b, y)
+	return append(b, 0, life)
+}
+
+// Advance death even if the client remains in its first animation frame
+// and never produces the normal resurrection request.
+func advanceDeaths(now time.Time) {
+	var due []*gsPlayer
+	worldsMu.Lock()
+	for _, w := range worlds {
+		if !w.engineBacked {
+			continue
+		}
+		for _, p := range w.players {
+			if !p.dead || p.returning || p.diedAt.IsZero() {
+				continue
+			}
+			elapsed := now.Sub(p.diedAt)
+			if !p.deathFinal && elapsed >= time.Second {
+				p.deathFinal = true
+				final := playerStopMode(p.id, p.x, p.y, 17, 0)
+				for _, o := range w.players {
+					if o.ready && o.levelID == p.levelID {
+						o.send(final)
+					}
+				}
+			}
+			if elapsed >= 10*time.Second && p.char.Flags&4 == 0 {
+				due = append(due, p)
+			}
+		}
+	}
+	worldsMu.Unlock()
+	for _, p := range due {
+		p.returnAfterDeath()
+	}
+}
+
+func (p *gsPlayer) returnAfterDeath() {
+	w := p.world
+	lock := &gameLifecycle[w.gameID%64]
+	lock.Lock()
+	defer lock.Unlock()
+	worldsMu.Lock()
+	if worlds[w.gameID] != w || w.byConn[p.connID] != p || !p.dead || p.returning || p.char.Flags&4 != 0 || !w.engineBacked {
+		worldsMu.Unlock()
+		return
+	}
+	p.returning = true
+	town := townLevelForAct(p.act)
+	worldsMu.Unlock()
+	// The host heals on arrival and emits the destination rooms before
+	// the next life update. Do not revive the player in the combat zone.
+	engineClientWarp(w.gameID, p.connID, town)
+}
+
 func dispatchEngineS2C(msg engineS2C) {
 	p := lookupWorldPlayer(msg.GameID, msg.ConnID)
 	if p == nil {
@@ -1128,7 +1202,15 @@ func dispatchEngineS2C(msg engineS2C) {
 		case 0x18:
 			p.char.HP = readBitsLE(raw, 8, 15)
 			p.char.Mana = readBitsLE(raw, 23, 15)
+			if p.char.HP == 0 && !p.dead {
+				p.diedAt = time.Now()
+				p.deathFinal = false
+			}
 			p.dead = p.char.HP == 0
+			if !p.dead {
+				p.returning = false
+				p.diedAt = time.Time{}
+			}
 			if p.dead && p.char.Flags&4 != 0 && !p.char.fallen() {
 				fallen = true
 			}

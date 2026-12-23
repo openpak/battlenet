@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.4 — 2026-12-23
+
+- Finish the death animation and return regular characters to town after ten seconds if the client never requests revival.
+- Keep Hardcore deaths permanent and restore life only on arrival in town.
+
 ## v0.18.3 — 2026-12-23
 
 - Use walk mode for moving monsters and send the attacking unit with the player death animation.

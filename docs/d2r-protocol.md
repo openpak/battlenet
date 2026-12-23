@@ -911,7 +911,14 @@ stop handler supplied coordinates in these fields. Use the 16-byte 0x10
 unit-target handler at 0x2e6ff0 with player GUID at 2, mode zero at 6,
 killer type at 7, killer GUID at 8 and position at 12 and 14. Use the
 invalid GUID when the source has despawned. The standing transition
-still uses 0x0D.
+still uses 0x0D. Harbor displayed a stalled animation and 1 HP after
+the v0.18.3 server registered lethal damage. Starting in v0.18.4 the
+gateway sends 0x0D mode 17 once after one second. A regular character
+can request revival with C2S 0x3F. After ten seconds without that
+request the gateway initiates the same town return. Both paths check
+the live connection and Hardcore flag under the game lifecycle lock.
+The engine heals on town entry. The gateway waits for destination
+rooms to send standing mode 1 and resume input.
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages
 on v0.18.0. The Switch sender at 0x3b9e1c writes the GUID at 1, an

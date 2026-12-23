@@ -298,18 +298,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			}
 		case 0x3F: // resurrect
 			if burstSent && dead && !hardcore {
-				worldsMu.Lock()
-				player.dead = false
-				town := townLevelForAct(player.act)
-				player.char.HP = player.char.MaxHP
-				player.char.Mana = player.char.MaxMana
-				c := player.char
-				worldsMu.Unlock()
-				player.send(buildCharacterStats(c))
-				if engJoin != nil {
-					engineClientHeal(player.world.gameID, player.connID)
-					engineClientWarp(player.world.gameID, player.connID, town)
-				}
+				player.returnAfterDeath()
 			}
 		case 0x4F: // party action (invite/cancel/accept/leave)
 			if burstSent {

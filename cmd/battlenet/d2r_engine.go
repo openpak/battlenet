@@ -989,6 +989,7 @@ func runEngineTicker(ctx context.Context) {
 			for _, ev := range events {
 				dispatchEngineEvent(ev)
 			}
+			advanceDeaths(time.Now())
 			if elapsed := time.Since(started); elapsed > frame && !started.Before(nextReport) {
 				log.Printf("D2ENGINE: slow frame %s (%d batches, %d rooms, %d events)", elapsed, len(pkts), len(rooms), len(events))
 				nextReport = started.Add(10 * time.Second)
