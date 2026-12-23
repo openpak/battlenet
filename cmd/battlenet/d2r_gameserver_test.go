@@ -8,6 +8,19 @@ import (
 	"time"
 )
 
+func serveGame(c net.Conn) { serveGameAt(c, time.Now()) }
+func rememberPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) {
+	j := newPendingJoin(subject, characterID, gameID, difficulty)
+	j.record = &gameRecord{ID: gameID, Key: "fixture", CreatedAt: time.Now(), Seated: map[string]int{}}
+	gameMu.Lock()
+	gamesByKey[j.record.Key] = j.record
+	gameMu.Unlock()
+	pendingMu.Lock()
+	pendingJoins = []pendingJoin{j}
+	pendingMu.Unlock()
+}
+func takePendingJoin() pendingJoin { return takePendingJoinAt(time.Now()) }
+
 func TestInterruptedHandshakePreservesJoin(t *testing.T) {
 	pendingMu.Lock()
 	saved := pendingJoins

@@ -73,6 +73,7 @@ type engineRoom struct {
 }
 
 type engineJoinResult struct {
+	lifetime   context.Context
 	GameID     uint32
 	ConnID     uint32
 	PlayerGUID uint32
@@ -132,6 +133,10 @@ type charSnapshot struct {
 }
 
 type d2EngineProc struct {
+	lifetime     context.Context
+	cancel       context.CancelFunc
+	reader       *os.File
+	writer       *os.File
 	mu           sync.Mutex
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
@@ -176,16 +181,15 @@ func startD2Engine(ctx context.Context) {
 		}
 		bin := resolveEngineBin()
 		if bin == "" {
-			log.Printf("D2ENGINE: BATTLENET_D2_DATA_DIR set but d2engine binary not found; running built-in social-town world")
-			return
+			bin = "/d2engine"
 		}
 		p := &d2EngineProc{binPath: bin, dataDir: dataDir}
 		if err := p.spawnLocked(); err != nil {
-			log.Printf("D2ENGINE: failed to start %s: %v; falling back to built-in social-town world", bin, err)
-			return
+			log.Printf("D2ENGINE: startup failed, will retry on game creation: %v", err)
+		} else {
+			log.Printf("D2ENGINE: running clean-room 5-act engine (%s, data=%s)", bin, dataDir)
 		}
 		d2Engine = p
-		log.Printf("D2ENGINE: running clean-room 5-act engine (%s, data=%s)", bin, dataDir)
 		context.AfterFunc(ctx, func() { p.close() })
 		go runEngineTicker(ctx)
 	})
@@ -211,6 +215,9 @@ func (p *d2EngineProc) spawnLocked() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	p.lifetime, p.cancel = context.WithCancel(context.Background())
+	p.reader, _ = stdout.(*os.File)
+	p.writer, _ = stdin.(*os.File)
 	p.cmd = cmd
 	p.stdin = stdin
 	p.stdout = bufio.NewReaderSize(stdout, 256*1024)
@@ -230,6 +237,11 @@ func (p *d2EngineProc) spawnLocked() error {
 }
 
 func (p *d2EngineProc) killLocked() {
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
+	}
+	p.reader, p.writer = nil, nil
 	p.alive = false
 	p.pendingRooms = nil
 	if p.stdin != nil {
@@ -258,6 +270,19 @@ func (p *d2EngineProc) ensureAliveLocked() error {
 }
 
 func (p *d2EngineProc) writeFrameLocked(op byte, body []byte) error {
+	// Bound both sides of the exchange, including a child stuck before
+	// reading its next command. All frames in a reply share the deadline.
+	if p.reader != nil && p.writer != nil {
+		deadline := time.Now().Add(15 * time.Second)
+		if err := p.reader.SetReadDeadline(deadline); err != nil {
+			p.killLocked()
+			return err
+		}
+		if err := p.writer.SetWriteDeadline(deadline); err != nil {
+			p.killLocked()
+			return err
+		}
+	}
 	var hdr [5]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(body)+1))
 	hdr[4] = op
@@ -484,7 +509,8 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 
 	d2Engine.mu.Lock()
 	defer d2Engine.mu.Unlock()
-	if err := d2Engine.ensureAliveLocked(); err != nil {
+	// A replacement process cannot contain a previously created game.
+	if !d2Engine.alive {
 		return nil, false
 	}
 	if err := d2Engine.writeFrameLocked(engOpAddClient, body); err != nil {
@@ -506,6 +532,7 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 		}
 	}
 	return &engineJoinResult{
+		lifetime:   d2Engine.lifetime,
 		GameID:     binary.LittleEndian.Uint32(rep[0:4]),
 		ConnID:     binary.LittleEndian.Uint32(rep[4:8]),
 		PlayerGUID: binary.LittleEndian.Uint32(rep[8:12]),

@@ -17,7 +17,7 @@ func joinTestGame(t *testing.T, gameID uint32, name string) net.Conn {
 	gamesByKey[rec.Key] = rec
 	gameMu.Unlock()
 	pendingMu.Lock()
-	pendingJoins = append(pendingJoins[:0], pendingJoin{name: name, class: 1, edition: 2, gameID: gameID, subject: name, at: time.Now()})
+	pendingJoins = append(pendingJoins[:0], pendingJoin{record: rec, name: name, class: 1, edition: 2, gameID: gameID, subject: name, at: time.Now()})
 	pendingMu.Unlock()
 	server, client := net.Pipe()
 	go serveGame(server)

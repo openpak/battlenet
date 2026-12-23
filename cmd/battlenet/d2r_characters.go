@@ -677,6 +677,9 @@ func convertCharacterToExpansion(subject string, id uint64) bool {
 	}
 	charMu.Lock()
 	defer charMu.Unlock()
+	if _, busy := playingCharacters.Load(characterKey{subject, id}); busy {
+		return false
+	}
 	roster := charRosters[subject]
 	for i := range roster {
 		if roster[i].ID != id {
@@ -696,6 +699,9 @@ func convertCharacterToExpansion(subject string, id uint64) bool {
 func removeCharacter(subject string, id uint64) (removed bool, left int) {
 	charMu.Lock()
 	defer charMu.Unlock()
+	if _, busy := playingCharacters.Load(characterKey{subject, id}); busy {
+		return false, len(charRosters[subject])
+	}
 	var kept []d2rCharacter
 	for _, c := range charRosters[subject] {
 		if c.ID == id {

@@ -27,7 +27,7 @@ OpenPak's Battle.net Server.
 | --- | --- | --- |
 | Web tier | Host-routed HTTP: `geo.battle.net` region answer, `telemetry-in.battle.net` sink, `account.battle.net` login | TCP 21500 |
 | Gateway | `v1.rpc.battle.net` WebSocket RPC logon (including `bgs.protocol.leaderboard.v1.client.LeaderboardService`), and D2R-services at `/OSI/v2/rpc/client` (character roster, Game List, GameCreate/Join/Detail, ConvertCharacter, Ladder seasons & leaderboard metadata, site ping list) | TCP 21501 |
-| Game server | Diablo II game server (`d2gs.battle.net`): five-act simulation via clean-room `/d2engine` (when `BATTLENET_D2_DATA_DIR` is mounted) with automatic social Act I town fallback, roster/party (`5B`/`4F`/`8B`-`8D`), emote shouts (`3D`->`2C`), Personal Stash & item persistence, bidirectional Town Portals (`51`/`60`/`82`), hireable/revivable Mercenaries (`4E`/`4F`/`81`/`9B`), and Postgres character progression | TCP 21503 |
+| Game server | Diablo II game server (`d2gs.battle.net`): five-act simulation via clean-room `/d2engine` (when `BATTLENET_D2_DATA_DIR` is mounted) with a social Act I town only when game data is unconfigured, roster/party (`5B`/`4F`/`8B`-`8D`), emote shouts (`3D`->`2C`), Personal Stash & item persistence, bidirectional Town Portals (`51`/`60`/`82`), hireable/revivable Mercenaries (`4E`/`4F`/`81`/`9B`), and Postgres character progression | TCP 21503 |
 
 ## Hosted gameplay
 

@@ -128,15 +128,12 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 	}
 	gameMu.Unlock()
 	pendingMu.Lock()
-	kept := pendingJoins[:0]
-	for _, j := range pendingJoins {
-		if isBN[j.subject] {
+	for i := len(pendingJoins) - 1; i >= 0; i-- {
+		if isBN[pendingJoins[i].subject] {
+			removePendingLocked(i)
 			rows++
-		} else {
-			kept = append(kept, j)
 		}
 	}
-	pendingJoins = kept
 	pendingMu.Unlock()
 
 	log.Printf("account erased account=%s rows=%d service=%s", accountID, rows, eraseService)

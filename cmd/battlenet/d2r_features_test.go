@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -680,5 +682,95 @@ func TestCreateObject51SanitizesModeAndPlaceholders(t *testing.T) {
 	}
 	if binary.LittleEndian.Uint16(got[20:22]) != 6 || got[26] != 0 {
 		t.Fatalf("chest packet mangled: %x", got[14:28])
+	}
+}
+
+func TestEngineCrashAndCharacterRecovery(t *testing.T) {
+	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
+	if dir == "" {
+		t.Skip("requires engine tables")
+	}
+	t.Setenv("BATTLENET_CHARACTER_STORE", filepath.Join(t.TempDir(), "chars.json"))
+	resetCharacters()
+	defer resetCharacters()
+	char, _ := addCharacter("recovery", d2rCharacter{Name: "Recover", Level: 12, StarterReceived: true, Items: []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 4}}})
+	proc := &d2EngineProc{binPath: resolveEngineBin(), dataDir: dir}
+	prev := d2Engine
+	d2Engine = proc
+	defer func() { proc.close(); d2Engine = prev }()
+	join := newPendingJoin("recovery", char.ID, 771, 0)
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	p, res, ok := joinWorld(join, server)
+	if !ok || res == nil {
+		t.Fatal("engine join")
+	}
+	other := join
+	other.gameID++
+	if _, _, ok := joinWorld(other, nil); ok {
+		t.Fatal("simultaneous character use")
+	}
+	if removed, _ := removeCharacter(join.subject, char.ID); removed || convertCharacterToExpansion(join.subject, char.ID) {
+		t.Fatal("modified an active character")
+	}
+	if err := proc.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	engineTickAll(0)
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("session survived process loss: %v", err)
+	}
+	p.leave()
+	next, peer := net.Pipe()
+	defer next.Close()
+	defer peer.Close()
+	fresh, rejoined, ok := joinWorld(other, next)
+	if !ok || rejoined == nil {
+		t.Fatal("fresh game did not restart engine")
+	}
+	defer fresh.leave()
+	if items, _, ok := engineQueryState(other.gameID, fresh.connID); !ok || len(items) != 1 || items[0].Code != "cap" {
+		t.Fatalf("last saved equipment lost: %+v", items)
+	}
+	engineClientWarp(other.gameID, fresh.connID, 2)
+	if _, rooms, _ := engineTickAll(other.gameID); len(rooms) == 0 || rooms[0].LevelID != 2 {
+		t.Fatal("simulation did not resume")
+	}
+}
+
+func TestUnavailableEngineRefusesGame(t *testing.T) {
+	prev := d2Engine
+	d2Engine = &d2EngineProc{binPath: filepath.Join(t.TempDir(), "absent")}
+	defer func() { d2Engine.close(); d2Engine = prev }()
+	j := pendingJoin{subject: "failed", charID: 15, gameID: 88888}
+	if _, _, ok := joinWorld(j, nil); ok {
+		t.Fatal("silently started social world")
+	}
+	worldsMu.Lock()
+	_, exists := worlds[j.gameID]
+	worldsMu.Unlock()
+	if _, held := playingCharacters.Load(characterKey{j.subject, j.charID}); held || exists {
+		t.Fatal("failed join leaked character or world")
+	}
+}
+
+func TestEngineStalledHandshake(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux service process")
+	}
+	path := filepath.Join(t.TempDir(), "stall")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec sleep 40\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := &d2EngineProc{binPath: path}
+	defer p.close()
+	start := time.Now()
+	if err := p.spawnLocked(); err == nil || p.alive || p.cmd != nil {
+		t.Fatal("stalled process was retained")
+	}
+	if elapsed := time.Since(start); elapsed < 14*time.Second || elapsed > 25*time.Second {
+		t.Fatalf("unexpected timeout: %s", elapsed)
 	}
 }

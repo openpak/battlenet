@@ -73,12 +73,12 @@ func acceptGames(listener net.Listener) {
 			log.Printf("D2GS accept: %v", err)
 			continue
 		}
-		go serveGame(conn)
+		go serveGameAt(conn, time.Now())
 	}
 }
 
-// serveGame walks one connection through the handshake, join burst, and live gameplay loop.
-func serveGame(conn net.Conn) {
+// serveGameAt walks one connection through the handshake, join burst, and live gameplay loop.
+func serveGameAt(conn net.Conn, accepted time.Time) {
 	defer conn.Close()
 	remote := redact.Tag(conn.RemoteAddr().String())
 	log.Printf("D2GS %s connected", remote)
@@ -109,20 +109,18 @@ func serveGame(conn net.Conn) {
 	if _, err := r.Peek(offset + clientPacketSizes[0x6d]); err != nil {
 		return
 	}
-	join := takePendingJoin()
+	join := takePendingJoinAt(accepted)
 	if join.at.IsZero() {
 		return
 	}
+	// Capacity was claimed atomically with the reservation.
+	defer leaveGame(join.gameID, join.subject)
 	player, engJoin, ok := joinWorld(join, conn)
 	if !ok {
 		log.Printf("D2GS %s: game %d is full", remote, join.gameID)
 		return
 	}
 	defer player.leave()
-	if join.gameID != 0 {
-		seatGame(join.gameID, join.subject)
-		defer leaveGame(join.gameID, join.subject)
-	}
 
 	flags := make([]byte, 8)
 	flags[0] = 0x01
@@ -416,6 +414,8 @@ func npcDialog(npcID uint32, quests [96]byte) []byte {
 }
 
 type pendingJoin struct {
+	record     *gameRecord
+	wake       chan struct{} // only the head can publish a GameJoin response
 	name       string
 	class      byte
 	edition    byte // 1 classic, 2 expansion, 3 RotW
@@ -435,7 +435,7 @@ var (
 	pendingJoins []pendingJoin
 )
 
-func rememberPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) {
+func newPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) pendingJoin {
 	j := pendingJoin{
 		name:       "Player",
 		edition:    1,
@@ -455,33 +455,106 @@ func rememberPendingJoin(subject string, characterID uint64, gameID uint32, diff
 			j.ladder = 1
 		}
 	}
-	pendingMu.Lock()
-	// A retry replaces the old reservation. Leaving it queued can seat the
-	// next connection in a game the previous player abandoned.
-	live := pendingJoins[:0]
-	for _, old := range pendingJoins {
-		if !old.at.After(j.at.Add(-pendingJoinTTL)) || (subject != "" && old.subject == subject && old.charID == characterID) {
-			continue
-		}
-		live = append(live, old)
-	}
-	clear(pendingJoins[len(live):])
-	pendingJoins = append(live, j)
-	pendingMu.Unlock()
+	return j
 }
 
-func takePendingJoin() pendingJoin {
+// Only the first reservation is advertised. The game socket's heartbeat
+// carries no account ID, so two outstanding responses would be ambiguous.
+func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) bool {
+	j := newPendingJoin(s.subject, characterID, rec.ID, byte(rec.Difficulty))
+	j.record = rec
+	j.wake = make(chan struct{}, 1)
+	j.at = time.Time{}
+	deadline := time.Now().Add(8 * time.Second)
 	pendingMu.Lock()
-	defer pendingMu.Unlock()
-	cutoff := time.Now().Add(-pendingJoinTTL)
-	for len(pendingJoins) > 0 {
-		j := pendingJoins[0]
-		pendingJoins = pendingJoins[1:]
-		if j.at.After(cutoff) {
-			return j
+	for i, old := range pendingJoins {
+		if old.subject == j.subject && old.charID == characterID {
+			removePendingLocked(i)
+			break
 		}
 	}
-	return pendingJoin{name: "Player", edition: 1}
+	pendingJoins = append(pendingJoins, j)
+	for {
+		now := time.Now()
+		if len(pendingJoins) > 0 && !pendingJoins[0].at.IsZero() && !now.Before(pendingJoins[0].at.Add(pendingJoinTTL)) {
+			removePendingLocked(0)
+		}
+		index := -1
+		for i, queued := range pendingJoins {
+			if queued.wake == j.wake {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			pendingMu.Unlock()
+			return false
+		}
+		cancelled := !now.Before(deadline)
+		select {
+		case <-s.done:
+			cancelled = true
+		default:
+		}
+		if cancelled || index == 0 {
+			ok := !cancelled && canSeatReservation(j, false)
+			if ok {
+				pendingJoins[0].at = now
+			} else {
+				removePendingLocked(index)
+			}
+			pendingMu.Unlock()
+			return ok
+		}
+		until := deadline
+		if at := pendingJoins[0].at; !at.IsZero() && at.Add(pendingJoinTTL).Before(until) {
+			until = at.Add(pendingJoinTTL)
+		}
+		pendingMu.Unlock()
+		timer := time.NewTimer(time.Until(until))
+		select {
+		case <-j.wake:
+		case <-timer.C:
+		case <-s.done:
+		}
+		timer.Stop()
+		pendingMu.Lock()
+	}
+}
+
+func removePendingLocked(i int) {
+	notify := func(j pendingJoin) {
+		select {
+		case j.wake <- struct{}{}:
+		default:
+		}
+	}
+	notify(pendingJoins[i])
+	copy(pendingJoins[i:], pendingJoins[i+1:])
+	pendingJoins[len(pendingJoins)-1] = pendingJoin{}
+	pendingJoins = pendingJoins[:len(pendingJoins)-1]
+	if i == 0 && len(pendingJoins) > 0 {
+		notify(pendingJoins[0])
+	}
+}
+
+func takePendingJoinAt(accepted time.Time) pendingJoin {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if len(pendingJoins) == 0 {
+		return pendingJoin{}
+	}
+	j := pendingJoins[0]
+	// A socket already open before a reservation was advertised can never
+	// consume it, even if its heartbeat finishes after another socket's.
+	if j.at.IsZero() || accepted.Before(j.at) {
+		return pendingJoin{}
+	}
+	removePendingLocked(0)
+	if !time.Now().Before(j.at.Add(pendingJoinTTL)) || !canSeatReservation(j, true) {
+		return pendingJoin{}
+	}
+	return j
 }
 
 // Known (seed, spawn) pair for Act I Rogue Encampment used in fallback mode.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"log"
@@ -38,7 +39,18 @@ const noPartyID = uint16(0xFFFF)
 // Serialize join and final teardown for a game without holding worldsMu during IPC.
 var gameLifecycle [64]sync.Mutex
 
+type characterKey struct {
+	subject string
+	id      uint64
+}
+
+// Keep a character exclusive through its final checkpoint, including when
+// the second connection targets a different game.
+var playingCharacters sync.Map
+
 type gsPlayer struct {
+	stopEngineClose func() bool
+
 	sendMu        sync.Mutex
 	closed        bool
 	id            uint32
@@ -99,8 +111,23 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	if join.difficulty > 2 {
 		return nil, nil, false
 	}
+	key := characterKey{join.subject, join.charID}
+	held := false
+	if key.subject != "" && key.id != 0 {
+		if _, busy := playingCharacters.LoadOrStore(key, struct{}{}); busy {
+			return nil, nil, false
+		}
+		held = true
+		defer func() {
+			if held {
+				playingCharacters.Delete(key)
+			}
+		}()
+	}
 	if saved, ok := findCharacter(join.subject, join.charID); ok {
 		join.char = saved
+	} else if join.char.ID != 0 {
+		return nil, nil, false
 	}
 	c := join.char.forDifficulty(join.difficulty)
 	if c.fallen() {
@@ -157,11 +184,15 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	var engJoin *engineJoinResult
 	if engineAvailable() && w.gameID != 0 {
 		if created {
-			if engineCreateGame(w.gameID, w.seed, w.difficulty, c.CurrentAct) {
+			if !engineCreateGame(w.gameID, w.seed, w.difficulty, c.CurrentAct) {
 				worldsMu.Lock()
-				w.engineBacked = true
+				delete(worlds, w.gameID)
 				worldsMu.Unlock()
+				return nil, nil, false
 			}
+			worldsMu.Lock()
+			w.engineBacked = true
+			worldsMu.Unlock()
 		}
 		worldsMu.Lock()
 		useEng := w.engineBacked
@@ -206,6 +237,9 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		world:       w,
 	}
 	if engJoin != nil {
+		if engJoin.lifetime != nil {
+			p.stopEngineClose = context.AfterFunc(engJoin.lifetime, func() { _ = conn.Close() })
+		}
 		p.id = engJoin.PlayerGUID
 		p.act = engJoin.Act
 		p.levelID = engJoin.LevelID
@@ -221,6 +255,7 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	w.byConn[p.connID] = p
 	worldsMu.Unlock()
 
+	held = false
 	go p.writer()
 	return p, engJoin, true
 }
@@ -289,6 +324,12 @@ func (p *gsPlayer) enterTown() {
 // other players to drop its unit (0A) and roster entry (5C), and tears down
 // empty engine worlds.
 func (p *gsPlayer) leave() {
+	if p.stopEngineClose != nil {
+		p.stopEngineClose()
+	}
+	if p.subject != "" && p.charID != 0 {
+		defer playingCharacters.Delete(characterKey{p.subject, p.charID})
+	}
 	lock := &gameLifecycle[p.world.gameID%64]
 	lock.Lock()
 	defer lock.Unlock()

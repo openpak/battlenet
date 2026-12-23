@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/binary"
+	"io"
+	"net"
 	"os"
 	"sort"
 	"strings"
@@ -188,32 +190,112 @@ func TestLegacySharedRosterIsNotServed(t *testing.T) {
 	}
 }
 
-// Two GameJoins before either client dials: each dial gets its own account's
-// character, oldest first, never the other's.
+func waitForReservations(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pendingMu.Lock()
+		size := len(pendingJoins)
+		pendingMu.Unlock()
+		if size == n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("expected %d pending reservations", n)
+}
+
 func TestPendingJoinsQueuePerAccount(t *testing.T) {
+	testGameEnv(t)
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
-	pendingMu.Lock()
-	pendingJoins = nil
-	pendingMu.Unlock()
-
 	ca, _ := addCharacter("1001", d2rCharacter{Name: "Hosta", Class: 4})
 	cb, _ := addCharacter("1002", d2rCharacter{Name: "Joina", Class: 1})
-	rememberPendingJoin("1001", ca.ID, 4, 0) // abandoned before the heartbeat
-	rememberPendingJoin("1001", ca.ID, 5, 0)
-	rememberPendingJoin("1002", cb.ID, 5, 0)
-	// An ID from another account's roster resolves to nothing.
-	rememberPendingJoin("1002", ca.ID, 5, 0)
+	a := signIn(t, "proxy", d2rSessionToken("1001"))
+	b := signIn(t, "proxy", d2rSessionToken("1002"))
+	id := createGameAs(t, a, "shared", "", 2)
+	join := func(s *gatewaySession, character uint64) bool {
+		body, ok := handleGameRPC(s, d2rHeader{service: gameManagementHash, method: gameJoin, body: append(pbVarint(1, character), pbBytes(2, []byte("shared"))...)})
+		return ok && len(body) > 0
+	}
+	if !join(a, ca.ID) {
+		t.Fatal("first join")
+	}
+	stale := time.Now()
+	if !join(a, ca.ID) {
+		t.Fatal("retry")
+	}
+	if !takePendingJoinAt(stale).at.IsZero() {
+		t.Fatal("old connection claimed retry")
+	}
+	lateServer, lateClient := net.Pipe()
+	defer lateClient.Close()
+	go serveGame(lateServer)
+	readN(t, lateClient, 35)
+	result := make(chan bool, 1)
+	go func() { result <- join(b, cb.ID) }()
+	waitForReservations(t, 2)
+	select {
+	case <-result:
+		t.Fatal("second endpoint published before the first handshake")
+	default:
+	}
+	first := takePendingJoin()
+	if first.subject != "1001" || first.name != "Hosta" || first.gameID != id {
+		t.Fatal("first character mismatch")
+	}
+	if !<-result {
+		t.Fatal("second join failed")
+	}
+	lateClient.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := lateClient.Write(append([]byte{0x6d}, make([]byte, 12)...)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lateClient.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("late heartbeat was accepted: %v", err)
+	}
+	second := takePendingJoin()
+	if second.subject != "1002" || second.name != "Joina" || second.gameID != id {
+		t.Fatal("second character mismatch")
+	}
+	if !takePendingJoin().at.IsZero() {
+		t.Fatal("duplicate reservation")
+	}
+	if j := newPendingJoin("1002", ca.ID, id, 0); j.name != "Player" || j.class != 0 {
+		t.Fatal("another account's character leaked")
+	}
+}
 
-	first, second, third := takePendingJoin(), takePendingJoin(), takePendingJoin()
-	if first.gameID != 5 || first.subject != "1001" || first.name != "Hosta" || second.subject != "1002" || second.name != "Joina" {
-		t.Fatalf("joins out of order or mixed: %+v / %+v", first, second)
+func TestPendingJoinCancellationCapacityAndReplacement(t *testing.T) {
+	testGameEnv(t)
+	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+	a.subject = "100"
+	b.subject = "200"
+	rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "one", MaxPlayers: 1})
+	if !reserveGameJoin(a, 1, rec) {
+		t.Fatal("first")
 	}
-	if third.name != "Player" || third.class != 0 {
-		t.Fatalf("another account's character id leaked a character: %+v", third)
+	result := make(chan bool, 1)
+	go func() { result <- reserveGameJoin(b, 2, rec) }()
+	waitForReservations(t, 2)
+	close(b.done)
+	if <-result {
+		t.Fatal("closed session was admitted")
 	}
-	if empty := takePendingJoin(); empty.gameID != 0 || empty.name != "Player" {
-		t.Fatalf("empty queue: %+v", empty)
+	waitForReservations(t, 1)
+	b = newGatewaySession("proxy")
+	b.subject = "200"
+	go func() { result <- reserveGameJoin(b, 2, rec) }()
+	waitForReservations(t, 2)
+	if takePendingJoin().subject != "100" || <-result {
+		t.Fatal("overfilled game")
+	}
+	if !reserveGameJoin(a, 1, rec) {
+		t.Fatal("rejoin")
+	}
+	mustCreateGame(t, "proxy", gameCreateRequest{Key: "one", MaxPlayers: 1})
+	if !takePendingJoin().at.IsZero() {
+		t.Fatal("admitted into replaced game")
 	}
 }
 
@@ -379,7 +461,9 @@ func TestGameListAppliesRequestFilters(t *testing.T) {
 		v, _ := decodeTestFields(t, d2rCall(t, host, gameManagementHash, gameCreate, req))
 		join := append(pbVarint(1, c.ID), pbBytes(2, []byte(name))...)
 		d2rCall(t, host, gameManagementHash, gameJoin, join)
-		seatGame(uint32(v[5]), "1001")
+		if takePendingJoin().gameID != uint32(v[5]) {
+			t.Fatal("host did not claim game")
+		}
 	}
 	mk("normalsc", 0, 0x20)   // expansion softcore non-ladder, normal
 	mk("hellhc", 2, 0x20|0x4) // expansion hardcore, hell
@@ -441,7 +525,9 @@ func TestGameListShowsExpansionCreateAsExpansion(t *testing.T) {
 	req := append(pbBytes(2, []byte("opak")), pbVarint(10, 4)...)
 	g, _ := decodeTestFields(t, d2rCall(t, host, gameManagementHash, gameCreate, req))
 	d2rCall(t, host, gameManagementHash, gameJoin, append(pbVarint(1, v[1]), pbBytes(2, []byte("opak"))...))
-	seatGame(uint32(g[5]), "1001")
+	if takePendingJoin().gameID != uint32(g[5]) {
+		t.Fatal("host did not claim expansion game")
+	}
 
 	// The live joiner's request: charflags 0x20, game type 2 (expansion).
 	got := gameListWith(t, joiner, append(pbVarint(4, 0x20), pbVarint(12, 2)...))

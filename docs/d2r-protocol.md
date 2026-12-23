@@ -965,6 +965,25 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Game admission and process recovery in v0.17.2
+
+The lobby advertises one reservation at a time across the shared game
+listener. A pending RPC waits up to eight seconds for its turn, with the
+30-second connection window starting on admission. The gateway rechecks the
+game record and capacity at admission and atomically claims the seat on
+the first complete heartbeat. A socket accepted before that reservation
+cannot take it. Account erasure, retries, expiry and cancellation release
+waiting requests. The heartbeat still cannot authenticate a newly opened
+socket or distinguish a delayed new dial from the expected player.
+
+An account and character ID pair can have only one active game connection.
+Its lock covers loading, play and final save. Deletion and expansion
+conversion refuse an active character. The engine lifetime is tied to
+each connected client. Pipe reads and writes have a 15-second deadline
+per command. A failed process closes its own connections, and the next
+game creation can start a fresh process. This recovers the last successful
+checkpoint. It does not reconstruct the lost world or unsaved changes.
+
 ### Game admission in v0.17.1
 
 The server sends AF 00 and the initial 0x8F immediately. It waits for a

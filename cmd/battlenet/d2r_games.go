@@ -99,7 +99,7 @@ type gameRecord struct {
 	Owner   string
 	Version string
 	// Seated counts the game-server connections each account holds in this
-	// game (seatGame/leaveGame). A game whose last seat leaves is closed and
+	// game (admission through leaveGame). A game whose last seat leaves is closed and
 	// removed; one never seated within staleGameAfter is dropped as abandoned.
 	Seated     map[string]int
 	EverSeated bool
@@ -355,6 +355,22 @@ func gameIsFull(rec *gameRecord, subject string) bool {
 	return rec.fullLocked()
 }
 
+// Revalidate the exact record on admission and again when taking a seat.
+// The owner can replace a game, or its last player can leave, while waiting.
+func canSeatReservation(j pendingJoin, claim bool) bool {
+	gameMu.Lock()
+	defer gameMu.Unlock()
+	rec := j.record
+	if rec == nil || rec.ID != j.gameID || gamesByKey[rec.Key] != rec || !rec.liveLocked(time.Now()) || (rec.Seated[j.subject] == 0 && rec.fullLocked()) {
+		return false
+	}
+	if claim {
+		rec.Seated[j.subject]++
+		rec.EverSeated = true
+	}
+	return true
+}
+
 // seatGame records that an account's game-server connection for gameID is up.
 func seatGame(gameID uint32, subject string) {
 	gameMu.Lock()
@@ -435,6 +451,11 @@ func checkGamePassword(rec *gameRecord, password string) bool {
 
 // resetGameRegistry clears the lobby and ID counter. Tests only.
 func resetGameRegistry() {
+	pendingMu.Lock()
+	for len(pendingJoins) > 0 {
+		removePendingLocked(0)
+	}
+	pendingMu.Unlock()
 	gameMu.Lock()
 	defer gameMu.Unlock()
 	gamesByKey = make(map[string]*gameRecord)
@@ -448,18 +469,10 @@ func gameCreateBody(gameID uint32) []byte {
 	return pbVarint(5, uint64(gameID))
 }
 
-// gameJoinBody encodes the direct-LAN GameJoinResponse: field 1 is the
-// GameMaster textual host/IP, field 2 is the UDP port (narrowed to uint16 by
-// the client), and field 4 is the allocated game number/ID used by the
-// transport handshake. Field 3 is omitted (accepted and stored by the client
-// but with no reader on this build; never present it as an active token) and
-// field 6 is omitted so the client takes the immediate-connection path
-// rather than the queued/pending path.
+// The Switch dials field 1 on TCP 443. Fields 3 and 4 carry the allocated
+// game ID. The opening 0x6D heartbeat contains no per-character identity.
+// Omit field 6 to use the immediate connection path.
 func gameJoinBody(host string, gameID uint32) []byte {
-	// 1 = the host the title dials on TCP 443 (its TLS hostname check runs on
-	// it); 3 = game hash, 4 = token: both echoed in the client's logon packet,
-	// 4 must be non-zero. Field 2 is never read by the title; field 6 (queued)
-	// must stay absent.
 	out := pbBytes(1, []byte(host))
 	out = append(out, pbVarint(3, uint64(gameID))...)
 	return append(out, pbVarint(4, uint64(gameID))...)
@@ -696,7 +709,9 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			return nil, false
 		}
 		body := gameJoinBody(rec.Host, rec.ID)
-		rememberPendingJoin(s.subject, req.CharacterID, rec.ID, byte(rec.Difficulty))
+		if !reserveGameJoin(s, req.CharacterID, rec) {
+			return nil, false
+		}
 		if c, ok := findCharacter(s.subject, req.CharacterID); ok {
 			stampGameCharacter(rec, s.subject, c.runtimeFlags())
 		}

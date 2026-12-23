@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.17.2 — 2026-12-23
+
+- Coordinate concurrent GameJoin responses, reject stale sockets and recheck seats as the game connection opens.
+- Keep one active session per character until the final save finishes. Protect active characters from deletion and conversion.
+- Disconnect affected sessions when the simulation exits or stalls. Retry the engine on a fresh game and reject creation when the configured engine is unavailable.
+
 ## v0.17.1 — 2026-12-23
 
 - Wait for a complete opening heartbeat before claiming a pending character. Reject unreserved connections and replace stale retries for the same character.
