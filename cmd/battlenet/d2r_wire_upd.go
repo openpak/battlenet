@@ -500,6 +500,24 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			copy(out[5:9], pkt[1:5])
 		}
 		return out
+	case 0x19:
+		if len(pkt) != 17 {
+			return nil
+		}
+		return append([]byte(nil), pkt[:5]...)
+	case 0x1d, 0x57:
+		if len(pkt) != 13 && pkt[0] == 0x1d || len(pkt) != 29 && pkt[0] == 0x57 {
+			return nil
+		}
+		at := 9
+		if pkt[0] == 0x57 {
+			at = 21
+		}
+		slot := binary.LittleEndian.Uint32(pkt[at:])
+		if slot == 0 || slot > 12 {
+			return nil
+		}
+		return append([]byte{0x1d}, pkt[1:9]...)
 	case 0x17: // Drop an inventory item by GUID.
 		if len(pkt) != 5 {
 			return nil
@@ -585,7 +603,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt[:5]...)
-	case 0x43: // Controller target interact / ground pickup (9B UPD: [43 | u32 unitType@1 | u32 unitId@5])
+	case 0x13, 0x43: // Controller target interact / ground pickup (9B UPD: [43 | u32 unitType@1 | u32 unitId@5])
 		if len(pkt) < 9 {
 			return nil
 		}

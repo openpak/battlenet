@@ -103,6 +103,8 @@ pub const EmitterState = struct {
 /// A persistent ground AoE (Fire Wall / Blaze / Blizzard): pulses its skill's staged elemental damage
 /// each frame to hostile monsters within `radius` of (x,y) until `end_frame`.
 pub const GroundEffect = struct {
+    owner: u32 = 0,
+    book: skill.SkillBook = .{},
     skill_id: u16,
     level: i32,
     x: i32,
@@ -414,7 +416,7 @@ pub const LevelState = struct {
             while (it.next()) |u| {
                 if (select.isHostileMonster(u)) tgts.append(gpa, u) catch {};
             }
-            _ = skill.castDirectAreaElemental(skills, .{}, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed);
+            _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner);
             i += 1;
         }
     }

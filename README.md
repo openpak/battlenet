@@ -41,6 +41,7 @@ go run ./cmd/battlenet
 | `ACCOUNT_GRPC_ADDR`, `ACCOUNT_INTERNAL_KEY` | Account-core connection for identity |
 | `BATTLENET_D2_DATA_DIR`, `BATTLENET_D2_ENGINE_BIN` | Optional runtime directory holding operator-supplied D2 tables/blobs for `/d2engine` (Acts I–V DRLG, monsters, combat, skills, loot, warps); zero proprietary assets live in this repository or container image |
 | `BATTLENET_D2_SEASON` | Positive ladder season number, default 1. See [gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for limitations. |
+| `BATTLENET_D2_CLUBS_FILE` | Optional read-only JSON membership file for club rankings. See [deployment](docs/deploy.md). |
 
 The full list of variables is in [docs/deploy.md](docs/deploy.md).
 

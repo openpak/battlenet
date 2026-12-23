@@ -152,6 +152,7 @@ func serveGame(conn net.Conn) {
 		}
 		worldsMu.Lock()
 		dead := player.dead
+		hardcore := player.char.Flags&4 != 0
 		worldsMu.Unlock()
 		if dead && id != 0x6d && id != 0x69 && id != 0x3f && id != 0x6b {
 			continue
@@ -206,12 +207,12 @@ func serveGame(conn net.Conn) {
 				player.walkTo(pkt)
 			}
 		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
-			0x16, 0x17, 0x18, 0x1A, 0x1C, 0x20, 0x26, 0x30, 0x32, 0x33, 0x35, 0x36, 0x38, 0x40, 0x54, 0x56, 0x58, 0x62:
+			0x13, 0x43, 0x19, 0x1d, 0x57, 0x16, 0x17, 0x18, 0x1A, 0x1C, 0x20, 0x26, 0x30, 0x32, 0x33, 0x35, 0x36, 0x38, 0x40, 0x54, 0x56, 0x58, 0x62:
 			if burstSent && engJoin != nil {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 					engineClientCmd(player.world.gameID, player.connID, raw)
 					switch raw[0] {
-					case 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x32, 0x33, 0x35, 0x36, 0x62:
+					case 0x1d, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x32, 0x33, 0x35, 0x36, 0x62:
 						if items, merc, ok := engineQueryState(player.world.gameID, player.connID); ok {
 							worldsMu.Lock()
 							player.char.Items = items
@@ -220,7 +221,7 @@ func serveGame(conn net.Conn) {
 
 							if snap, ok := engineSnapshot(player.world.gameID, player.connID, engOpQuerySnap); ok {
 								player.applySnapshot(snap)
-								saveCharacterSnapshot(player.subject, player.charID, snap, 0, &items, merc)
+								saveCharacterSnapshot(player.subject, player.charID, snap, 0, &items, merc, player.world.difficulty)
 							}
 						}
 					}
@@ -273,7 +274,7 @@ func serveGame(conn net.Conn) {
 				player.send(buildQuestUpdate28(player.char.Quests))
 			}
 		case 0x3F: // resurrect
-			if burstSent && dead {
+			if burstSent && dead && !hardcore {
 				worldsMu.Lock()
 				player.dead = false
 				town := townLevelForAct(player.act)
@@ -291,7 +292,7 @@ func serveGame(conn net.Conn) {
 			if burstSent {
 				player.handlePartyAction(pkt)
 			}
-		case 0x49, 0x4A, 0x43, 0x4C, 0x4D, 0x6F:
+		case 0x49, 0x4A, 0x4C, 0x4D, 0x6F:
 			// Run toggle, unit release/request-entity-info, quest log view, NPC target, frame marker: no reply required.
 		default:
 			if traceBodies {

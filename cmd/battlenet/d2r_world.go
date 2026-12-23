@@ -96,7 +96,16 @@ func randomSeed() uint32 {
 // when d2engine is available, the 5-act engine GameInstance) and starts its
 // writer. ok=false when the game is full.
 func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, bool) {
-	c := join.char.withDefaults()
+	if join.difficulty > 2 {
+		return nil, nil, false
+	}
+	if saved, ok := findCharacter(join.subject, join.charID); ok {
+		join.char = saved
+	}
+	c := join.char.forDifficulty(join.difficulty)
+	if c.fallen() {
+		return nil, nil, false
+	}
 	c.Skills = maps.Clone(c.Skills)
 	if c.Name == "" {
 		c.Name = join.name
@@ -310,7 +319,7 @@ func (p *gsPlayer) leave() {
 	if engineBacked {
 		items, merc, loaded := engineQueryState(gameID, connID)
 		if snap, ok := engineRemoveClient(gameID, connID); ok && loaded {
-			saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc)
+			saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
 		}
 		if empty {
 			engineDestroyGame(gameID)
@@ -335,7 +344,7 @@ func (p *gsPlayer) leave() {
 			SkillPts:   p.char.SkillPts,
 			CurrentAct: p.act,
 		}
-		updateCharacterProgress(p.subject, p.charID, snap, 0)
+		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 	}
 }
 
@@ -560,7 +569,7 @@ func (p *gsPlayer) handleStatAlloc(pkt []byte) {
 	if eng {
 		if snap, ok := engineClientStat(p.world.gameID, p.connID, statID, count); ok {
 			p.applySnapshot(snap)
-			updateCharacterProgress(p.subject, p.charID, snap, 0)
+			saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 			worldsMu.Lock()
 			c := p.char
 			worldsMu.Unlock()
@@ -1060,7 +1069,7 @@ func dispatchEngineS2C(msg engineS2C) {
 		return
 	}
 	var addedRooms, droppedUnits int
-	var unlock bool
+	var unlock, fallen bool
 	worldsMu.Lock()
 	// The engine validates interaction distance. Only a successful activation
 	// can open a travel menu or discover this level's waypoint.
@@ -1080,6 +1089,9 @@ func dispatchEngineS2C(msg engineS2C) {
 			p.char.HP = readBitsLE(raw, 8, 15)
 			p.char.Mana = readBitsLE(raw, 23, 15)
 			p.dead = p.char.HP == 0
+			if p.dead && p.char.Flags&4 != 0 && !p.char.fallen() {
+				fallen = true
+			}
 		}
 		raw = raw[n:]
 	}
@@ -1113,8 +1125,17 @@ func dispatchEngineS2C(msg engineS2C) {
 		off += n
 	}
 	worldsMu.Unlock()
+	if fallen {
+		// Confirm zero life against the full engine stat, independent of wire packing.
+		if snap, ok := engineSnapshot(msg.GameID, msg.ConnID, engOpQuerySnap); ok && snap.MaxHP > 0 && snap.HP == 0 {
+			worldsMu.Lock()
+			p.char.Flags |= 8
+			worldsMu.Unlock()
+			markFallen(p.subject, p.charID)
+		}
+	}
 	if unlock {
-		saveWaypoints(p.subject, p.charID, wp)
+		saveWaypoints(p.subject, p.charID, wp, p.world.difficulty)
 	}
 	if addedRooms > 0 || droppedUnits > 0 {
 		log.Printf("D2GS: room guard player=%d auto_added=%d dropped_oob=%d", p.id, addedRooms, droppedUnits)
@@ -1150,7 +1171,7 @@ func dispatchEngineEvent(ev engineEvent) {
 		worldsMu.Unlock()
 		p.send(buildCharacterStats(c))
 		p.broadcastGame(buildPlayerInGame5B(p.id, p.class, p.name, level, party), true)
-		updateCharacterProgress(p.subject, p.charID, snap, 0)
+		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 		emitD2RLevelUp(p.subject, p.charID, newLvl)
 	case engEventQuest:
 		if ev.Arg1 >= 48 || ev.Arg2 > 65535 {
@@ -1161,9 +1182,9 @@ func dispatchEngineEvent(ev engineEvent) {
 		p.char.SkillPts = uint16(ev.Arg2)
 		c := p.char
 		worldsMu.Unlock()
-		updateCharacterQuests(p.subject, p.charID, c.Quests, c.Progression)
+		updateCharacterQuests(p.subject, p.charID, c.Quests, c.Progression, p.world.difficulty)
 		if snap, ok := engineSnapshot(ev.GameID, ev.ConnID, engOpQuerySnap); ok {
-			updateCharacterProgress(p.subject, p.charID, snap, 0)
+			saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 		}
 		p.send(buildQuestList52(c.Quests))
 		p.send(buildQuestUpdate28(c.Quests))
@@ -1189,8 +1210,8 @@ func dispatchEngineEvent(ev engineEvent) {
 		}
 		wp := p.char.Waypoints
 		worldsMu.Unlock()
-		saveWaypoints(p.subject, p.charID, wp)
-		updateCharacterQuests(p.subject, p.charID, q, prog)
+		saveWaypoints(p.subject, p.charID, wp, p.world.difficulty)
+		updateCharacterQuests(p.subject, p.charID, q, prog, p.world.difficulty)
 		p.send(buildQuestList52(q))
 		p.send(buildQuestUpdate28(q))
 		emitD2RActClear(p.subject, actNum, diff)

@@ -233,6 +233,7 @@ const HostedClient = struct {
     client: *gs.Client,
     last_level_id: u16,
     party: u16 = 0xffff,
+    ancients: u3 = 0,
     xp: u32 = 0,
     gold: u32 = 0,
     stat_pts: u16 = 0,
@@ -327,7 +328,13 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
         const xp_gain: u32 = @intCast(base * weight / weights);
         hc.xp +|= xp_gain;
         emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);
+        // The three guardians must be defeated in the same summit encounter.
+        if (level_id == 120 and class_id >= 540 and class_id <= 542) {
+            hc.ancients |= @as(u3, 1) << @intCast(class_id - 540);
+            if (hc.ancients == 7) completeQuest(hg, hc, 39);
+        }
         const objective: u16 = switch (class_id) {
+            526 => if (level_id == 124) 38 else 0,
             267 => if (level_id == 17) 2 else 0,
             229 => if (level_id == 49) 9 else 0,
             250 => if (level_id == 74) 13 else 0,
@@ -789,6 +796,7 @@ pub fn main() !void {
                 if (games.get(std.mem.readInt(u32, body[0..4], .little))) |hg| {
                     if (hg.clients.getPtr(std.mem.readInt(u32, body[4..8], .little))) |hc| {
                         hc.party = std.mem.readInt(u16, body[8..10], .little);
+                        hc.client.party = hc.party;
                     }
                 }
             },
@@ -802,6 +810,7 @@ pub fn main() !void {
                         const prev_lvl = hc.client.level_id;
                         _ = hg.gi.handleCommand(hc.client, cmd_bytes);
                         if (hc.client.level_id != prev_lvl) {
+                            if (prev_lvl == 120) hc.ancients = 0;
                             hc.last_level_id = hc.client.level_id;
                             emitLevelRooms(gpa, hg, hc);
                         }
@@ -869,6 +878,7 @@ pub fn main() !void {
                                                 dls.settle(hc.client.player_guid, du);
                                             }
                                         }
+                                        if (hc.last_level_id == 120 and matched_dest != 120) hc.ancients = 0;
                                         hc.last_level_id = matched_dest;
                                         emitLevelRooms(gpa, hg, hc);
                                     }
@@ -963,6 +973,7 @@ pub fn main() !void {
                                 }
                             }
                         }
+                        if (hc.last_level_id == 120 and hc.client.level_id != 120) hc.ancients = 0;
                         hc.last_level_id = hc.client.level_id;
                         emitLevelRooms(gpa, hg, hc);
                     }

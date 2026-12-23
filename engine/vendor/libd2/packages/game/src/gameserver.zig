@@ -132,6 +132,30 @@ pub const LevelState = sim.LevelState;
 /// outbound scratch buffer. `pending_loadact` flags a just-warped client so the next diff
 /// leads with a fresh LoadAct before re-populating its new surroundings.
 pub const Client = struct {
+    const Recovery = struct {
+        remaining: i32 = 0,
+        frames: i32 = 0,
+        total: i64 = 0,
+        duration: i64 = 0,
+        fraction: i64 = 0,
+        fn add(self: *Recovery, amount: i32, duration: i32) void {
+            self.remaining +|= amount;
+            self.frames +|= duration;
+            self.duration = self.frames;
+            self.total = self.remaining;
+            self.fraction = 0;
+        }
+        fn next(self: *Recovery) i32 {
+            if (self.frames == 0) return 0;
+            self.fraction += self.total;
+            const delta: i32 = @intCast(@divTrunc(self.fraction, self.duration));
+            self.fraction = @rem(self.fraction, self.duration);
+            self.remaining -= delta;
+            self.frames -= 1;
+            return delta;
+        }
+    };
+
     /// Transport-neutral connection token. The gameserver never interprets it — it just hands it back
     /// to the write sink. The networked host stores the socket fd here; a single-player/clientless
     /// driver stores a buffer index (or -1). This is the ONLY thing standing between the server and a
@@ -155,6 +179,13 @@ pub const Client = struct {
     /// Populated at spawn from the standalone's stock Hell-Mephisto cold sorc.
     build: sim.character.SorcColdBuild = .{},
     learned: ?sim.skill.SkillBook = null,
+    life_potion: Recovery = .{},
+    mana_potion: Recovery = .{},
+    cursor: ?u32 = null,
+    party: u16 = 0xffff,
+    awake_level: u16 = 0,
+    awake_x: i32 = 0,
+    awake_y: i32 = 0,
 
     /// Active timed buffs on this player (Battle Orders / Frozen Armor / Enchant / ...): granted on
     /// cast, ticked down each frame, removed on expiry. Modifies the player unit's StatList.
@@ -278,7 +309,7 @@ pub const Client = struct {
     }
 
     fn stashFitsAt(self: *const Client, x: u8, y: u8, w: u8, h: u8) bool {
-        if (w == 0 or h == 0 or x + w > STASH_W or y + h > STASH_H) return false;
+        if (w == 0 or h == 0 or @as(u16, x) + w > STASH_W or @as(u16, y) + h > STASH_H) return false;
         var dy: u8 = 0;
         while (dy < h) : (dy += 1) {
             var dx: u8 = 0;
@@ -290,7 +321,7 @@ pub const Client = struct {
     }
 
     fn invFitsAt(self: *const Client, x: u8, y: u8, w: u8, h: u8) bool {
-        if (w == 0 or h == 0 or x + w > INV_W or y + h > INV_H) return false;
+        if (w == 0 or h == 0 or @as(u16, x) + w > INV_W or @as(u16, y) + h > INV_H) return false;
         var dy: u8 = 0;
         while (dy < h) : (dy += 1) {
             var dx: u8 = 0;
@@ -824,6 +855,18 @@ pub const GameInstance = struct {
         self.tickGroundEffects(); // pulse Fire Wall / Blaze / Blizzard damage to foes standing in them
         self.tickAuras(); // refresh each paladin's active ally aura on itself (before the buff tick-down)
         self.tickBuffs(); // count down each player's timed buffs; expire (remove stats) at 0
+        for (self.clients.items) |c| {
+            if (c.life_potion.frames == 0 and c.mana_potion.frames == 0) continue;
+            const ls = self.levels.get(c.level_id) orelse continue;
+            const u = ls.units.getPtr(c.player_guid) orelse continue;
+            if (!u.isAlive()) {
+                c.life_potion = .{};
+                c.mana_potion = .{};
+                continue;
+            }
+            if (c.life_potion.frames > 0) u.setLife(@min(u.get(.maxhp), u.life() + c.life_potion.next()));
+            if (c.mana_potion.frames > 0) u.set(.mana, @min(u.get(.maxmana), u.get(.mana) + c.mana_potion.next()));
+        }
         self.tickPoison(); // deal each active poison DoT's per-frame damage; drop it when it runs out
         self.tickCurses(); // count down each enemy's curse; lift the debuff on expiry
 
@@ -879,11 +922,22 @@ pub const GameInstance = struct {
         _ = self;
     }
 
-    /// InitNewRooms @0x52d160 — activate rooms a player newly entered this frame (build
-    /// their collision + spawn their contents on demand). TODO: we pre-generate and
-    /// pre-populate whole levels at ensureLevel time, so there are no lazy rooms yet.
+    /// Wake the destination immediately after a warp or a move across a room boundary.
     fn initNewRooms(self: *GameInstance, ls: *LevelState) void {
-        _ = .{ self, ls };
+        if (ls.sleeping.count() == 0) return;
+        for (self.clients.items) |c| {
+            if (c.level_id != ls.level_id) continue;
+            const p = ls.units.getPtr(c.player_guid) orelse continue;
+            if (c.awake_level == ls.level_id and @abs(p.x - c.awake_x) < 16 and @abs(p.y - c.awake_y) < 16) continue;
+            c.awake_level = ls.level_id;
+            c.awake_x = p.x;
+            c.awake_y = p.y;
+            var it = ls.ai.keyIterator();
+            while (it.next()) |id| {
+                const m = ls.units.getPtr(id.*) orelse continue;
+                if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) _ = ls.sleeping.remove(id.*);
+            }
+        }
     }
 
     /// ProcessUnitUpdateFlags @0x53b000 — flush each unit's dirty/update flags after the
@@ -1006,7 +1060,7 @@ pub const GameInstance = struct {
     /// removes a ground item once its stored expire frame is reached, comparing the field
     /// the engine keeps in nLinkedPortalY; 0 == persist, the normal case). We sweep expired
     /// ground items across every level; clients drop them via diffClient's item-exit pass.
-    /// Corpse expiry runs on a separate unit-event path in the engine — TODO here.
+    /// Monster corpses age independently in sweepDeaths.
     fn freeUnusedItems(self: *GameInstance) void {
         if (self.tick_count % 0x5DC != 0) return;
         var lit = self.levels.valueIterator();
@@ -1581,6 +1635,29 @@ pub const GameInstance = struct {
                 const cmd = cs.PickUpItem.decode(buf) catch return n;
                 self.pickUpItem(c, ls, cmd);
             },
+            .to_cursor => {
+                // Reserve the original cells until placement succeeds. Disconnects restore the item.
+                const guid = std.mem.readInt(u32, buf[1..5], .little);
+                if (c.cursor != null) return n;
+                for (c.inventory.items) |si| {
+                    if (si.guid != guid) continue;
+                    c.cursor = guid;
+                    self.emitOwnedItem(c, 0x05, &si, 4, 0, 0);
+                    break;
+                }
+            },
+            .swap_body => {
+                const a = std.mem.readInt(u32, buf[1..5], .little);
+                const b = std.mem.readInt(u32, buf[5..9], .little);
+                var equipped = c.equipped.iterator();
+                while (equipped.next()) |entry| {
+                    const current = entry.value_ptr.guid;
+                    if (current != b) continue;
+                    const incoming = a;
+                    _ = self.equipItem(c, ls, incoming, entry.key_ptr.*);
+                    break;
+                }
+            },
             .drop_item => {
                 const guid = std.mem.readInt(u32, buf[1..5], .little);
                 const player = ls.units.getPtr(c.player_guid) orelse return n;
@@ -1590,7 +1667,9 @@ pub const GameInstance = struct {
                     // Publish first. A failed allocation must leave ownership intact.
                     ls.ground_items.append(self.gpa, .{ .guid = guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return n;
                     const removed = c.inventory.orderedRemove(i);
-                    self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+                    if (c.cursor == guid) {
+                        c.cursor = null;
+                    } else self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
                     break;
                 }
             },
@@ -1785,6 +1864,7 @@ pub const GameInstance = struct {
         }
 
         c.level_id = dest_level;
+        c.awake_level = 0;
         c.x = dest_x;
         c.y = dest_y;
         c.active_npc = 0;
@@ -2234,6 +2314,7 @@ pub const GameInstance = struct {
                             if (dx * dx + dy * dy > r2) continue;
                             const fire = sim.combat.applyDamageComponent(half, .fire, u).applied;
                             const phys = sim.combat.applyDamageComponent(hit.rolled - half, .none, u).applied;
+                            if (fire + phys > 0) u.last_attacker = c.player_guid;
                             sim.combat.applyToLife(u, fire + phys);
                         }
                     },
@@ -2285,7 +2366,10 @@ pub const GameInstance = struct {
                     };
                     if (!inside) continue;
                     const r = sim.combat.resolveAttack(caster, u, &self.combat_seed, .{ .ed_percent = wa.ed_percent, .defender_block_factor = 0 });
-                    if (r.hit) sim.combat.applyToLife(u, r.damage);
+                    if (r.hit and r.damage > 0) {
+                        u.last_attacker = c.player_guid;
+                        sim.combat.applyToLife(u, r.damage);
+                    }
                 }
             },
             .weapon_strike => |ws| {
@@ -2321,11 +2405,13 @@ pub const GameInstance = struct {
                     const cdiff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
                     _ = sim.skill.castStaticFieldArea(sk, book, ea.level, ea.x, ea.y, ea.radius, cdiff, tgts.items);
                 } else {
-                    _ = sim.skill.castDirectAreaElemental(sk, book, ea.skill_id, ea.level, ea.x, ea.y, ea.radius, tgts.items, &self.combat_seed);
+                    _ = sim.skill.castAreaOwned(sk, book, ea.skill_id, ea.level, ea.x, ea.y, ea.radius, tgts.items, &self.combat_seed, c.player_guid);
                 }
             },
             .ground_effect => |g| {
                 ls.ground_effects.append(self.gpa, .{
+                    .owner = c.player_guid,
+                    .book = c.skillBook(&self.skills.?),
                     .skill_id = g.skill_id,
                     .level = g.level,
                     .x = g.x,
@@ -3996,8 +4082,7 @@ pub const GameInstance = struct {
     /// Bit in Skills.txt `aurafilter` marking an aura that targets the caster's OWN side (self / party
     /// / pets) rather than enemies. Empirically set on every ally paladin aura (Might / Concentration /
     /// Fanaticism / Defiance / Blessed Aim / Prayer / Thorns / Vigor, all `aurafilter`=73731) and clear
-    /// on the enemy auras (Conviction / Holy Fire / Holy Freeze / Sanctuary). We only self-apply ally
-    /// auras — an enemy aura must never debuff its own caster.
+    /// on the enemy auras (Conviction / Holy Fire / Holy Freeze / Sanctuary). Ally auras apply to nearby living party members.
     const AURA_TARGETS_OWN_SIDE: i32 = 0x10000;
 
     /// Apply each paladin's active ally aura to itself every frame: refresh the aura's stats as a
@@ -4007,7 +4092,7 @@ pub const GameInstance = struct {
     /// is a further step.
     /// Pulse every active ground effect one frame: deal its skill's staged elemental damage to hostile
     /// monsters within radius of its centre (castDirectAreaElemental, replicating the engine's per-frame
-    /// hit) and reap it once past end_frame. Synergy bonuses (an empty book here) are a refinement.
+    /// hit) and reap it once past end_frame. Use the caster's skill ranks at cast time.
     fn tickGroundEffects(self: *GameInstance) void {
         if (self.skills == null) return;
         const sk = &self.skills.?;
@@ -4026,13 +4111,19 @@ pub const GameInstance = struct {
             const ls = self.levels.get(c.level_id) orelse continue;
             const book = c.skillBook(sk);
             const lvl = book.get(c.active_aura);
+            const caster = ls.units.getPtr(c.player_guid) orelse continue;
+            if (!caster.isAlive() or lvl <= 0) continue;
+            const radius = sk.evalCalc(book, 0, c.active_aura, lvl, "aurarangecalc");
             if (filter & AURA_TARGETS_OWN_SIDE != 0) {
-                // Ally aura (Might / Concentration / ...): self-apply to the caster.
-                if (ls.units.getPtr(c.player_guid)) |u| c.buffs.apply(u, sk, isc, c.active_aura, lvl, 2);
+                for (self.clients.items) |ally| {
+                    if (ally.level_id != c.level_id) continue;
+                    if (ally != c and (c.party == 0xffff or c.party != ally.party)) continue;
+                    const u = ls.units.getPtr(ally.player_guid) orelse continue;
+                    const dx: i64 = u.x - caster.x;
+                    const dy: i64 = u.y - caster.y;
+                    if (u.isAlive() and dx * dx + dy * dy <= @as(i64, radius) * radius) ally.buffs.apply(u, sk, isc, c.active_aura, lvl, 2);
+                }
             } else {
-                // Enemy aura — up to two independent effects (Holy Freeze has both):
-                const caster = ls.units.getPtr(c.player_guid) orelse continue;
-                const radius = sk.evalCalc(book, 0, c.active_aura, lvl, "aurarangecalc");
                 // (a) STAT penalty (Conviction resist/def, Holy Freeze slow): refresh on foes in range.
                 if (sk.table.get(row, "aurastat1").len != 0) {
                     const r2: i64 = @as(i64, radius) * radius;
@@ -4061,7 +4152,7 @@ pub const GameInstance = struct {
                             while (it2.next()) |u| {
                                 if (sim.select.isHostileMonster(u)) tgts.append(self.gpa, u) catch {};
                             }
-                            _ = sim.skill.castDirectAreaElemental(sk, book, c.active_aura, lvl, caster.x, caster.y, radius, tgts.items, &self.combat_seed);
+                            _ = sim.skill.castAreaOwned(sk, book, c.active_aura, lvl, caster.x, caster.y, radius, tgts.items, &self.combat_seed, c.player_guid);
                         }
                     }
                 }
@@ -4431,6 +4522,8 @@ pub const GameInstance = struct {
     /// Save base attributes. Equipped gear is reapplied separately on the next join.
     pub fn withoutEquipment(self: *GameInstance, c: *Client, unit: *const sim.Unit) sim.Unit {
         var base = unit.*;
+        var temporary = c.buffs;
+        temporary.clearAll(&base);
         var gear = c.equipped.valueIterator();
         while (gear.next()) |si| self.applyItemMods(&base, si, false);
         return base;
@@ -4449,13 +4542,19 @@ pub const GameInstance = struct {
             }
         }
         const i = idx orelse return false;
-        if (c.equipped.contains(slot) and !self.unequipItem(c, ls, slot)) return false;
+        if (slot == 0 or slot > 12) return false;
+        // Free the incoming item's cells before fitting the displaced gear.
         const si = c.inventory.orderedRemove(i);
+        if (c.equipped.contains(slot) and !self.unequipItem(c, ls, slot)) {
+            c.inventory.appendAssumeCapacity(si);
+            return false;
+        }
         c.equipped.put(self.gpa, slot, si) catch {
             c.inventory.append(self.gpa, si) catch {};
             return false;
         };
         if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
+        if (c.cursor == guid) c.cursor = null;
         self.emitOwnedItem(c, 0x06, &si, 1, slot, 0);
         return true;
     }
@@ -4555,6 +4654,12 @@ pub const GameInstance = struct {
     /// Move an owned item between Inventory (`container=0`, `page_raw=1`) and Personal Stash
     /// (`container=4`, `page_raw=5`), or reposition it inside the same grid (C2S 0x18 / 0x54).
     pub fn moveItemToBuffer(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, req_x: u8, req_y: u8, container: u32) bool {
+        if (container != 0 and container != 4) return false;
+        if (container == 4) {
+            c.stash.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        } else {
+            c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        }
         var found: ?StoredItem = null;
         var src_kind: u8 = 0; // 0=inv, 4=stash, 1=equipped
         var src_slot: u8 = 0;
@@ -4607,7 +4712,9 @@ pub const GameInstance = struct {
         };
 
         if (placed) |pos| {
-            if (src_kind == 1) {
+            if (c.cursor == guid) {
+                c.cursor = null;
+            } else if (src_kind == 1) {
                 self.emitOwnedItem(c, 0x08, &si, 1, src_slot, 0);
             } else {
                 self.emitOwnedItemPage(c, 0x05, &si, 0, orig_x, orig_y, src_page);
@@ -4737,6 +4844,7 @@ pub const GameInstance = struct {
         }
         const i = idx orelse return;
         const si = c.inventory.items[i];
+        if (c.cursor == guid) return;
         const code = std.mem.sliceTo(&si.code, 0);
         if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "tsc")) {
             if (isTownLevelId(ls.level_id)) return;
@@ -4765,13 +4873,19 @@ pub const GameInstance = struct {
                     p.set(.mana, @min(mp, p.get(.mana) + @divTrunc(mp * percent, 100)));
                 } else {
                     if (code[2] < '1' or code[2] > '5') return;
-                    const tier = code[2] - '1';
+                    self.ensureItemTables() catch return;
+                    const tbls = &self.item_tables.?;
+                    const ref = tbls.itemRef(code) orelse return;
+                    const table = tbls.itemTable(ref.table);
+                    const amount = table.int(ref.row, "calc1");
+                    const duration = table.int(ref.row, "len");
+                    if (amount <= 0 or duration <= 0) return;
                     if (std.mem.startsWith(u8, code, "hp")) {
-                        const amounts = [_]i32{ 30, 60, 100, 180, 320 };
-                        p.setLife(@min(hp, p.life() + amounts[tier]));
+                        if (p.life() >= hp) return;
+                        c.life_potion.add(@intCast(amount), @intCast(duration));
                     } else if (std.mem.startsWith(u8, code, "mp")) {
-                        const amounts = [_]i32{ 20, 40, 80, 150, 250 };
-                        p.set(.mana, @min(mp, p.get(.mana) + amounts[tier]));
+                        if (p.get(.mana) >= mp) return;
+                        c.mana_potion.add(@intCast(amount), @intCast(duration));
                     } else return;
                 }
                 {
@@ -5005,6 +5119,7 @@ pub const GameInstance = struct {
                 const price: i32 = @intCast(std.math.clamp(@divTrunc(tbl.int(ref.row, "cost"), 2), 1, 25000));
                 if (p.get(.gold) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
+                if (c.cursor == guid) c.cursor = null;
                 self.emitOwnedItemPage(c, 0x05, &sold, 0, sold.x, sold.y, 1);
                 self.setGold(c, p, p.get(.gold) + price);
                 return 1;
@@ -5095,6 +5210,7 @@ pub const GameInstance = struct {
     fn unequipItem(self: *GameInstance, c: *Client, ls: *LevelState, slot: u8) bool {
         var si = c.equipped.get(slot) orelse return false;
         const spot = c.invFindSlot(si.w, si.h) orelse return false;
+        c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return false;
         if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, false);
         si.x = spot[0];
         si.y = spot[1];

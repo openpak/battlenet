@@ -692,6 +692,9 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			log.Printf("D2RSVC %s: GameJoin %s -> full (%d players)", s.remote, redact.Tag(req.Key), rec.MaxPlayers)
 			return nil, false
 		}
+		if c, ok := findCharacter(s.subject, req.CharacterID); ok && c.fallen() {
+			return nil, false
+		}
 		body := gameJoinBody(rec.Host, rec.ID)
 		rememberPendingJoin(s.subject, req.CharacterID, rec.ID, byte(rec.Difficulty))
 		if c, ok := findCharacter(s.subject, req.CharacterID); ok {

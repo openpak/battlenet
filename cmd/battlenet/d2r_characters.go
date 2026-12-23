@@ -65,6 +65,9 @@ type d2rCharacter struct {
 	SkillPts        uint16           `json:"skill_pts,omitempty"`
 	CurrentAct      byte             `json:"current_act,omitempty"`
 	Progression     uint64           `json:"progression,omitempty"` // 5-bit act/difficulty progression (charflags >> 8)
+	HigherActs      [2]byte          `json:"higherActs,omitempty"`
+	HigherQuests    [2][96]byte      `json:"higherQuests,omitempty"`
+	HigherWaypoints [2][12]byte      `json:"higherWaypoints,omitempty"`
 	Quests          [96]byte         `json:"quests,omitempty"`
 	Waypoints       [12]byte         `json:"waypoints,omitempty"`
 	Skills          map[uint16]uint8 `json:"skills,omitempty"`
@@ -147,7 +150,9 @@ func (c d2rCharacter) withDefaults() d2rCharacter {
 	if c.MaxHP == 0 {
 		c.MaxHP = uint32(row[4])
 	}
-	if c.HP == 0 || c.HP > c.MaxHP {
+	if c.fallen() {
+		c.HP = 0
+	} else if c.HP == 0 || c.HP > c.MaxHP {
 		c.HP = c.MaxHP
 	}
 	if c.MaxMana == 0 {
@@ -404,6 +409,18 @@ func lookupSubjectNSAID(subject string) string {
 	return subjectNSAIDs[subject]
 }
 
+func (c d2rCharacter) fallen() bool { return c.Flags&0x0c == 0x0c }
+
+// Keep Normal in the original fields for existing rosters.
+func (c d2rCharacter) forDifficulty(d byte) d2rCharacter {
+	if d == 1 || d == 2 {
+		c.Quests = c.HigherQuests[d-1]
+		c.Waypoints = c.HigherWaypoints[d-1]
+		c.CurrentAct = c.HigherActs[d-1]
+	}
+	return c.withDefaults()
+}
+
 // runtimeFlags are the character flags as the client holds them at runtime:
 // the create request's field 3, plus expansion (0x20) when field 4 is 2, plus
 // the 5-bit progression counter in bits 8..12. The Game List request carries
@@ -426,11 +443,11 @@ func (c d2rCharacter) runtimeFlags() uint64 {
 // updateCharacterProgress merges a live engine snapshot (and optional act
 // progression floor) into the account's persisted character row.
 func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minProgression uint64) bool {
-	return saveCharacterSnapshot(subject, id, snap, minProgression, nil, nil)
+	return saveCharacterSnapshot(subject, id, snap, minProgression, nil, nil, 0)
 }
 
 // A nil items pointer means a progress-only update. An empty inventory is authoritative.
-func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc) bool {
+func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -461,6 +478,12 @@ func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minPro
 			if snap.MaxHP > 0 {
 				c.MaxHP = snap.MaxHP
 				c.HP = snap.HP
+				if c.Flags&4 != 0 && snap.HP == 0 && snap.Level > 0 {
+					c.Flags |= 8
+				}
+				if c.fallen() {
+					c.HP = 0
+				}
 			}
 			if snap.MaxMana > 0 {
 				c.MaxMana = snap.MaxMana
@@ -477,7 +500,11 @@ func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minPro
 				c.SkillPts = snap.SkillPts
 			}
 			if snap.CurrentAct <= 4 {
-				c.CurrentAct = snap.CurrentAct
+				if difficulty == 0 {
+					c.CurrentAct = snap.CurrentAct
+				} else if difficulty <= 2 {
+					c.HigherActs[difficulty-1] = snap.CurrentAct
+				}
 			}
 		}
 		if items != nil {
@@ -571,7 +598,7 @@ func listAllLadderCharacters() []d2rLadderChar {
 }
 
 // updateCharacterQuests persists updated quest flags alongside optional act progression.
-func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgression uint64) bool {
+func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgression uint64, difficulty byte) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -583,7 +610,13 @@ func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgre
 			continue
 		}
 		c := roster[i].withDefaults()
-		c.Quests = quests
+		if difficulty == 0 {
+			c.Quests = quests
+		} else if difficulty <= 2 {
+			c.HigherQuests[difficulty-1] = quests
+		} else {
+			return false
+		}
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}

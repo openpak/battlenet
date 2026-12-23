@@ -911,13 +911,12 @@ use 0x2C when the data pack maps a sound. Player death and revival use 0x0D.
 Ground drops use client command 0x17 with the owned item GUID. A repeated
 request cannot create a second copy. Vendor actions use 0x38 with buy, sell
 and repair on 0x32, 0x33 and 0x35. Prices and repair costs are approximate.
-Gambling has a limited selection and potions apply immediately.
+Gambling has a limited selection. Health and mana potions use the recovery amount and frame count from Misc.txt. Rejuvenation applies immediately.
 
 Party XP requires a living nearby member and a credited kill. Some indirect
 damage sources still lack attribution. Quest handling includes the Den clear
 check and selected boss rewards. Quest chains, environmental effects and
-controller inventory operations remain incomplete. Club rankings return an
-empty list until membership data is available. Unknown command layouts
+controller inventory operations remain incomplete. Club rankings use the configured account membership file. Unknown command layouts
 are unsupported. The social fallback cannot simulate combat.
 
 For integration tests, point BATTLENET_D2_ENGINE_BIN at the matching build
@@ -925,3 +924,24 @@ and BATTLENET_D2_DATA_DIR at the runtime data directory, then run
 `GOWORK=off go test -race -count=1 ./...`. These tests check packet contents
 and state. Verify motion, audio, death, return to town and inventory actions
 on a Switch as a separate step.
+
+### Switch gameplay changes in v0.12.0
+
+- C2S 0x13 and 0x43 reach interaction or pickup dispatch. C2S 0x19 moves
+  a carried item to the cursor while reserving its original cells for reconnect.
+  Swaps (0x1D and 0x57) require a carried item and the current equipped GUID.
+- A zero-life Hardcore character retains the roster entry with the death bit
+  set. Revival and re-entry are disabled. Normal characters can still revive.
+- Character records retain legacy quest and waypoint fields for Normal.
+  Nightmare and Hell have independent quest masks, waypoints and current acts.
+  The previous shared format has no difficulty history to reconstruct.
+- Nearby living party members can receive allied auras. Temporary bonuses are
+  removed from saved base stats. Ground spells retain their caster and ranks.
+  Quest tracking includes Nihlathak and all three Ancients in one encounter.
+- Leaderboard method 16 takes the board ID, club ID and continuation in fields
+  1–3. The response carries up to 100 ranks in field 1 and a continuation in
+  field 2. Positions remain relative to the global board.
+- The legacy darkness handler at Switch v1.0.34.0 address 0x2e95e0 returns
+  immediately (AArch64 bytes c0 03 5f d6). Lighting and weather remain
+  unverified. Idle monsters wake near players after movement and warps.
+  Map allocation remains level-based.

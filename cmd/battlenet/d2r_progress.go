@@ -27,7 +27,21 @@ func discoverWaypoint(mask *[12]byte, level uint16) bool {
 	return true
 }
 
-func saveWaypoints(subject string, id uint64, mask [12]byte) {
+func markFallen(subject string, id uint64) {
+	charMu.Lock()
+	defer charMu.Unlock()
+	for i := range charRosters[subject] {
+		c := &charRosters[subject][i]
+		if c.ID == id && c.Flags&4 != 0 {
+			c.Flags |= 8
+			c.HP = 0
+			saveCharactersLocked()
+			return
+		}
+	}
+}
+
+func saveWaypoints(subject string, id uint64, mask [12]byte, difficulty byte) {
 	if subject == "" || id == 0 {
 		return
 	}
@@ -36,8 +50,15 @@ func saveWaypoints(subject string, id uint64, mask [12]byte) {
 	for i := range charRosters[subject] {
 		c := &charRosters[subject][i]
 		if c.ID == id {
+			dst := &c.Waypoints
+			if difficulty > 2 {
+				return
+			}
+			if difficulty > 0 {
+				dst = &c.HigherWaypoints[difficulty-1]
+			}
 			for j, v := range mask {
-				c.Waypoints[j] |= v
+				dst[j] |= v
 			}
 			saveCharactersLocked()
 			return

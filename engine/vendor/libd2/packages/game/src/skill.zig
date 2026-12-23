@@ -70,7 +70,6 @@ pub const SkillData = struct {
     /// Teleport this is the flat `mana` column (24); D2's per-level mana scaling barely moves it.
     /// Exposed so the host can gate a cast on the caster's mana pool.
     /// (mana/manashift already carried above.)
-
     /// Classify a skill into a behaviour CATEGORY from its Skills.txt columns (faithful structural
     /// classification — covers every skill, even ones whose exact srvdofunc isn't individually
     /// modelled yet). Priority mirrors how the engine gates behaviour: aura > passive > summon >
@@ -758,6 +757,10 @@ pub fn applyAuraTo(skills: *const Skills, u: *Unit, aura_id: u16, aura_level: i3
 /// (from the skill's area param). Returns how many units were hit. Pure combat math; mutates only the
 /// units it hits.
 pub fn castDirectAreaElemental(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed) usize {
+    return castAreaOwned(skills, book, skill_id, effective_level, cx, cy, radius, targets, seed, 0);
+}
+
+pub fn castAreaOwned(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed, owner: u32) usize {
     var syn: [spell.MAX_SYNERGIES]spell.Synergy = undefined;
     const c = castElemental(skills, book, skill_id, effective_level, &syn);
     const r2: i64 = @as(i64, radius) * radius;
@@ -768,7 +771,9 @@ pub fn castDirectAreaElemental(skills: *const Skills, book: SkillBook, skill_id:
         const dy: i64 = t.y - cy;
         if (dx * dx + dy * dy > r2) continue; // outside the ring
         const hit = resolveElementalVsUnit(c, t, seed);
+        const before = t.life();
         applyElementalHit(hit, t);
+        if (owner != 0 and t.life() < before) t.last_attacker = owner;
         hits += 1;
     }
     return hits;
@@ -889,9 +894,9 @@ const TestCaster = struct {
     cold_mastery: i32 = 0,
     fn skillLevel(self: TestCaster, skills: *const Skills, id: u16) i32 {
         const alloc = .{
-            .{ "Ice Bolt", self.ice_bolt },   .{ "Frost Nova", self.frost_nova },
-            .{ "Ice Blast", self.ice_blast }, .{ "Glacial Spike", self.glacial_spike },
-            .{ "Blizzard", self.blizzard },   .{ "Frozen Orb", self.frozen_orb },
+            .{ "Ice Bolt", self.ice_bolt },         .{ "Frost Nova", self.frost_nova },
+            .{ "Ice Blast", self.ice_blast },       .{ "Glacial Spike", self.glacial_spike },
+            .{ "Blizzard", self.blizzard },         .{ "Frozen Orb", self.frozen_orb },
             .{ "Cold Mastery", self.cold_mastery },
         };
         inline for (alloc) |pair| {

@@ -3,6 +3,14 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.12.0 — 2026-12-23
+
+- Persist Hardcore deaths and separate quest, waypoint and act progress by difficulty.
+- Handle controller pickup, cursor selection and equipment swaps.
+- Apply gradual potion recovery, share party auras and credit more area kills.
+- Track two additional Act V objectives and wake idle monsters after movement.
+- Support file-backed club leaderboards with continuation.
+
 ## v0.11.0 — 2026-12-23
 
 - Send monster movement, attack and sound events and handle player death and revival.

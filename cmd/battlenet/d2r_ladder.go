@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -280,6 +282,7 @@ func encodeLeaderboardRank(leaderboardID string, pos uint64, entry d2rLadderChar
 func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 	var (
 		leaderboardID string
+		clubID        uint64
 		continuation  uint64
 		count         uint64
 		startPos      uint64
@@ -312,7 +315,9 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 				continue
 			}
 			switch method {
-			case 11, 16:
+			case 16:
+				clubID = v
+			case 11:
 				continuation = v
 			case 12:
 				positions = append(positions, v)
@@ -409,7 +414,7 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 	case 12: // GetRanksByPosition -> { 1: repeated Rank } (0-based positions)
 		var out []byte
 		for _, pos := range positions {
-			if int(pos) < len(entries) {
+			if pos < total {
 				out = append(out, pbBytes(1, encodeLeaderboardRank(leaderboardID, pos, entries[pos]))...)
 			}
 		}
@@ -421,7 +426,7 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 		}
 		var out []byte
 		out = append(out, pbVarint(1, total)...)
-		for pos := startPos; pos <= endPos && int(pos) < len(entries); pos++ {
+		for pos := startPos; pos <= endPos && pos < total; pos++ {
 			out = append(out, pbBytes(2, encodeLeaderboardRank(leaderboardID, pos, entries[pos]))...)
 		}
 		return out
@@ -437,11 +442,11 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 		if targetIdx < 0 {
 			return nil
 		}
-		lo := targetIdx - int(ranksAbove)
+		lo := targetIdx - int(min(ranksAbove, total))
 		if lo < 0 {
 			lo = 0
 		}
-		hi := targetIdx + int(ranksBelow)
+		hi := targetIdx + int(min(ranksBelow, total))
 		if hi >= len(entries) {
 			hi = len(entries) - 1
 		}
@@ -466,9 +471,42 @@ func handleBGSLeaderboardRPC(method uint64, req []byte) []byte {
 		return out
 
 	case 16:
-		// No Battle.net club membership provider is configured. A global
-		// ranking must never masquerade as the requested club's roster.
-		return nil
+		return clubRanks(leaderboardID, clubID, continuation, entries)
 	}
 	return nil
+}
+
+// Club membership is keyed by account subject, so all eligible characters are
+// included. Preserve global positions and paginate only the matching entries.
+func clubRanks(board string, clubID, offset uint64, entries []d2rLadderChar) []byte {
+	path := os.Getenv("BATTLENET_D2_CLUBS_FILE")
+	if path == "" || clubID == 0 || offset >= uint64(len(entries)) {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	var clubs map[string][]string
+	if err != nil || json.Unmarshal(data, &clubs) != nil {
+		return nil
+	}
+	members := map[string]bool{}
+	for _, id := range clubs[strconv.FormatUint(clubID, 10)] {
+		if id != "" {
+			members[id] = true
+		}
+	}
+	var out []byte
+	var seen uint64
+	for i, e := range entries {
+		if !members[e.Subject] {
+			continue
+		}
+		if seen == offset+100 {
+			return append(out, pbVarint(2, seen)...)
+		}
+		if seen >= offset {
+			out = append(out, pbBytes(1, encodeLeaderboardRank(board, uint64(i), e))...)
+		}
+		seen++
+	}
+	return out
 }

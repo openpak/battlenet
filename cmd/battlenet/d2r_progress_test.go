@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"testing"
@@ -18,7 +19,7 @@ func TestWaypointProgress(t *testing.T) {
 	if !discoverWaypoint(&p.char.Waypoints, 3) || !p.takeWaypoint(3) || p.takeWaypoint(3) {
 		t.Fatal("activation must permit exactly one trip")
 	}
-	saveWaypoints("test", c.ID, p.char.Waypoints)
+	saveWaypoints("test", c.ID, p.char.Waypoints, 0)
 	updateCharacterProgress("test", c.ID, &charSnapshot{CurrentAct: 1}, 0)
 	after, _ := findCharacter("test", c.ID)
 	if after.Gold != 1700 || after.XP != 12345 || after.StatPts != 4 || after.SkillPts != 2 || after.Waypoints[2]&2 == 0 {
@@ -360,5 +361,186 @@ func TestNearbyPartyKillCredit(t *testing.T) {
 		if !ok || (s.XP > 0) != (id != 3) {
 			t.Errorf("client %d target %d snapshot %+v", id, target, s)
 		}
+	}
+}
+
+func TestHardcoreDeathSurvivesReload(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	defer resetCharacters()
+	c, _ := addCharacter("hc", d2rCharacter{Name: "Fallen", Flags: 4})
+	markFallen("hc", c.ID)
+	updateCharacterProgress("hc", c.ID, &charSnapshot{Level: 2, MaxHP: 45, HP: 42}, 0)
+	resetCharacters()
+	loadCharacters()
+	saved, ok := findCharacter("hc", c.ID)
+	if !ok || !saved.fallen() || saved.withDefaults().HP != 0 || saved.runtimeFlags()&12 != 12 {
+		t.Fatalf("resurrected %+v", saved)
+	}
+	if _, _, ok := joinWorld(pendingJoin{subject: "hc", charID: c.ID, char: c}, nil); ok {
+		t.Fatal("stale admission")
+	}
+	soft, _ := addCharacter("sc", d2rCharacter{Name: "Soft"})
+	markFallen("sc", soft.ID)
+	saved, _ = findCharacter("sc", soft.ID)
+	if saved.fallen() || saved.HP == 0 {
+		t.Fatal("softcore death became permanent")
+	}
+}
+
+func TestIndependentDifficultyProgress(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	defer resetCharacters()
+	c, _ := addCharacter("hero", d2rCharacter{Name: "Hero"})
+	q := c.Quests
+	q[2] = 1
+	updateCharacterQuests("hero", c.ID, q, 6, 1)
+	wp := c.Waypoints
+	discoverWaypoint(&wp, 3)
+	saveWaypoints("hero", c.ID, wp, 1)
+	saveCharacterSnapshot("hero", c.ID, &charSnapshot{CurrentAct: 1}, 0, nil, nil, 1)
+	resetCharacters()
+	loadCharacters()
+	saved, _ := findCharacter("hero", c.ID)
+	for d := byte(0); d < 3; d++ {
+		view := saved.forDifficulty(d)
+		if (view.Quests[2] != 0) != (d == 1) || (view.Waypoints[2]&2 != 0) != (d == 1) || (view.CurrentAct == 1) != (d == 1) {
+			t.Fatalf("difficulty %d leaked or lost data", d)
+		}
+	}
+}
+
+func TestClubMembershipAndContinuation(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	defer resetCharacters()
+	path := t.TempDir() + "/clubs.json"
+	t.Setenv("BATTLENET_D2_CLUBS_FILE", path)
+	if err := os.WriteFile(path, []byte(`{"42":["11"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"11", "12"} {
+		addCharacter(s, d2rCharacter{Flags: 64, Name: "Hero" + s})
+	}
+	req := append(pbBytes(1, []byte("d2r")), pbVarint(2, 42)...)
+	data := handleBGSLeaderboardRPC(16, req)
+	if !bytes.Contains(data, []byte("Hero11")) || bytes.Contains(data, []byte("Hero12")) {
+		t.Fatal("membership filter")
+	}
+	if len(handleBGSLeaderboardRPC(16, append(req, pbVarint(3, 1)...))) != 0 {
+		t.Fatal("continuation")
+	}
+	if len(handleBGSLeaderboardRPC(16, pbVarint(2, 43))) != 0 {
+		t.Fatal("unknown club")
+	}
+}
+
+func TestCursorAndControllerPickup(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Cursor", Level: 1})
+	if !engineLoadState(555, 1, nil, nil) {
+		t.Fatal("load")
+	}
+	var guid uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d {
+			guid = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if guid == 0 {
+		t.Fatal("missing starter")
+	}
+	selectItem := make([]byte, 17)
+	selectItem[0] = 0x19
+	binary.LittleEndian.PutUint32(selectItem[1:], guid)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(selectItem))
+	moved := false
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == guid {
+			moved = true
+		}
+	}
+	if !moved {
+		t.Fatal("cursor acknowledgement")
+	}
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 1 {
+		t.Fatal("cursor lost on save")
+	}
+	engineClientCmd(555, 1, selectItemDrop(guid))
+	engineTickAll(555)
+	pickup := binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, guid)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(pickup))
+	items, _, ok = engineQueryState(555, 1)
+	if !ok || len(items) != 1 || items[0].Quantity != 20 {
+		t.Fatal("controller pickup")
+	}
+}
+func selectItemDrop(id uint32) []byte { return binary.LittleEndian.AppendUint32([]byte{0x17}, id) }
+
+func TestControllerSwap(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Swap", Level: 1, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "qui", Container: 1, BodyLoc: 3, Quality: 2, ItemLevel: 1}, {Code: "lea", Container: 0, Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var worn, bag uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d {
+			id := binary.LittleEndian.Uint32(b[4:])
+			switch b[1] {
+			case 6:
+				worn = id
+			case 4:
+				bag = id
+			}
+		}
+	}
+	if worn == 0 || bag == 0 {
+		t.Fatalf("missing gear %d %d", worn, bag)
+	}
+	packet := make([]byte, 29)
+	packet[0] = 0x57
+	binary.LittleEndian.PutUint32(packet[1:], bag)
+	binary.LittleEndian.PutUint32(packet[5:], worn)
+	binary.LittleEndian.PutUint32(packet[21:], 3)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(packet))
+	engineClientCmd(555, 1, translateC2SUPDTo114d(packet)) // replay must not reverse the swap
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 2 {
+		t.Fatal("swap lost gear")
+	}
+	for _, it := range items {
+		if (it.Code == "lea") != (it.Container == 1) {
+			t.Fatalf("swap failed %+v", items)
+		}
+	}
+}
+
+func TestPotionRecovery(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Healing", Level: 1, HP: 10, MaxHP: 100, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "hp1", Quality: 2, Quantity: 1, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var guid uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d {
+			guid = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if guid == 0 {
+		t.Fatal("potion missing")
+	}
+	use := make([]byte, 13)
+	use[0] = 0x20
+	binary.LittleEndian.PutUint32(use[1:], guid)
+	engineClientCmd(555, 1, use)
+	for i := 0; i <= 192; i++ {
+		if i == 0 || i == 96 || i == 192 {
+			snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || snap.HP != uint32(10+30*i/192) {
+				t.Fatalf("frame %d: %+v", i, snap)
+			}
+		}
+		engineTickAll(555)
 	}
 }
