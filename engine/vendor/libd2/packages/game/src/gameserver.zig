@@ -2812,6 +2812,7 @@ pub const GameInstance = struct {
                             var mm = m;
                             mm.guid = self.allocGuid();
                             if (sm.homing) mm.homing = true;
+                            if (ls.units.getPtr(c.player_guid)) |shooter| mm.weapon = shooter.weapon;
                             ls.missiles.append(self.gpa, mm) catch {};
                         }
                     },
@@ -3086,6 +3087,14 @@ pub const GameInstance = struct {
 
     const CastTarget = struct { x: u16 = 0, y: u16 = 0, guid: u32 = 0 };
 
+    fn findPotion(self: *GameInstance, roll: u32) [4]u8 {
+        const mana = std.math.clamp(self.skills.?.param(131, 3), 0, 100);
+        const rejuv = std.math.clamp(self.skills.?.param(131, 4), 0, 100);
+        if (roll < mana) return .{ 'm', 'p', '1', 0 };
+        if (roll < mana + rejuv) return .{ 'r', 'v', 's', 0 };
+        return .{ 'h', 'p', '1', 0 };
+    }
+
     fn utilitySkill(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget) bool {
         const player = ls.units.getPtr(c.player_guid) orelse return true;
         switch (skill) {
@@ -3138,13 +3147,14 @@ pub const GameInstance = struct {
                 return false;
             },
             131, 142 => {
-                const guid = if (ls.corpses.contains(target.guid)) target.guid else self.findCorpse(ls, player.x, player.y, 8) orelse return true;
+                const guid = if (target.guid != 0) target.guid else self.findCorpse(ls, player.x, player.y, 8) orelse return true;
+                if (!ls.corpses.contains(guid)) return true;
                 const corpse = ls.units.getPtr(guid) orelse return true;
                 if (corpse.isPet() or (corpse.class_id >= 704 and corpse.class_id <= 709) or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
                 const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
                 const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
                 if (self.combat_seed.pick(100) < chance) {
-                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, if (self.combat_seed.pick(2) == 0) .{ 'h', 'p', '1', 0 } else .{ 'm', 'p', '1', 0 });
+                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, self.findPotion(self.combat_seed.pick(100)));
                 }
                 _ = ls.corpses.remove(guid);
                 _ = ls.units.remove(guid);
@@ -3153,6 +3163,56 @@ pub const GameInstance = struct {
             else => return false,
         }
         return true;
+    }
+
+    // Resolve from live slots on each cast so death, recovery, swaps and new
+    // skill ranks cannot leave stale damage or mastery bonuses on the player.
+    fn attackWeapon(self: *GameInstance, c: *Client, skill: u16) sim.Weapon {
+        const fists: sim.Weapon = .{ .min_damage = 1, .max_damage = 2, .str_bonus = 100 };
+        if (c.corpse_id != 0 or c.equipped.count() == 0) return fists;
+        self.ensureItemTables() catch return fists;
+        const t = &self.item_tables.?;
+        const sk = &self.skills.?;
+        const throwing = switch (skill) {
+            2, 4, 15, 25, 35, 140 => true,
+            else => false,
+        };
+        const hands = if (skill == 4) [_]u8{ 5, 4 } else [_]u8{ 4, 5 };
+        for (hands) |slot| {
+            const it = c.equipped.getPtr(slot) orelse continue;
+            const code = std.mem.sliceTo(&it.code, 0);
+            const ref = t.itemRef(code) orelse continue;
+            if (ref.table != .weapons) continue;
+            const tbl = t.itemTable(.weapons);
+            const row = ref.row;
+            const missile = throwing and tbl.int(row, "minmisdam") > 0;
+            const two = tbl.int(row, "2handed") != 0 and (tbl.int(row, "1or2handed") == 0 or !c.equipped.contains(9 - slot));
+            var w: sim.Weapon = .{
+                .min_damage = @intCast(tbl.int(row, if (missile) "minmisdam" else if (two) "2handmindam" else "mindam")),
+                .max_damage = @intCast(tbl.int(row, if (missile) "maxmisdam" else if (two) "2handmaxdam" else "maxdam")),
+                .str_bonus = @intCast(tbl.int(row, "StrBonus")),
+                .dex_bonus = @intCast(tbl.int(row, "DexBonus")),
+            };
+            if (it.drop.ethereal) {
+                w.min_damage += @divTrunc(w.min_damage, 2);
+                w.max_damage += @divTrunc(w.max_damage, 2);
+            }
+            const book = c.learned orelse return w;
+            var types = items.itemtype.typesForItem(self.gpa, t, code) catch return w;
+            defer types.deinit(self.gpa);
+            for ([_]u16{ 127, 128, 129, 134, 135, 136, 252 }) |id| {
+                const rank = book.get(id);
+                if (rank == 0 or (id == 135) != missile) continue;
+                const r = sk.rowById(id) orelse continue;
+                if (!types.has(sk.table.get(r, "passiveitype"))) continue;
+                w.mastery_ar = sk.evalCalc(book, 0, id, rank, "passivecalc1");
+                w.mastery_damage = sk.evalCalc(book, 0, id, rank, "passivecalc2");
+                w.mastery_critical = sk.evalCalc(book, 0, id, rank, "passivecalc3");
+                break;
+            }
+            return w;
+        }
+        return fists;
     }
 
     fn castSkill(self: *GameInstance, c: *Client, ls: *LevelState, skill_id: u16, target: CastTarget) void {
@@ -3188,6 +3248,13 @@ pub const GameInstance = struct {
             }
         }
         if (self.utilitySkill(c, ls, skill_id, target)) return;
+        if (c.learned != null) {
+            if (skill_id == 0) {
+                const victim = ls.units.getPtr(target.guid) orelse return;
+                if (!sim.select.isHostileMonster(victim) or isTownLevelId(ls.level_id)) return;
+            }
+            caster.weapon = self.attackWeapon(c, skill_id);
+        }
 
         // Teleport (DOFUNC_TELEPORT): a pure host-side reposition. Resolve the destination:
         // entity-targeted casts jump to (near) the target unit, location casts to (x,y). The move
@@ -3551,6 +3618,7 @@ pub const GameInstance = struct {
         if (sim.skill.applyOutcome(outcome, tgt_unit)) |m| {
             var mm = m;
             mm.guid = self.allocGuid();
+            mm.weapon = caster.weapon;
             // Frozen Orb & other pSrvDoFunc-15 EMITTERS: register a per-frame sub-missile emitter on the
             // orb's guid — it spawns SubMissile1 in a ring direction that rotates by Param2 each shot.
             if (have_cst) {
@@ -3682,6 +3750,7 @@ pub const GameInstance = struct {
         }
 
         pub fn applyHit(self: HitCtx, m: *const sim.Missile, victim: *sim.Unit) void {
+            if (self.gi.evades(self.ls, victim, true)) return;
             const before = victim.life();
             defer if (victim.life() < before) {
                 victim.last_attacker = m.owner_id;
@@ -3706,7 +3775,10 @@ pub const GameInstance = struct {
                 // A PHYSICAL missile (Guided Arrow, Multiple Shot arrow, a physical monster bolt) carries
                 // no elemental cast: resolve it as a weapon attack from the missile's owner against the
                 // unit it struck (the arrow's impact IS the attack — the owner's AR + weapon damage).
-                const r = sim.combat.resolveAttack(owner, victim, &self.gi.combat_seed, .{ .defender_block_factor = 0 });
+                const previous = owner.weapon;
+                defer owner.weapon = previous;
+                if (m.weapon) |weapon| owner.weapon = weapon;
+                const r = sim.combat.resolveAttack(owner, victim, &self.gi.combat_seed, .{ .defender_block_factor = self.gi.blockFactor(victim) });
                 if (r.hit) sim.combat.applyToLife(victim, r.damage);
             }
         }
@@ -4216,6 +4288,62 @@ pub const GameInstance = struct {
         m.setLife(0);
     }
 
+    fn evades(self: *GameInstance, ls: *LevelState, victim: *const sim.Unit, missile: bool) bool {
+        if (victim.unit_type != .player) return false;
+        const moving = ls.targets.contains(victim.unit_id) or if (victim.analog_move_frame) |frame| frame >= self.tick_count else false;
+        const claw_block = victim.get(.passive_weaponblock);
+        if (!moving and claw_block > 0 and self.dualClaws(victim) and sim.combat.rollHit(&self.combat_seed, claw_block)) return true;
+        const chance = victim.get(if (moving) .passive_evade else if (missile) .passive_avoid else .passive_dodge);
+        return chance > 0 and sim.combat.rollHit(&self.combat_seed, chance);
+    }
+
+    fn dualClaws(self: *GameInstance, target: *const sim.Unit) bool {
+        const tables = if (self.item_tables) |*t| t else return false;
+        for (self.clients.items) |c| {
+            if (c.player_guid != target.unit_id or c.corpse_id != 0) continue;
+            for ([_]u8{ 4, 5 }) |slot| {
+                const gear = c.equipped.getPtr(slot) orelse return false;
+                var types = items.itemtype.typesForItem(self.gpa, tables, std.mem.sliceTo(&gear.code, 0)) catch return false;
+                defer types.deinit(self.gpa);
+                if (!types.has("h2h")) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn blockFactor(self: *GameInstance, target: *const sim.Unit) ?i32 {
+        if (target.unit_type != .player) return 0;
+        if (target.class_id > 6) return null;
+        const tables = if (self.item_tables) |*t| t else return null;
+        for (self.clients.items) |c| {
+            if (c.player_guid != target.unit_id or c.corpse_id != 0) continue;
+            for ([_]u8{ 4, 5 }) |slot| {
+                const gear = c.equipped.getPtr(slot) orelse continue;
+                const ref = tables.itemRef(std.mem.sliceTo(&gear.code, 0)) orelse continue;
+                if (ref.table != .armor) continue;
+                const base: i32 = @intCast(tables.itemTable(.armor).int(ref.row, "block"));
+                return base + sim.derive.charStats(@fromBackingInt(@intCast(@as(u8, @intCast(target.class_id))))).block_factor;
+            }
+        }
+        return null;
+    }
+
+    fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32) bool {
+        if (self.evades(ls, t, false)) return false;
+        if (damage > 0) t.last_attacker = m.unit_id;
+        sim.combat.applyToLife(t, damage);
+        const reflected = sim.combat.thornsReturn(t, damage);
+        if (reflected > 0) {
+            const dealt = sim.combat.applyDamageComponent(reflected, .none, m).applied;
+            if (dealt > 0) {
+                m.last_attacker = if (t.isPet()) t.owner_id else t.unit_id;
+                sim.combat.applyToLife(m, dealt);
+            }
+        }
+        return true;
+    }
+
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive()) return;
@@ -4486,11 +4614,8 @@ pub const GameInstance = struct {
                     // otherwise it MELEEs through the faithful to-hit/block/physical model with the
                     // monster's MonLvl-scaled A1 attack rating; the player blocks off its BlockFactor.
                     const atk = sim.combat.monsterAttackFrom(m);
-                    const bf: i32 = if (t.unit_type == .player and t.class_id <= 6) sim.derive.charStats(@fromBackingInt(@intCast(@as(u8, @intCast(t.class_id))))).block_factor else 0;
-                    const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, bf);
-                    if (res.hit and !res.blocked) {
-                        if (res.damage > 0) t.last_attacker = guid;
-                        sim.combat.applyToLife(t, res.damage);
+                    const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
+                    if (res.hit and !res.blocked and self.monsterMelee(ls, m, t, res.damage)) {
                         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
                             for (self.clients.items) |victim| {
                                 if (victim.player_guid != t.unit_id) continue;
@@ -5115,8 +5240,8 @@ pub const GameInstance = struct {
         items.properties.rollDropStats(self.gpa, out, &seed, t, &si.drop) catch {};
 
         // Base-type fixed stats: armor rolls its defense in [minac,maxac] (ISC id 31) and carries its
-        // base durability (73 max / 72 current); weapons carry durability (their base damage is a grouped
-        // stat — a documented follow-up). Rolled off the SAME item seed so display + equip agree.
+        // base durability (73 max / 72 current); weapons carry durability (attackWeapon reads their base
+        // damage separately). Rolled off the SAME item seed so display + equip agree.
         const code = std.mem.sliceTo(&si.code, 0);
         if (t.itemRef(code)) |ref| {
             const tbl = t.itemTable(ref.table);
@@ -9227,4 +9352,120 @@ test "hostile reentry shows actual life and pending events never split" {
     try std.testing.expectEqual(@as(i32, 50), player.life());
     gi.tick(&Sink.write);
     try std.testing.expectEqual(@as(i32, 51), player.life());
+}
+
+test "weapon combat uses active bases and matching mastery through death and recovery" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    const c = try gpa.create(Client);
+    c.* = .{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = try gpa.alloc(u8, 0), .learned = .{} };
+    try gi.clients.append(gpa, c);
+    c.learned.?.set(127, 1);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 1, testPlayer(1, 1, 1, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 2, 1, 1000));
+    const u = ls.units.getPtr(1).?;
+    u.set(.tohit, 10035);
+    u.set(.level, 30);
+    u.class_id = 4;
+    ls.units.getPtr(2).?.set(.level, 1);
+    try std.testing.expect(gi.blockFactor(u) == null);
+    const sword: StoredItem = .{ .guid = 10, .code = .{ 's', 's', 'd', 0 }, .x = 0, .y = 0, .w = 1, .h = 3 };
+    try c.equipped.put(gpa, 4, sword);
+    gi.castSkill(c, &ls, 0, .{ .guid = 2 });
+    try std.testing.expectEqual(@as(i32, 2), u.weapon.min_damage);
+    try std.testing.expectEqual(@as(i32, 7), u.weapon.max_damage);
+    try std.testing.expectEqual(@as(i32, 33), u.weapon.mastery_damage);
+    try std.testing.expectEqual(@as(i32, 13600), sim.combat.getAttackRating(u));
+    try std.testing.expect(u.weapon.mastery_critical > 0);
+    c.equipped.getPtr(4).?.code = .{ 'g', 'i', 'x', 0 };
+    for (0..5) |_| gi.castSkill(c, &ls, 0, .{ .guid = 2 });
+    try std.testing.expect(ls.units.getPtr(2).?.life() < 970);
+    try std.testing.expectEqual(@as(i32, 22), u.weapon.min_damage);
+    try std.testing.expectEqual(@as(i32, 45), u.weapon.max_damage);
+    try std.testing.expectEqual(@as(i32, 0), u.weapon.mastery_damage);
+    c.equipped.getPtr(4).?.code = .{ 'c', 'l', 'm', 0 };
+    try std.testing.expectEqual(@as(i32, 13), gi.attackWeapon(c, 0).min_damage);
+    var shield = sword;
+    shield.guid = 11;
+    shield.code = .{ 'b', 'u', 'c', 0 };
+    try c.equipped.put(gpa, 5, shield);
+    try std.testing.expect(gi.blockFactor(u) != null);
+    try std.testing.expectEqual(@as(i32, 5), gi.attackWeapon(c, 0).min_damage);
+    c.corpse_id = 12;
+    try std.testing.expect(gi.blockFactor(u) == null);
+    try std.testing.expectEqual(@as(i32, 1), gi.attackWeapon(c, 0).min_damage);
+    c.corpse_id = 0;
+    c.equipped.getPtr(4).?.drop.ethereal = true;
+    try std.testing.expectEqual(@as(i32, 7), gi.attackWeapon(c, 0).min_damage);
+    c.equipped.getPtr(4).?.drop.ethereal = false;
+    c.equipped.getPtr(4).?.code = .{ 'j', 'a', 'v', 0 };
+    c.learned.?.set(135, 1);
+    try std.testing.expectEqual(@as(i32, 1), gi.attackWeapon(c, 10).min_damage);
+    try std.testing.expectEqual(@as(i32, 6), gi.attackWeapon(c, 2).min_damage);
+    try std.testing.expect(gi.attackWeapon(c, 2).mastery_damage > 0);
+    u.set(.passive_weaponblock, 100);
+    try std.testing.expect(!gi.evades(&ls, u, false));
+    for ([_]u8{ 4, 5 }) |slot| c.equipped.getPtr(slot).?.code = .{ 'k', 't', 'r', 0 };
+    try std.testing.expect(gi.evades(&ls, u, false));
+    u.analog_move_frame = 1;
+    try std.testing.expect(!gi.evades(&ls, u, false));
+    gi.tick_count = 2;
+    try std.testing.expect(gi.evades(&ls, u, true));
+}
+
+test "weapon combat separates evasion, thorns, critical and elemental damage" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var u = testPlayer(1, 0, 0, 100);
+    var m = testMonster(2, 1, 0, 100);
+    u.set(.thorns_percent, 200);
+    u.set(.passive_dodge, 100);
+    try std.testing.expect(!gi.monsterMelee(&ls, &m, &u, 10));
+    try std.testing.expect(!gi.evades(&ls, &u, true));
+    u.set(.passive_avoid, 100);
+    try std.testing.expect(gi.evades(&ls, &u, true));
+    try ls.targets.put(gpa, 1, .{ .x = 10, .y = 1 });
+    try std.testing.expect(!gi.evades(&ls, &u, true));
+    m.set(.damageresist, 50);
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10));
+    try std.testing.expectEqual(@as(i32, 90), m.life());
+    try std.testing.expectEqual(u.unit_id, m.last_attacker);
+    try std.testing.expectEqual(@as(i32, 90), u.life());
+    u.set(.passive_evade, 100);
+    try std.testing.expect(gi.evades(&ls, &u, true) and gi.evades(&ls, &u, false));
+    u.set(.level, 10);
+    u.set(.tohit, 10000);
+    u.set(.passive_critical_strike, 100);
+    u.set(.item_deadlystrike, 100);
+    u.weapon = .{ .min_damage = 10, .max_damage = 10 };
+    m.set(.level, 1);
+    for (0..10) |_| {
+        const r = sim.combat.resolveAttack(&u, &m, &gi.combat_seed, .{ .elem_element = .fire, .elem_min = 4, .elem_max = 4 });
+        if (!r.hit) continue;
+        try std.testing.expect(r.raw_damage >= 20 and r.raw_damage <= 21);
+        try std.testing.expectEqual(@as(i32, 14), r.damage);
+        return;
+    }
+    return error.NoHit;
+}
+
+test "Find Potion reads mana and rejuvenation thresholds" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    var gi = GameInstance.init(std.testing.allocator, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try std.testing.expectEqualStrings("mp1", gi.findPotion(29)[0..3]);
+    try std.testing.expectEqualStrings("rvs", gi.findPotion(30)[0..3]);
+    try std.testing.expectEqualStrings("rvs", gi.findPotion(39)[0..3]);
+    try std.testing.expectEqualStrings("hp1", gi.findPotion(40)[0..3]);
 }

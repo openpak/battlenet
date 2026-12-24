@@ -215,6 +215,9 @@ pub const Weapon = struct {
     str_bonus: i32 = 0,
     /// Items.txt DexBonus: percent damage per point of dexterity / 100.
     dex_bonus: i32 = 0,
+    mastery_ar: i32 = 0,
+    mastery_damage: i32 = 0,
+    mastery_critical: i32 = 0,
 };
 
 /// Sentinel `owner_id` meaning "no owner" — a hostile, un-summoned unit. A minion/pet carries its
@@ -226,6 +229,7 @@ pub const Unit = struct {
     unit_type: UnitType = .monster,
     unit_id: u32 = 0,
     class_id: u32 = 0, // char class (player) or monster type id
+    analog_move_frame: ?u64 = null,
     x: i32 = 0,
     y: i32 = 0,
     last_attacker: u32 = NO_OWNER,

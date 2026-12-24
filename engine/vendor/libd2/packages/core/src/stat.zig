@@ -90,6 +90,12 @@ pub const Stat = enum(u16) {
     passive_ltng_mastery = 330,
     passive_cold_mastery = 331,
     passive_pois_mastery = 332,
+    item_deadlystrike = 141,
+    passive_critical_strike = 337,
+    passive_dodge = 338,
+    passive_avoid = 339,
+    passive_evade = 340,
+    passive_weaponblock = 348,
     _,
 };
 

@@ -869,3 +869,50 @@ func TestStorageCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestWeaponCombat(t *testing.T) {
+	// Keep the map, first target, stats and attack sequence identical across joins.
+	strikes := func(armed bool) int {
+		startProgressGame(t, d2rCharacter{Name: "Blade", Level: 5, Class: 4, Strength: 50, Dexterity: 90, HP: 500, MaxHP: 500, StarterReceived: true})
+		engineTickAll(555)
+		if armed && !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Quality: 2, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
+			t.Fatal("load axe")
+		}
+		engineClientWarp(555, 1, 2)
+		var target uint32
+		for i := 0; i < 20 && target == 0; i++ {
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, uint16(readBitsLE(b, 56, 16))+1, uint16(readBitsLE(b, 72, 16)))
+				break
+			}
+		}
+		if target == 0 {
+			t.Fatal("missing target")
+		}
+		for i := 1; i <= 100; i++ {
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{6, 1, 0, 0, 0}, target))
+			engineTickAll(555)
+			snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok {
+				t.Fatal("snapshot")
+			}
+			if snap.XP > 0 {
+				if snap.Strength != 50 || snap.Dexterity != 90 {
+					t.Fatalf("base stats changed %+v", snap)
+				}
+				return i
+			}
+		}
+		t.Fatal("no kill credit")
+		return 0
+	}
+	unarmed, armed := strikes(false), strikes(true)
+	if armed >= unarmed {
+		t.Fatalf("axe required %d strikes, unarmed %d", armed, unarmed)
+	}
+	t.Logf("axe %d, unarmed %d", armed, unarmed)
+}

@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.16 — 2026-12-24
+
+- Use equipped weapon damage, attribute scaling and matching masteries in combat.
+- Apply critical hits, shield and claw blocking, evasion and melee damage reflection.
+- Restore rejuvenation rolls for Find Potion and reject stale corpse targets.
+
 ## v0.18.15 — 2026-12-24
 
 - Allow transmuting in a Cube stored in a nearby personal stash.

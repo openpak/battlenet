@@ -13,8 +13,8 @@
 //!
 //! All damage is fixed-point <<8 internally, exactly as the engine (D2ApplyPercent
 //! rounds toward zero). This pass adds BLOCKING, the UNIFIED damage model (physical +
-//! elemental, each resist-mitigated), and MONSTER->player attacks. Poison/DOT, dodge/evade,
-//! crushing blow, deadly strike, the moving-block ÷3 penalty and the PvP penalty remain
+//! elemental, each resist-mitigated), and MONSTER->player attacks. Poison/DOT,
+//! crushing blow, the moving-block ÷3 penalty and the PvP penalty remain
 //! OUT OF SCOPE (see TODOs).
 
 const std = @import("std");
@@ -61,7 +61,7 @@ pub fn getAttackRating(u: *const Unit) i32 {
         else => dex * 5,
     };
     var ar = base + u.get(.tohit);
-    ar += applyPercent(ar, u.get(.item_tohit_percent), 100);
+    ar += applyPercent(ar, u.get(.item_tohit_percent) + u.weapon.mastery_ar, 100);
     return ar;
 }
 
@@ -151,6 +151,9 @@ pub fn rollPhysicalDamage(attacker: *const Unit, seed: *Seed, params: DamagePara
     // Base min/max: weapon damage, else the mindamage(21)/maxdamage(22) stats.
     var base_min = if (attacker.weapon.min_damage > 0) attacker.weapon.min_damage else attacker.get(.mindamage);
     var base_max = if (attacker.weapon.max_damage > 0) attacker.weapon.max_damage else attacker.get(.maxdamage);
+    // Weapon bases and flat min/max modifiers occupy separate layers.
+    if (attacker.weapon.min_damage > 0) base_min += attacker.get(.mindamage);
+    if (attacker.weapon.max_damage > 0) base_max += attacker.get(.maxdamage);
     // Flat item_normaldamage(111) add to both.
     const flat = attacker.get(.item_normaldamage);
     base_min += flat;
@@ -163,7 +166,7 @@ pub fn rollPhysicalDamage(attacker: *const Unit, seed: *Seed, params: DamagePara
     if (max256 <= min256) max256 = min256 + 256;
 
     // Damage percent: param3 + damagepercent(25) + str bonus + dex bonus.
-    var dmg_pct = params.ed_percent + attacker.get(.damagepercent);
+    var dmg_pct = params.ed_percent + attacker.get(.damagepercent) + attacker.weapon.mastery_damage;
     dmg_pct += @divTrunc(attacker.get(.strength) * attacker.weapon.str_bonus, 100);
     dmg_pct += @divTrunc(attacker.get(.dexterity) * attacker.weapon.dex_bonus, 100);
     // SKILLS_GetItemBonusDamage folds in here in the engine; folded into ed_percent.
@@ -383,7 +386,15 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     // Physical component (fixed-point <<8), mitigated by applyPhysicalFor (player cap 50, monster
     // uncapped). rollPhysicalDamage consumes one RNG step.
     const phys = rollPhysicalDamage(attacker, seed, params);
-    const phys_applied = applyPhysicalFor(phys.rolled256, defender) >> 8;
+    // A successful critical or deadly strike doubles only physical damage, once.
+    var raw = phys.rolled256;
+    for ([_]i32{ attacker.weapon.mastery_critical, attacker.get(.passive_critical_strike), attacker.get(.item_deadlystrike) }) |pct| {
+        if (pct > 0 and rollHit(seed, pct)) {
+            raw *|= 2;
+            break;
+        }
+    }
+    const phys_applied = applyPhysicalFor(raw, defender) >> 8;
 
     // Elemental rider, if any: roll uniformly [min,max], resist via spell.applyResist.
     var elem_applied: i32 = 0;
@@ -405,7 +416,7 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
         .chance = chance,
         .ar = ar,
         .def = def,
-        .raw_damage = phys.whole(),
+        .raw_damage = raw >> 8,
         .damage = phys_applied + elem_applied,
         .elem_damage = elem_applied,
         .elem_element = params.elem_element,

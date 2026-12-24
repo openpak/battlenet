@@ -1064,6 +1064,32 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Hosted weapon combat in v0.18.16
+
+Hosted attacks read the active weapon from body slots 4 and 5. Weapons.txt
+supplies the one-handed, two-handed or throwing base and the Strength and
+Dexterity factors. Ethereal bases gain half their damage before flat damage
+modifiers. An empty hand without another weapon or equipment left on a corpse
+uses 1–2 unarmed damage. The standalone sample character retains its own
+defaults. Physical projectiles retain the launch weapon and mastery values.
+Other modifiers are read at impact. Dual-wield attack sequencing and skill
+damage conversion still need separate verification.
+
+Skills.txt passiveitype and ItemTypes.txt ancestry select the applicable
+mastery. Mastery critical hits, Critical Strike and Deadly Strike can double
+physical damage once per hit before mitigation. Elemental damage is separate.
+Shields provide base block on monster melee and physical missile attacks.
+Weapon Block requires two claws and a stationary defender. Dodge and Avoid
+use stationary melee and missile checks. Evade uses a walk target or the
+frame following an analog position change. Melee Thorns damage goes through
+physical mitigation and records the defender or pet owner for kill credit.
+
+Find Potion uses Param3 and Param4 for mana and rejuvenation chances. The
+remaining rolls yield healing potions. Tier scaling is incomplete. An explicit
+stale corpse GUID no longer consumes another corpse. TestWeaponCombat compares
+the same seeded encounter with and without a loaded great axe. Run
+`zig build test-combat` with BATTLENET_D2_DATA_DIR set for the table tests.
+
 ### Personal stash and stored Cube in v0.18.15
 
 The Switch transmute sender reads the page at 0x3a88d8 (`29554139`),

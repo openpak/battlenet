@@ -710,6 +710,8 @@ pub fn adjustPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *co
     for (book.levels, 0..) |lvl, id| {
         if (lvl <= 0) continue;
         const row = skills.rowById(@intCast(id)) orelse continue;
+        // Weapon-specific mastery bonuses are resolved for the attacking hand.
+        if (skills.table.get(row, "passiveitype").len != 0 and id != 263) continue;
         // Every passivestatN slot (Natural Resistance grants 4 resists across slots 1..4; a mastery
         // just uses slot 1). Each is valued by its own passivecalcN via the calc VM.
         inline for (1..6) |slot| {

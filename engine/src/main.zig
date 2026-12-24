@@ -956,6 +956,7 @@ pub fn main() !void {
                         if (hg.gi.levels.get(hc.client.level_id)) |ls| {
                             if (ls.units.getPtr(hc.client.player_guid)) |u| {
                                 if (!u.isAlive()) continue;
+                                if (u.x != x or u.y != y) u.analog_move_frame = hg.gi.tick_count + 1;
                                 u.x = x;
                                 u.y = y;
                                 if (hc.client.pickup_target != 0) {

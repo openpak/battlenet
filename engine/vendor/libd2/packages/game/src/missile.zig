@@ -161,6 +161,7 @@ pub const Missile = struct {
     id: u16 = 0, // missile id (streamed as the unit class on the wire)
     guid: u32 = 0, // assigned by the host when added to the game
     owner_id: u32 = 0xFFFFFFFF,
+    weapon: ?unit.Weapon = null,
     x: i32 = 0,
     y: i32 = 0,
     vx: i32 = 0,
