@@ -1089,7 +1089,8 @@ func TestPoisonPartyCredit(t *testing.T) {
 	}
 	engineTickAll(555)
 	for id := uint32(1); id <= 3; id++ {
-		engineClientWarp(555, id, 2)
+		// This target survives both physical stabs so the poison decides credit.
+		engineClientWarp(555, id, 4)
 	}
 	var target uint32
 	for _, b := range collectGamePackets(t) {
@@ -1118,6 +1119,10 @@ func TestPoisonPartyCredit(t *testing.T) {
 		_, _, events := engineTickAll(555)
 		for _, ev := range events {
 			if ev.Kind == engEventMonsterKill {
+				if frame <= 1 {
+					t.Fatalf("kill on frame %d before sustained poison", frame)
+				}
+				t.Logf("poison kill on frame %d", frame)
 				kills[ev.ConnID]++
 			}
 		}

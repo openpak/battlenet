@@ -2897,10 +2897,17 @@ pub const GameInstance = struct {
                 if (self.skills == null) return;
                 const tu = ls.units.getPtr(pd.target_guid) orelse return;
                 const sk = &self.skills.?;
-                const hit = sim.skill.castDirectElemental(sk, c.skillBook(sk), pd.skill_id, pd.level, tu, &self.combat_seed);
+                const caster = ls.units.getPtr(c.player_guid) orelse return;
+                const row = sk.rowById(pd.skill_id) orelse return;
+                const poison = sim.skill.castDirectElemental(sk, c.skillBook(sk), pd.skill_id, pd.level, tu, &self.combat_seed);
                 const sd = sk.byId(pd.skill_id) orelse return;
-                if (hit.applied <= 0) return;
-                ls.poisonSink(self.gpa).apply(tu, c.player_guid, hit.applied, sd.duration(pd.level), false);
+                const hit = sim.combat.resolveAttack(caster, tu, &self.combat_seed, .{
+                    .bonus_ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + @max(0, pd.level - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0),
+                    .defender_block_factor = self.blockFactor(tu),
+                    .poison_raw = poison.raw,
+                    .poison_frames = sd.duration(pd.level),
+                });
+                self.applyWeaponHit(ls, caster, tu, hit, .{});
             },
             .charge_up_strike => |cu| {
                 const sk = if (self.skills) |*sk| sk else return;
@@ -3713,7 +3720,6 @@ pub const GameInstance = struct {
             } else hand.weapon = self.handWeapon(c, id, slot == 5);
             const mastery = if (potion) 0 else book.get(135);
             var f = sim.missile.WeaponFlight{ .skill = id, .throw_item = si.guid, .potion = potion };
-            f.thrown_stats = sim.missile.ThrownStats.capture(&hand);
             f.params.always_hit = !md.to_hit;
             f.params.source_damage = sk.table.getInt(i32, skill_row, "SrcDam") orelse 128;
             f.params.bonus_ar = (sk.table.getInt(i32, skill_row, "ToHit") orelse 0) + @max(0, rank - 1) * (sk.table.getInt(i32, skill_row, "LevToHit") orelse 0);
@@ -3881,6 +3887,22 @@ pub const GameInstance = struct {
         }
     }
 
+    fn hasKnife(self: *GameInstance, c: *Client) bool {
+        if (c.corpse_id != 0) return false;
+        self.ensureItemTables() catch return false;
+        const tables = &self.item_tables.?;
+        for ([_]u8{ 4, 5 }) |slot| {
+            const item = c.equipped.getPtr(slot) orelse continue;
+            const code = std.mem.sliceTo(&item.code, 0);
+            const ref = tables.itemRef(code) orelse continue;
+            if (ref.table != .weapons) continue;
+            var types = items.itemtype.typesForItem(self.gpa, tables, code) catch return false;
+            defer types.deinit(self.gpa);
+            return types.has("knif");
+        }
+        return false;
+    }
+
     fn strikeReach(self: *GameInstance, c: *Client, id: u16) ?i32 {
         const melee = 14;
         const ranged = 40;
@@ -3920,7 +3942,7 @@ pub const GameInstance = struct {
 
     // Account for each landed hit before a follow-up can overkill the target.
     fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, costs: StrikeCosts) void {
-        if (!hit.hit or hit.blocked or hit.damage <= 0 or !victim.isAlive()) return;
+        if (!hit.hit or hit.blocked or (hit.damage <= 0 and hit.poison_total <= 0) or !victim.isAlive()) return;
         if (!costs.ranged and attacker.unit_type == .player) {
             for (self.clients.items) |cl| {
                 if (cl.player_guid == attacker.unit_id) {
@@ -3932,16 +3954,19 @@ pub const GameInstance = struct {
         const physical = @min(victim.life(), @max(0, hit.damage - hit.elem_damage));
         // Retain the finishing hireling for experience. The host resolves
         // the owner for party and quest credit.
-        victim.last_attacker = attacker.unit_id;
+        var credit = attacker.unit_id;
         if (attacker.isPet()) {
-            victim.last_attacker = attacker.owner_id;
+            credit = attacker.owner_id;
             for (self.clients.items) |cl| {
                 if (cl.merc_guid == attacker.unit_id) {
-                    victim.last_attacker = attacker.unit_id;
+                    credit = attacker.unit_id;
                     break;
                 }
             }
         }
+        if (hit.poison_total > 0) ls.poisonSink(self.gpa).apply(victim, credit, hit.poison_total, hit.poison_frames, false);
+        if (hit.damage <= 0) return;
+        victim.last_attacker = credit;
         sim.combat.applyToLife(victim, hit.damage);
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
@@ -3997,7 +4022,7 @@ pub const GameInstance = struct {
             if (rs.stat < 0 or rs.stat >= 512) continue;
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
-                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
+                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
                 else => {},
             }
         }
@@ -4119,6 +4144,7 @@ pub const GameInstance = struct {
         }
         if (c.learned) |book| {
             if (skill_id >= 6 and book.get(skill_id) == 0) return;
+            if (skill_id == 73 and !self.hasKnife(c)) return;
             if (pairedStrike(skill_id) and !self.validPair(c, skill_id)) return;
             if (self.strikeReach(c, skill_id)) |reach| {
                 const enemy = ls.units.getPtr(target.guid) orelse return;
@@ -4734,9 +4760,15 @@ pub const GameInstance = struct {
             if (f.skill == 25) self.burst(m);
             var hand = owner.*;
             if (m.weapon) |weapon| hand.weapon = weapon;
-            if (f.throw_item != 0) f.thrown_stats.restore(&hand);
+            f.launch_stats.restore(&hand);
             var params = f.params;
             if (f.skill != 20) params.defender_block_factor = self.gi.blockFactor(victim);
+            if (f.skill == 15 or f.skill == 25) {
+                if (m.elem_cast) |cast| {
+                    params.poison_raw = cast.roll(&self.gi.combat_seed);
+                    params.poison_frames = cast.e_len;
+                }
+            }
             const hit = sim.combat.resolveAttack(&hand, victim, &self.gi.combat_seed, params);
             if (hit.mastery_critical and f.throw_item != 0) self.gi.replenishCritical(m.owner_id, f.throw_item);
             const landed = hit.hit and !hit.blocked;
@@ -4748,13 +4780,7 @@ pub const GameInstance = struct {
             });
             if (f.skill == 35) return self.fury(m, victim);
             const cast = m.elem_cast orelse return;
-            if (f.skill == 15 or f.skill == 25) {
-                if (landed) {
-                    const poison = sim.skill.resolveElementalVsUnit(cast, victim, &self.gi.combat_seed);
-                    self.ls.poisonSink(self.gi.gpa).apply(victim, m.owner_id, poison.applied, cast.e_len, false);
-                }
-                return;
-            }
+            if (f.skill == 15 or f.skill == 25) return;
             const radius: i32 = switch (f.skill) {
                 16 => 3,
                 27, 31 => self.gi.skills.?.param(f.skill, 1),
@@ -6579,7 +6605,9 @@ pub const GameInstance = struct {
         self.ensureItemTables() catch return;
         const t = if (self.item_tables) |*tt| tt else return;
         var seed = items.rng.Seed.fromValue(si.item_seed);
+        const start = out.items.len;
         items.properties.rollDropStats(self.gpa, out, &seed, t, &si.drop) catch {};
+        countPoisonSource(self.gpa, out, start) catch return;
 
         // Base-type fixed stats: armor rolls its defense in [minac,maxac] (ISC id 31) and carries its
         // base durability (73 max / 72 current); weapons carry durability (attackWeapon reads their base
@@ -6602,6 +6630,16 @@ pub const GameInstance = struct {
         if (si.drop.filled() != 0) self.socketStats(out, si) catch {};
     }
 
+    // A prefix and suffix together form one source. Each socket is separate.
+    fn countPoisonSource(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(items.properties.RolledStat), start: usize) !void {
+        for (out.items[start..]) |rs| {
+            if (rs.stat == 59 and rs.value > 0) {
+                try out.append(gpa, .{ .stat = 326, .value = 1 });
+                return;
+            }
+        }
+    }
+
     fn socketStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) !void {
         const t = &self.item_tables.?;
         const host = si.drop.code();
@@ -6611,15 +6649,19 @@ pub const GameInstance = struct {
         const target: items.properties.SocketTarget = if (ref.table == .weapons) .weapon else if (types.has("shld")) .shield else .helm;
         const ctx = items.properties.PropContext{ .code = host, .item_level = si.drop.item_level };
         for (si.drop.fillers[0..si.drop.filled()]) |*f| {
+            const start = out.items.len;
             const part = f.drop();
             var seed = items.rng.Seed.fromValue(part.item_seed);
             if (std.mem.eql(u8, part.code(), "jew")) {
                 try items.properties.rollDropStats(self.gpa, out, &seed, t, &part);
             } else try items.properties.rollSocketFillerStats(self.gpa, out, &seed, t, part.code(), target, ctx);
+            try countPoisonSource(self.gpa, out, start);
         }
         if (si.drop.runeword != 0) {
             var seed = items.rng.Seed.fromValue(si.item_seed);
+            const start = out.items.len;
             try items.properties.rollRunewordStats(self.gpa, out, &seed, t, si.drop.runeword, ctx);
+            try countPoisonSource(self.gpa, out, start);
         }
     }
 
@@ -13012,4 +13054,52 @@ test "weapon combat mobile pets follow across levels without duplicate timers or
     try std.testing.expect(!src.poison_dots.contains(guard) and !src.poison_dots.contains(owner));
     try std.testing.expect(src.units.contains(guard) and src.units.contains(peer.player_guid));
     try std.testing.expectEqual(0, dst.missiles.items.len);
+}
+
+test "weapon combat snapshots socket poison at launch and combines skill rates only on direct hits" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 1, 1, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 4, 1, 1000));
+    const u = ls.units.getPtr(1).?;
+    const m = ls.units.getPtr(2).?;
+    m.set(.damageresist, 100);
+    m.set(.poisonresist, 50);
+    var bow = StoredItem{ .guid = 20, .code = .{ 's', 'b', 'w', 0 }, .x = 0, .y = 0, .w = 2, .h = 3 };
+    bow.drop = .{ .kind = .item, .quality = .normal, .item_code = bow.code, .sockets = 2, .item_level = 50 };
+    for (bow.drop.fillers[0..2]) |*f| f.* = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = .{ 'g', 'p', 'g', 0 } });
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    try c.equipped.put(gpa, 4, bow);
+    try std.testing.expect(!gi.hasKnife(&c));
+    c.equipped.getPtr(4).?.code = .{ 't', 'k', 'f', 0 };
+    try std.testing.expect(gi.hasKnife(&c));
+    gi.applyItemMods(u, &bow, true);
+    try std.testing.expectEqual(2, u.get(.poison_count));
+    try std.testing.expectEqual(286, u.get(.poisonmindam));
+    var shot = sim.Missile.launch(.{}, u, m, .{ .params = .{ .always_hit = true } });
+    const combined = sim.combat.resolveAttack(u, m, &gi.combat_seed, .{ .always_hit = true, .poison_raw = 100, .poison_frames = 100 });
+    try std.testing.expectEqual(229, combined.poison_frames);
+    try std.testing.expectEqual(242, combined.poison_total);
+    gi.applyWeaponHit(&ls, u, m, .{ .hit = true, .blocked = true, .chance = 100, .ar = 0, .def = 0, .raw_damage = 0, .damage = 0, .poison_total = 15, .poison_frames = 15 }, .{});
+    try std.testing.expect(!ls.poison_dots.contains(2));
+    gi.applyItemMods(u, &bow, false);
+    try std.testing.expectEqual(0, u.get(.poison_count));
+    const ctx = GameInstance.HitCtx{ .gi = &gi, .ls = &ls };
+    ctx.arrowHit(&shot, m);
+    try std.testing.expectEqual(1000, m.life());
+    const dot = ls.poison_dots.get(2).?;
+    try std.testing.expectEqual(1, dot.owner);
+    try std.testing.expectEqual(179, dot.frames);
+    try std.testing.expectEqual(99, dot.total);
+    for (0..179) |_| ls.tickPoison();
+    try std.testing.expectEqual(901, m.life());
+    m.set(.poisonresist, 100);
+    ctx.arrowHit(&shot, m);
+    try std.testing.expect(!ls.poison_dots.contains(2));
 }

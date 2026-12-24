@@ -180,24 +180,24 @@ pub const Missiles = struct {
     }
 };
 
-// A throw can land after a weapon swap. Keep just the combat stats
+// An arrow or throw can land after a weapon swap. Keep just the combat stats
 // used by the launch hand, without retaining pointers into character gear.
-pub const ThrownStats = struct {
+pub const LaunchStats = struct {
     const keys = [_]@import("stat.zig").Stat{
-        .level,             .strength,               .dexterity,              .tohit,      .item_tohit_percent, .mindamage,               .maxdamage,
-        .item_normaldamage, .item_mindamage_percent, .item_maxdamage_percent, .firemindam, .firemaxdam,         .lightmindam,             .lightmaxdam,
-        .magicmindam,       .magicmaxdam,            .coldmindam,             .coldmaxdam, .item_deadlystrike,  .passive_critical_strike, .lifedrainmindam,
-        .manadrainmindam,   .damagepercent,
+        .level,             .strength,               .dexterity,              .tohit,        .item_tohit_percent, .mindamage,               .maxdamage,
+        .item_normaldamage, .item_mindamage_percent, .item_maxdamage_percent, .firemindam,   .firemaxdam,         .lightmindam,             .lightmaxdam,
+        .magicmindam,       .magicmaxdam,            .coldmindam,             .coldmaxdam,   .item_deadlystrike,  .passive_critical_strike, .lifedrainmindam,
+        .manadrainmindam,   .damagepercent,          .poisonmindam,           .poisonmaxdam, .poisonlength,       .poison_count,
     };
     values: [keys.len]i32 = @splat(0),
 
-    pub fn capture(u: *const Unit) ThrownStats {
-        var result = ThrownStats{};
+    pub fn capture(u: *const Unit) LaunchStats {
+        var result = LaunchStats{};
         for (keys, 0..) |key, i| result.values[i] = u.get(key);
         return result;
     }
 
-    pub fn restore(self: ThrownStats, u: *Unit) void {
+    pub fn restore(self: LaunchStats, u: *Unit) void {
         for (keys, 0..) |key, i| u.set(key, self.values[i]);
     }
 };
@@ -217,7 +217,7 @@ pub const WeaponFlight = struct {
     potion: bool = false,
     cloud_frames: i32 = 0,
     fury_bolt: bool = false,
-    thrown_stats: ThrownStats = .{},
+    launch_stats: LaunchStats = .{},
     pierced: u8 = 0,
     victims: [65]u32 = @splat(0),
     element: spell.Element = .none,
@@ -330,6 +330,8 @@ pub const Missile = struct {
     pub fn launch(data: MissileData, shooter: *const Unit, target: *const Unit, flight: WeaponFlight) Missile {
         var m = create(data, shooter.unit_id, shooter.x, shooter.y, target.x, target.y, 0, 0);
         m.flight = flight;
+        if (flight.attack == null and flight.spell_hostile == null)
+            m.flight.?.launch_stats = LaunchStats.capture(shooter);
         m.range_left = @max(1, data.range);
         m.collide_radius = @max(1, data.size);
         m.pierce = false;

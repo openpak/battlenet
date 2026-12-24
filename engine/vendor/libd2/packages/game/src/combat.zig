@@ -125,6 +125,9 @@ pub const DamageParams = struct {
     always_hit: bool = false,
     ed_percent: i32 = 0,
     source_damage: i32 = 128,
+    // Poison Dagger and direct javelin strikes add their rate to weapon poison.
+    poison_raw: i32 = 0,
+    poison_frames: i32 = 0,
     bonus_ar: i32 = 0,
     convert_to: Element = .none,
     convert_pct: i32 = 0,
@@ -327,6 +330,8 @@ pub fn applyPhysicalFor(incoming256: i32, defender: *const Unit) i32 {
 // ---------------------------------------------------------------------------
 
 pub const AttackResult = struct {
+    poison_total: i32 = 0,
+    poison_frames: i32 = 0,
     mastery_critical: bool = false,
     hit: bool,
     blocked: bool = false, // defender blocked the (landed) hit -> no damage
@@ -432,6 +437,19 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     // Plus the attacker's own on-hit elemental damage stats (gear + Enchant/Holy Fire/etc.).
     elem_applied += onHitElementalFromStats(attacker, defender, seed);
 
+    var frames = params.poison_frames;
+    var poison = params.poison_raw;
+    const length = attacker.get(.poisonlength);
+    if (length > 0 and params.source_damage > 0) {
+        const lo = @max(0, attacker.get(.poisonmindam));
+        const hi = @max(lo, attacker.get(.poisonmaxdam));
+        const rate: i64 = if (hi == lo) lo else lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo + 1))));
+        frames = @divTrunc(length + frames, @max(1, attacker.get(.poison_count)));
+        const gear = @divTrunc(rate * params.source_damage * frames, 128 * 256);
+        const skill = @divTrunc(@as(i64, poison) * frames, @max(1, params.poison_frames));
+        poison = @intCast(gear + skill);
+    }
+
     return .{
         .hit = true,
         .blocked = false,
@@ -441,6 +459,8 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
         .mastery_critical = mastery_critical,
         .raw_damage = raw >> 8,
         .damage = phys_applied + elem_applied,
+        .poison_total = if (poison > 0) applyDamageComponent(poison, .poison, defender).applied else 0,
+        .poison_frames = frames,
         .elem_damage = elem_applied,
         .elem_element = params.elem_element,
     };

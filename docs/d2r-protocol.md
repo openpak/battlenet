@@ -1065,6 +1065,29 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Weapon poison and launch stats in v0.18.35
+
+Hits use ItemStatCost 57/58 as rates in 1/256 life per frame, 59 as
+duration and 326 as the source count. Prefix and suffix on a base item
+count together. Each socket filler counts separately. Exclude the
+inactive weapon when resolving paired attacks. Bows, throwing weapons
+and hireling shots snapshot attack stats on launch. Defense and poison
+resistance come from the victim at impact.
+
+Poison Dagger requires a knife before mana is spent. The stab rolls
+attack rating and block, then applies physical damage immediately.
+For the stab and direct Poison Javelin or Plague Javelin hits, combine
+the skill and item rates and divide their summed durations by the
+number of item sources (minimum one). Clouds keep the skill alone.
+The simulation still rounds skill totals to whole life and uses the
+standard duration average for reduced weapon damage. See the
+[poison mechanics reference](https://www.theamazonbasin.com/wiki/index.php?title=Poison_Damage).
+
+TestPoisonPartyCredit uses a Stony Field target that survives two
+stabs and checks delayed kill credit. The socket test fires with two
+perfect emeralds, removes the bow, checks the resisted damage over 179
+frames and repeats against an immune target.
+
 ### Poison ownership, remedies and companions in v0.18.34
 
 Flat missile damage now assigns the projectile owner before death processing.

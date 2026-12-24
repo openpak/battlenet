@@ -81,6 +81,9 @@ pub const Stat = enum(u16) {
     coldmindam = 54,
     coldmaxdam = 55,
     coldlength = 56,
+    poisonmindam = 57,
+    poisonmaxdam = 58,
+    poisonlength = 59,
     attackrate = 68,
     item_knockback = 81,
     item_fasterattackrate = 93,
@@ -95,6 +98,7 @@ pub const Stat = enum(u16) {
     thorns_percent = 131, // % of the attacker's physical damage returned (Thorns aura)
     skill_armor_percent = 171, // +% defense from a skill (Defiance / Iron Skin) — GetDefense reads it
     // Sorceress element-mastery passives (+% element damage). ItemStatCost ids 329-331.
+    poison_count = 326,
     passive_fire_mastery = 329,
     passive_ltng_mastery = 330,
     passive_cold_mastery = 331,
