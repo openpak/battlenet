@@ -479,7 +479,7 @@ func TestRepairAndRevival(t *testing.T) {
 		}
 	}
 	s, ok := engineRemoveClient(555, 1)
-	if !ok || s.Gold != 46 {
+	if !ok || s.Gold != 47 {
 		t.Fatalf("wrong repair charge %+v", s)
 	}
 }

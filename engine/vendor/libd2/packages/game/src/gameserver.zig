@@ -7414,12 +7414,16 @@ pub const GameInstance = struct {
     /// Roll an item's mod stats (items.properties.rollDropStats) into `out` using its stored generation
     /// seed + Drop identity. Requires the item tables; a no-provenance item yields nothing.
     fn rolledItemStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) void {
-        self.ensureItemTables() catch return;
-        const t = if (self.item_tables) |*tt| tt else return;
+        _ = self.rollBaseStats(out, si);
+        if (si.drop.filled() != 0) self.socketStats(out, si) catch {};
+    }
+    fn rollBaseStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) i32 {
+        self.ensureItemTables() catch return 0;
+        const t = if (self.item_tables) |*tt| tt else return 0;
         var seed = items.rng.Seed.fromValue(si.item_seed);
         const start = out.items.len;
         items.properties.rollDropStats(self.gpa, out, &seed, t, &si.drop) catch {};
-        countPoisonSource(self.gpa, out, start) catch return;
+        countPoisonSource(self.gpa, out, start) catch return 0;
 
         // Base-type fixed stats: armor rolls its defense in [minac,maxac] (ISC id 31) and carries its
         // base durability (73 max / 72 current); weapons carry durability (attackWeapon reads their base
@@ -7434,12 +7438,13 @@ pub const GameInstance = struct {
                     const ac: i32 = if (hi > lo) lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo + 1)))) else lo;
                     out.append(self.gpa, .{ .stat = 31, .value = ac }) catch {};
                     self.appendDurability(out, tbl, ref.row, si.wear);
+                    return ac;
                 },
                 .weapons => self.appendDurability(out, tbl, ref.row, si.wear),
                 .misc => {},
             }
         }
-        if (si.drop.filled() != 0) self.socketStats(out, si) catch {};
+        return 0;
     }
 
     // A prefix and suffix together form one source. Each socket is separate.
@@ -9390,26 +9395,24 @@ pub const GameInstance = struct {
         for (targets.items) |target| {
             const si = target.item;
             if (si.drop.ethereal) continue;
+            const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
             const capacity = self.throwStats(si).capacity;
             if (capacity > si.quantity and capacity > 0) {
-                total += 1;
+                total += self.merchantPrices(c, p, smith.class_id, si, ref).repair;
                 targets.items[count] = target;
                 targets.items[count].refill = capacity;
                 count += 1;
                 continue;
             }
             if (si.wear == 0) continue;
-            const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
             const tbl = tables.itemTable(ref.table);
             const durability = tbl.int(ref.row, "durability");
             if (durability <= 0 or tbl.int(ref.row, "nodurability") != 0 or self.indestructible(si)) continue;
-            const denom = 1024 * @as(i64, durability);
-            const amount = merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * online.merchants[smith.class_id].repair * si.wear;
-            total += @max(1, @divTrunc(amount + denom - 1, denom));
+            total += self.merchantPrices(c, p, smith.class_id, si, ref).repair;
             targets.items[count] = target;
             count += 1;
         }
-        if (count == 0 or !self.spendGold(c, ls, discountedPrice(p, total))) return false;
+        if (count == 0 or total > std.math.maxInt(i32) or !self.spendGold(c, ls, @intCast(total))) return false;
         for (targets.items[0..count]) |target| {
             const si = target.item;
             si.wear = 0;
@@ -9880,10 +9883,78 @@ pub const GameInstance = struct {
         return false;
     }
 
+    // NPC.txt uses fixed-point factors. The client shifts first for large values.
+    fn npcScale(value: i64, mult: i64) i64 {
+        return if (value >= 65536) @divTrunc(value, 1024) * mult else @divTrunc(value * mult, 1024);
+    }
+
+    const Prices = struct { purchase: i32, resale: i32, repair: i32 };
+
+    fn merchantPrices(self: *GameInstance, c: *Client, player: *const sim.Unit, npc: u32, si: *StoredItem, ref: items.Tables.ItemRef) Prices {
+        const tables = &self.item_tables.?;
+        const tbl = tables.itemTable(ref.table);
+        const vendor = online.merchants[@intCast(npc)];
+        const kind = tbl.str(ref.row, "type");
+        const type_row = tables.itypeRow(kind);
+        const quiver = if (type_row) |row| tables.item_types.str(row, "Quiver").len != 0 and ref.table == .misc else false;
+        const book = std.mem.eql(u8, kind, "book");
+        const quantity: i64 = std.math.clamp(si.quantity, 1, 511);
+        var base = tbl.int(ref.row, "cost");
+        if (book) {
+            base += quantity * online.bookCharge(std.mem.sliceTo(&si.code, 0));
+        } else if (quiver) {
+            base = @divTrunc(base * quantity, 1024);
+        } else if (ref.table == .armor and tbl.int(ref.row, "maxac") > 0) {
+            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+            defer stats.deinit(self.gpa);
+            // Base defense follows the affix rolls and precedes socket bonuses.
+            const defense = self.rollBaseStats(&stats, si);
+            if (defense > 0) base = @divTrunc(base * defense, tbl.int(ref.row, "maxac"));
+        }
+        var value = merchandiseValue(tables, base, si.drop);
+        for (si.drop.fillers[0..si.drop.filled()]) |*part| {
+            const filler = tables.itemRef(part.bytes[0..3]) orelse continue;
+            value += @divTrunc(tables.itemTable(filler.table).int(filler.row, "cost"), 2);
+        }
+        var resale = value;
+        if (si.drop.ethereal) resale = @divTrunc(resale, 4);
+        if (type_row) |row| {
+            if (tables.item_types.str(row, "Class").len != 0) resale = @divTrunc(resale, 4);
+        }
+        const stack = if (ref.table == .weapons) self.throwStats(si) else ThrowStats{};
+        var repair = value;
+        if (stack.capacity == 0) {
+            const dur = tbl.int(ref.row, "durability");
+            repair = if (dur > 0) @divTrunc(value * @min(dur, si.wear), dur) else 0;
+        }
+        var purchase = npcScale(value, vendor.sell);
+        resale = npcScale(resale, vendor.buy);
+        repair = npcScale(repair, vendor.repair);
+        for (vendor.quests, 0..) |q, i| {
+            if (q == 0 or !c.quests.isDone(q)) continue;
+            purchase = npcScale(purchase, vendor.discounts[i]);
+            resale = npcScale(resale, vendor.buy_factors[i]);
+            repair = npcScale(repair, vendor.repair_factors[i]);
+        }
+        if (!book and !quiver and tbl.int(ref.row, "stackable") != 0) {
+            purchase *= quantity;
+            if (stack.capacity > 0 and !si.drop.ethereal) {
+                repair = if (stack.replenish > 0) 0 else repair * @max(0, stack.capacity - quantity);
+                resale = resale * stack.capacity - repair;
+            } else resale *= quantity;
+        }
+        return .{
+            .purchase = discountedPrice(player, @max(1, purchase)),
+            .resale = @intCast(std.math.clamp(resale, 1, vendor.cap[@backingInt(self.difficulty)])),
+            .repair = discountedPrice(player, @max(1, repair)),
+        };
+    }
+
     fn discountedPrice(player: *const sim.Unit, amount: i64) i32 {
         if (amount <= 0) return 0;
-        const percent = std.math.clamp(player.get(.item_reducedprices), 0, 100);
-        return @intCast(std.math.clamp(amount - @divTrunc(amount * percent, 100), 1, std.math.maxInt(i32)));
+        const percent = std.math.clamp(player.get(.item_reducedprices), 0, 99);
+        const discount = if (amount > 1048576) @divTrunc(amount, 100) * percent else @divTrunc(amount * percent, 100);
+        return @intCast(std.math.clamp(amount - discount, 1, std.math.maxInt(i32)));
     }
 
     // One roll in basis points. Resolve the new base before rolling
@@ -9915,15 +9986,14 @@ pub const GameInstance = struct {
         if (!isTownLevelId(ls.level_id) or guid == 0) return 0x0c;
         const npc = ls.units.getPtr(c.active_npc) orelse return 0x0c;
         if (npc.class_id >= online.merchants.len or std.mem.allEqual(u32, &c.shop, 0)) return 0x0c;
-        const vendor = online.merchants[npc.class_id];
         const tables = &self.item_tables.?;
         if (sell) {
-            for (c.inventory.items, 0..) |si, index| {
+            for (c.inventory.items, 0..) |*si, index| {
                 if (si.guid != guid) continue;
                 const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return 0x0c;
                 const tbl = tables.itemTable(ref.table);
                 if (tbl.int(ref.row, "quest") != 0 or tbl.int(ref.row, "cost") <= 0) return 0x0c;
-                const price: i32 = @intCast(std.math.clamp(@divTrunc(merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * vendor.buy, 1024), 1, vendor.cap[@backingInt(self.difficulty)]));
+                const price = self.merchantPrices(c, p, npc.class_id, si, ref).resale;
                 if (@as(i64, p.get(.gold)) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
                 if (c.cursor == guid) c.cursor = null;
@@ -9940,14 +10010,7 @@ pub const GameInstance = struct {
             const name = std.mem.sliceTo(&code, 0);
             const ref = tables.itemRef(name) orelse return 0x0c;
             const tbl = tables.itemTable(ref.table);
-            var amount: i64 = tbl.int(ref.row, if (c.gambling) "gamble cost" else "cost");
-            if (!c.gambling) {
-                amount = @divTrunc(merchandiseValue(tables, amount, offer_item.drop) * vendor.sell, 1024);
-                for (vendor.quests, vendor.discounts) |q, mult| {
-                    if (q != 0 and c.quests.isDone(q)) amount = @divTrunc(amount * mult, 1024);
-                }
-            }
-            const price = discountedPrice(p, amount);
+            const price = if (c.gambling) discountedPrice(p, tbl.int(ref.row, "gamble cost")) else self.merchantPrices(c, p, npc.class_id, &c.stock[index], ref).purchase;
             if (!canPay(c, p, price)) return 0x0c;
             if (!c.gambling and self.refillBook(c, name, null)) {
                 self.pay(c, p, price);
@@ -14989,4 +15052,44 @@ test "party Prayer charges once for nearby pets and Meditation excludes them" {
     try std.testing.expect(c.buffs.isActive(120));
     try std.testing.expect(!ls.aura_debuffs.contains(2));
     try std.testing.expectEqual(healed, ls.units.getPtr(2).?.life());
+}
+
+test "merchant quotes use rolled defense, socket contents, stack size and staged rounding" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const tables = &gi.item_tables.?;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{}, .learned = .{} };
+    var hero = testPlayer(1, 0, 0, 100);
+    var si = StoredItem{ .guid = 2, .code = "qui".* ++ [_]u8{0}, .x = 0, .y = 0, .w = 2, .h = 3, .wear = 4, .drop = .{ .kind = .item, .quality = .normal, .item_code = "qui".* ++ [_]u8{0}, .item_level = 1 } };
+    const armor = tables.itemRef("qui").?;
+    // The low and high defense rolls are 8 and 11. Charsi sells at 960/1024.
+    si.item_seed = 2;
+    const low = gi.merchantPrices(&c, &hero, 154, &si, armor);
+    try std.testing.expectEqual(94, low.purchase);
+    try std.testing.expectEqual(50, low.resale);
+    try std.testing.expectEqual(2, low.repair);
+    si.item_seed = 1;
+    const high = gi.merchantPrices(&c, &hero, 154, &si, armor);
+    try std.testing.expectEqual(131, high.purchase);
+    try std.testing.expectEqual(70, high.resale);
+    try std.testing.expectEqual(3, high.repair);
+    si.drop.sockets = 1;
+    si.drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = "r01".* ++ [_]u8{0}, .item_level = 1 });
+    const filled = gi.merchantPrices(&c, &hero, 154, &si, armor);
+    try std.testing.expectEqual(210, filled.resale);
+    try std.testing.expectEqual(10, filled.repair);
+    si.code = "tsp".* ++ [_]u8{0};
+    si.drop = .{ .kind = .item, .quality = .normal, .item_code = si.code, .item_level = 1 };
+    si.quantity = 60;
+    const stack = gi.merchantPrices(&c, &hero, 154, &si, tables.itemRef("tsp").?);
+    try std.testing.expectEqual(2700, stack.purchase);
+    try std.testing.expectEqual(1800, stack.resale);
+    try std.testing.expectEqual(120, stack.repair);
+    hero.set(.item_reducedprices, 100);
+    try std.testing.expectEqual(10, GameInstance.discountedPrice(&hero, 1000));
+    try std.testing.expectEqual(32768, GameInstance.npcScale(66559, 512));
 }

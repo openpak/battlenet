@@ -104,8 +104,17 @@ const Merchant = struct {
     repair: i64 = 128,
     cap: [3]i64 = @splat(25000),
     quests: [3]u16 = @splat(0),
+    buy_factors: [3]i64 = @splat(1024),
+    repair_factors: [3]i64 = @splat(1024),
     discounts: [3]i64 = @splat(1024),
 };
+const Book = struct { code: [3]u8, charge: u16 };
+var books: [16]Book = undefined;
+var book_count: usize = 0;
+pub fn bookCharge(code: []const u8) i64 {
+    for (books[0..book_count]) |book| if (std.mem.eql(u8, &book.code, code)) return book.charge;
+    return 0;
+}
 pub var merchants: [1024]Merchant = @splat(.{});
 pub var gambleCodes: [512][4]u8 = undefined;
 pub var gambleCount: usize = 0;
@@ -160,6 +169,15 @@ pub fn init(gpa: std.mem.Allocator) !void {
     }
     var monsters = try data.open(gpa, "MonStats");
     defer monsters.deinit();
+    var tomes = try data.open(gpa, "Books");
+    defer tomes.deinit();
+    book_count = 0;
+    for (0..tomes.rowCount()) |row| {
+        const code = tomes.get(row, "BookSpellCode");
+        if (code.len != 3 or book_count >= books.len) continue;
+        books[book_count] = .{ .code = code[0..3].*, .charge = tomes.getInt(u16, row, "CostPerCharge") orelse 0 };
+        book_count += 1;
+    }
     var npc = try data.open(gpa, "NPC");
     defer npc.deinit();
     for (0..npc.rowCount()) |row| {
@@ -173,6 +191,8 @@ pub fn init(gpa: std.mem.Allocator) !void {
         inline for (.{ "A", "B", "C" }, .{ "max buy", "max buy (N)", "max buy (H)" }, 0..) |suffix, cap, i| {
             m.cap[i] = npc.getInt(u32, row, cap) orelse 25000;
             m.quests[i] = npc.getInt(u16, row, "questflag " ++ suffix) orelse 0;
+            m.buy_factors[i] = npc.getInt(u16, row, "questbuymult " ++ suffix) orelse 1024;
+            m.repair_factors[i] = npc.getInt(u16, row, "questrepmult " ++ suffix) orelse 1024;
             m.discounts[i] = npc.getInt(u16, row, "questsellmult " ++ suffix) orelse 1024;
         }
     }

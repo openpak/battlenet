@@ -264,7 +264,7 @@ func TestRepairBackpackAndDistance(t *testing.T) {
 	talk()
 	repair(id, 0)
 	repair(id, 12)
-	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 0 || s.StashGold != 0 {
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 0 || s.StashGold != 1 {
 		t.Fatalf("repair balance %+v", s)
 	}
 	items, _, ok := engineQueryState(555, 1)
@@ -324,7 +324,7 @@ func TestVendorDistanceAndTome(t *testing.T) {
 	if !ok || len(items) != 1 || items[0].Code != "tbk" || items[0].Quantity != 5 {
 		t.Fatal(items)
 	}
-	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 250 {
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 0 {
 		t.Fatalf("book charge %+v", s)
 	}
 }
@@ -338,7 +338,7 @@ func TestVendorSupplies(t *testing.T) {
 		want       map[string]int
 		gold       uint32
 	}{
-		{"smith", 154, 0, []int{0, 1, 0}, map[string]int{"aqv": 400, "cqv": 150}, 10000 - 3*240},
+		{"smith", 154, 0, []int{0, 1, 0}, map[string]int{"aqv": 400, "cqv": 150}, 10000 - 2*46 - 34},
 		{"remedies", 148, 0, []int{6, 7, 8, 9, 9}, map[string]int{"vps": 1, "yps": 1, "wms": 1, "key": 2}, 10000 - 25 - 40 - 25 - 90},
 		{"full backpack", 148, 0, []int{9, 9, 0}, map[string]int{"key": 12, "isc": 39}, 9955},
 		{"nightmare", 148, 1, []int{0, 1}, map[string]int{"hp4": 1, "mp4": 1}, 9250},
@@ -402,6 +402,114 @@ func TestVendorSupplies(t *testing.T) {
 			}
 			if snap, ok := engineRemoveClient(555, 1); !ok || snap.Gold != tc.gold {
 				t.Fatalf("balance %d want %d", snap.Gold, tc.gold)
+			}
+		})
+	}
+}
+
+func TestVendorResale(t *testing.T) {
+	for _, tc := range []struct {
+		code     string
+		quantity int32
+		ethereal bool
+		gold     uint32
+	}{
+		{"key", 1, false, 22}, {"key", 12, false, 264},
+		{"aqv", 200, false, 25}, {"cqv", 150, false, 18},
+		{"tbk", 5, false, 250}, {"ibk", 17, false, 440},
+		{"axe", 1, false, 201}, {"axe", 1, true, 50},
+		{"tsp", 80, false, 1920}, {"tsp", 60, false, 1800},
+		{"am5", 80, false, 480}, {"7ts", 80, false, 5000},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Seller", Level: 70, StarterReceived: true})
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: tc.code, Quantity: tc.quantity, Quality: 2, Ethereal: tc.ethereal}}, nil) {
+				t.Fatal("load")
+			}
+			var npc, item uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
+					npc = binary.LittleEndian.Uint32(b[1:])
+					engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				}
+				if b[0] == 0x9d && b[1] == 4 {
+					item = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if npc == 0 || item == 0 {
+				t.Fatal("missing seller or item")
+			}
+			send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+			send(goldRequest(0x2f, npc))
+			send(goldRequest(0x38, 1, npc))
+			req := make([]byte, 24)
+			req[0] = 0x33
+			binary.LittleEndian.PutUint32(req[5:], item)
+			binary.LittleEndian.PutUint32(req[9:], npc)
+			send(req)
+			send(req)
+			gear, _, ok := engineQueryState(555, 1)
+			if !ok || len(gear) != 0 {
+				t.Fatal("sale failed")
+			}
+			snap, ok := engineRemoveClient(555, 1)
+			if !ok || snap.Gold != tc.gold {
+				t.Fatalf("resale got %d want %d", snap.Gold, tc.gold)
+			}
+		})
+	}
+}
+
+func TestVendorRepairTotal(t *testing.T) {
+	// 20 missing throwing spears at 6 each and 12/24 wear on a socketed
+	// axe (403 + half of 560), which costs another 42 after rounding.
+	for _, paid := range []bool{false, true} {
+		bank := uint32(61)
+		name := "one short"
+		if paid {
+			bank++
+			name = "exact"
+		}
+		t.Run(name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Repairs", Level: 70, Gold: 100, StashGold: bank, StarterReceived: true})
+			var smith uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 154 {
+					smith = binary.LittleEndian.Uint32(b[1:])
+					engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				}
+			}
+			if smith == 0 || !engineLoadState(555, 1, []d2rSavedItem{
+				{Code: "tsp", Container: 1, BodyLoc: 4, Quality: 2, Quantity: 60},
+				{Code: "axe", Container: 1, BodyLoc: 11, Quality: 2, Wear: 12, Sockets: 1, Fillers: [6]socketFiller{{Code: "r01", Quality: 2}}},
+			}, nil) {
+				t.Fatal("setup")
+			}
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, smith)))
+			req := make([]byte, 16)
+			req[0] = 0x35
+			binary.LittleEndian.PutUint32(req[4:], smith)
+			binary.LittleEndian.PutUint32(req[12:], 0xffffffff)
+			for range 2 {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(req))
+			}
+			gear, _, ok := engineQueryState(555, 1)
+			if !ok || len(gear) != 2 {
+				t.Fatal("items")
+			}
+			wantQty, wantWear := int32(60), uint8(12)
+			gold := uint32(100)
+			if paid {
+				wantQty, wantWear, gold, bank = 80, 0, 0, 0
+			}
+			for _, it := range gear {
+				if it.Code == "tsp" && it.Quantity != wantQty || it.Code == "axe" && (it.Wear != wantWear || it.Fillers[0].Code != "r01") {
+					t.Fatalf("%s qty %d wear %d", it.Code, it.Quantity, it.Wear)
+				}
+			}
+			snap, ok := engineRemoveClient(555, 1)
+			if !ok || snap.Gold != gold || snap.StashGold != bank {
+				t.Fatalf("balances %d/%d want %d/%d", snap.Gold, snap.StashGold, gold, bank)
 			}
 		})
 	}

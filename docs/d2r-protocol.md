@@ -2019,6 +2019,42 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Merchant prices in v0.18.45
+
+The Switch update repair caller sets mode 3 at 0x57841c (`65008052`)
+and calls 0x572ec0 at 0x578420 (`a8eaff97`). The following interpretation
+combines that routine with the tables in the current data pack.
+
+- Quantity has a floor of one (0x572fa8 `c1088052`, 0x572fbc `1bc49f1a`).
+  Quivers multiply cost by quantity and divide by 1024 before merchant
+  rates (0x5732e0 `e87e081b`, 0x5732f0 `087d0a13`). Books add the charge
+  count times Books.CostPerCharge. The loader maps that field to +0x14
+  (0x4f6ae8 `08f12091`, 0x4f6af0 `88028052`). The price calculation
+  loads it at 0x5734e0 (`081540b9`) and adds the product at 0x5734e8
+  (`0829091b`). Ordinary stacks multiply after merchant rates
+  (0x574764 `687f091b`, 0x5747c8 `187f1b1b`).
+- Armor scales base cost by rolled defense divided by maximum base
+  defense (0x573508 `e1038052`, 0x573530 `297d001b`, 0x573534 `280dc81a`).
+  Each socket filler adds half its base cost (0x574094 `ade940b9`,
+  0x5740a0 `ad7d0113`). Ethereal and class-specific items each divide
+  resale by four (0x574148 `087d0213`, 0x57416c `087d0213`).
+- Repair scales by lost durability before the NPC rate (0x574324
+  `13001b6b`, 0x574364 `087d131b`, 0x574368 `080ddc1a`). The three
+  NPC rates use offsets 4, 8 and 12 (0x5743ec `680640b9`, 0x57443c
+  `680a40b9`, 0x57445c `690e40b9`). At 65536 and above the shift
+  precedes multiplication (0x5743f8 `297d0a53`). Repairable throwing
+  stacks deduct the refill cost from full-stack resale (0x5747bc
+  `2803174b`, 0x5747c0 `487f081b`, 0x574a20 `1827191b`). Stat 253
+  skips the missing-quantity charge (0x5747a4 `a11f8052`, 0x5747b8
+  `20130035`). Apply the difficulty payout cap and 99 percent discount
+  limit separately (0x574928 `084140b9`, 0x572fd0 `1f8c0171`).
+  Repair All sums individual quotes before debiting either balance.
+
+TestVendorResale checks duplicate sales and TestVendorRepairTotal checks
+a combined repair at exact payment and one gold short. Special affix and
+charged-skill valuations, gambling prices and client display agreement
+still need comparison. No storage or packet formats changed.
+
 ### Cancelled game connections in v0.18.44
 
 A delivered GameJoin response authorizes one dial for 30 seconds. When
