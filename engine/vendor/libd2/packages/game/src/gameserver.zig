@@ -419,9 +419,23 @@ pub const Client = struct {
         return null;
     }
 
-    fn socketOrStackTarget(c: *Client, packet: []const u8, dst: u32, slot: u32, page: u32) ?*StoredItem {
+    // A stored Cube is accessible only while its containing stash is.
+    // Ownership alone still prevents collecting a second Cube in the field.
+    fn canAccessGrid(c: *const Client, ls: *LevelState, page: u32) bool {
+        if (page == 0) return true;
+        if (page == 3) {
+            for (c.inventory.items) |it| {
+                if (std.mem.eql(u8, it.code[0..3], "box")) return true;
+            }
+            if (!c.hasCube()) return false;
+        } else if (page != 4) return false;
+        const player = ls.units.getPtr(c.player_guid) orelse return false;
+        return GameInstance.nearStash(ls, player);
+    }
+
+    fn socketOrStackTarget(c: *Client, ls: *LevelState, packet: []const u8, dst: u32, slot: u32, page: u32) ?*StoredItem {
         return if (page == 255 and slot >= 1 and slot <= 12) c.equipped.getPtr(@intCast(slot)) else find: {
-            if (slot != 0) return null;
+            if (slot != 0 or !c.canAccessGrid(ls, page)) return null;
             const grid = switch (page) {
                 0 => c.inventory.items,
                 3 => c.cube.items,
@@ -1995,8 +2009,7 @@ pub const GameInstance = struct {
                 const guid = std.mem.readInt(u32, buf[1..5], .little);
                 if (c.cursor != null) return n;
                 for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }, [_]u8{ 1, 4, 5 }) |grid, page| {
-                    if (page == 5 and !nearStash(ls, actor)) continue;
-                    if (page == 4 and !c.hasCube()) continue;
+                    if (!c.canAccessGrid(ls, page - 1)) continue;
                     for (grid) |si| {
                         if (si.guid != guid) continue;
                         c.cursor = guid;
@@ -2035,7 +2048,7 @@ pub const GameInstance = struct {
                     break;
                 }
             },
-            .merge_stacks => self.mergeStacks(c, buf),
+            .merge_stacks => self.mergeStacks(c, ls, buf),
             .item_to_cube => self.itemToCube(c, ls, buf),
             .socket_item => self.socketItem(c, ls, buf),
             .scroll_to_book => self.scrollToBook(c, buf),
@@ -5406,9 +5419,8 @@ pub const GameInstance = struct {
     /// (`container=4`, `page_raw=5`), or reposition it inside the same grid (C2S 0x18 / 0x54).
     pub fn moveItemToBuffer(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, req_x: u8, req_y: u8, container: u32) bool {
         if (c.cursor != null and c.cursor != guid) return false;
-        if (container != 0 and container != 3 and container != 4) return false;
+        if (!c.canAccessGrid(ls, container)) return false;
         if (container == 3) {
-            if (!c.hasCube()) return false;
             c.cube.ensureUnusedCapacity(self.gpa, 1) catch return false;
         } else if (container == 4) {
             c.stash.ensureUnusedCapacity(self.gpa, 1) catch return false;
@@ -5433,6 +5445,7 @@ pub const GameInstance = struct {
             for (c.stash.items, 0..) |it, i| {
                 if (it.guid == guid) {
                     if (container == 3 and std.mem.eql(u8, it.code[0..3], "box")) return false;
+                    if (c.cursor != guid and !c.canAccessGrid(ls, 4)) return false;
                     found = c.stash.orderedRemove(i);
                     src_kind = 4;
                     src_page = 5;
@@ -5452,6 +5465,7 @@ pub const GameInstance = struct {
         if (found == null) {
             for (c.cube.items, 0..) |it, i| {
                 if (it.guid != guid) continue;
+                if (c.cursor != guid and !c.canAccessGrid(ls, 3)) return false;
                 found = c.cube.orderedRemove(i);
                 src_kind = 3;
                 src_page = 4;
@@ -5744,6 +5758,7 @@ pub const GameInstance = struct {
                 if (it.guid == id) page = 4;
             }
         }
+        if (page != 255 and c.cursor != id and !c.canAccessGrid(ls, page)) return;
         const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
         const grid = switch (page) {
             0 => &c.inventory,
@@ -5801,7 +5816,7 @@ pub const GameInstance = struct {
         _ = self.moveItemToBuffer(c, ls, id, @intCast(x), @intCast(y), 3);
     }
 
-    fn mergeStacks(self: *GameInstance, c: *Client, packet: []const u8) void {
+    fn mergeStacks(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
         if (packet.len != 21 or c.corpse_id != 0) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
         const dst = std.mem.readInt(u32, packet[5..9], .little);
@@ -5812,11 +5827,11 @@ pub const GameInstance = struct {
         const src = &c.inventory.items[index];
         const slot = std.mem.readInt(u32, packet[9..13], .little);
         const page = std.mem.readInt(u32, packet[13..17], .little);
-        const target = c.socketOrStackTarget(packet, dst, slot, page) orelse return;
+        const target = c.socketOrStackTarget(ls, packet, dst, slot, page) orelse return;
         if (target.guid != dst or !std.mem.eql(u8, &src.code, &target.code) or src.quantity <= 0 or target.quantity < 0) return;
         // Never discard modifiers by combining distinct rolled gear.
         for ([_]*StoredItem{ src, target }) |it| {
-            if ((it.drop.quality != .normal and it.drop.quality != .invalid) or it.drop.sockets != 0 or it.drop.ethereal != src.drop.ethereal or it.drop.auto_prefix_id != src.drop.auto_prefix_id) return;
+            if (it.drop.personalized[0] != 0 or (it.drop.quality != .normal and it.drop.quality != .invalid) or it.drop.sockets != 0 or it.drop.ethereal != src.drop.ethereal or it.drop.auto_prefix_id != src.drop.auto_prefix_id) return;
         }
         self.ensureItemTables() catch return;
         const t = &self.item_tables.?;
@@ -5852,7 +5867,7 @@ pub const GameInstance = struct {
         var types = items.itemtype.typesForItem(self.gpa, t, src.code[0..3]) catch return;
         defer types.deinit(self.gpa);
         if (!types.has("sock")) return;
-        const target = c.socketOrStackTarget(packet, dst, slot, page) orelse return;
+        const target = c.socketOrStackTarget(ls, packet, dst, slot, page) orelse return;
         if (target.guid != dst or target.drop.quality == .invalid or target.drop.sockets > 6) return;
         const filled = target.drop.filled();
         if (filled >= target.drop.sockets) return;
@@ -5946,10 +5961,17 @@ pub const GameInstance = struct {
 
     fn tryCube(self: *GameInstance, c: *Client, actor: *sim.Unit, guid: u32, packet: []const u8) bool {
         const cube = @import("cube.zig");
-        const box = for (c.inventory.items) |it| {
+        const page = packet[5];
+        const grid = switch (page) {
+            0 => c.inventory.items,
+            4 => c.stash.items,
+            else => return false,
+        };
+        const box = for (grid) |it| {
             if (it.guid == guid and std.mem.eql(u8, it.code[0..3], "box")) break it;
         } else return false;
-        if (c.cursor != null or !cube.matchesGrid(packet, c.cube.items) or packet[5] != 0 or packet[6] != (box.x | (box.y << 4))) return true;
+        const ls = self.levels.get(c.level_id) orelse return true;
+        if (c.cursor != null or !c.canAccessGrid(ls, page) or !cube.matchesGrid(packet, c.cube.items) or packet[6] != (box.x | (box.y << 4))) return true;
         self.ensureItemTables() catch return true;
         var result = (cube.recipe(self.gpa, &self.item_tables.?, c.cube.items, actor.get(.level), @intCast(@backingInt(self.difficulty)), c.ladder) catch return true) orelse return true;
         const output = &result.item;

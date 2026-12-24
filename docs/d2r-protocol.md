@@ -1064,6 +1064,22 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Personal stash and stored Cube in v0.18.15
+
+The Switch transmute sender reads the page at 0x3a88d8 (`29554139`),
+packs the cell at 0x3a8924 (`ac6d1c33`) and writes bytes 5 and 6 at
+0x3a8930 and 0x3a8934 (`e9170439 ec1b0439`). C2S 0x20 now resolves
+the Cube GUID on page 0 or 4 and checks that cell and each ingredient.
+Page 4 requires a town stash (object 267) within interaction range and
+line of sight. The same rule applies to page 3 while the Cube is stashed.
+
+Cursor selection, direct drops, buffer moves, socket targets and stack
+targets check storage access. A selected item can still leave its reserved
+cell after walking away. Personalized stacks cannot merge. TestStashedCube
+covers remote requests, stale locations, recipe replay and a nearby merge.
+These pages represent personal storage only. Shared tab transactions
+(0x63) still require independent owner resolution.
+
 ### Optional logon and equipment in v0.18.14
 
 For an optional 85-byte 0x68 logon, require a nonempty NUL-terminated

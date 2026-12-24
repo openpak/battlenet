@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -527,5 +528,111 @@ func TestStackAndCubeController(t *testing.T) {
 	a, _, ok := engineQueryState(555, 1)
 	if !ok || len(a) != 3 || a[2].Container != 3 || a[2].X != 1 || a[2].Y != 1 || a[2].Quantity != 4 {
 		t.Fatalf("cube move %+v", a)
+	}
+}
+
+func TestStashedCube(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Bank", Level: 30, StarterReceived: true})
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+	}
+	if x == 0 {
+		t.Fatal("missing stash")
+	}
+	gear := []d2rSavedItem{{Code: "key", Quality: 2, ItemLevel: 1, Quantity: 3}, {Code: "box", Quality: 2, ItemLevel: 1, Container: 4, X: 2, Y: 1}, {Code: "key", Quality: 2, ItemLevel: 1, Container: 4, X: 6, Quantity: 2}}
+	for i := range 3 {
+		gear = append(gear, d2rSavedItem{Code: "rvs", Quality: 2, ItemLevel: 1, Container: 3, X: uint8(i)})
+	}
+	if !engineLoadState(555, 1, gear, nil) {
+		t.Fatal("load")
+	}
+	var box, src, dst uint32
+	var inputs [3]uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] != 0x9d || b[1] != 4 {
+			continue
+		}
+		id := binary.LittleEndian.Uint32(b[4:])
+		col := readBitsLE(b[13:], 49, 4)
+		switch readBitsLE(b[13:], 57, 3) {
+		case 1:
+			src = id
+		case 4:
+			inputs[col] = id
+		case 5:
+			if col == 2 {
+				box = id
+			} else {
+				dst = id
+			}
+		}
+	}
+	if box == 0 || src == 0 || dst == 0 || inputs[0] == 0 || inputs[1] == 0 || inputs[2] == 0 {
+		t.Fatalf("missing ids %d %d %d %v", box, src, dst, inputs)
+	}
+	state := func() []d2rSavedItem {
+		a, _, ok := engineQueryState(555, 1)
+		if !ok {
+			t.Fatal("query")
+		}
+		return a
+	}
+	before := state()
+	packet := append(goldRequest(0x20, box), 4, 0x12, 2)
+	for i, id := range inputs {
+		packet = binary.LittleEndian.AppendUint32(packet, id)
+		packet = append(packet, byte(i))
+	}
+	send := func(b []byte) {
+		p := translateC2SUPDTo114d(b)
+		if p == nil {
+			t.Fatalf("bad packet %x", b)
+		}
+		engineClientCmd(555, 1, p)
+	}
+	merge := goldRequest(0x21, src, dst, 0, 4, 6)
+	engineClientPos(555, 1, x+65, y)
+	for _, p := range [][]byte{packet, goldRequest(0x18, box, 0, 1, 0), goldRequest(0x54, src, 0, 0, 4, 0), goldRequest(0x5c, inputs[0], 0, 3, 0), merge} {
+		send(p)
+		if !reflect.DeepEqual(before, state()) {
+			t.Fatalf("remote action accepted %x", p)
+		}
+	}
+	engineClientPos(555, 1, x+1, y)
+	for _, offset := range []int{5, 6} {
+		bad := bytes.Clone(packet)
+		bad[offset] = 0
+		send(bad)
+	}
+	if !reflect.DeepEqual(before, state()) {
+		t.Fatal("stale Cube location accepted")
+	}
+	send(packet)
+	send(packet)
+	send(merge)
+	after := state()
+	if len(after) != 3 {
+		t.Fatalf("unexpected result %+v", after)
+	}
+	for _, it := range after {
+		switch it.Code {
+		case "rvl":
+			if it.Container != 3 {
+				t.Fatal("result outside Cube")
+			}
+		case "box":
+			if it.Container != 4 {
+				t.Fatal("Cube moved")
+			}
+		case "key":
+			if it.Container != 4 || it.Quantity != 5 {
+				t.Fatal("merge failed")
+			}
+		default:
+			t.Fatalf("unexpected item %s", it.Code)
+		}
 	}
 }

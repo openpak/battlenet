@@ -325,6 +325,9 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 				break
 			}
 			pkt := p.Raw114d[off : off+n]
+			if pkt[0] == 0x51 && n >= 12 && binary.LittleEndian.Uint16(pkt[6:]) == 267 {
+				engineClientPos(gameID, 1, binary.LittleEndian.Uint16(pkt[8:])+1, binary.LittleEndian.Uint16(pkt[10:]))
+			}
 			if pkt[0] == 0xAC && n >= 7 {
 				if binary.LittleEndian.Uint16(pkt[5:7]) == 150 {
 					kashyaGUID = binary.LittleEndian.Uint32(pkt[1:5])

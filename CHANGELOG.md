@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.15 — 2026-12-24
+
+- Allow transmuting in a Cube stored in a nearby personal stash.
+- Check stash access for item transfers, drops, stack merges and socketing.
+- Preserve personalized items by refusing to merge their stacks.
+
 ## v0.18.14 — 2026-12-24
 
 - Preserve pending joins when an optional character logon names someone else.
