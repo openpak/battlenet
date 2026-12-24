@@ -1065,6 +1065,28 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Equipment and belt changes in v0.18.21
+
+Equipping gear or putting a potion on the belt resolves its GUID in the
+backpack, Cube or personal stash. The existing storage access rules apply.
+A selected item can leave its reserved cells after the player walks away.
+In that case displaced items need room in the backpack. With storage open,
+the displaced gear can return to the source grid.
+
+Equipping checks Strength, Dexterity, level and the existing class and slot
+rules. Apply item_req_percent to the base requirement and subtract ten for
+ethereal gear. Exclude the outgoing gear from this calculation. Slots 11
+and 12 hold the alternate weapons. Their bonuses stay out of active stats
+and base attribute snapshots. This does not implement switching weapon sets.
+
+The 24-byte Switch 0x24 carries the belt index at +5. Check it against
+the GUID before dispatching the internal five-byte command. Removing,
+dropping or replacing a belt reserves backpack cells for items above
+the new capacity before publishing any change. Occupied lower slots
+stay in place. If there is insufficient room, the operation fails without
+dropping the belt or moving potions. Death retains the existing extra rows
+until corpse recovery.
+
 ### Lightning propagation in v0.18.20
 
 Sorceress Chain Lightning uses the elemental cast for the projectile

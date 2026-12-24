@@ -708,7 +708,7 @@ func TestCursorAndControllerPickup(t *testing.T) {
 func selectItemDrop(id uint32) []byte { return binary.LittleEndian.AppendUint32([]byte{0x17}, id) }
 
 func TestControllerSwap(t *testing.T) {
-	startProgressGame(t, d2rCharacter{Name: "Swap", Level: 1, StarterReceived: true})
+	startProgressGame(t, d2rCharacter{Name: "Swap", Level: 1, Strength: 15, StarterReceived: true})
 	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "qui", Container: 1, BodyLoc: 3, Quality: 2, ItemLevel: 1}, {Code: "lea", Container: 0, Quality: 2, ItemLevel: 1}}, nil) {
 		t.Fatal("load")
 	}

@@ -586,7 +586,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		if len(pkt) != 24 || pkt[5] >= 16 {
 			return nil
 		}
-		return append([]byte(nil), pkt[:5]...)
+		return append([]byte(nil), pkt[:6]...)
 	case 0x23, 0x25, 0x53:
 		// Normalize to item, expected occupant and belt index.
 		size := map[byte]int{0x23: 9, 0x25: 13, 0x53: 21}[pkt[0]]

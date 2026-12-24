@@ -96,6 +96,9 @@ func TestBeltMoves(t *testing.T) {
 	take := make([]byte, 24)
 	take[0] = 0x24
 	binary.LittleEndian.PutUint32(take[1:], ids[0])
+	take[5] = 3
+	engineClientCmd(555, 1, translateC2SUPDTo114d(take))
+	check("hp1", 3)
 	take[5] = 2
 	engineClientCmd(555, 1, translateC2SUPDTo114d(take))
 	check("", 3)
@@ -295,4 +298,287 @@ func TestCubeStorage(t *testing.T) {
 	check(14, 12)
 	move(ids[len(ids)-1], 0, 9, 3)
 	check(14, 11)
+}
+
+func TestBeltResize(t *testing.T) {
+	for _, mode := range []string{"remove", "quick", "drop", "smaller", "full", "fullswap"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Belts", Level: 50, Strength: 80, StarterReceived: true}
+			startProgressGame(t, hero)
+			gear := []d2rSavedItem{
+				{Code: "hbl", Container: 1, BodyLoc: 8, Quality: 2},
+				{Code: "hp1", Container: 2, X: 0, Quality: 2},
+				{Code: "mp1", Container: 2, X: 4, Quality: 2},
+				{Code: "hp2", Container: 2, X: 12, Quality: 2},
+				{Code: "lbl", Quality: 2},
+			}
+			full := mode == "full" || mode == "fullswap"
+			if full {
+				for i := 2; i < 40; i++ {
+					gear = append(gear, d2rSavedItem{Code: "isc", Quality: 2, X: uint8(i % 10), Y: uint8(i / 10)})
+				}
+			}
+			if !engineLoadState(555, 1, gear, nil) {
+				t.Fatal("load")
+			}
+			var worn, small uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0x9d {
+					continue
+				}
+				if b[1] == 6 {
+					worn = binary.LittleEndian.Uint32(b[4:])
+				}
+				if b[1] == 4 && small == 0 {
+					small = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if small == 0 || worn == 0 {
+				t.Fatal("belt ids")
+			}
+			var req []byte
+			switch mode {
+			case "remove":
+				req = goldRequest(0x1c, worn, 8)
+			case "quick":
+				req = goldRequest(0x58, worn, 0, 8, 0, 2)
+			case "drop", "full":
+				req = goldRequest(0x5c, worn, 0, 255, 8)
+			default:
+				req = goldRequest(0x57, small, worn, 0, 0, 0, 8, 0)
+			}
+			for range 2 {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(req))
+			}
+			check := func() []d2rSavedItem {
+				t.Helper()
+				got, _, ok := engineQueryState(555, 1)
+				want := len(gear)
+				if mode == "drop" {
+					want--
+				}
+				if !ok || len(got) != want {
+					t.Fatalf("items %d want %d", len(got), want)
+				}
+				cells := map[int]bool{}
+				for _, it := range got {
+					container := uint8(0)
+					switch it.Code {
+					case "hp1":
+						container = 2
+					case "mp1":
+						if full || mode == "smaller" {
+							container = 2
+						}
+					case "hp2":
+						if full {
+							container = 2
+						}
+					case "hbl":
+						if full {
+							container = 1
+						}
+					case "lbl":
+						if mode == "smaller" {
+							container = 1
+						}
+					}
+					if it.Container != container {
+						t.Fatalf("%s container %d want %d", it.Code, it.Container, container)
+					}
+					if it.Container == 0 {
+						width := 1
+						if it.Code == "hbl" || it.Code == "lbl" {
+							width = 2
+						}
+						for x := int(it.X); x < int(it.X)+width; x++ {
+							at := int(it.Y)*10 + x
+							if x >= 10 || it.Y >= 4 || cells[at] {
+								t.Fatalf("invalid backpack cell %d", at)
+							}
+							cells[at] = true
+						}
+					}
+				}
+				return got
+			}
+			items := check()
+			if _, ok := engineRemoveClient(555, 1); !ok {
+				t.Fatal("leave")
+			}
+			if _, ok := engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, items, nil) {
+				t.Fatal("rejoin")
+			}
+			check()
+		})
+	}
+}
+
+func TestStorageEquip(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Gear", Level: 50, Strength: 70, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "box", Quality: 2}, {Code: "qui", Quality: 2, Container: 1, BodyLoc: 3},
+		{Code: "ful", Container: 3, Quality: 2}, {Code: "lea", Container: 4, Quality: 2},
+		{Code: "ful", Container: 4, Quality: 2, Ethereal: true, X: 2},
+	}, nil) {
+		t.Fatal("load")
+	}
+	var x, y uint16
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+		if b[0] == 0x9d && b[1] == 4 && readBitsLE(b[13:], 57, 3) > 1 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if x == 0 || len(ids) != 3 {
+		t.Fatal(ids)
+	}
+	equip := func(id uint32, page, xy uint32) {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x56, id, 0, page, xy, 3)))
+	}
+	check := func(worn string, prev string, page uint8) {
+		t.Helper()
+		got, _, ok := engineQueryState(555, 1)
+		if !ok || len(got) != 5 {
+			t.Fatal("missing items")
+		}
+		var found, displaced bool
+		for _, it := range got {
+			if it.Container == 1 && it.BodyLoc == 3 && it.Code == worn && (worn != "ful" || it.Ethereal) {
+				found = true
+			}
+			if it.Code == prev && it.Container == page {
+				displaced = true
+			}
+		}
+		if !found || !displaced {
+			t.Fatalf("want %s worn and %s on page %d", worn, prev, page)
+		}
+	}
+	engineClientPos(555, 1, x+65, y)
+	equip(ids[0], 3, 0)
+	equip(ids[1], 4, 0)
+	check("qui", "lea", 4)
+	engineClientPos(555, 1, x+1, y)
+	equip(ids[1], 4, 0)
+	check("lea", "qui", 4)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, ids[2], 0, 4, 2)))
+	engineClientPos(555, 1, x+65, y)
+	equip(ids[2], 4, 2)
+	check("ful", "lea", 0)
+}
+
+func TestEquipmentRequirements(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		slot     uint8
+		strength uint16
+		rune     string
+		want     bool
+	}{
+		{"alternate", 11, 70, "", false}, {"active", 4, 70, "", true}, {"outgoing", 3, 70, "", false},
+		{"reduced", 11, 68, "r15", true}, {"insufficient", 11, 67, "r15", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Armor", Strength: tc.strength, Level: 75, StarterReceived: true})
+			worn := d2rSavedItem{Code: "hax", Container: 1, BodyLoc: tc.slot, Quality: 2, Sockets: 1, Fillers: [6]socketFiller{{Code: "r19", Quality: 2}}}
+			if tc.slot == 3 {
+				worn.Code = "qui"
+			}
+			armor := d2rSavedItem{Code: "ful", Quality: 2, Container: 3}
+			if tc.rune != "" {
+				armor.Sockets = 1
+				armor.Fillers[0] = socketFiller{Code: tc.rune, Quality: 2}
+			}
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: "box", Quality: 2}, worn, armor}, nil) {
+				t.Fatal("load")
+			}
+			var guid uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 && readBitsLE(b[13:], 57, 3) == 4 {
+					guid = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if guid == 0 {
+				t.Fatal("cube gear")
+			}
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x56, guid, 0, 3, 0, 3)))
+			items, _, ok := engineQueryState(555, 1)
+			if !ok || len(items) != 3 {
+				t.Fatal("lost items")
+			}
+			for _, it := range items {
+				if it.Code == "ful" && (it.Container == 1 && it.BodyLoc == 3) != tc.want {
+					t.Fatalf("armor on page %d, want worn %v", it.Container, tc.want)
+				}
+			}
+			if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.Strength != tc.strength {
+				t.Fatal("base strength changed")
+			}
+		})
+	}
+}
+
+func TestBeltStorageSwap(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Supplies", Level: 10, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "box", Quality: 2}, {Code: "hp1", Quality: 2, Container: 2},
+		{Code: "mp1", Quality: 2, Container: 3}, {Code: "hp2", Quality: 2, Container: 4},
+	}, nil) {
+		t.Fatal("load")
+	}
+	var x, y uint16
+	var belt, cube, stash uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+		if b[0] != 0x9d {
+			continue
+		}
+		id := binary.LittleEndian.Uint32(b[4:])
+		if b[1] == 14 {
+			belt = id
+		}
+		if b[1] == 4 {
+			switch readBitsLE(b[13:], 57, 3) {
+			case 4:
+				cube = id
+			case 5:
+				stash = id
+			}
+		}
+	}
+	if x == 0 || belt == 0 || cube == 0 || stash == 0 {
+		t.Fatal("missing potion or stash")
+	}
+	send := func(op byte, v ...uint32) { engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(op, v...))) }
+	check := func(code string, container uint8) {
+		t.Helper()
+		got, _, ok := engineQueryState(555, 1)
+		if !ok || len(got) != 4 {
+			t.Fatal("item count")
+		}
+		for _, it := range got {
+			if it.Code == code && it.Container == container {
+				return
+			}
+		}
+		t.Fatalf("missing %s from %d", code, container)
+	}
+	engineClientPos(555, 1, x+65, y)
+	send(0x53, stash, belt, 0, 4, 0)
+	check("hp1", 2)
+	send(0x53, cube, belt, 0, 3, 0)
+	check("hp1", 3)
+	check("mp1", 2)
+	engineClientPos(555, 1, x+1, y)
+	send(0x19, stash, 0, 4, 0)
+	engineClientPos(555, 1, x+65, y)
+	send(0x53, stash, cube, 0, 4, 0)
+	check("mp1", 0)
+	check("hp2", 2)
 }

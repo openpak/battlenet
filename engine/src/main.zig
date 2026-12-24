@@ -907,6 +907,14 @@ pub fn main() !void {
                             hg.gi.npcTravel(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x2e) {
                             hg.gi.questService(hc.client, cmd_bytes);
+                        } else if (cmd_bytes[0] == 0x24) {
+                            if (cmd_bytes.len != 6) continue;
+                            const guid = std.mem.readInt(u32, cmd_bytes[1..5], .little);
+                            for (hc.client.belt.items) |item| {
+                                if (item.guid != guid or item.x != cmd_bytes[5]) continue;
+                                _ = hg.gi.handleCommand(hc.client, cmd_bytes[0..5]);
+                                break;
+                            }
                         } else if (cmd_bytes[0] == 0x1c and cmd_bytes.len == 9) {
                             const slot = std.mem.readInt(u32, cmd_bytes[5..9], .little);
                             if (slot == 0 or slot > 12) continue;

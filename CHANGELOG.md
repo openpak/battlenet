@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.21 — 2026-12-24
+
+- Equip items and move potions from an accessible Cube or personal stash.
+- Check attribute requirements without bonuses from displaced or inactive weapons.
+- Move excess potions into the backpack when changing belts and reject stale removal requests.
+
 ## v0.18.20 — 2026-12-24
 
 - Chain lightning between visible enemies for Phoenix Strike and Sorceress Chain Lightning.
