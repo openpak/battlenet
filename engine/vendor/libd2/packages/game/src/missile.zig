@@ -184,10 +184,10 @@ pub const Missiles = struct {
 // used by the launch hand, without retaining pointers into character gear.
 pub const LaunchStats = struct {
     const keys = [_]@import("stat.zig").Stat{
-        .level,             .strength,               .dexterity,              .tohit,        .item_tohit_percent, .mindamage,               .maxdamage,
-        .item_normaldamage, .item_mindamage_percent, .item_maxdamage_percent, .firemindam,   .firemaxdam,         .lightmindam,             .lightmaxdam,
-        .magicmindam,       .magicmaxdam,            .coldmindam,             .coldmaxdam,   .item_deadlystrike,  .passive_critical_strike, .lifedrainmindam,
-        .manadrainmindam,   .damagepercent,          .poisonmindam,           .poisonmaxdam, .poisonlength,       .poison_count,
+        .item_stupidity,    .level,                  .strength,               .dexterity,         .tohit,                   .item_tohit_percent, .mindamage,       .maxdamage,
+        .item_normaldamage, .item_mindamage_percent, .item_maxdamage_percent, .firemindam,        .firemaxdam,              .lightmindam,        .lightmaxdam,     .magicmindam,
+        .magicmaxdam,       .coldmindam,             .coldmaxdam,             .item_deadlystrike, .passive_critical_strike, .lifedrainmindam,    .manadrainmindam, .damagepercent,
+        .poisonmindam,      .poisonmaxdam,           .poisonlength,           .poison_count,
     };
     values: [keys.len]i32 = @splat(0),
 

@@ -55,9 +55,14 @@ pub const BuffList = struct {
     pub fn apply(self: *BuffList, u: *Unit, skills: *const skillmod.Skills, isc: *const d2data.Table, skill_id: u16, level: i32, duration_frames: i32) void {
         self.remove(u, skill_id); // refresh semantics: drop the old copy before re-adding
         if (duration_frames <= 0) return;
+        if (skill_id == 258) self.remove(u, 267);
+        if (skill_id == 267) self.remove(u, 258);
         const slot = self.freeSlot() orelse return;
         var b = Buff{ .skill_id = skill_id, .level = level, .remaining = duration_frames, .active = true };
-        b.n = gatherAuraStats(skills, isc, skill_id, level, &b.deltas);
+        if (skill_id == 264 and u.unit_type == .player) {
+            b.deltas[0] = .{ .id = 16, .value = skills.evalCalc(.{}, 0, skill_id, level, "passivecalc1") };
+            b.n = 1;
+        } else b.n = gatherAuraStats(skills, isc, skill_id, level, &b.deltas);
         for (b.deltas[0..b.n]) |d| u.stats.add(@fromBackingInt(d.id), d.value);
         self.buffs[slot] = b;
     }

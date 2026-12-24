@@ -1172,3 +1172,120 @@ func TestControllerRemedies(t *testing.T) {
 		})
 	}
 }
+
+func TestShadowStateChanges(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Shadow", Class: 6, Level: 35, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{258: 1, 264: 1, 267: 1}})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac {
+			x = binary.LittleEndian.Uint16(b[7:])
+			y = binary.LittleEndian.Uint16(b[9:])
+			break
+		}
+	}
+	if x == 0 {
+		t.Fatal("no hostile")
+	}
+	engineClientPos(555, 1, x-1, y)
+	engineTickAll(555)
+	cast := func(skill uint16) {
+		engineClientCmd(555, 1, []byte{0x3c, byte(skill), byte(skill >> 8), 0, 0, 255, 255, 255, 255})
+		cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, x)
+		engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, y))
+	}
+	states := func(want ...uint16) int {
+		t.Helper()
+		var got []uint16
+		targets := 0
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0xa7 && b[0] != 0xa9 {
+				continue
+			}
+			up := translateS2C114dToUPD(b, 0, false)
+			if len(up) != 8 || up[0] != b[0] || up[1] != b[1] || binary.LittleEndian.Uint32(up[2:]) != binary.LittleEndian.Uint32(b[2:]) || binary.LittleEndian.Uint16(up[6:]) != uint16(b[6]) {
+				t.Fatalf("bad state %x -> %x", b, up)
+			}
+			if b[1] == 1 && b[6] == 156 && b[0] == 0xa7 {
+				targets++
+			}
+			if b[1] == 0 {
+				got = append(got, uint16(b[0])<<8|uint16(b[6]))
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %x want %x", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("got %x want %x", got, want)
+			}
+		}
+		return targets
+	}
+	cast(267)
+	states(0xa79f)
+	states()
+	cast(258)
+	states(0xa99f, 0xa79d)
+	cast(264)
+	n := states(0xa799)
+	if n == 0 {
+		t.Fatal("no nearby monsters affected by cloak")
+	}
+	t.Logf("Cloak affected %d monsters", n)
+	if states() != 0 {
+		t.Fatal("duplicate cloak")
+	}
+}
+
+func TestRavenBlindness(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Feather", Class: 5, Level: 40, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{221: 1}})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac {
+			x = binary.LittleEndian.Uint16(b[7:])
+			y = binary.LittleEndian.Uint16(b[9:])
+			break
+		}
+	}
+	if x == 0 {
+		t.Fatal("no hostile")
+	}
+	engineClientPos(555, 1, x-1, y)
+	engineTickAll(555)
+	engineClientCmd(555, 1, []byte{0x3c, 221, 0, 0, 0, 255, 255, 255, 255})
+	cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, x)
+	engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, y))
+	var bird uint32
+	var blind, attacks int
+	for frame := 1; frame <= 125; frame++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				if binary.LittleEndian.Uint16(b[5:]) == 419 {
+					bird = binary.LittleEndian.Uint32(b[1:])
+				}
+			case 0xa7:
+				if b[1] == 1 && b[6] == 23 {
+					blind++
+				}
+			case 0x6c:
+				if bird != 0 && binary.LittleEndian.Uint32(b[7:]) == bird {
+					t.Fatal("raven targeted")
+				}
+				if bird != 0 && binary.LittleEndian.Uint32(b[1:]) == bird {
+					attacks++
+				}
+			}
+		}
+		if bird != 0 && blind > 0 && attacks > 0 {
+			t.Logf("raven %d, blinds %d, attacks %d by frame %d", bird, blind, attacks, frame)
+			return
+		}
+	}
+	t.Fatalf("raven %d, blinds %d, attacks %d", bird, blind, attacks)
+}

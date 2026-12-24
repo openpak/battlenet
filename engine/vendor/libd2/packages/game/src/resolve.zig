@@ -164,7 +164,9 @@ pub fn resolve(
     }
     // Curses (Necro curses; Inner Sight / Slow Missiles): a debuff over hostiles in radius.
     if (sd.doFunc() == .cast_curse_aoe or sd.doFunc() == .inner_sight) {
-        const lvl = book.get(skill_id);
+        // Hosted players must learn the skill before dispatch. Standalone
+        // casts without a character allocation use the first rank.
+        const lvl: i32 = @max(1, book.get(skill_id));
         buf[0] = .{ .curse_area = .{
             .x = target_x,
             .y = target_y,
@@ -185,10 +187,23 @@ pub fn resolve(
         buf[0] = .{ .cc_area = .{ .x = caster_x, .y = caster_y, .radius = radius, .frames = @intCast(@max(1, durc)), .target_guid = 0, .kind = .fear } };
         return buf[0..1];
     }
-    // Crowd control: a brief stun — Cloak / Mind Blast hit an area, the rest the single target.
+    if (sd.doFunc() == .cloak_of_shadows) {
+        const lvl = book.get(skill_id);
+        buf[0] = .{ .buff_self = .{ .skill_id = skill_id } };
+        buf[1] = .{ .curse_area = .{
+            .x = caster_x,
+            .y = caster_y,
+            .radius = skills.evalCalc(book, 0, skill_id, lvl, "aurarangecalc"),
+            .skill_id = skill_id,
+            .level = lvl,
+            .duration = skills.evalCalc(book, 0, skill_id, lvl, "auralencalc"),
+        } };
+        return buf[0..2];
+    }
+    // Remaining single-target controls and Mind Blast.
     switch (sd.doFunc()) {
-        .cloak_of_shadows, .mind_blast, .attract, .confuse, .taunt, .conversion => {
-            const area = sd.doFunc() == .cloak_of_shadows or sd.doFunc() == .mind_blast;
+        .mind_blast, .attract, .confuse, .taunt, .conversion => {
+            const area = sd.doFunc() == .mind_blast;
             buf[0] = .{ .cc_area = .{ .x = target_x, .y = target_y, .radius = if (area) 12 else 0, .frames = 25, .target_guid = target_guid, .kind = .stun } };
             return buf[0..1];
         },
@@ -219,7 +234,10 @@ test "resolve emits the right Effect for each migrated skill branch" {
         }
     };
     try testing.expectEqual(effect_mod.Effect.curse_area, R.tag(&s, &buf, "Amplify Damage").?);
-    try testing.expectEqual(effect_mod.Effect.cc_area, R.tag(&s, &buf, "Cloak of Shadows").?); // stun
+    try testing.expectEqual(effect_mod.Effect.buff_self, R.tag(&s, &buf, "Cloak of Shadows").?);
+    try testing.expectEqual(264, buf[1].curse_area.skill_id);
+    try testing.expectEqual(100, buf[1].curse_area.x);
+    try testing.expectEqual(30, buf[1].curse_area.radius);
     try testing.expectEqual(effect_mod.Effect.cc_area, R.tag(&s, &buf, "Grim Ward").?); // fear
     try testing.expectEqual(effect_mod.Effect.set_aura, R.tag(&s, &buf, "Might").?);
     try testing.expectEqual(effect_mod.Effect.summon, R.tag(&s, &buf, "Raise Skeleton").?);

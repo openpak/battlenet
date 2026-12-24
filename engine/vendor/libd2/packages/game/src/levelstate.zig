@@ -412,7 +412,15 @@ pub const LevelState = struct {
         self.poisonSink(gpa).apply(u, owner, hit.applied, cast.e_len, true);
     }
 
+    pub fn clearCurse(self: *LevelState, target: *Unit) void {
+        if (self.curses.fetchRemove(target.unit_id)) |entry| {
+            var active = entry.value;
+            active.clearAll(target);
+        }
+    }
+
     pub fn cure(self: *LevelState, guid: u32) void {
+        if (self.units.getPtr(guid)) |u| self.clearCurse(u);
         _ = self.poison_dots.remove(guid);
         _ = self.frozen.remove(guid);
         _ = self.chilled.remove(guid);

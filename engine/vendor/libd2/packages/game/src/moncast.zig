@@ -37,7 +37,12 @@ pub const MonsterCaster = struct {
     pub fn nextCastSlot(self: *const MonsterCaster, skills: *const Skills, offset: usize) ?usize {
         for (0..self.count) |i| {
             const slot = (offset + i) % self.count;
-            const k = (skills.byId(self.ids[slot]) orelse continue).kind();
+            const id = self.ids[slot];
+            switch (id) {
+                66, 72, 87, 91, 309, 310 => return slot, // offensive curses
+                else => {},
+            }
+            const k = (skills.byId(id) orelse continue).kind();
             if (k == .missile or k == .direct) return slot;
         }
         return null;

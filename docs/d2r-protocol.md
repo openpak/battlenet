@@ -1065,6 +1065,39 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Blindness, shadow skills and monster curses in v0.18.36
+
+Dim Vision (71), Raven (221) and Hit Blinds Target share a single
+target curse. An existing higher rank wins. Nightmare halves Dim Vision
+duration and Hell quarters it. MonStats.switchai, boss and quest-unique
+flags limit AI changes. Blinded monsters can make basic attacks in melee
+range with clear sight. They cannot chase, kite, cast, resurrect or fire
+a projectile from range. Raven has a rank-based strike budget, damage,
+synergies and attack rating and cannot be selected as an enemy.
+See [Raven](https://www.theamazonbasin.com/wiki/index.php?title=Raven)
+and [Hit Blinds Target](https://www.theamazonbasin.com/wiki/index.php/Hit_Blinds_Target).
+
+[Cloak of Shadows](https://theamazonbasin.com/wiki/index.php/Cloak_of_Shadows)
+(264) uses the caster position for visibility. Its temporary caster bonus
+uses passivecalc1. Enemy defense uses aurastatcalc1. Recasting during
+the effect costs no mana and has no effect. [Fade](https://www.theamazonbasin.com/wiki/index.php/Fade)
+(267) and Burst of Speed (258) replace each other. Curse resistance
+shortens incoming curses at application time. Stats revert on expiry,
+death or cure and are excluded from character checkpoints.
+
+Monster rotation now includes Amplify Damage, Weaken, Decrepify, Lower
+Resist, Defense Curse and [Blood Mana](https://classic.battle.net/diablo2exp/monsters/act5p-succubus.shtml).
+For maximum mana at least maximum life, Blood Mana redirects the cast
+cost to life after checking available mana, including Teleport. Ongoing
+aura pulses are separate. The rotation and cast timing are approximations.
+
+A viewer receives 0xA7 on entry and 0xA9 on removal with unit type,
+little-endian GUID and state ID widened from one byte to two by the
+gateway. TestShadowStateChanges checks ordering, duplicate suppression
+and field widths. TestRavenBlindness checks 0xAC, 0x6C and Dim Vision
+state 23. MonProp fade requests state 159. Exact opacity and overlay
+rendering still require client observation.
+
 ### Weapon poison and launch stats in v0.18.35
 
 Hits use ItemStatCost 57/58 as rates in 1/256 life per frame, 59 as
@@ -1210,8 +1243,8 @@ uses current life before ordinary damage and positive physical resistance.
 Mephisto's attack and casting bonuses scale the simulation cooldown.
 Council fire bonuses apply to fire casts. Blood Raven's Hell knockback
 uses a one-cell landing check and 0x15 position update. The cooldown,
-knockback and projectile travel are approximations. The fade and raven
-blindness stats are recorded without dedicated visual or AI behavior.
+knockback and projectile travel are approximations. See v0.18.36 for fade
+state notifications and Raven blindness.
 Static clouds and projectiles requiring a special server function still
 need their own handlers.
 

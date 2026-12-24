@@ -237,6 +237,7 @@ pub const Unit = struct {
     y: i32 = 0,
     last_attacker: u32 = NO_OWNER,
     quest_unique: bool = false,
+    raven_attacks: ?i32 = null,
     owner_id: u32 = NO_OWNER, // owner unit id (missiles/minions); none = NO_OWNER
     /// True while a burrowing monster (SandRaider / SandMaggot) is UNDERGROUND: it cannot be targeted
     /// or hit until it surfaces (the server-side stand-in for its invulnerable submerged phase).

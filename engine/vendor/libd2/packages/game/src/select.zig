@@ -57,7 +57,7 @@ pub fn isPet(u: *const Unit) bool {
 /// Predicate: anything a HOSTILE monster may attack — a live player OR a summoned pet. Lets monster
 /// AI go after skeletons/golems/valkyries standing between it and the player, not only the player.
 pub fn isMonsterEnemy(u: *const Unit) bool {
-    return isLivePlayer(u) or isPet(u);
+    return isLivePlayer(u) or (isPet(u) and u.raven_attacks == null);
 }
 
 pub fn isEnemyOfCaster(caster: *const Unit, target: *const Unit) bool {

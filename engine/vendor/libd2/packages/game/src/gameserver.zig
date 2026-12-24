@@ -301,6 +301,7 @@ pub const Client = struct {
     /// which the summon column identifies, so revives need their own tally.
     revives: std.ArrayListUnmanaged(u32) = .empty,
     known: std.AutoHashMapUnmanaged(u32, [2]u16) = .empty,
+    known_states: std.AutoHashMapUnmanaged(u32, u16) = .empty,
     known_items: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_missiles: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_warps: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -454,6 +455,7 @@ pub const Client = struct {
     pub fn deinit(self: *Client, gpa: std.mem.Allocator) void {
         self.revives.deinit(gpa);
         self.known.deinit(gpa);
+        self.known_states.deinit(gpa);
         self.known_items.deinit(gpa);
         self.known_missiles.deinit(gpa);
         self.known_warps.deinit(gpa);
@@ -1106,7 +1108,10 @@ pub const GameInstance = struct {
         }
         // The gateway removes the player from peers. Do not send a
         // monster removal or a death animation for a disconnected player.
-        for (self.clients.items) |peer| _ = peer.known.remove(c.player_guid);
+        for (self.clients.items) |peer| {
+            _ = peer.known.remove(c.player_guid);
+            _ = peer.known_states.remove(c.player_guid);
+        }
         var levels = self.levels.valueIterator();
         while (levels.next()) |lp| {
             const ls = lp.*;
@@ -1222,7 +1227,7 @@ pub const GameInstance = struct {
         // tick by settling each unit as it moves.
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
-            self.expireHeads(lp.*);
+            self.expireSummons(lp.*);
             lp.*.syncOccupancy(self.gpa);
         }
         lit = self.levels.valueIterator();
@@ -1657,6 +1662,45 @@ pub const GameInstance = struct {
         }
     }
 
+    // 1.14d state flags. The gateway widens the state number for Switch.
+    // Send removals first when swapping mutually exclusive effects.
+    fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114 };
+        const guid = u.unit_id;
+        var active: u16 = 0;
+        if (ls.curses.getPtr(guid)) |list| {
+            if (list.isActive(310)) active |= 1 << 10;
+            for ([_]u16{ 71, 264, 66, 72, 87, 91, 309 }, 0..) |skill, index| {
+                if (list.isActive(skill)) active |= @as(u16, 1) << @intCast(index);
+            }
+        }
+        if (u.unit_type == .player) {
+            for (self.clients.items) |owner| {
+                if (owner.player_guid != guid) continue;
+                for ([_]u16{ 264, 258, 267 }, 7..) |skill, index| {
+                    if (owner.buffs.isActive(skill)) active |= @as(u16, 1) << @intCast(index);
+                }
+                break;
+            }
+        } else if (u.get(.fade) > 0) active |= 1 << 9;
+        const previous = c.known_states.get(guid) orelse 0;
+        if (active == previous) return;
+        var packet: [7]u8 = undefined;
+        packet[1] = @backingInt(u.unit_type);
+        std.mem.writeInt(u32, packet[2..6], guid, .little);
+        for ([_]u16{ previous & ~active, active & ~previous }, [_]u8{ 0xa9, 0xa7 }) |bits, op| {
+            packet[0] = op;
+            for (ids, 0..) |state, index| {
+                if (bits & (@as(u16, 1) << @intCast(index)) == 0) continue;
+                packet[6] = state;
+                pw.appendBytes(&packet);
+            }
+        }
+        if (active == 0) {
+            _ = c.known_states.remove(guid);
+        } else c.known_states.put(self.gpa, guid, active) catch {};
+    }
+
     fn diffClient(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter) void {
         // A just-warped client leads with a fresh LoadAct, then drops its old-level item/
         // missile/warp visibility (the client resets its world on LoadAct); its old units
@@ -1669,6 +1713,7 @@ pub const GameInstance = struct {
                 .automap = 0xFFFFFFFF,
             });
             c.pending_loadact = false;
+            c.known_states.clearRetainingCapacity();
             c.known_items.clearRetainingCapacity();
             c.known_missiles.clearRetainingCapacity();
             c.known_warps.clearRetainingCapacity();
@@ -1770,7 +1815,10 @@ pub const GameInstance = struct {
                 to_remove.append(self.gpa, guid) catch {};
             }
         }
-        for (to_remove.items) |guid| _ = c.known.remove(guid);
+        for (to_remove.items) |guid| {
+            _ = c.known.remove(guid);
+            _ = c.known_states.remove(guid);
+        }
 
         // Enters + moves.
         var uit = ls.units.iterator();
@@ -1783,7 +1831,9 @@ pub const GameInstance = struct {
             if (!known) {
                 self.emitCreate(pw, guid, u);
                 c.known.put(self.gpa, guid, .{ clampU16(u.x), clampU16(u.y) }) catch {};
-            } else if (ls.moved.contains(guid)) {
+            }
+            self.diffStates(c, ls, pw, u);
+            if (known and ls.moved.contains(guid)) {
                 if (u.unit_type == .monster) {
                     const last = c.known.getPtr(guid).?;
                     const x = clampU16(u.x);
@@ -2306,7 +2356,7 @@ pub const GameInstance = struct {
     }
 
     fn moveEffects(self: *GameInstance, src: *LevelState, dst: *LevelState, guid: u32) void {
-        inline for (.{ "poison_dots", "chilled", "frozen", "regen_acc", "cast_rotation" }) |name| {
+        inline for (.{ "poison_dots", "chilled", "frozen", "regen_acc", "cast_rotation", "curses" }) |name| {
             if (@field(src, name).fetchRemove(guid)) |entry|
                 @field(dst, name).put(self.gpa, guid, entry.value) catch {};
         }
@@ -2325,6 +2375,7 @@ pub const GameInstance = struct {
         }
         dst.units.ensureUnusedCapacity(self.gpa, mobile + 1) catch return;
         dst.ai.ensureUnusedCapacity(self.gpa, mobile) catch return;
+        dst.curses.ensureUnusedCapacity(self.gpa, mobile + 1) catch return;
         dst.timers.immediate[@backingInt(sim.UnitType.monster)].ensureUnusedCapacity(self.gpa, 2 * mobile) catch return;
         const removed = src.units.fetchRemove(c.player_guid) orelse return;
         c.sequence = null;
@@ -2376,7 +2427,12 @@ pub const GameInstance = struct {
         };
         dst.settle(c.player_guid, dst.units.getPtr(c.player_guid).?);
 
-        if (removed.value.isAlive()) self.moveEffects(src, dst, c.player_guid) else src.cure(c.player_guid);
+        if (removed.value.isAlive()) {
+            self.moveEffects(src, dst, c.player_guid);
+        } else {
+            src.clearCurse(dst.units.getPtr(c.player_guid).?);
+            src.cure(c.player_guid);
+        }
 
         // Mobile summons and hirelings travel together. A trap cannot keep
         // attacking on a map where its caster can no longer receive credit.
@@ -2760,6 +2816,7 @@ pub const GameInstance = struct {
             .roll_drops => |d| self.rollChestDrops(ls, d.x, d.y),
             .grant_shrine => |eff| {
                 if (ls.units.getPtr(c.player_guid)) |p| {
+                    ls.clearCurse(p);
                     const g = sim.shrines.grantFor(eff, p.get(.maxhp), p.get(.maxmana));
                     if (g.life) |v| p.setLife(v);
                     if (g.mana) |v| p.set(.mana, v);
@@ -2819,6 +2876,11 @@ pub const GameInstance = struct {
                     const dx: i64 = u.x - ca.x;
                     const dy: i64 = u.y - ca.y;
                     if (dx * dx + dy * dy > r2) continue;
+                    if (ca.skill_id == 71) {
+                        self.dimVision(ls, u, ca.level);
+                        continue;
+                    }
+                    if (ca.skill_id == 264 and (self.isBoss(u) or !ls.hasLineOfSight(ca.x, ca.y, u.x, u.y))) continue;
                     const gop = ls.curses.getOrPut(self.gpa, u.unit_id) catch continue;
                     if (!gop.found_existing) gop.value_ptr.* = .{};
                     gop.value_ptr.clearAll(u); // one curse per unit
@@ -3172,6 +3234,7 @@ pub const GameInstance = struct {
                         const cap = if (s.kind == .hydra_head) @as(i32, 6 * 3) else s.count;
                         enforcePetCap(ls, c.player_guid, pet_class, cap);
                         if (self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch null) |g| {
+                            if (std.ascii.eqlIgnoreCase(s.monster, "druidhawk")) self.setupRaven(c, ls, g);
                             if (s.kind == .trap or s.kind == .hydra_head) {
                                 const end = if (s.kind == .hydra_head) self.tick_count + @as(u64, @intCast(@max(1, self.skills.?.param(62, 1)))) else 0;
                                 ls.stationary.put(self.gpa, g, end) catch removePet(ls, g);
@@ -3942,7 +4005,13 @@ pub const GameInstance = struct {
 
     // Account for each landed hit before a follow-up can overkill the target.
     fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, costs: StrikeCosts) void {
-        if (!hit.hit or hit.blocked or (hit.damage <= 0 and hit.poison_total <= 0) or !victim.isAlive()) return;
+        if (!hit.hit or hit.blocked or !victim.isAlive()) return;
+        if (hit.blind_chance > 0 and self.canBlind(victim)) {
+            const chance = if (costs.ranged) @divTrunc(hit.blind_chance, 3) else hit.blind_chance;
+            const roll: i32 = @intCast(self.combat_seed.pick(100));
+            if (roll < chance) self.dimVision(ls, victim, @min(20, 1 + @divTrunc(chance - roll, 5)));
+        }
+        if (hit.damage <= 0 and hit.poison_total <= 0) return;
         if (!costs.ranged and attacker.unit_type == .player) {
             for (self.clients.items) |cl| {
                 if (cl.player_guid == attacker.unit_id) {
@@ -4022,7 +4091,7 @@ pub const GameInstance = struct {
             if (rs.stat < 0 or rs.stat >= 512) continue;
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
-                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
+                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
                 else => {},
             }
         }
@@ -4102,6 +4171,21 @@ pub const GameInstance = struct {
         return fists;
     }
 
+    // Check affordability before charging. A sustained aura tick is not
+    // a new cast, so only skill activation and a valid teleport use this.
+    fn spendCastCost(ls: *LevelState, caster: *sim.Unit, cost: i32) bool {
+        if (cost <= 0) return true;
+        if (caster.get(.mana) < cost) return false;
+        if (ls.curses.getPtr(caster.unit_id)) |active| {
+            if (active.isActive(310)) {
+                sim.combat.applyToLife(caster, cost);
+                return caster.isAlive();
+            }
+        }
+        caster.set(.mana, caster.get(.mana) - cost);
+        return true;
+    }
+
     fn castSkill(self: *GameInstance, c: *Client, ls: *LevelState, skill_id: u16, target: CastTarget) void {
         const before = if (ls.units.getPtr(target.guid)) |victim| victim.life() else 0;
         defer if (ls.units.getPtr(target.guid)) |victim| {
@@ -4144,6 +4228,7 @@ pub const GameInstance = struct {
         }
         if (c.learned) |book| {
             if (skill_id >= 6 and book.get(skill_id) == 0) return;
+            if (skill_id == 264 and c.buffs.isActive(264)) return;
             if (skill_id == 73 and !self.hasKnife(c)) return;
             if (pairedStrike(skill_id) and !self.validPair(c, skill_id)) return;
             if (self.strikeReach(c, skill_id)) |reach| {
@@ -4157,8 +4242,7 @@ pub const GameInstance = struct {
                 if (skill.kind() != .teleport and !skill.is_aura) {
                     const rank = book.get(skill_id);
                     const cost = online.castMana(skill_id, rank, skill.manaCostAt(rank));
-                    if (caster.get(.mana) < cost) return;
-                    caster.set(.mana, caster.get(.mana) - cost);
+                    if (!spendCastCost(ls, caster, cost)) return;
                 }
                 c.next_cast[skill_id] = self.tick_count + online.castDelay(skill_id, skill.delay);
             }
@@ -4196,7 +4280,7 @@ pub const GameInstance = struct {
         // Timed buff (Frozen Armor / Enchant / Battle Orders / ...): grant it to the caster with a
         // table-driven duration (auralencalc), refreshing rather than stacking. It modifies the
         // player's StatList (ticked down + removed on expiry in the per-frame loop). No missile.
-        if (std.mem.indexOfScalar(u16, &charge_ids, skill_id) == null and self.skills != null and sim.buff.isTimedBuff(&self.skills.?, skill_id)) {
+        if (skill_id != 264 and std.mem.indexOfScalar(u16, &charge_ids, skill_id) == null and self.skills != null and sim.buff.isTimedBuff(&self.skills.?, skill_id)) {
             self.applyEffect(c, ls, .{ .buff_self = .{ .skill_id = skill_id } });
             // Buff+attack skills carry a state AND strike on cast, so they fall through to the melee/
             // charge-up branch: Frenzy (9), Maul (120), martial-arts charge-ups (34/35). Others stop.
@@ -4256,7 +4340,10 @@ pub const GameInstance = struct {
                 if (sdd.doFunc() == .cast_curse_aoe or sdd.doFunc() == .inner_sight) {
                     var ebuf: [4]sim.effect.Effect = undefined;
                     const book = c.skillBook(sk);
-                    for (sim.skill.resolve(sk, book, skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
+                    const center = ls.units.getPtr(target.guid);
+                    const x = if (center) |u| u.x else target.x;
+                    const y = if (center) |u| u.y else target.y;
+                    for (sim.skill.resolve(sk, book, skill_id, caster.x, caster.y, x, y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
                     return;
                 }
             }
@@ -4475,11 +4562,7 @@ pub const GameInstance = struct {
             }
         }
 
-        // Crowd-control / utility skills with no bespoke branch. CC (Cloak of Shadows 47, Mind Blast 51,
-        // Attract 59, Confuse 61, Taunt 71, Conversion 79) briefly STUN the affected hostile(s) — a
-        // faithful-enough disable (the exact blind / convert / taunt / random-target semantics are
-        // refinements); the AoE ones stun every hostile in reach of the cast point. Pure utility
-        // Utility skills are resolved before combat.
+        // Crowd control including Cloak of Shadows and Mind Blast.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 switch (sdd.doFunc()) {
@@ -4610,8 +4693,7 @@ pub const GameInstance = struct {
             }
         }
         const cost = if (self.skills) |*sk| @max(1, (sk.byId(SKILL_TELEPORT) orelse return .no_mana).manaCostAt(rank)) else return .no_mana;
-        if (caster.get(.mana) < cost) return .no_mana;
-        caster.set(.mana, caster.get(.mana) - cost);
+        if (!spendCastCost(ls, caster, cost)) return .no_mana;
 
         // Instant reposition — ignore intervening walls/monsters, snap straight to the landing.
         caster.x = landing.x;
@@ -4972,6 +5054,39 @@ pub const GameInstance = struct {
         }).encode(&scratch));
     }
 
+    fn isBoss(self: *GameInstance, m: *const sim.Unit) bool {
+        if (self.mon_combat) |*tables| {
+            if (tables.combat(@intCast(m.class_id))) |r| return r.boss;
+        }
+        return false;
+    }
+
+    fn canBlind(self: *GameInstance, m: *const sim.Unit) bool {
+        if (!sim.select.isHostileMonster(m) or m.quest_unique) return false;
+        const tables = if (self.mon_combat) |*t| t else return false;
+        const row = tables.combat(@intCast(m.class_id)) orelse return false;
+        return row.switch_ai and !row.boss;
+    }
+
+    fn dimVision(self: *GameInstance, ls: *LevelState, target: *sim.Unit, rank: i32) void {
+        if (!self.canBlind(target) or rank <= 0) return;
+        const sk = if (self.skills) |*s| s else return;
+        const ctx = if (self.buff_ctx) |*b| b else return;
+        const divisor: i32 = switch (self.difficulty) {
+            .normal => 1,
+            .nightmare => 2,
+            .hell => 4,
+        };
+        const frames = @divTrunc(sim.buff.buffDuration(sk, .{}, 71, rank), divisor);
+        if (frames <= 0) return;
+        const entry = ls.curses.getOrPut(self.gpa, target.unit_id) catch return;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const list = entry.value_ptr;
+        if (list.activeLevel(71) > rank) return;
+        list.clearAll(target);
+        list.apply(target, sk, &ctx.isc, 71, rank, frames);
+    }
+
     fn propertyStat(code: []const u8) ?sim.Stat {
         const map = std.StaticStringMap(sim.Stat).initComptime(.{
             .{ "thorns", .item_attackertakesdamage },
@@ -5105,7 +5220,32 @@ pub const GameInstance = struct {
         }
     }
 
-    fn expireHeads(self: *GameInstance, ls: *LevelState) void {
+    fn setupRaven(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32) void {
+        const bird = ls.units.getPtr(guid) orelse return;
+        const owner = ls.units.getPtr(c.player_guid) orelse return;
+        const sk = &self.skills.?;
+        const book = c.skillBook(sk);
+        const rank: i32 = @max(1, book.get(221));
+        const lvl = @max(1, owner.level() + sk.param(221, 1) + rank);
+        bird.set(.level, lvl);
+        bird.raven_attacks = sk.param(221, 5) + (rank - 1) * sk.param(221, 6);
+        bird.set(.dexterity, 0);
+        const d: usize = @intCast(@backingInt(self.difficulty));
+        const base = if (self.mon_combat) |*tables| (if (tables.lvlRow(lvl)) |row| row.th[d] else 0) else 0;
+        bird.set(.tohit, base + 70 + 30 * rank);
+        const min = rank + 1 + 3 * @max(0, rank - 8) + 4 * @max(0, rank - 16) + 6 * @max(0, rank - 22) + 6 * @max(0, rank - 28);
+        bird.set(.mindamage, min);
+        bird.set(.maxdamage, min + rank + 1);
+        bird.set(.damagepercent, 12 * (book.get(227) + book.get(237) + book.get(247)));
+        bird.set(.item_deadlystrike, 5);
+        bird.set(.item_stupidity, -1);
+    }
+
+    fn expireSummons(self: *GameInstance, ls: *LevelState) void {
+        var pets = ls.units.valueIterator();
+        while (pets.next()) |pet| {
+            if (pet.raven_attacks == 0) removePet(ls, pet.unit_id);
+        }
         var it = ls.stationary.iterator();
         while (it.next()) |entry| {
             const end = entry.value_ptr.*;
@@ -5687,6 +5827,8 @@ pub const GameInstance = struct {
         }
 
         const is_pet = m.isPet();
+        if (m.raven_attacks == 0) return;
+        const blind = if (ls.curses.getPtr(guid)) |list| (list.isActive(71) or list.isActive(264)) and self.canBlind(m) else false;
         var pace = AI_CONFIG;
         if (!is_pet) {
             if (self.mon_combat) |*tables| {
@@ -5715,6 +5857,13 @@ pub const GameInstance = struct {
         var vit = ls.units.valueIterator();
         const filter: *const fn (*const sim.Unit) bool = if (is_pet) &sim.select.isHostileMonster else &sim.select.isMonsterEnemy;
         const tgt = sim.select.nearestMatching(&vit, m.x, m.y, filter);
+
+        if (blind) {
+            const enemy = tgt orelse return;
+            const dx: i64 = m.x - enemy.x;
+            const dy: i64 = m.y - enemy.y;
+            if (dx * dx + dy * dy > pace.melee_range * pace.melee_range or !ls.hasLineOfSight(m.x, m.y, enemy.x, enemy.y)) return;
+        }
 
         // A stationary trap sentry never moves: it just fires its own skill at any hostile monster that
         // has come into cast range (tryMonsterCast self-gates on range), else sits idle.
@@ -5750,7 +5899,7 @@ pub const GameInstance = struct {
 
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
-        if (!is_pet) switch (self.aiScript(@intCast(m.class_id))) {
+        if (!is_pet and !blind) switch (self.aiScript(@intCast(m.class_id))) {
             .fallen => {
                 // AI_Function1_Fallen: flee from a fellow's corpse — run directly away from the player.
                 if (sim.monai.fallenShouldFlee(self.monsterCorpseWithin(ls, m.x, m.y, sim.monai.FALLEN_CORPSE_FLEE_RANGE))) {
@@ -5942,8 +6091,8 @@ pub const GameInstance = struct {
             .approach => |a| _ = self.moveUnitToward(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false),
             .attack => if (tgt) |t| {
                 st.close_after_retreat = false;
-                const shot = self.fireBasicShot(ls, m, t);
-                const launched = shot or self.tryMonsterCast(ls, m, t);
+                const shot = !blind and self.fireBasicShot(ls, m, t);
+                const launched = shot or (!blind and self.tryMonsterCast(ls, m, t));
                 const speed = m.get(if (launched and !shot) .item_fastercastrate else .item_fasterattackrate);
                 if (speed > 0 and !is_pet) {
                     const scale: u64 = @intCast(100 + speed);
@@ -5956,6 +6105,10 @@ pub const GameInstance = struct {
                 self.emitMonsterAttack(ls, m, t, shot);
                 if (launched) return;
                 if (is_pet) {
+                    if (m.raven_attacks) |*remaining| {
+                        if (remaining.* <= 0) return;
+                        remaining.* -= 1;
+                    }
                     const r = sim.combat.resolveAttack(m, t, &self.combat_seed, .{});
                     self.applyWeaponHit(ls, m, t, r, .{});
                 } else {
@@ -6082,6 +6235,33 @@ pub const GameInstance = struct {
         return result;
     }
 
+    fn monsterCurse(self: *GameInstance, ls: *LevelState, target: *const sim.Unit, id: u16, rank: i32) bool {
+        const sk = &self.skills.?;
+        const ctx = if (self.buff_ctx) |*b| b else return false;
+        const radius: i64 = sk.evalCalc(.{}, 0, id, rank, "aurarangecalc");
+        const frames = sim.buff.buffDuration(sk, .{}, id, rank);
+        if (frames <= 0) return false;
+        var victims = ls.units.valueIterator();
+        var applied = false;
+        while (victims.next()) |u| {
+            if (!sim.select.isMonsterEnemy(u)) continue;
+            const blood = u.unit_type == .player and u.get(.maxmana) > 0 and u.get(.maxmana) >= u.get(.maxhp);
+            if ((id == 310 and !blood) or (id == 309 and blood)) continue;
+            const dx: i64 = u.x - target.x;
+            const dy: i64 = u.y - target.y;
+            if (dx * dx + dy * dy > radius * radius) continue;
+            const duration = sim.combat.applyPercent(frames, 100 - std.math.clamp(u.get(.curse_resistance), 0, 100), 100);
+            if (duration <= 0) continue;
+            const entry = ls.curses.getOrPut(self.gpa, u.unit_id) catch continue;
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            if (entry.value_ptr.isActive(id)) continue;
+            entry.value_ptr.clearAll(u);
+            entry.value_ptr.apply(u, sk, &ctx.isc, id, rank, duration);
+            applied = true;
+        }
+        return applied;
+    }
+
     fn tryMonsterCast(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
         if (self.skills == null or self.missile_data == null) return false;
         const mc = self.monsterCaster(@intCast(@max(0, m.class_id)));
@@ -6101,6 +6281,10 @@ pub const GameInstance = struct {
         // player + pet within MONSTER_AOE_RADIUS of the target, re-resolving the element per victim — not
         // just the primary target. (Missile / single-hit casts fall through to cast below.)
         if (self.skills.?.byId(cast_id)) |csd| {
+            if (csd.doFunc() == .cast_curse_aoe) {
+                if (m.isPet()) return false;
+                return self.monsterCurse(ls, t, cast_id, @max(1, lvl));
+            }
             // Monster missile-RING skills (srvdofunc 99 = FireMissileRing8Dir, 106 = ring-on-target):
             // fire the srvmissilea in 8 directions from the caster; faction targeting lands them on the
             // player + pets (the recon's optional second inner ring is a refinement).
@@ -6691,6 +6875,12 @@ pub const GameInstance = struct {
         var base = unit.*;
         var temporary = c.buffs;
         temporary.clearAll(&base);
+        if (self.levels.get(c.level_id)) |ls| {
+            if (ls.curses.get(unit.unit_id)) |active| {
+                var curse = active;
+                curse.clearAll(&base);
+            }
+        }
         if (c.learned) |book| self.adjustPassives(&base, book, -1);
         if (c.corpse_id != 0) return base;
         var gear = c.equipped.iterator();
@@ -11160,10 +11350,10 @@ test "srvmissilea delivery: Inferno/Chain Lightning/Thunder Storm/Firestorm spaw
         try std.testing.expectEqual(before + 18, ls.units.count());
         try std.testing.expectEqual(@as(usize, 18), ls.stationary.count());
         gi.tick_count += 249;
-        gi.expireHeads(ls);
+        gi.expireSummons(ls);
         try std.testing.expectEqual(before + 18, ls.units.count());
         gi.tick_count += 1;
-        gi.expireHeads(ls);
+        gi.expireSummons(ls);
         try std.testing.expectEqual(before, ls.units.count());
         try std.testing.expectEqual(@as(usize, 0), ls.stationary.count());
     }
@@ -13102,4 +13292,173 @@ test "weapon combat snapshots socket poison at launch and combines skill rates o
     m.set(.poisonresist, 100);
     ctx.arrowHit(&shot, m);
     try std.testing.expect(!ls.poison_dots.contains(2));
+}
+
+test "blindness stops ranged pursuit and special attacks without freezing melee" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 1, 1, 1000));
+    try ls.units.put(gpa, 2, testMonster(2, 12, 1, 1000));
+    try ls.ai.put(gpa, 2, .{});
+    const p = ls.units.getPtr(1).?;
+    const rat = ls.units.getPtr(2).?;
+    rat.class_id = sim.skill.monClassByName(gpa, "quillrat1").?;
+    rat.set(.level, 1);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{}, .learned = .{} };
+    c.learned.?.set(71, 1);
+    c.learned.?.set(264, 1);
+    p.set(.mana, 500);
+    gi.castSkill(&c, &ls, 71, .{ .x = 12, .y = 1 });
+    try std.testing.expect(ls.curses.getPtr(2).?.isActive(71));
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(12, rat.x);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    rat.x = 2;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(ls.ai.get(2).?.next_attack_tick > gi.tick_count);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    for (0..175) |_| ls.tickCurses();
+    try std.testing.expect(!ls.curses.contains(2));
+    gi.difficulty = .hell;
+    gi.dimVision(&ls, rat, 2);
+    gi.dimVision(&ls, rat, 1);
+    try std.testing.expectEqual(2, ls.curses.getPtr(2).?.activeLevel(71));
+    for (0..56) |_| ls.tickCurses();
+    try std.testing.expect(!ls.curses.contains(2));
+    rat.quest_unique = true;
+    gi.dimVision(&ls, rat, 20);
+    try std.testing.expect(!ls.curses.contains(2));
+    rat.quest_unique = false;
+    rat.class_id = sim.skill.monClassByName(gpa, "mephisto").?;
+    gi.dimVision(&ls, rat, 20);
+    try std.testing.expect(!ls.curses.contains(2));
+    rat.class_id = sim.skill.monClassByName(gpa, "quillrat1").?;
+    gi.adjustPassives(p, c.learned.?, 1);
+    try std.testing.expectEqual(0, p.get(.item_armor_percent));
+    gi.castSkill(&c, &ls, 264, .{ .x = 500, .y = 500 });
+    try std.testing.expectEqual(10, p.get(.item_armor_percent));
+    try std.testing.expectEqual(0, p.get(.skill_armor_percent));
+    try std.testing.expectEqual(-15, rat.get(.skill_armor_percent));
+    const mana = p.get(.mana);
+    gi.tick_count += 100;
+    gi.castSkill(&c, &ls, 264, .{});
+    try std.testing.expectEqual(mana, p.get(.mana));
+    c.buffs.tick(p, 200);
+    for (0..200) |_| ls.tickCurses();
+    try std.testing.expectEqual(0, p.get(.item_armor_percent));
+    try std.testing.expectEqual(0, rat.get(.skill_armor_percent));
+}
+
+test "Fade shortens new monster curses and replaces Burst of Speed" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    const ls = try gi.ensureLevel(2);
+    const id = gi.allocGuid();
+    const start = try visibleSpotNear(ls, ls.entry_x, ls.entry_y, 0);
+    try ls.units.put(gpa, id, testPlayer(id, start.x, start.y, 1000));
+    const p = ls.units.getPtr(id).?;
+    var c = Client{ .player_guid = id, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    c.learned.?.set(267, 1);
+    c.learned.?.set(258, 1);
+    p.set(.mana, 500);
+    gi.castSkill(&c, ls, 258, .{});
+    try std.testing.expect(c.buffs.isActive(258));
+    gi.castSkill(&c, ls, 267, .{});
+    try std.testing.expect(!c.buffs.isActive(258));
+    try std.testing.expectEqual(19, p.get(.fireresist));
+    try std.testing.expectEqual(1, p.get(.damageresist));
+    try std.testing.expectEqual(47, p.get(.curse_resistance));
+    try std.testing.expect(gi.monsterCurse(ls, p, 66, 1));
+    try std.testing.expectEqual(-99, p.get(.damageresist));
+    try std.testing.expectEqual(0, gi.withoutEquipment(&c, p).get(.damageresist));
+    const length = ls.curses.getPtr(id).?.buffs[0].remaining;
+    try std.testing.expectEqual(106, length);
+    gi.tick_count += 100;
+    gi.castSkill(&c, ls, 258, .{});
+    try std.testing.expectEqual(0, p.get(.curse_resistance));
+    try std.testing.expectEqual(-100, p.get(.damageresist));
+    for (0..106) |_| ls.tickCurses();
+    try std.testing.expectEqual(0, p.get(.damageresist));
+    try std.testing.expect(gi.monsterCurse(ls, p, 66, 1));
+    try std.testing.expectEqual(200, ls.curses.getPtr(id).?.buffs[0].remaining);
+    ls.cure(id);
+    try std.testing.expectEqual(0, p.get(.damageresist));
+    try std.testing.expect(!gi.monsterCurse(ls, p, 310, 1));
+    p.set(.maxmana, 1000);
+    try std.testing.expect(!gi.monsterCurse(ls, p, 309, 1));
+    try std.testing.expect(gi.monsterCurse(ls, p, 310, 1));
+    const mana = p.get(.mana);
+    try std.testing.expect(!GameInstance.spendCastCost(ls, p, mana + 1));
+    try std.testing.expectEqual(1000, p.life());
+    try std.testing.expect(GameInstance.spendCastCost(ls, p, 20));
+    try std.testing.expectEqual(980, p.life());
+    try std.testing.expectEqual(mana, p.get(.mana));
+    ls.cure(id);
+    try std.testing.expect(GameInstance.spendCastCost(ls, p, 20));
+    try std.testing.expectEqual(mana - 20, p.get(.mana));
+    try std.testing.expectEqual(980, p.life());
+    const spot = try visibleSpotNear(ls, p.x, p.y, 0);
+    try std.testing.expect(ls.hasLineOfSight(spot.x, spot.y, p.x, p.y));
+    var witch = testMonster(9007, spot.x, spot.y, 100);
+    witch.class_id = sim.skill.monClassByName(gpa, "succubuswitch1").?;
+    const mc = gi.monsterCaster(@intCast(witch.class_id));
+    const slot = std.mem.indexOfScalar(u16, mc.ids[0..mc.count], 310) orelse return error.MissingBloodMana;
+    try ls.cast_rotation.put(gpa, witch.unit_id, @intCast(slot));
+    try std.testing.expect(gi.tryMonsterCast(ls, &witch, p));
+    try std.testing.expect(ls.curses.getPtr(id).?.isActive(310));
+    const previousMana = p.get(.mana);
+    gi.castSkill(&c, ls, 267, .{});
+    try std.testing.expectEqual(970, p.life());
+    try std.testing.expectEqual(previousMana, p.get(.mana));
+}
+
+test "Raven attacks blind, cannot be targeted and expire after a finite number of strikes" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 9001, testPlayer(9001, 1, 1, 500));
+    try ls.units.put(gpa, 9002, testMonster(9002, 3, 1, 10000));
+    ls.units.getPtr(9002).?.class_id = sim.skill.monClassByName(gpa, "zombie1").?;
+    ls.units.getPtr(9002).?.set(.level, 1);
+    ls.units.getPtr(9001).?.set(.level, 40);
+    ls.units.getPtr(9001).?.set(.mana, 500);
+    var c = Client{ .player_guid = 9001, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    c.learned.?.set(221, 2);
+    c.learned.?.set(227, 1);
+    gi.castSkill(&c, &ls, 221, .{ .x = 2, .y = 1 });
+    try std.testing.expectEqual(3, ls.units.count());
+    var it = ls.units.valueIterator();
+    const bird = while (it.next()) |u| {
+        if (u.isPet()) break u;
+    } else return error.MissingRaven;
+    const guid = bird.unit_id;
+    try std.testing.expectEqual(40, bird.level());
+    try std.testing.expectEqual(12, bird.get(.damagepercent));
+    try std.testing.expectEqual(13, bird.raven_attacks.?);
+    try std.testing.expect(!sim.select.isMonsterEnemy(bird));
+    for (0..13) |_| {
+        gi.tick_count += 100;
+        gi.aiThinkMonster(&ls, guid);
+    }
+    try std.testing.expect(ls.units.getPtr(9002).?.life() < 10000);
+    try std.testing.expect(ls.curses.getPtr(9002).?.isActive(71));
+    try std.testing.expectEqual(0, bird.raven_attacks.?);
+    gi.expireSummons(&ls);
+    try std.testing.expect(!ls.units.contains(guid) and !ls.ai.contains(guid));
 }

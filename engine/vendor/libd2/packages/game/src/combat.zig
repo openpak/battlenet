@@ -330,6 +330,7 @@ pub fn applyPhysicalFor(incoming256: i32, defender: *const Unit) i32 {
 // ---------------------------------------------------------------------------
 
 pub const AttackResult = struct {
+    blind_chance: i32 = 0,
     poison_total: i32 = 0,
     poison_frames: i32 = 0,
     mastery_critical: bool = false,
@@ -461,6 +462,7 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
         .damage = phys_applied + elem_applied,
         .poison_total = if (poison > 0) applyDamageComponent(poison, .poison, defender).applied else 0,
         .poison_frames = frames,
+        .blind_chance = if (attacker.get(.item_stupidity) != 0) 30 + 5 * (4 * @as(i32, @intCast(@abs(attacker.get(.item_stupidity)))) + attacker.level() - defender.level()) else 0,
         .elem_damage = elem_applied,
         .elem_element = params.elem_element,
     };

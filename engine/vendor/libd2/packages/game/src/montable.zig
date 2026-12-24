@@ -32,6 +32,8 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 pub const MonCombat = struct {
     no_ratio: bool = false,
     velocity: i32 = 0,
+    switch_ai: bool = false,
+    boss: bool = false,
     // Basic ranged attacks are independent of the Skill1..8 rotation.
     property: [32]u8 = @splat(0),
     projectile: [32]u8 = @splat(0),
@@ -193,6 +195,8 @@ pub const Tables = struct {
                     .elem_len = triple(&mt, r, "El1Dur"),
                     .no_ratio = mt.int(r, "noRatio") != 0,
                     .velocity = @intCast(mt.int(r, "Velocity")),
+                    .switch_ai = mt.int(r, "switchai") != 0,
+                    .boss = mt.int(r, "boss") != 0,
                     .ai_name = try gpa.dupe(u8, mt.str(r, "AI")),
                     .ai_delay = triple(&mt, r, "aidel"),
                     .ai_params = ai_params,
