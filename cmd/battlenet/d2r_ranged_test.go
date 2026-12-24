@@ -282,6 +282,7 @@ func TestQuillRatAttackSounds(t *testing.T) {
 			engineTickAll(555)
 			engineClientWarp(555, 1, 2)
 			var rat uint32
+			lastShot := -15
 			var attacks int
 			for frame := 0; frame < 85; frame++ {
 				fired, sounded := 0, 0
@@ -301,6 +302,10 @@ func TestQuillRatAttackSounds(t *testing.T) {
 						if packet[5] != 16 || packet[6] != 0 || binary.LittleEndian.Uint32(packet[7:]) == 0 {
 							t.Fatalf("bad secondary attack %x", packet)
 						}
+						if frame-lastShot < 15 {
+							t.Fatalf("quill rat shot at frames %d and %d before Normal aidel elapsed", lastShot, frame)
+						}
+						lastShot = frame
 						fired++
 					case 0x2c:
 						if rat == 0 || binary.LittleEndian.Uint32(packet[2:]) != rat {

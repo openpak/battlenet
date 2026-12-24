@@ -1065,6 +1065,32 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Monster movement and attack pacing in v0.18.33
+
+In a private Switch v1.0.35.0 session on v0.18.32, the first life
+loss after crossing the bridge into Blood Moor preceded the visible
+zombie approach. Ranged attacks can also hit from off screen. The
+simulation allowed walking monsters to move five subtiles in one frame,
+then swing from eight subtiles away.
+
+For hostile walkers with positive MonStats.Velocity, advance one
+path cell per walk action (0x67, selector 1). Wait for the step to
+finish before another AI action, including an attack (0x6C). At 25 Hz
+the estimate uses one yard for a diagonal and 0.707 for an axial step,
+following the [walk distance convention](https://www.theamazonbasin.com/wiki/index.php/Walk/run_speed).
+Chill doubles the step time. Idle time cannot accumulate into a burst.
+Melee reach uses the four-subtile stopping distance. Round the distance
+up when projecting a stop point so a monster at offset (4,1) keeps
+approaching. Pets retain their separate follow behavior.
+
+Use positive aidel, aidel(N) or aidel(H) for the base attack interval
+before speed modifiers. This approximates attack timing. Per-animation
+hit frames, individual weapon reach and separate running speeds still
+need calibration. TestQuillRatAttackSounds checks the 15-frame minimum
+on Normal and one sound event per shot. The zombie test covers diagonal
+and axial steps, chill, melee reach and Normal and Hell attack timing.
+No client update, schema or service configuration changes are required.
+
 ### Throwing weapons and lightning in v0.18.32
 
 Throw (2), Left Hand Throw (4), Double Throw (140) and the four Amazon
@@ -1557,7 +1583,8 @@ frame following an analog position change. Melee Thorns damage goes through
 physical mitigation and records the defender or pet owner for kill credit.
 
 Find Potion uses Param3 and Param4 for mana and rejuvenation chances. The
-remaining rolls yield healing potions. Tier scaling is incomplete. An explicit
+remaining rolls yield healing potions. Healing and mana tiers use the
+act’s Potion treasure class on Normal and Potion 6 on Nightmare and Hell. An explicit
 stale corpse GUID no longer consumes another corpse. TestWeaponCombat compares
 the same seeded encounter with and without a loaded great axe. Run
 `zig build test-combat` with BATTLENET_D2_DATA_DIR set for the table tests.

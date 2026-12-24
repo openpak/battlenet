@@ -5584,7 +5584,7 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive()) return;
         const st = ls.ai.getPtr(guid) orelse return;
-        if (ls.sleeping.contains(guid)) return;
+        if (ls.sleeping.contains(guid) or self.tick_count < st.walk_until) return;
 
         // A summoned PET (skeleton/golem/valkyrie) hunts the nearest HOSTILE monster; a hostile
         // monster goes after the nearest of {player, pet} — so it will engage minions between it and
@@ -5596,6 +5596,16 @@ pub const GameInstance = struct {
         }
 
         const is_pet = m.isPet();
+        var pace = AI_CONFIG;
+        if (!is_pet) {
+            if (self.mon_combat) |*tables| {
+                if (tables.combat(@intCast(m.class_id))) |row| {
+                    const delay = row.ai_delay[@intCast(@backingInt(self.difficulty))];
+                    if (delay > 0) pace.attack_interval = @intCast(delay);
+                    if (row.velocity > 0) pace.melee_range = 4;
+                }
+            }
+        }
 
         // A FEARED hostile monster flees directly away from the nearest player until its fear wears off.
         if (!is_pet) {
@@ -5619,7 +5629,7 @@ pub const GameInstance = struct {
         // has come into cast range (tryMonsterCast self-gates on range), else sits idle.
         if (is_pet and ls.stationary.contains(guid)) {
             if (tgt) |t| {
-                if (self.tick_count >= st.next_attack_tick and self.tryMonsterCast(ls, m, t)) st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                if (self.tick_count >= st.next_attack_tick and self.tryMonsterCast(ls, m, t)) st.next_attack_tick = self.tick_count + pace.attack_interval;
             }
             return;
         }
@@ -5692,15 +5702,19 @@ pub const GameInstance = struct {
                         if (self.tick_count < st.next_attack_tick) return;
                         if (ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
                             _ = self.advanceUnit(ls, m, guid, m.x - dx, m.y - dy, AI_CONFIG.monster_step, false, 0);
+                            if (st.walk_until > self.tick_count) {
+                                st.close_after_retreat = true;
+                                return;
+                            }
                             if (self.rangedAttackName(m).len == 0 and self.tryMonsterCast(ls, m, t)) {
-                                st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                                st.next_attack_tick = self.tick_count + pace.attack_interval;
                                 return;
                             }
                             // Do not immediately undo a retreat. On the
                             // next decision, close for a normal attack.
                             if (self.rangedAttackName(m).len == 0 and ls.moved.contains(guid)) {
                                 st.close_after_retreat = true;
-                                st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                                st.next_attack_tick = self.tick_count + pace.attack_interval;
                                 return;
                             }
                         }
@@ -5712,9 +5726,9 @@ pub const GameInstance = struct {
                 if (tgt) |t| {
                     if (self.tick_count < st.next_attack_tick) return;
                     if (self.tryMonsterCast(ls, m, t)) {
-                        st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                        st.next_attack_tick = self.tick_count + pace.attack_interval;
                     } else if (self.fireBasicShot(ls, m, t)) {
-                        st.next_attack_tick = self.tick_count + AI_CONFIG.attack_interval;
+                        st.next_attack_tick = self.tick_count + pace.attack_interval;
                         self.emitMonsterAttack(ls, m, t, true);
                     }
                 }
@@ -5818,17 +5832,17 @@ pub const GameInstance = struct {
         // At melee range on opposite sides of a wall, route to the
         // target before committing to an attack or spending its cooldown.
         if (tgt) |t| {
-            if (@abs(t.x - m.x) <= AI_CONFIG.melee_range and @abs(t.y - m.y) <= AI_CONFIG.melee_range and !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
+            if (@abs(t.x - m.x) <= pace.melee_range and @abs(t.y - m.y) <= pace.melee_range and !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
                 _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
                 return;
             }
         }
-        var config = AI_CONFIG;
+        var config = pace;
         if (tgt) |t| {
             const dx: i64 = t.x - m.x;
             const dy: i64 = t.y - m.y;
             const d2 = dx * dx + dy * dy;
-            if (d2 > AI_CONFIG.melee_range * AI_CONFIG.melee_range and d2 <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
+            if (d2 > pace.melee_range * pace.melee_range and d2 <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
                 if (self.rangedAttackName(m).len != 0 or (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) config.melee_range = MONSTER_CAST_RANGE;
             }
         }
@@ -5842,9 +5856,9 @@ pub const GameInstance = struct {
                 const speed = m.get(if (launched and !shot) .item_fastercastrate else .item_fasterattackrate);
                 if (speed > 0 and !is_pet) {
                     const scale: u64 = @intCast(100 + speed);
-                    st.next_attack_tick = self.tick_count + @max(1, (AI_CONFIG.attack_interval * 100 + scale / 2) / scale);
+                    st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + scale / 2) / scale);
                 }
-                if (!launched and config.melee_range > AI_CONFIG.melee_range) {
+                if (!launched and config.melee_range > pace.melee_range) {
                     _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
                     return;
                 }
@@ -6286,12 +6300,23 @@ pub const GameInstance = struct {
             const ddy = ty - u.y;
             const d2 = ddx * ddx + ddy * ddy;
             if (d2 <= standoff * standoff) return true;
-            const dist: i32 = @intCast(std.math.sqrt(@as(u32, @intCast(d2))));
+            // Round up outside the reach circle. Rounding down makes
+            // offsets such as (4,1) select the current cell indefinitely.
+            const dist: i32 = 1 + @as(i32, @intCast(std.math.sqrt(@as(u32, @intCast(d2 - 1)))));
             if (dist >= standoff) {
                 goal_x = tx - @divTrunc(ddx * standoff, dist);
                 goal_y = ty - @divTrunc(ddy * standoff, dist);
             }
         }
+        // A walking monster advances one cell, then waits for that move to
+        // finish before choosing another action. Never bank time while idle.
+        const velocity = if (!is_player and !u.isPet() and self.mon_combat != null) blk: {
+            const row = self.mon_combat.?.combat(@intCast(u.class_id)) orelse break :blk 0;
+            break :blk row.velocity;
+        } else 0;
+        const old_x = u.x;
+        const old_y = u.y;
+        if (velocity > 0) step = 1;
         const reached = if (ls.level != null) checked: {
             // A failed search is a blocked move. Monsters retry on their
             // next decision. Never extend the checked path into a wall,
@@ -6302,6 +6327,16 @@ pub const GameInstance = struct {
             u.y = dest.y;
             break :checked u.x == goal_x and u.y == goal_y;
         } else u.stepToward(goal_x, goal_y, step);
+        if (velocity > 0 and (old_x != u.x or old_y != u.y)) {
+            if (ls.ai.getPtr(guid)) |state| {
+                // At 25 Hz a diagonal subtile costs one yard, an axial
+                // subtile about 0.707 yards. Chill doubles travel time.
+                const dist: u64 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
+                const rate: u64 = @as(u64, @intCast(velocity)) * 100;
+                const cost = if (ls.chilled.contains(guid)) dist * 2 else dist;
+                state.walk_until = self.tick_count + @max(1, (cost + rate / 2) / rate);
+            }
+        }
         ls.settle(guid, u);
         ls.moved.put(self.gpa, guid, {}) catch {};
         return reached;
@@ -9559,6 +9594,7 @@ test "behavior e2e: a coward monster flees the player while badly wounded" {
     try ls.ai.put(gpa, 2, .{});
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expect(ls.units.getPtr(2).?.x < 0); // ran AWAY from the eastern player
+    gi.tick_count = ls.ai.get(2).?.walk_until;
     // At full health the same monster does NOT flee (falls through to the generic approach).
     ls.units.getPtr(2).?.x = 0;
     ls.units.getPtr(2).?.setLife(100);
@@ -9640,6 +9676,7 @@ test "behavior e2e: a fallen scatters from a fellow monster's corpse" {
     try ls.corpses.put(gpa, 3, 500);
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expect(ls.units.getPtr(2).?.x < 0); // scattered AWAY from the eastern player
+    gi.tick_count = ls.ai.get(2).?.walk_until;
     // Remove the corpse: no longer scared -> it approaches instead.
     _ = ls.corpses.remove(3);
     _ = ls.units.remove(3);
@@ -12451,6 +12488,45 @@ test "weapon combat hosted bow skills launch volleys with one ammunition charge"
             try std.testing.expectEqual(1, enemy.last_attacker);
         }
     }
+}
+
+test "weapon combat zombie must finish walking before melee and respects difficulty delay" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 9, 11, 100));
+    var m = testMonster(2, 5, 10, 100);
+    m.class_id = 5;
+    try ls.units.put(gpa, 2, m);
+    try ls.ai.put(gpa, 2, .{});
+    gi.aiThinkMonster(&ls, 2);
+    const st = ls.ai.getPtr(2).?;
+    const zombie = ls.units.getPtr(2).?;
+    try std.testing.expectEqual(6, zombie.x);
+    try std.testing.expectEqual(25, st.walk_until);
+    gi.tick_count = 24;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(0, st.next_attack_tick);
+    gi.tick_count = 25;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(40, st.next_attack_tick);
+    gi.difficulty = .hell;
+    gi.tick_count = 40;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(53, st.next_attack_tick);
+    ls.units.getPtr(1).?.x = 30;
+    gi.tick_count = 53;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(7, zombie.x);
+    try std.testing.expectEqual(71, st.walk_until);
+    gi.tick_count = 71;
+    try ls.chilled.put(gpa, 2, 150);
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(106, st.walk_until);
 }
 
 test "weapon combat visible quill attack announces secondary mode and sound" {

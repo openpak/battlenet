@@ -70,7 +70,7 @@ func checkBloodMoorWalk(t *testing.T, b []byte) {
 	for _, axis := range []int{6, 8} {
 		dst := int(binary.LittleEndian.Uint16(b[axis:]))
 		src := int(binary.LittleEndian.Uint16(b[axis+4:]))
-		if dst-src > 5 || src-dst > 5 {
+		if dst-src > 1 || src-dst > 1 {
 			t.Fatalf("oversized Blood Moor walk %d to %d", src, dst)
 		}
 	}

@@ -29,6 +29,7 @@ pub const MonsterAI = struct {
     state: State = .idle,
     next_attack_tick: u64 = 0,
     close_after_retreat: bool = false,
+    walk_until: u64 = 0,
 };
 
 /// What the host should do with this monster this tick.

@@ -31,6 +31,7 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 /// One monster's raw MonStats.txt combat columns (per difficulty [Normal,NM,Hell]).
 pub const MonCombat = struct {
     no_ratio: bool = false,
+    velocity: i32 = 0,
     // Basic ranged attacks are independent of the Skill1..8 rotation.
     property: [32]u8 = @splat(0),
     projectile: [32]u8 = @splat(0),
@@ -191,6 +192,7 @@ pub const Tables = struct {
                     .elem_max = triple(&mt, r, "El1MaxD"),
                     .elem_len = triple(&mt, r, "El1Dur"),
                     .no_ratio = mt.int(r, "noRatio") != 0,
+                    .velocity = @intCast(mt.int(r, "Velocity")),
                     .ai_name = try gpa.dupe(u8, mt.str(r, "AI")),
                     .ai_delay = triple(&mt, r, "aidel"),
                     .ai_params = ai_params,
