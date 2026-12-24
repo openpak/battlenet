@@ -916,3 +916,69 @@ func TestWeaponCombat(t *testing.T) {
 	}
 	t.Logf("axe %d, unarmed %d", armed, unarmed)
 }
+
+func TestWeaponSkillTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		class, skill byte
+	}{{"Berserk", 4, 152}, {"LifeTap", 2, 82}} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Knight", Class: uint64(tc.class), Level: 35, HP: 100, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 80, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{uint16(tc.skill): 1}})
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Quality: 2, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
+				t.Fatal("load axe")
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				x, y = uint16(readBitsLE(b, 56, 16)), uint16(readBitsLE(b, 72, 16))
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing enemy")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+			send := func(p []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(p)) }
+			snap := func() *charSnapshot {
+				s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+				if !ok {
+					t.Fatal("snapshot")
+				}
+				return s
+			}
+			if tc.skill == 152 {
+				engineClientPos(555, 1, x+50, y)
+				send(goldRequest(0x0d, 1, target))
+				if s := snap(); s.Mana != 100 || s.XP != 0 {
+					t.Fatalf("out-of-range strike %+v", s)
+				}
+			}
+			engineClientPos(555, 1, x+1, y)
+			if tc.skill == 82 {
+				send(goldRequest(0x0d, 1, target))
+			}
+			for range 4 {
+				if tc.skill == 152 {
+					send(binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16([]byte{0x0b}, x), y))
+				} else {
+					send(goldRequest(6, 1, target))
+				}
+				engineTickAll(555)
+				s := snap()
+				if s.XP > 0 {
+					if s.Mana >= 100 || tc.skill == 82 && s.HP <= 100 {
+						t.Fatalf("missing skill effect %+v", s)
+					}
+					t.Logf("HP %d mana %d XP %d", s.HP, s.Mana, s.XP)
+					return
+				}
+			}
+			t.Fatalf("no kill %+v", snap())
+		})
+	}
+}

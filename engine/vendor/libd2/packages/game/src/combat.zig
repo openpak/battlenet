@@ -123,6 +123,10 @@ pub fn rollHit(seed: *Seed, chance: i32) bool {
 /// it is added to damagepercent(25) before the str/dex bonuses.
 pub const DamageParams = struct {
     ed_percent: i32 = 0,
+    convert_to: Element = .none,
+    convert_pct: i32 = 0,
+    // Vengeance adds independent fire, cold and lightning rolls.
+    vengeance: [3]i32 = @splat(0),
     /// On-weapon / skill elemental damage rolled ALONGSIDE the physical hit (e.g. a fire-damage
     /// weapon, a Zeal that carries elemental). `.none`/0 => pure physical. Applied through the
     /// unified damage model (spell.applyResist) after the physical component.
@@ -394,6 +398,9 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
             break;
         }
     }
+    // Split before resistance. A physical immunity cannot erase magic damage.
+    const converted = if (params.convert_to == .none) 0 else applyPercent(raw, std.math.clamp(params.convert_pct, 0, 100), 100);
+    raw -= converted;
     const phys_applied = applyPhysicalFor(raw, defender) >> 8;
 
     // Elemental rider, if any: roll uniformly [min,max], resist via spell.applyResist.
@@ -406,6 +413,14 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     } else if (params.elem_element != .none and params.elem_max == params.elem_min and params.elem_min > 0) {
         const comp = applyDamageComponent(params.elem_min, params.elem_element, defender);
         elem_applied = comp.applied;
+    }
+    if (converted > 0) elem_applied += applyDamageComponent(converted >> 8, params.convert_to, defender).applied;
+    for (params.vengeance, [_]Element{ .fire, .cold, .lightning }) |pct, element| {
+        if (pct <= 0) continue;
+        const lo = @max(1, attacker.weapon.min_damage + attacker.get(.mindamage));
+        const hi = @max(lo, attacker.weapon.max_damage + attacker.get(.maxdamage));
+        const base = if (lo == hi) lo else lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo + 1))));
+        elem_applied += applyDamageComponent(applyPercent(base, pct, 100), element, defender).applied;
     }
     // Plus the attacker's own on-hit elemental damage stats (gear + Enchant/Holy Fire/etc.).
     elem_applied += onHitElementalFromStats(attacker, defender, seed);
@@ -481,6 +496,7 @@ pub const MonsterAttack = struct {
 /// read them back. HP/resists/regen are seeded by the host on their own faithful paths.
 pub fn initMonsterStats(u: *Unit, sc: montable.ScaledCombat) void {
     u.set(.armorclass, sc.armor_class);
+    u.set(.toblock, sc.to_block);
     u.set(.tohit, sc.attack_rating_a1);
     u.set(.mindamage, sc.a1_min);
     u.set(.maxdamage, sc.a1_max);

@@ -523,7 +523,7 @@ pub fn execute(
         .melee => {
             const t = target.unit orelse return .none;
             if (!t.isAlive()) return .none;
-            return .{ .melee = combat.resolveAttack(caster, t, seed, .{}) };
+            return .{ .melee = combat.resolveAttack(caster, t, seed, .{ .defender_block_factor = 0 }) };
         },
         .missile => {
             const md = missiles.byName(sd.serverMissile()) orelse return .none;

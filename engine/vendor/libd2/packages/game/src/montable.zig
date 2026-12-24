@@ -31,6 +31,7 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 /// One monster's raw MonStats.txt combat columns (per difficulty [Normal,NM,Hell]).
 pub const MonCombat = struct {
     no_ratio: bool = false,
+    drain: [3]i32 = @splat(0),
     /// MonStats.Level / Level(N) / Level(H) — the monster level indexing MonLvl.txt for a
     /// base (non-area-override) monster; callers with the area MonLvl pass that instead.
     level: [3]i32 = .{ 0, 0, 0 },
@@ -171,6 +172,7 @@ pub const Tables = struct {
                     },
                     .spawn = id_index.get(mt.str(r, "spawn")) orelse -1,
                     .level = triple(&mt, r, "Level"),
+                    .drain = triple(&mt, r, "Drain"),
                     .ac = triple(&mt, r, "AC"),
                     .a1_th = triple(&mt, r, "A1TH"),
                     .a1_min = triple(&mt, r, "A1MinD"),

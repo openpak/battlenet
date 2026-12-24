@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.17 — 2026-12-24
+
+- Resolve controller weapon targets and center curses on the selected unit.
+- Roll paired strikes per hand, apply monster blocking and split converted damage before mitigation.
+- Apply physical life and mana steal, Life Tap, Iron Maiden, Hunger and Sacrifice on landed hits.
+
 ## v0.18.16 — 2026-12-24
 
 - Use equipped weapon damage, attribute scaling and matching masteries in combat.

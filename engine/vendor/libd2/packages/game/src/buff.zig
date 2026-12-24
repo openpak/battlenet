@@ -39,6 +39,7 @@ const StatDelta = struct { id: u16, value: i32 };
 /// it added (kept so they can be subtracted on expiry / refresh).
 pub const Buff = struct {
     skill_id: u16 = 0,
+    level: i32 = 0,
     remaining: i32 = 0,
     deltas: [MAX_BUFF_STATS]StatDelta = undefined,
     n: usize = 0,
@@ -55,7 +56,7 @@ pub const BuffList = struct {
         self.remove(u, skill_id); // refresh semantics: drop the old copy before re-adding
         if (duration_frames <= 0) return;
         const slot = self.freeSlot() orelse return;
-        var b = Buff{ .skill_id = skill_id, .remaining = duration_frames, .active = true };
+        var b = Buff{ .skill_id = skill_id, .level = level, .remaining = duration_frames, .active = true };
         b.n = gatherAuraStats(skills, isc, skill_id, level, &b.deltas);
         for (b.deltas[0..b.n]) |d| u.stats.add(@fromBackingInt(d.id), d.value);
         self.buffs[slot] = b;
@@ -103,6 +104,13 @@ pub const BuffList = struct {
     }
 
     /// Whether a skill's buff is currently active (its timer hasn't run out).
+    pub fn activeLevel(self: *const BuffList, skill_id: u16) i32 {
+        for (self.buffs) |b| {
+            if (b.active and b.skill_id == skill_id) return b.level;
+        }
+        return 0;
+    }
+
     pub fn isActive(self: *const BuffList, skill_id: u16) bool {
         for (self.buffs) |b| {
             if (b.active and b.skill_id == skill_id) return true;

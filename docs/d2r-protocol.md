@@ -1064,6 +1064,32 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Weapon skills and recovery in v0.18.17
+
+C2S 0x05 and 0x0C resolve weapon strikes to a living hostile near the
+aim point. Entity casts (0x06 and 0x0D) carry the selected unit's current
+position into area effects, including curses. Both weapon paths check
+reach and line of sight before charging mana. Adjacent units have no
+intervening cell. The hosted reach limits of 14 subtiles for melee and
+40 for ranged or closing attacks are approximations.
+
+Double Swing, Frenzy, Double Throw and Dragon Claw require a suitable pair
+and roll each weapon separately. Weapon damage, attack rating and drain
+modifiers on the opposite hand are excluded from that strike. Multi-hit
+attacks stop at death. Monster block uses MonStats ToBlock by difficulty.
+Berserk, Concentrate and Frenzy split magic damage before physical
+mitigation. Vengeance adds three independently resisted elements.
+Power Strike and Fire Claws add their elemental hit on contact.
+
+Only physical damage up to remaining life counts toward ordinary life and
+mana steal. Apply DifficultyLevels divisors and the target's MonStats Drain
+column. Life Tap adds its own recovery while active. Iron Maiden returns
+melee damage until expiry or replacement. Hunger uses calc2 and calc3 for
+recovery. Sacrifice charges calc2 percent of the physical damage dealt.
+Tests cover immunity, expiry, weapon swaps, a socketed Amn rune, adjacent
+ground casts and entity-targeted Life Tap. Attack animation timing,
+multi-target distribution and finisher sequencing still need comparison.
+
 ### Hosted weapon combat in v0.18.16
 
 Hosted attacks read the active weapon from body slots 4 and 5. Weapons.txt
