@@ -32,17 +32,13 @@ pub const MonsterCaster = struct {
         return null;
     }
 
-    /// Like pickCastable, but begins scanning from `offset` (wrapping), so a caller that advances
-    /// `offset` after each cast cycles through ALL of the monster's damaging skills in turn — the
-    /// multi-skill rotation the act bosses (and any multi-cast monster) use instead of spamming one
-    /// spell. Returns the chosen Skills id, or null when it has no damaging skill.
-    pub fn pickCastableRotating(self: MonsterCaster, skills: *const Skills, offset: usize) ?u16 {
-        if (self.count == 0) return null;
-        var i: usize = 0;
-        while (i < self.count) : (i += 1) {
-            const id = self.ids[(offset + i) % self.count];
-            const k = (skills.byId(id) orelse continue).kind();
-            if (k == .missile or k == .direct) return id;
+    /// Return the slot so the next search starts after the actual cast,
+    /// even when the intervening assignments are passive or utility skills.
+    pub fn nextCastSlot(self: *const MonsterCaster, skills: *const Skills, offset: usize) ?usize {
+        for (0..self.count) |i| {
+            const slot = (offset + i) % self.count;
+            const k = (skills.byId(self.ids[slot]) orelse continue).kind();
+            if (k == .missile or k == .direct) return slot;
         }
         return null;
     }

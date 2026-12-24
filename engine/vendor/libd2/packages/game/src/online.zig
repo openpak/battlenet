@@ -146,9 +146,33 @@ pub fn hirePrice(act: u8, difficulty: usize) u32 {
     const prices = hirePrices[act + 1];
     return if (prices[difficulty] != 0) prices[difficulty] else prices[0];
 }
+// Hosted games use Resurrected 2.4 rules over the classic Skills.txt data.
+// A game tick is one frame (25 Hz).
+pub fn castDelay(id: u16, classic: i32) u64 {
+    return switch (id) {
+        25, 229, 257 => 25, // Plague Javelin, Molten Boulder, Blade Sentinel
+        27, 32, 268, 279 => 15, // Immolation Arrow, Valkyrie, Shadows
+        121 => 10, // Fist of the Heavens
+        62, 249, 250, 275 => 0, // Hydra, Armageddon, Hurricane, Dragon Flight
+        else => @intCast(@max(0, classic)),
+    };
+}
+
+pub fn castMana(id: u16, rank: i32, classic: i32) i32 {
+    // Match manaCostAt's whole-point rounding after scaling.
+    return switch (id) {
+        7 => 3, // Fire Arrow
+        16 => 5 + @divTrunc(rank - 1, 4),
+        27 => 6 + @divTrunc(rank - 1, 4),
+        31 => 9 + @divTrunc(rank - 1, 4),
+        else => @max(0, classic),
+    };
+}
+
 pub fn canLearn(book: anytype, id: u16, level: i32) bool {
     if (id >= training.len or level < training[id].level + book.get(id)) return false;
     for (training[id].requires) |req| {
+        if (id == 249 and req == 250) continue; // Armageddon no longer requires Hurricane.
         if (req != 0 and book.get(req) == 0) return false;
     }
     return true;

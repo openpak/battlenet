@@ -206,7 +206,7 @@ pub const Client = struct {
     corpse_y: i32 = 0,
     corpse_visible: bool = false,
     mana_fraction: i64 = 0,
-    next_cast: u64 = 0,
+    next_cast: [sim.skill.MAX_SKILLS]u64 = @splat(0),
     sequence: ?StrikeSequence = null,
     light_phase: u8 = 255,
     pickup_target: u32 = 0,
@@ -1155,7 +1155,10 @@ pub const GameInstance = struct {
         // continuously via the room unit lists; we reconcile once and then keep it true within the
         // tick by settling each unit as it moves.
         var lit = self.levels.valueIterator();
-        while (lit.next()) |lp| lp.*.syncOccupancy(self.gpa);
+        while (lit.next()) |lp| {
+            self.expireHeads(lp.*);
+            lp.*.syncOccupancy(self.gpa);
+        }
         lit = self.levels.valueIterator();
         while (lit.next()) |lp| self.initNewRooms(lp.*); //        InitNewRooms            @0x52d160
         lit = self.levels.valueIterator();
@@ -2799,7 +2802,7 @@ pub const GameInstance = struct {
                 const hit = sim.skill.castDirectElemental(sk, c.skillBook(sk), pd.skill_id, pd.level, tu, &self.combat_seed);
                 const sd = sk.byId(pd.skill_id) orelse return;
                 if (hit.applied <= 0) return;
-                var dot = sim.skill.poisonOverTime(hit, sd.e_len);
+                var dot = sim.skill.poisonOverTime(hit, sd.duration(pd.level));
                 dot.owner = c.player_guid;
                 ls.poison_dots.put(self.gpa, pd.target_guid, dot) catch {};
             },
@@ -2983,7 +2986,11 @@ pub const GameInstance = struct {
                         }
                     }
                 }
-                if (id == 26) {
+                if (id == 26 and c.learned != null) {
+                    // Strafe uses full weapon damage. Recompute from the base on every arrow.
+                    params.bonus_ar += 30 + 9 * (@as(i32, lvl) - 1);
+                    params.ed_percent += 5 * @as(i32, book.get(12)) + 10 * @as(i32, book.get(22));
+                } else if (id == 26) {
                     const row = sk.rowById(id) orelse return;
                     params.source_damage = sk.table.getInt(i32, row, "SrcDam") orelse 128;
                 }
@@ -3027,7 +3034,7 @@ pub const GameInstance = struct {
                     const cdiff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
                     _ = sim.skill.castStaticFieldArea(sk, book, ea.level, ea.x, ea.y, ea.radius, cdiff, tgts.items, c.player_guid);
                 } else {
-                    _ = sim.skill.castAreaOwned(sk, book, ea.skill_id, ea.level, ea.x, ea.y, ea.radius, tgts.items, &self.combat_seed, c.player_guid);
+                    _ = sim.skill.castAreaOwned(sk, book, ea.skill_id, ea.level, ea.x, ea.y, ea.radius, tgts.items, &self.combat_seed, c.player_guid, .{ .gpa = self.gpa, .dots = &ls.poison_dots });
                 }
             },
             .ground_effect => |g| {
@@ -3053,9 +3060,14 @@ pub const GameInstance = struct {
                         c.golem_guid = self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch 0;
                     },
                     .pet, .trap, .hydra_head => {
-                        if (s.kind == .pet or s.kind == .trap) enforcePetCap(ls, c.player_guid, pet_class, s.count);
+                        // Six Hydras per owner, each summoned as three consecutive heads.
+                        const cap = if (s.kind == .hydra_head) @as(i32, 6 * 3) else s.count;
+                        enforcePetCap(ls, c.player_guid, pet_class, cap);
                         if (self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch null) |g| {
-                            if (s.kind == .trap or s.kind == .hydra_head) ls.stationary.put(self.gpa, g, {}) catch {};
+                            if (s.kind == .trap or s.kind == .hydra_head) {
+                                const end = if (s.kind == .hydra_head) self.tick_count + @as(u64, @intCast(@max(1, self.skills.?.param(62, 1)))) else 0;
+                                ls.stationary.put(self.gpa, g, end) catch removePet(ls, g);
+                            }
                         }
                     },
                 }
@@ -3488,6 +3500,7 @@ pub const GameInstance = struct {
     fn strikeReach(self: *GameInstance, c: *Client, id: u16) ?i32 {
         const melee = 14;
         const ranged = 40;
+        if (id == 73) return melee; // Poison Dagger
         if (id == 26) return @max(1, self.skills.?.param(id, 5));
         if (id == 0) {
             if (self.item_tables) |*tables| {
@@ -3688,13 +3701,14 @@ pub const GameInstance = struct {
             if (skill_id >= 6) {
                 const skill = self.skills.?.byId(skill_id) orelse return;
                 if (skill.kind() == .passive) return;
-                if (skill.delay > 0 and self.tick_count < c.next_cast) return;
+                if (self.tick_count < c.next_cast[skill_id]) return;
                 if (skill.kind() != .teleport and !skill.is_aura) {
-                    const cost = @max(0, skill.manaCostAt(book.get(skill_id)));
+                    const rank = book.get(skill_id);
+                    const cost = online.castMana(skill_id, rank, skill.manaCostAt(rank));
                     if (caster.get(.mana) < cost) return;
                     caster.set(.mana, caster.get(.mana) - cost);
                 }
-                if (skill.delay > 0) c.next_cast = self.tick_count + @as(u64, @intCast(skill.delay));
+                c.next_cast[skill_id] = self.tick_count + online.castDelay(skill_id, skill.delay);
             }
         }
         if (self.utilitySkill(c, ls, skill_id, target)) return;
@@ -4428,11 +4442,22 @@ pub const GameInstance = struct {
                 if (oldest == 0 or e.key_ptr.* < oldest) oldest = e.key_ptr.*;
             }
         }
-        if (count >= cap and oldest != 0) {
-            _ = ls.units.remove(oldest);
-            _ = ls.ai.remove(oldest);
-            _ = ls.poison_dots.remove(oldest);
-            _ = ls.stationary.remove(oldest);
+        if (count >= cap and oldest != 0) removePet(ls, oldest);
+    }
+
+    fn removePet(ls: *LevelState, guid: u32) void {
+        _ = ls.units.remove(guid);
+        _ = ls.ai.remove(guid);
+        _ = ls.poison_dots.remove(guid);
+        _ = ls.cast_rotation.remove(guid);
+        _ = ls.stationary.remove(guid);
+    }
+
+    fn expireHeads(self: *GameInstance, ls: *LevelState) void {
+        var it = ls.stationary.iterator();
+        while (it.next()) |entry| {
+            const end = entry.value_ptr.*;
+            if (end != 0 and self.tick_count >= end) removePet(ls, entry.key_ptr.*);
         }
     }
 
@@ -5264,26 +5289,24 @@ pub const GameInstance = struct {
         // Rotate through the monster's damaging skills: multi-skill casters (act bosses, Succubus, ...)
         // cycle Skill1..N across casts instead of spamming the first. Single-skill monsters are unaffected.
         const rot = ls.cast_rotation.get(m.unit_id) orelse 0;
-        const cast_id = mc.pickCastableRotating(&self.skills.?, rot) orelse return false; // melee-only monster
+        const slot = mc.nextCastSlot(&self.skills.?, rot) orelse return false;
+        const cast_id = mc.ids[slot];
+        const lvl = mc.levels[slot];
         const dx = t.x - m.x;
         const dy = t.y - m.y;
         if (dx * dx + dy * dy > MONSTER_CAST_RANGE * MONSTER_CAST_RANGE or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
         // Committed to a cast this tick — advance the rotation so the next cast picks the next skill.
-        ls.cast_rotation.put(self.gpa, m.unit_id, rot + 1) catch {};
+        ls.cast_rotation.put(self.gpa, m.unit_id, (slot + 1) % mc.count) catch {};
 
         // A monster's DIRECT-AoE cast (nova / meteor / blizzard — EType, no missile) splashes onto every
         // player + pet within MONSTER_AOE_RADIUS of the target, re-resolving the element per victim — not
-        // just the primary target. (Missile / single-hit casts fall through to monsterCast below.)
+        // just the primary target. (Missile / single-hit casts fall through to cast below.)
         if (self.skills.?.byId(cast_id)) |csd| {
             // Monster missile-RING skills (srvdofunc 99 = FireMissileRing8Dir, 106 = ring-on-target):
             // fire the srvmissilea in 8 directions from the caster; faction targeting lands them on the
             // player + pets (the recon's optional second inner ring is a refinement).
             if (csd.doFunc() == .fire_missile_ring8_dir or csd.doFunc() == .fire_missile_ring_on_target) {
                 var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
-                var lvl: i32 = 1;
-                for (mc.ids[0..mc.count], 0..) |id, i| {
-                    if (id == cast_id) lvl = mc.levels[i];
-                }
                 const cst = sim.skill.castElemental(&self.skills.?, mc.book, cast_id, lvl, &syn);
                 var ring: [8]sim.Missile = undefined;
                 const n = sim.skill.castRadialMissiles(&self.skills.?, &self.missile_data.?, if (m.isPet()) m.owner_id else m.unit_id, cast_id, m.x, m.y, 8, cst, &ring);
@@ -5295,40 +5318,26 @@ pub const GameInstance = struct {
                 return true;
             }
             if (csd.kind() == .direct) {
-                var lvl: i32 = 1;
-                for (mc.ids[0..mc.count], 0..) |id, i| {
-                    if (id == cast_id) lvl = mc.levels[i];
-                }
                 var tgts: std.ArrayListUnmanaged(*sim.Unit) = .empty;
                 defer tgts.deinit(self.gpa);
                 var it = ls.units.valueIterator();
                 while (it.next()) |u| {
                     if (sim.select.isEnemyOfCaster(m, u)) tgts.append(self.gpa, u) catch {};
                 }
-                _ = sim.skill.castAreaOwned(&self.skills.?, mc.book, cast_id, lvl, t.x, t.y, MONSTER_AOE_RADIUS, tgts.items, &self.combat_seed, if (m.isPet()) m.owner_id else m.unit_id);
+                _ = sim.skill.castAreaOwned(&self.skills.?, mc.book, cast_id, lvl, t.x, t.y, MONSTER_AOE_RADIUS, tgts.items, &self.combat_seed, if (m.isPet()) m.owner_id else m.unit_id, .{ .gpa = self.gpa, .dots = &ls.poison_dots });
                 return true;
             }
         }
 
-        const out = sim.skill.monsterCast(&self.skills.?, &self.missile_data.?, m, mc, t, &self.combat_seed);
-        switch (out) {
-            .none => return false,
-            .missile => |mm| {
-                var x = mm;
-                x.guid = self.allocGuid();
-                // A pet's cast is owned by its master, so the bolt is owner-safe versus the player and
-                // ALL of its minions (Missile.canHit skips units whose owner_id matches the missile's).
-                if (m.isPet()) x.owner_id = m.owner_id;
-                ls.missiles.append(self.gpa, x) catch {};
-                return true;
-            },
-            else => {
-                const before = t.life();
-                _ = sim.skill.applyOutcome(out, t);
-                if (t.life() < before) t.last_attacker = if (m.isPet()) m.owner_id else m.unit_id;
-                return true;
-            },
-        }
+        var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+        const cast = sim.skill.castElemental(&self.skills.?, mc.book, cast_id, lvl, &syn);
+        const out = sim.skill.cast(&self.skills.?, &self.missile_data.?, m, cast_id, .{ .unit = t }, cast);
+        if (out != .missile) return false;
+        var bolt = out.missile;
+        bolt.guid = self.allocGuid();
+        if (m.isPet()) bolt.owner_id = m.owner_id;
+        ls.missiles.append(self.gpa, bolt) catch return false;
+        return true;
     }
 
     /// Tick every active poison DoT one frame across all levels: deal its `per_frame` to the poisoned
@@ -5440,7 +5449,7 @@ pub const GameInstance = struct {
                             while (it2.next()) |u| {
                                 if (sim.select.isHostileMonster(u)) tgts.append(self.gpa, u) catch {};
                             }
-                            _ = sim.skill.castAreaOwned(sk, book, c.active_aura, lvl, caster.x, caster.y, radius, tgts.items, &self.combat_seed, c.player_guid);
+                            _ = sim.skill.castAreaOwned(sk, book, c.active_aura, lvl, caster.x, caster.y, radius, tgts.items, &self.combat_seed, c.player_guid, .{ .gpa = self.gpa, .dots = &ls.poison_dots });
                         }
                     }
                 }
@@ -9702,7 +9711,16 @@ fn worldActivity(ls: *LevelState, c: *Client) u64 {
     return a;
 }
 
+fn loadTestMapData() !void {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const data = @import("d2-data");
+    @import("d2-drlg").ds1_data.bytes = data.blob("ds1_blob.bin");
+    @import("d2-formats").dt1_data.bytes = data.blob("dt1_blob.bin");
+    try std.testing.expect(@import("d2-drlg").ds1_data.bytes.len > 0 and @import("d2-formats").dt1_data.bytes.len > 0);
+}
+
 test "srvdofunc coverage: every player active skill produces an observable server effect" {
+    try loadTestMapData();
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
     gi.setLevel(8); // Blood Moor — a non-town level (Hydra / golem-at-cursor refuse town)
@@ -9740,6 +9758,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         if (sd.is_passive) continue; // passives are always-on, never actively "cast"
         if (sd.doFunc() == .use_scroll_or_book) continue; // Town Portal / Identify book: client warp/reveal utility
 
+        c.sequence = null; // Independent casts share no pending follow-up strikes.
         if (sd.is_aura) { // an aura cast makes it the active aura (tickAuras applies it each frame)
             gi.castSkill(c, ls, id, .{ .guid = 9001, .x = mx, .y = my });
             if (c.active_aura != id) unhandled.append(gpa, name) catch {};
@@ -9808,6 +9827,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
 }
 
 test "srvmissilea delivery: Inferno/Chain Lightning/Thunder Storm/Firestorm spawn their real missile" {
+    try loadTestMapData();
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
     gi.setLevel(8);
@@ -9836,6 +9856,82 @@ test "srvmissilea delivery: Inferno/Chain Lightning/Thunder Storm/Firestorm spaw
         const before = ls.units.count();
         gi.castSkill(c, ls, hid, .{ .x = mx, .y = my });
         try std.testing.expectEqual(before + 3, ls.units.count());
+        for (0..6) |_| gi.castSkill(c, ls, hid, .{ .x = mx, .y = my });
+        try std.testing.expectEqual(before + 18, ls.units.count());
+        try std.testing.expectEqual(@as(usize, 18), ls.stationary.count());
+        gi.tick_count += 249;
+        gi.expireHeads(ls);
+        try std.testing.expectEqual(before + 18, ls.units.count());
+        gi.tick_count += 1;
+        gi.expireHeads(ls);
+        try std.testing.expectEqual(before, ls.units.count());
+        try std.testing.expectEqual(@as(usize, 0), ls.stationary.count());
+    }
+}
+
+test "hosted casting rotates projectiles past non-damaging skills" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var m = testMonster(10, 1, 1, 100);
+    var player = testPlayer(1, 100, 1, 100);
+    const mc = sim.skill.resolveMonsterCaster(&gi.skills.?, &.{
+        .{ .name = "Fire Bolt", .mode = "SC", .level = 1 },
+        .{ .name = "Warmth", .mode = "SC", .level = 1 },
+        .{ .name = "Ice Bolt", .mode = "SC", .level = 3 },
+    });
+    try gi.monster_casters.put(gpa, 0, mc);
+    try std.testing.expect(!gi.tryMonsterCast(&ls, &m, &player));
+    player.x = 5;
+    for ([_]u16{ 36, 39, 36, 39 }, 0..) |id, i| {
+        try std.testing.expect(gi.tryMonsterCast(&ls, &m, &player));
+        const bolt = ls.missiles.items[i];
+        const expected = gi.missile_data.?.byName(gi.skills.?.byId(id).?.serverMissile()).?;
+        try std.testing.expectEqual(expected.id, bolt.id);
+        try std.testing.expectEqual(mc.book.get(id), bolt.elem_cast.?.skill_level);
+    }
+}
+
+test "hosted casting preserves fractional Poison Dagger damage" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    var sk = try sim.Skills.load(std.testing.allocator);
+    defer sk.deinit();
+    var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+    const cast = sim.skill.castElemental(&sk, .{}, 73, 1, &syn);
+    try std.testing.expectEqual(50, cast.e_len);
+    try std.testing.expectEqual(7, cast.damage().min);
+    try std.testing.expectEqual(15, cast.damage().max);
+    try std.testing.expectEqual(240, sk.byId(73).?.duration(20));
+
+    const gpa = std.testing.allocator;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 12, testMonster(12, 1, 1, 1000));
+    const u = ls.units.getPtr(12).?;
+    var seed = sim.Seed.fromValue(7);
+    _ = sim.skill.castAreaOwned(&sk, .{}, 92, 1, 1, 1, 2, &.{u}, &seed, 9, .{ .gpa = gpa, .dots = &ls.poison_dots });
+    try std.testing.expectEqual(1000, u.life());
+    const dot = ls.poison_dots.get(12).?;
+    for (0..50) |_| ls.tickPoison();
+    try std.testing.expectEqual(1000 - dot.total, u.life());
+    try std.testing.expectEqual(9, u.last_attacker);
+    try std.testing.expect(!ls.poison_dots.contains(12));
+}
+
+test "hosted casting uses per-skill delays and whole mana after scaling" {
+    for ([_]u16{ 25, 229, 257 }) |id| try std.testing.expectEqual(25, online.castDelay(id, 100));
+    for ([_]u16{ 27, 32, 268, 279 }) |id| try std.testing.expectEqual(15, online.castDelay(id, 150));
+    for ([_]u16{ 62, 249, 250, 275 }) |id| try std.testing.expectEqual(0, online.castDelay(id, 150));
+    try std.testing.expectEqual(10, online.castDelay(121, 25));
+    try std.testing.expectEqual(45, online.castDelay(59, 45));
+    try std.testing.expectEqual(3, online.castMana(7, 20, 5));
+    for ([_]u16{ 16, 27, 31 }, [_]i32{ 5, 6, 9 }) |id, base| {
+        try std.testing.expectEqual(base, online.castMana(id, 4, base + 1));
+        try std.testing.expectEqual(base + 1, online.castMana(id, 5, base + 2));
     }
 }
 

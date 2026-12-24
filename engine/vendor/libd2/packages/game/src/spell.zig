@@ -187,8 +187,11 @@ pub const Cast = struct {
     ///   out = base * (1000 + Σlev*permille) / 1000 * (100 + mastery%) / 100
     /// Cold Mastery is deliberately absent here — it pierces resist, it does not add damage.
     pub fn damage(self: Cast) struct { min: i32, max: i32 } {
-        const base_min = self.dmg.minAt(self.skill_level);
-        const base_max = self.dmg.maxAt(self.skill_level);
+        // Poison rows hold a rate in 1/256 HP per frame. Rounding the
+        // rate to whole points first erases low-rank poison entirely.
+        const frames: i64 = if (self.dmg.etype == .poison) @max(1, self.e_len) else 1;
+        const base_min: i32 = @intCast((self.dmg.min256(self.skill_level) * frames) >> 8);
+        const base_max: i32 = @intCast((self.dmg.max256(self.skill_level) * frames) >> 8);
 
         var syn_permille: i64 = 1000;
         for (self.synergies) |s| syn_permille += @as(i64, s.skill_level) * s.permille;

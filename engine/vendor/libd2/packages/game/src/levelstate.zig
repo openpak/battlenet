@@ -165,7 +165,8 @@ pub const LevelState = struct {
     /// Guids of STATIONARY pets — Assassin trap sentries (Lightning/Death/Inferno/... Sentry). They
     /// spawn as summons (their sentry monster carries the fire skill) but, unlike a following pet, they
     /// never move: they just fire their skill at any hostile monster that comes into cast range.
-    stationary: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Value is the expiry frame for a Hydra head, zero for sentries.
+    stationary: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Monsters currently FEARED (guid -> end_frame). A feared monster flees directly away from the
     /// nearest player instead of attacking, until its timer runs out. Applied by Grim Ward / Howl / the
     /// Terror curse.
@@ -445,7 +446,7 @@ pub const LevelState = struct {
                     u.setLife(@max(0, u.life() - (damage >> 8)));
                 }
             }
-            if (ge.fire256 == 0) _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner);
+            if (ge.fire256 == 0) _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner, .{ .gpa = gpa, .dots = &self.poison_dots });
             i += 1;
         }
     }

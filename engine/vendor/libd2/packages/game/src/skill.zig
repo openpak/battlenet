@@ -61,11 +61,19 @@ pub const SkillData = struct {
     dmg: spell.ElementalDamage = .{},
     /// ELen — the effect duration column (cold-length etc.); carried for completeness.
     e_len: i32 = 0,
+    e_len_lev: [3]i32 = @splat(0),
+
     /// Structural classification columns (Skills.txt): `aura`=1, a non-empty `passivestate`, and a
     /// non-empty `summon` mark aura / passive / summon skills respectively.
     is_aura: bool = false,
     is_passive: bool = false,
     is_summon: bool = false,
+    pub fn duration(self: SkillData, level: i32) i32 {
+        const n: i32 = @max(0, level - 1);
+        return self.e_len + @min(n, 7) * self.e_len_lev[0] +
+            std.math.clamp(n - 7, 0, 8) * self.e_len_lev[1] + @max(0, n - 15) * self.e_len_lev[2];
+    }
+
     /// mana at level 1 minus manashift/lvlmana scaling reduced to the base per-cast cost. For
     /// Teleport this is the flat `mana` column (24); D2's per-level mana scaling barely moves it.
     /// Exposed so the host can gate a cast on the caster's mana pool.
@@ -189,6 +197,11 @@ pub const Skills = struct {
                 .hit_shift = t.getInt(i32, row, "HitShift") orelse 0,
             },
             .e_len = t.getInt(i32, row, "ELen") orelse 0,
+            .e_len_lev = .{
+                t.getInt(i32, row, "ELevLen1") orelse 0,
+                t.getInt(i32, row, "ELevLen2") orelse 0,
+                t.getInt(i32, row, "ELevLen3") orelse 0,
+            },
             .is_aura = (t.getInt(i32, row, "aura") orelse 0) != 0,
             .is_passive = t.get(row, "passivestate").len != 0,
             .is_summon = t.get(row, "summon").len != 0,
@@ -481,7 +494,7 @@ pub fn castElemental(skills: *const Skills, book: SkillBook, skill_id: u16, effe
         kind = m.kind;
     }
     var out = buildElementalCast(skills, skill_id, effective_level, book, mastery_id, kind, syn_out);
-    out.e_len = sd.e_len; // carry the poison/effect length so a poison missile can DoT on hit
+    out.e_len = sd.duration(effective_level); // carry the poison/effect length so a poison missile can DoT on hit
     return out;
 }
 
@@ -766,10 +779,15 @@ pub fn applyAuraTo(skills: *const Skills, u: *Unit, aura_id: u16, aura_level: i3
 /// (from the skill's area param). Returns how many units were hit. Pure combat math; mutates only the
 /// units it hits.
 pub fn castDirectAreaElemental(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed) usize {
-    return castAreaOwned(skills, book, skill_id, effective_level, cx, cy, radius, targets, seed, 0);
+    return castAreaOwned(skills, book, skill_id, effective_level, cx, cy, radius, targets, seed, 0, null);
 }
 
-pub fn castAreaOwned(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed, owner: u32) usize {
+pub const PoisonSink = struct {
+    gpa: std.mem.Allocator,
+    dots: *std.AutoHashMapUnmanaged(u32, PoisonDot),
+};
+
+pub fn castAreaOwned(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed, owner: u32, poison: ?PoisonSink) usize {
     var syn: [spell.MAX_SYNERGIES]spell.Synergy = undefined;
     const c = castElemental(skills, book, skill_id, effective_level, &syn);
     const r2: i64 = @as(i64, radius) * radius;
@@ -780,6 +798,15 @@ pub fn castAreaOwned(skills: *const Skills, book: SkillBook, skill_id: u16, effe
         const dy: i64 = t.y - cy;
         if (dx * dx + dy * dy > r2) continue; // outside the ring
         const hit = resolveElementalVsUnit(c, t, seed);
+        if (hit.element == .poison and c.e_len > 1 and poison != null) {
+            if (hit.applied > 0) {
+                var dot = poisonOverTime(hit, c.e_len);
+                dot.owner = owner;
+                poison.?.dots.put(poison.?.gpa, t.unit_id, dot) catch continue;
+            }
+            hits += 1;
+            continue;
+        }
         const before = t.life();
         applyElementalHit(hit, t);
         if (owner != 0 and t.life() < before) t.last_attacker = owner;

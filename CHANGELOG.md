@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.26 — 2026-12-24
+
+- Track casting delays independently, expire Hydra heads and update
+  Amazon skills and the Armageddon prerequisite.
+- Preserve low-rank poison damage and fire the selected monster projectile
+  at its assigned level.
+
 ## v0.18.25 — 2026-12-24
 
 - Apply controller sorting, belt refill and two-handed weapon exchanges

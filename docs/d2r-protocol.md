@@ -1065,6 +1065,37 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Casting and monster skills in v0.18.26
+
+The hosted engine applies [Resurrected 2.4 changes](https://news.blizzard.com/en-us/article/23788293/diablo-ii-resurrected-patch-2-4-ladder-now-live)
+over the classic skill data. Each player tracks the next allowed game
+frame per skill. A rejected repeat leaves both mana and the deadline
+unchanged. At 25 frames per second the overrides are
+
+| Skill IDs | Frames |
+| --- | ---: |
+| 25, 229, 257 | 25 |
+| 27, 32, 268, 279 | 15 |
+| 121 | 10 |
+| 62, 249, 250, 275 | 0 |
+
+Other delays come from Skills.txt. These deadlines do not model animation
+breakpoints. Hydra heads expire after Param1 frames (250). The engine
+retains at most 18 live heads per owner per level. Armageddon requires
+Volcano and drops the Hurricane prerequisite.
+
+Strafe uses full source damage and applies attack rating and physical
+synergies on each arrow. Fire Arrow costs three mana. Exploding Arrow,
+Immolation Arrow and Freezing Arrow gain one quarter mana per rank,
+rounded down after scaling. Poison uses the fixed-point rate over the
+rank-dependent duration before converting to whole damage.
+
+Monster casts advance past the chosen skill slot, skipping utility
+assignments. The projectile uses that slot's skill and rank. The combat
+test suite checks projectile IDs, poison totals, Hydra expiry and active
+skill effects using the runtime data directory. An observed effect alone
+does not establish the exact animation or damage of every skill.
+
 ### Controller inventory batches in v0.18.25
 
 The gateway forwards these Switch commands intact to the hosted engine
