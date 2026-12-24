@@ -1064,6 +1064,30 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+
+### Town services and item identity in v0.18.19
+
+Opening a conversation requires a living player within 24 subtiles on
+each axis. Trade, repair, hire and revival recheck the active NPC in the
+current town. An out-of-range request invalidates the dialog and offers.
+A fresh shop menu issues new offer GUIDs.
+
+Switch 0x35 selects a carried or equipped item by GUID. The all-ones
+sentinel selects equipped items only. Charsi, Fara, Hratli, Halbu and
+Larzuk skip ethereal, indestructible and unworn items. The engine prices
+the eligible set before charging and refreshes only that set. An empty
+selection or failed payment returns 0x2a with result 0x0c.
+
+Normal equipment offers cap item level at 12, 20, 28, 36 and 45 by act.
+Magic offers check the merchant's MagicLvl column. Stackable stock uses
+spawnstack. The shop still samples at most five weapons and five armor
+pieces in addition to the six supplies.
+
+The saved automagic ID indexes AutoMagic.txt for generation, stats and
+valuation. The item writer emits the optional 11-bit automagic ID, the
+three rare or crafted prefix and suffix pairs, and the zero-based subtype
+for low and superior quality. Existing save field positions are unchanged.
+
 ### Follow-up strikes and finishers in v0.18.18
 
 Multi-hit casts charge mana once. The initial hit resolves immediately.

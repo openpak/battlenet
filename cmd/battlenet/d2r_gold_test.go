@@ -103,6 +103,7 @@ func TestStashPayment(t *testing.T) {
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
 			npc = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
 		}
 	}
 	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, npc)))
@@ -139,6 +140,7 @@ func TestGambleRefresh(t *testing.T) {
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 147 {
 			gheed = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
 		}
 	}
 	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
@@ -199,5 +201,129 @@ func TestLegacyGold(t *testing.T) {
 				t.Fatalf("bad frame %x", op)
 			}
 		}
+	}
+}
+
+func TestRepairBackpackAndDistance(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Repairs", Level: 10, Gold: 1, StashGold: 3, StarterReceived: true})
+	var smith uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 154 {
+			smith = binary.LittleEndian.Uint32(b[1:])
+			x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+		}
+	}
+	if smith == 0 || !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "qui", Quality: 2, ItemLevel: 1, Wear: 4},
+		{Code: "qui", Quality: 2, ItemLevel: 1, Wear: 4, Container: 1, BodyLoc: 3, Ethereal: true},
+	}, nil) {
+		t.Fatal("setup")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing backpack item")
+	}
+	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+	talk := func() { send(goldRequest(0x2f, smith)) }
+	repair := func(item uint32, want byte) {
+		t.Helper()
+		req := make([]byte, 16)
+		req[0] = 0x35
+		binary.LittleEndian.PutUint32(req[4:], smith)
+		binary.LittleEndian.PutUint32(req[12:], item)
+		send(req)
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x2a && binary.LittleEndian.Uint32(b[7:]) == item {
+				if b[2] != want {
+					t.Fatalf("repair %d status %d want %d", item, b[2], want)
+				}
+				return
+			}
+		}
+		t.Fatal("missing repair result")
+	}
+	engineClientPos(555, 1, x+1, y)
+	talk()
+	repair(0xffffffff, 12)
+	repair(id+999, 12)
+	engineClientPos(555, 1, x+40, y)
+	repair(id, 12)
+	talk()
+	engineClientPos(555, 1, x+1, y)
+	repair(id, 12)
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 1 || s.StashGold != 3 {
+		t.Fatalf("invalid repair charge %+v", s)
+	}
+	talk()
+	repair(id, 0)
+	repair(id, 12)
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 0 || s.StashGold != 0 {
+		t.Fatalf("repair balance %+v", s)
+	}
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 2 {
+		t.Fatal(items)
+	}
+	for _, it := range items {
+		if it.Ethereal && it.Wear != 4 || !it.Ethereal && it.Wear != 0 {
+			t.Fatal(it)
+		}
+	}
+}
+
+func TestVendorDistanceAndTome(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Books", Level: 10, Gold: 500, StarterReceived: true})
+	var id uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
+			id = binary.LittleEndian.Uint32(b[1:])
+			x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+		}
+	}
+	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+	open := func() uint32 {
+		t.Helper()
+		send(goldRequest(0x2f, id))
+		send(goldRequest(0x38, 1, id))
+		var offers []uint32
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9c && b[1] == 11 {
+				offers = append(offers, binary.LittleEndian.Uint32(b[4:]))
+			}
+		}
+		if len(offers) < 6 {
+			t.Fatal(offers)
+		}
+		return offers[4]
+	}
+	buy := func(offer uint32) {
+		req := make([]byte, 24)
+		req[0] = 0x32
+		binary.LittleEndian.PutUint32(req[5:], offer)
+		binary.LittleEndian.PutUint32(req[9:], id)
+		send(req)
+	}
+	engineClientPos(555, 1, x+1, y)
+	stale := open()
+	engineClientPos(555, 1, x+40, y)
+	buy(stale)
+	engineClientPos(555, 1, x+1, y)
+	buy(stale)
+	fresh := open()
+	buy(stale)
+	buy(fresh)
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 1 || items[0].Code != "tbk" || items[0].Quantity != 5 {
+		t.Fatal(items)
+	}
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 250 {
+		t.Fatalf("book charge %+v", s)
 	}
 }

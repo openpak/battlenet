@@ -404,12 +404,12 @@ pub fn rollMagicPrefixSuffix(gpa: std.mem.Allocator, seed: *rng.Seed, t: *const 
 
 /// The automagic affix: for an expansion item whose base carries an `auto prefix` group, the tail of
 /// ITEM_ApplyQualityAndAffixes rolls one extra prefix restricted to that group (forced — no 50% gate).
-/// Returns the 1-based MagicPrefix row, or 0.
+/// Returns the 1-based AutoMagic row, or 0.
 pub fn rollAutoPrefix(gpa: std.mem.Allocator, seed: *rng.Seed, t: *const tables.Tables, ctx: AffixCtx, auto_group: i32) !u16 {
     if (auto_group == 0) return 0;
     var actx = ctx;
     actx.used_groups = &.{};
-    const tbl = &t.magic_prefix;
+    const tbl = &t.auto_magic;
 
     var pool: std.ArrayListUnmanaged(Cand) = .empty;
     defer pool.deinit(gpa);

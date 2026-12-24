@@ -15,6 +15,7 @@ pub const Tables = struct {
     weapons: txt.Table,
     armor: txt.Table,
     misc: txt.Table,
+    auto_magic: txt.Table,
     magic_prefix: txt.Table,
     magic_suffix: txt.Table,
     rare_prefix: txt.Table,
@@ -75,6 +76,7 @@ pub const Tables = struct {
             .weapons = try txt.Table.parse(gpa, d2data.current("Weapons")),
             .armor = try txt.Table.parse(gpa, d2data.current("Armor")),
             .misc = try txt.Table.parse(gpa, d2data.current("Misc")),
+            .auto_magic = try txt.Table.parse(gpa, d2data.current("AutoMagic")),
             .magic_prefix = try txt.Table.parse(gpa, d2data.current("MagicPrefix")),
             .magic_suffix = try txt.Table.parse(gpa, d2data.current("MagicSuffix")),
             .rare_prefix = try txt.Table.parse(gpa, d2data.current("RarePrefix")),
@@ -199,6 +201,7 @@ pub const Tables = struct {
         self.weapons.deinit();
         self.armor.deinit();
         self.misc.deinit();
+        self.auto_magic.deinit();
         self.magic_prefix.deinit();
         self.magic_suffix.deinit();
         self.rare_prefix.deinit();

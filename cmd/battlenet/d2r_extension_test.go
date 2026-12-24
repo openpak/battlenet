@@ -138,6 +138,7 @@ func TestVendorStock(t *testing.T) {
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 154 {
 			smith = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
 		}
 	}
 	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
@@ -159,8 +160,8 @@ func TestVendorStock(t *testing.T) {
 	send(trade)
 	send(trade)
 	items, _, ok := engineQueryState(555, 1)
-	if !ok || len(items) != 1 {
-		t.Fatalf("replayed equipment offer %+v", items)
+	if !ok || len(items) != 1 || items[0].ItemLevel != 12 {
+		t.Fatalf("incorrect equipment level or replayed offer %+v", items)
 	}
 }
 

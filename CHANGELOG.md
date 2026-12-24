@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.19 — 2026-12-24
+
+- Check distance for town services and reject expired shop offers.
+- Repair individual backpack items and exclude ethereal and indestructible gear from smith charges.
+- Apply stock level limits and initial stack quantities to merchant offers.
+- Restore class-specific bonuses and transmit rare, crafted, low and superior item details.
+
 ## v0.18.18 — 2026-12-24
 
 - Schedule follow-up attacks across game frames and recheck targets before each hit.

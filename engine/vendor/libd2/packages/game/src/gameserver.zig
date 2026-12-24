@@ -2019,19 +2019,17 @@ pub const GameInstance = struct {
                 }
                 if (ls.npcs.contains(cmd.guid)) {
                     const target = ls.units.getPtr(cmd.guid) orelse return n;
-                    if (!c.visibleInTown(target)) return n;
+                    if (!c.visibleInTown(target) or !withinConversation(actor, target)) return n;
                     c.travel_npc = 0;
                     c.active_npc = cmd.guid;
                     c.shop = @splat(0);
-                    if (ls.units.getPtr(cmd.guid)) |npc| {
-                        if (@abs(actor.x - npc.x) <= 24 and @abs(actor.y - npc.y) <= 24) c.questNpc(npc.class_id);
-                        switch (npc.class_id) {
-                            148, 178, 255, 405, 513 => {
-                                actor.setLife(actor.get(.maxhp));
-                                actor.set(.mana, actor.get(.maxmana));
-                            },
-                            else => {},
-                        }
+                    c.questNpc(target.class_id);
+                    switch (target.class_id) {
+                        148, 178, 255, 405, 513 => {
+                            actor.setLife(actor.get(.maxhp));
+                            actor.set(.mana, actor.get(.maxmana));
+                        },
+                        else => {},
                     }
                     self.openNpcInteraction(c, cmd.guid);
                     return n;
@@ -2114,41 +2112,15 @@ pub const GameInstance = struct {
             .npc_menu => {
                 const action = std.mem.readInt(u32, buf[1..5], .little);
                 const npc = std.mem.readInt(u32, buf[5..9], .little);
-                if (c.active_npc == npc and (action == 1 or action == 2)) self.openShop(c, ls, action == 2);
+                if (townMerchant(c, ls, npc) != null and (action == 1 or action == 2)) {
+                    c.shop = @splat(0);
+                    self.openShop(c, ls, action == 2);
+                }
             },
             .repair => {
                 const npc_id = std.mem.readInt(u32, buf[1..5], .little);
                 const item_id = std.mem.readInt(u32, buf[5..9], .little);
-                if (c.active_npc != npc_id or !isTownLevelId(ls.level_id)) return n;
-                const smith = ls.units.getPtr(npc_id) orelse return n;
-                switch (smith.class_id) {
-                    154, 178, 253, 405, 511 => {},
-                    else => return n,
-                }
-                var total_cost: i64 = 0;
-                var it = c.equipped.valueIterator();
-                while (it.next()) |si| {
-                    if (si.wear == 0 or (item_id != 0xffffffff and item_id != si.guid)) continue;
-                    self.ensureItemTables() catch return n;
-                    const tables = &self.item_tables.?;
-                    const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return n;
-                    const tbl = tables.itemTable(ref.table);
-                    const denom = 1024 * @max(@as(i64, 1), tbl.int(ref.row, "durability"));
-                    const amount = merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * online.merchants[smith.class_id].repair * si.wear;
-                    total_cost += @max(1, @divTrunc(amount + denom - 1, denom));
-                }
-                const cost = discountedPrice(actor, total_cost);
-                const paid = cost == 0 or self.spendGold(c, ls, cost);
-                if (paid) {
-                    var gear = c.equipped.iterator();
-                    while (gear.next()) |e| {
-                        const si = e.value_ptr;
-                        if (si.wear != 0 and (item_id == 0xffffffff or item_id == si.guid)) {
-                            si.wear = 0;
-                            self.emitOwnedItem(c, 0x06, si, 1, e.key_ptr.*, 0);
-                        }
-                    }
-                }
+                const paid = self.repairGear(c, ls, actor, npc_id, item_id);
                 var response: [15]u8 = @splat(0);
                 response[0] = 0x2a;
                 response[2] = if (paid) 0 else 0x0c;
@@ -2159,8 +2131,7 @@ pub const GameInstance = struct {
             .vendor_buy, .vendor_sell => {
                 const npc = std.mem.readInt(u32, buf[1..5], .little);
                 const guid = std.mem.readInt(u32, buf[5..9], .little);
-                if (npc != c.active_npc or npc == 0 or !ls.npcs.contains(npc)) return n;
-                const result = self.trade(c, ls, actor, guid, op == .vendor_sell);
+                const result: u8 = if (townMerchant(c, ls, npc) != null) self.trade(c, ls, actor, guid, op == .vendor_sell) else 0x0c;
                 var response: [15]u8 = @splat(0);
                 response[0] = 0x2a;
                 response[2] = result;
@@ -2177,8 +2148,8 @@ pub const GameInstance = struct {
             },
             .resurrect_merc => {
                 const npc_id = std.mem.readInt(u32, buf[1..5], .little);
-                const npc = ls.units.getPtr(npc_id) orelse return n;
-                if (c.active_npc == npc_id and isMercCaptain(@intCast(npc.class_id))) self.resurrectMerc(c, ls);
+                const npc = townMerchant(c, ls, npc_id) orelse return n;
+                if (isMercCaptain(@intCast(npc.class_id))) self.resurrectMerc(c, ls);
             },
             .equip_item => {
                 // ItemToBody @0x54ad90: move the inventory item into its body slot + apply its mods.
@@ -5019,7 +4990,7 @@ pub const GameInstance = struct {
                                     if (self.item_tables) |*tables| {
                                         if (tables.itemRef(std.mem.sliceTo(&chest.code, 0))) |ref| {
                                             const dur = tables.itemTable(ref.table).int(ref.row, "durability");
-                                            if (dur > 1 and @as(i32, chest.wear) + 1 < dur) chest.wear +|= 1;
+                                            if (dur > 1 and @as(i32, chest.wear) + 1 < dur and !self.indestructible(chest)) chest.wear +|= 1;
                                         }
                                     }
                                 }
@@ -5875,6 +5846,9 @@ pub const GameInstance = struct {
             it.sockets = si.drop.sockets;
             it.socketed_count = @intCast(si.drop.filled());
         }
+        it.automagic = si.drop.auto_prefix_id;
+        const subtype = if (it.quality == .low) si.drop.low_quality_id else si.drop.quality_id;
+        it.file_index = @truncate((subtype -| 1) & 7);
         it.prefix = si.drop.prefix_id;
         it.suffix = si.drop.suffix_id;
         it.unique_id = si.drop.unique_id;
@@ -6751,10 +6725,86 @@ pub const GameInstance = struct {
         c.merc_alive = true;
     }
 
+    fn withinConversation(p: *const sim.Unit, npc: *const sim.Unit) bool {
+        return p.isAlive() and @abs(p.x - npc.x) <= 24 and @abs(p.y - npc.y) <= 24;
+    }
+
+    fn townMerchant(c: *Client, ls: *LevelState, id: u32) ?*sim.Unit {
+        if (id == 0 or id != c.active_npc or !isTownLevelId(ls.level_id) or !ls.npcs.contains(id)) return null;
+        const npc = ls.units.getPtr(id) orelse return null;
+        const p = ls.units.getPtr(c.player_guid) orelse return null;
+        if (!c.visibleInTown(npc) or !withinConversation(p, npc)) {
+            c.active_npc = 0;
+            c.shop = @splat(0);
+            return null;
+        }
+        return npc;
+    }
+
+    fn indestructible(self: *GameInstance, si: *const StoredItem) bool {
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        self.rolledItemStats(&stats, si);
+        for (stats.items) |stat| if (stat.stat == 0x98 and stat.value > 0) return true;
+        return false;
+    }
+
+    fn repairGear(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, npc_id: u32, id: u32) bool {
+        const smith = townMerchant(c, ls, npc_id) orelse return false;
+        switch (smith.class_id) {
+            154, 178, 253, 257, 511 => {},
+            else => return false,
+        }
+        self.ensureItemTables() catch return false;
+        const tables = &self.item_tables.?;
+        // Collect the exact targets before spending. Repair all covers body slots only.
+        const Target = struct { item: *StoredItem, slot: ?u8 };
+        var targets: std.ArrayListUnmanaged(Target) = .empty;
+        defer targets.deinit(self.gpa);
+        var gear = c.equipped.iterator();
+        while (gear.next()) |entry| {
+            const si = entry.value_ptr;
+            if (id == 0xffffffff or si.guid == id)
+                targets.append(self.gpa, .{ .item = si, .slot = entry.key_ptr.* }) catch return false;
+        }
+        if (id != 0xffffffff and targets.items.len == 0) {
+            for (c.inventory.items) |*si| {
+                if (si.guid != id) continue;
+                targets.append(self.gpa, .{ .item = si, .slot = null }) catch return false;
+                break;
+            }
+        }
+        var total: i64 = 0;
+        var count: usize = 0;
+        for (targets.items) |target| {
+            const si = target.item;
+            if (si.wear == 0 or si.drop.ethereal) continue;
+            const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
+            const tbl = tables.itemTable(ref.table);
+            const durability = tbl.int(ref.row, "durability");
+            if (durability <= 0 or tbl.int(ref.row, "nodurability") != 0 or self.indestructible(si)) continue;
+            const denom = 1024 * @as(i64, durability);
+            const amount = merchandiseValue(tables, tbl.int(ref.row, "cost"), si.drop) * online.merchants[smith.class_id].repair * si.wear;
+            total += @max(1, @divTrunc(amount + denom - 1, denom));
+            targets.items[count] = target;
+            count += 1;
+        }
+        if (count == 0 or !self.spendGold(c, ls, discountedPrice(p, total))) return false;
+        for (targets.items[0..count]) |target| {
+            const si = target.item;
+            si.wear = 0;
+            if (target.slot) |slot| {
+                self.emitOwnedItem(c, 0x06, si, 1, slot, 0);
+            } else {
+                self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 1);
+            }
+        }
+        return true;
+    }
+
     /// C2S 0x36 HireMerc: hire a new mercenary from an Act captain NPC.
     fn hireMerc(self: *GameInstance, c: *Client, ls: *LevelState, npc_guid: u32, hire_id: u32) void {
-        if (c.active_npc != npc_guid or !isTownLevelId(ls.level_id)) return;
-        const npc = ls.units.getPtr(npc_guid) orelse return;
+        const npc = townMerchant(c, ls, npc_guid) orelse return;
         const kind = mercKindForNpc(@intCast(npc.class_id)) orelse return;
         const base = mercHireBaseForNpc(@intCast(npc.class_id)) orelse return;
         if (hire_id < base or hire_id >= base + 6) return;
@@ -6807,7 +6857,9 @@ pub const GameInstance = struct {
             const code = entry.*;
             const name = std.mem.sliceTo(&code, 0);
             const dims = tables.itemDims(name) orelse continue;
-            const si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast(if (gamble) i % 3 * 3 else i), .y = @intCast(if (gamble) i / 3 * 4 else 0), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
+            const ref = tables.itemRef(name) orelse continue;
+            const qty: i32 = if (gamble) 1 else @intCast(@max(1, tables.itemTable(ref.table).int(ref.row, "spawnstack")));
+            const si = StoredItem{ .guid = self.allocGuid(), .code = code, .quantity = qty, .w = dims[0], .h = dims[1], .x = @intCast(if (gamble) i % 3 * 3 else i), .y = @intCast(if (gamble) i / 3 * 4 else 0), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
             self.shopEntry(c, &si, 0x0b);
             c.shop[i] = si.guid;
             c.stock[i] = si;
@@ -6836,7 +6888,11 @@ pub const GameInstance = struct {
         const maxcol = std.mem.print(&buf, "{s}Max", .{column}) catch return;
         var mbuf: [32]u8 = undefined;
         const magiccol = std.mem.print(&mbuf, "{s}MagicMax", .{column}) catch return;
-        const ilvl = std.math.clamp(p.get(.level) + 5, 1, 99);
+        var lbuf: [32]u8 = undefined;
+        const levelcol = std.mem.print(&lbuf, "{s}MagicLvl", .{if (npc.class_id == 253) "Hratli" else column}) catch return;
+        const normal_caps = [_]i32{ 12, 20, 28, 36, 45 };
+        const cap: i32 = if (self.difficulty == .normal) normal_caps[actForLevelId(ls.level_id)] else 99;
+        const ilvl = std.math.clamp(p.get(.level) + 5, 1, cap);
         var index: usize = 6;
         for ([_]*const items.txt.Table{ &tables.weapons, &tables.armor }) |tbl| {
             const count = tbl.rowCount();
@@ -6845,7 +6901,7 @@ pub const GameInstance = struct {
             var offers: usize = 0;
             for (0..count) |step| {
                 const row = (start + step) % count;
-                const magic = tbl.int(row, magiccol) > 0;
+                const magic = tbl.int(row, magiccol) > 0 and tbl.int(row, levelcol) <= ilvl;
                 if ((!magic and tbl.int(row, maxcol) <= 0) or tbl.int(row, "level") > ilvl or tbl.int(row, "spawnable") == 0 or tbl.int(row, "quest") != 0 or tbl.int(row, "cost") <= 0) continue;
                 const key = tbl.str(row, "code");
                 if (key.len != 3) continue;
@@ -6853,6 +6909,7 @@ pub const GameInstance = struct {
                 if (dims[0] > 2 or dims[1] > 4) continue;
                 const code = [4]u8{ key[0], key[1], key[2], 0 };
                 var si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast((index - 6) % 5 * 2), .y = @intCast(2 + (index - 6) / 5 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = ilvl } };
+                if (tbl.int(row, "stackable") != 0) si.quantity = @intCast(@max(1, tbl.int(row, "spawnstack")));
                 if (magic and (tbl.int(row, maxcol) <= 0 or self.drop_seed.pick(2) == 0)) {
                     si.drop.quality = .magic;
                     if (!self.rollMerchandise(&si.drop)) continue;
@@ -6870,7 +6927,7 @@ pub const GameInstance = struct {
 
     fn merchandiseValue(tables: *const items.Tables, base: i64, d: items.Drop) i64 {
         var value = base;
-        for ([_]*const items.txt.Table{ &tables.magic_prefix, &tables.magic_suffix }, [_][5]u16{ d.rare_prefix_ids ++ [_]u16{ d.prefix_id, d.auto_prefix_id }, d.rare_suffix_ids ++ [_]u16{ d.suffix_id, 0 } }) |tbl, ids| {
+        for ([_]*const items.txt.Table{ &tables.magic_prefix, &tables.magic_suffix, &tables.auto_magic }, [_][4]u16{ d.rare_prefix_ids ++ [_]u16{d.prefix_id}, d.rare_suffix_ids ++ [_]u16{d.suffix_id}, .{ d.auto_prefix_id, 0, 0, 0 } }) |tbl, ids| {
             for (ids) |id| {
                 if (id == 0 or id > tbl.rowCount()) continue;
                 const row = id - 1;
@@ -7132,6 +7189,7 @@ pub const GameInstance = struct {
                 if (!self.rollMerchandise(&si.drop)) return 0x0c;
                 si.item_seed = si.drop.item_seed;
             }
+            si.drop.quantity = si.quantity;
             const slot = c.invFindSlot(si.w, si.h) orelse return 0x0c;
             si.guid = self.allocGuid();
             si.x = slot[0];
@@ -10153,5 +10211,39 @@ test "Find Potion weights higher tiers by act and difficulty without changing fa
         const late = gi.potionDrop(2, 0);
         try std.testing.expectEqualStrings("mp", late[0..2]);
         try std.testing.expect(late[2] == '4' or late[2] == '5');
+    }
+}
+
+test "merchant discounts use AutoMagic and preserve rolled item identity on the wire" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const tables = &gi.item_tables.?;
+    var si = StoredItem{ .guid = 2, .code = "pa1".* ++ [_]u8{0}, .x = 0, .y = 0, .w = 2, .h = 2, .drop = .{ .kind = .item, .quality = .rare, .item_code = "pa1".* ++ [_]u8{0}, .item_level = 50 } };
+    try std.testing.expect(gi.rollMerchandise(&si.drop));
+    const auto = si.drop.auto_prefix_id;
+    try std.testing.expect(auto > 0);
+    try std.testing.expectEqual(304, tables.auto_magic.int(auto - 1, "group"));
+    var plain = si.drop;
+    plain.auto_prefix_id = 0;
+    try std.testing.expectEqual(GameInstance.merchandiseValue(tables, 1024, plain) + tables.auto_magic.int(auto - 1, "multiply") + tables.auto_magic.int(auto - 1, "add"), GameInstance.merchandiseValue(tables, 1024, si.drop));
+    si.drop.rare_prefix_ids = .{ 1, 0, 15 };
+    si.drop.rare_suffix_ids = .{ 0, 2, 0 };
+    for ([_]items.Quality{ .rare, .crafted, .low, .superior }) |q| {
+        si.drop.quality = q;
+        si.drop.low_quality_id = 3;
+        si.drop.quality_id = 4;
+        var buf: [239]u8 = @splat(0);
+        const n = gi.serializeItem(&buf, &si, 0, 1, 1);
+        var r = items.WireBitReader.init(buf[0..n]);
+        const got = items.wire.parse(&r);
+        try std.testing.expectEqual(auto, got.automagic);
+        if (q == .low or q == .superior) {
+            try std.testing.expectEqual(@as(u8, if (q == .low) 2 else 3), got.file_index);
+        } else {
+            try std.testing.expectEqual(si.drop.rare_prefix_ids, got.rare_prefixes);
+            try std.testing.expectEqual(si.drop.rare_suffix_ids, got.rare_suffixes);
+        }
     }
 }

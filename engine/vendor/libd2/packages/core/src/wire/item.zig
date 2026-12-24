@@ -474,11 +474,12 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
     w.write(it.ilvl, 7);
     w.write(@backingInt(it.quality), 4);
     w.write(0, 1); // no variant
-    w.write(0, 1); // no automagic
+    w.write(@intFromBool(it.automagic != 0), 1);
+    if (it.automagic != 0) w.write(it.automagic, 11);
 
     const ident = it.identified();
     switch (@backingInt(it.quality)) {
-        1, 3 => w.write(0, 3), // low/superior file index (not ident-gated)
+        1, 3 => w.write(it.file_index, 3), // low/superior file index (not ident-gated)
         2 => {
             if (isCharm(it.codeSlice())) {
                 if (ident) {
@@ -494,15 +495,17 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
             w.write(it.suffix, 11);
         },
         5 => if (ident) w.write(it.set_id, 12),
-        6, 8 => { // rare / crafted: name prefix+suffix, then 3 empty prefix/suffix affix slots
+        6, 8 => { // rare / crafted: name prefix+suffix, then 3 optional prefix/suffix affix pairs
             if (ident) {
                 w.write(if (it.rare_name1 != 0) it.rare_name1 else 156, 8);
                 w.write(if (it.rare_name2 != 0) it.rare_name2 else 1, 8);
             }
             var k: usize = 0;
             while (k < 3) : (k += 1) {
-                w.write(0, 1);
-                w.write(0, 1);
+                for ([_]u16{ it.rare_prefixes[k], it.rare_suffixes[k] }) |id| {
+                    w.write(@intFromBool(id != 0), 1);
+                    if (id != 0) w.write(id, 11);
+                }
             }
         },
         7 => if (ident) w.write(it.unique_id, 12),

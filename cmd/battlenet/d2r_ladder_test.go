@@ -315,6 +315,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	// Flush tick 1 to verify S2C 0x9D packets for stash ring + tbk and find Kashya (150).
 	pkts, _, _ := engineTickAll(gameID)
 	var kashyaGUID, tbkGUID uint32
+	var kashyaX, kashyaY uint16
 	for _, p := range pkts {
 		if p.ConnID != 1 {
 			continue
@@ -328,8 +329,9 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 			if pkt[0] == 0x51 && n >= 12 && binary.LittleEndian.Uint16(pkt[6:]) == 267 {
 				engineClientPos(gameID, 1, binary.LittleEndian.Uint16(pkt[8:])+1, binary.LittleEndian.Uint16(pkt[10:]))
 			}
-			if pkt[0] == 0xAC && n >= 7 {
+			if pkt[0] == 0xAC && n >= 11 {
 				if binary.LittleEndian.Uint16(pkt[5:7]) == 150 {
+					kashyaX, kashyaY = binary.LittleEndian.Uint16(pkt[7:]), binary.LittleEndian.Uint16(pkt[9:])
 					kashyaGUID = binary.LittleEndian.Uint32(pkt[1:5])
 				}
 			}
@@ -372,6 +374,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 
 	// 3. Mercenary: talk to Kashya (0x13) -> verify 0x4F + 0x4E; hire merc (0x36) -> verify 0x81 + persisted merc!
 	if kashyaGUID != 0 {
+		engineClientPos(gameID, 1, kashyaX+1, kashyaY)
 		talk := make([]byte, 9)
 		talk[0] = 0x13
 		binary.LittleEndian.PutUint32(talk[1:5], 1)

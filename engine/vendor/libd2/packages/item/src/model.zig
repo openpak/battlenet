@@ -76,7 +76,7 @@ pub const Drop = struct {
     quality_id: u16 = 0,
     /// 1-based LowQualityItems.txt row (Crude/Cracked/Damaged/Low Quality) for a LOW drop.
     low_quality_id: u16 = 0,
-    /// 1-based MagicPrefix.txt row of the item's AUTOMAGIC affix — the base's `auto prefix` group
+    /// 1-based AutoMagic.txt row of the item's AUTOMAGIC affix — the base's `auto prefix` group
     /// rolled at the tail of ITEM_ApplyQualityAndAffixes. Independent of prefix_id.
     auto_prefix_id: u16 = 0,
     sockets: u8 = 0,

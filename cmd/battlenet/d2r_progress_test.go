@@ -364,6 +364,7 @@ func TestVendorPurchaseAndSale(t *testing.T) {
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
 			npc = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
 		}
 	}
 	if npc == 0 {
@@ -438,10 +439,12 @@ func TestRepairAndRevival(t *testing.T) {
 		t.Fatal("load")
 	}
 	var charsi, kashya uint32
+	positions := map[uint32][2]uint16{}
 	for _, b := range collectGamePackets(t) {
 		if b[0] != 0xac {
 			continue
 		}
+		positions[binary.LittleEndian.Uint32(b[1:])] = [2]uint16{binary.LittleEndian.Uint16(b[7:]) + 1, binary.LittleEndian.Uint16(b[9:])}
 		switch binary.LittleEndian.Uint16(b[5:]) {
 		case 154:
 			charsi = binary.LittleEndian.Uint32(b[1:])
@@ -453,7 +456,10 @@ func TestRepairAndRevival(t *testing.T) {
 		t.Fatal("no smith or captain")
 	}
 	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
-	talk := func(id uint32) { send(binary.LittleEndian.AppendUint32([]byte{0x2f}, id)) }
+	talk := func(id uint32) {
+		engineClientPos(555, 1, positions[id][0], positions[id][1])
+		send(binary.LittleEndian.AppendUint32([]byte{0x2f}, id))
+	}
 	talk(charsi)
 	repair := make([]byte, 16)
 	repair[0] = 0x35

@@ -273,6 +273,7 @@ func TestQuestVendorDiscount(t *testing.T) {
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
 			npc = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
 		}
 	}
 	send := func(b []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(b)) }
