@@ -156,6 +156,21 @@ pub fn canLearn(book: anytype, id: u16, level: i32) bool {
 pub fn threshold(level: i32) u32 {
     return thresholds[@intCast(std.math.clamp(level, 1, 99))];
 }
+// The quest grants at most one level. If the full award would cross
+// two thresholds, carry the remaining distance into the next level.
+pub fn summitBonus(difficulty: usize, level: i32, xp: u32) ?u32 {
+    const minimum = [_]i32{ 20, 40, 60 };
+    const reward = [_]u32{ 1400000, 20000000, 40000000 };
+    if (difficulty >= minimum.len or level < minimum[difficulty]) return null;
+    if (level >= 99) return 0;
+    const goal = threshold(level);
+    const full = reward[difficulty];
+    if (level == 98) return @min(full, goal -| xp);
+    const next = threshold(level + 1);
+    if (xp +| full >= next) return next -| goal;
+    return full;
+}
+
 pub fn experience(id: u32, level: i32, difficulty: usize) u32 {
     if (id >= xpScale.len) return 0;
     const base: u64 = xpBase[@intCast(std.math.clamp(level, 0, 255))][difficulty];

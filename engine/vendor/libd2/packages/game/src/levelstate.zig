@@ -118,6 +118,8 @@ pub const GroundEffect = struct {
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
     seals: u5 = 0,
+    summit_guardians: [3]u32 = @splat(0),
+
     den_started: bool = false,
     sleeping: std.AutoHashMapUnmanaged(u32, void) = .empty,
     level_id: u16,
@@ -258,6 +260,10 @@ pub const LevelState = struct {
     //
     // A LevelState with no map (the bare fixtures in tests, and any level the generator produced no
     // collision for) reads as wide open rather than as a wall, so those keep working uncollided.
+
+    pub fn summitActive(self: *const LevelState) bool {
+        return !std.mem.allEqual(u32, &self.summit_guardians, 0);
+    }
 
     /// Put `u` on the map where it currently stands, or move it there if it is already down. This
     /// is the half of `SUNIT_RelocateUnit` that touches the grid: a unit's cells go back to what the

@@ -262,7 +262,12 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 			t.Fatalf("seal %d spawned %d", id, spawns)
 		}
 	}
-	locate(120, 1540, 1541, 1542)
+	summit := locate(120, 546, 547)
+	for id := uint16(1540); id <= 1542; id++ {
+		if summit[id].guid != 0 {
+			t.Fatal("guardian before altar")
+		}
+	}
 }
 
 func TestQuestVendorDiscount(t *testing.T) {
@@ -353,4 +358,186 @@ func TestQuickUnequipByID(t *testing.T) {
 		}
 	}
 	t.Fatal("selected gear was not moved into inventory")
+}
+
+func TestSummitWaypoint(t *testing.T) {
+	for _, slot := range []int{39, 40} {
+		p := gsPlayer{waypointOpen: true}
+		discoverWaypoint(&p.char.Waypoints, 129)
+		if p.takeWaypoint(129) {
+			t.Fatal("waypoint bypassed Summit")
+		}
+		p.char.Quests[slot*2] = 1
+		if !p.takeWaypoint(129) {
+			t.Fatal("lost access", slot)
+		}
+	}
+}
+
+func TestSummitEncounter(t *testing.T) {
+	for diff, tc := range []struct {
+		level    uint64
+		xp, gain uint32
+	}{
+		{20, 537513, 167973}, {40, 17270791, 2141263}, {60, 117772849, 12000515},
+	} {
+		t.Run([]string{"normal", "nightmare", "hell"}[diff], func(t *testing.T) {
+			hero := d2rCharacter{Name: "Summit", Level: tc.level, XP: tc.xp, Class: 4, Strength: 60000, Dexterity: 60000, HP: 60000, MaxHP: 60000, StarterReceived: true}
+			startProgressMode(t, hero, 0x01403123, byte(diff), 4)
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Container: 1, BodyLoc: 4, Quality: 2}, {Code: "tsc", Quality: 2}}, nil) {
+				t.Fatal("gear")
+			}
+			var scroll uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					scroll = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			engineClientWarp(555, 1, 120)
+			type point struct {
+				guid uint32
+				x, y uint16
+			}
+			var altar, door point
+			guardians := map[uint16]point{}
+			scan := func() {
+				t.Helper()
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0x51:
+						obj := point{binary.LittleEndian.Uint32(b[2:]), binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])}
+						switch binary.LittleEndian.Uint16(b[6:]) {
+						case 546:
+							altar = obj
+						case 547:
+							door = obj
+						}
+					case 0xac:
+						id := binary.LittleEndian.Uint16(b[5:])
+						if id >= 540 && id <= 542 {
+							if guardians[id].guid != 0 {
+								t.Fatal("duplicate Ancient")
+							}
+							guardians[id] = point{binary.LittleEndian.Uint32(b[1:]), binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])}
+						}
+					}
+				}
+			}
+			scan()
+			if altar.guid != 0 && door.guid == 0 {
+				engineClientPos(555, 1, altar.x, altar.y)
+				scan()
+			}
+			if len(guardians) != 0 || altar.guid == 0 || door.guid == 0 || scroll == 0 {
+				t.Fatalf("before encounter altar=%v door=%v guardians=%v scroll=%d", altar, door, guardians, scroll)
+			}
+			use := func(o point) {
+				engineClientPos(555, 1, o.x, o.y)
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x41, o.guid, 0, 0)))
+			}
+			use(door)
+			if _, rooms, _ := engineTickAll(555); len(rooms) != 0 {
+				t.Fatal("premature Keep access")
+			}
+			use(altar)
+			use(altar)
+			scan()
+			if len(guardians) != 3 {
+				t.Fatalf("spawn %v", guardians)
+			}
+			first := guardians[540].guid
+			engineClientCmd(555, 1, goldRequest(0x20, scroll, 0, 0))
+			clear(guardians)
+			scan()
+			use(altar)
+			scan()
+			if len(guardians) != 3 || guardians[540].guid == first {
+				t.Fatalf("portal failed to reset %v", guardians)
+			}
+			// Party allies in range get an independent quest award. Include
+			// a low-level ally, a prior winner and an unrelated bystander.
+			engineParty(555, 1, 1)
+			for conn := uint32(2); conn <= 5; conn++ {
+				ally := hero
+				ally.Name = []string{"Ally", "Young", "Veteran", "Solo"}[conn-2]
+				if conn == 3 {
+					ally.Level--
+					ally.XP = 0
+				}
+				if conn == 4 {
+					ally.Quests[78] = 1
+				}
+				if _, ok := engineAddClient(555, conn, ally); !ok {
+					t.Fatal("party join")
+				}
+				if conn != 5 {
+					engineParty(555, conn, 1)
+				}
+				engineClientWarp(555, conn, 120)
+				engineClientPos(555, conn, altar.x, altar.y)
+			}
+			for id := uint16(540); id <= 542; id++ {
+				g := guardians[id]
+				engineClientPos(555, 1, g.x+1, g.y)
+				for range 30 {
+					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, g.guid)))
+				}
+			}
+			_, _, events := engineTickAll(555)
+			var awards int
+			for _, ev := range events {
+				if ev.Kind == engEventQuest && ev.Arg1 == 39 {
+					awards++
+				}
+			}
+			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || s.XP != tc.xp+tc.gain || s.Completed[4]&128 == 0 || s.Level != tc.level+1 || s.StatPts != 5 || s.SkillPts != 1 || awards != 2 {
+				t.Fatalf("reward %+v events %+v", s, events)
+			}
+			for conn := uint32(2); conn <= 5; conn++ {
+				ally, ok := engineSnapshot(555, conn, engOpQuerySnap)
+				if !ok || (ally.Completed[4]&128 != 0) != (conn == 2 || conn == 4) || (conn == 2 && ally.XP != s.XP) || (conn == 3 && ally.XP != 0) || (conn >= 4 && ally.XP != tc.xp) {
+					t.Fatalf("party %d %+v", conn, ally)
+				}
+			}
+			engineClientWarp(555, 3, 129)
+			if _, rooms, _ := engineTickAll(555); len(rooms) != 0 {
+				t.Fatal("underlevel waypoint bypass")
+			}
+			clear(guardians)
+			use(altar)
+			scan()
+			if len(guardians) != 0 {
+				t.Fatal("duplicate encounter")
+			}
+			use(door)
+			if _, rooms, _ := engineTickAll(555); len(rooms) == 0 || rooms[0].LevelID != 128 {
+				t.Fatal("Keep locked")
+			}
+			t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+			resetCharacters()
+			defer resetCharacters()
+			saved, _ := addCharacter("summit", hero)
+			snap, items, merc, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok || !saveCharacterSnapshot("summit", saved.ID, snap, 0, &items, merc, byte(diff)) {
+				t.Fatal("save")
+			}
+			resetCharacters()
+			loadCharacters()
+			saved, _ = findCharacter("summit", saved.ID)
+			view := saved.forDifficulty(byte(diff))
+			if view.Quests[78]&1 == 0 || saved.forDifficulty(byte((diff + 1) % 3)).Quests[78]&1 != 0 || view.XP != s.XP {
+				t.Fatal("saved quest or XP")
+			}
+			if _, ok := engineAddClient(555, 1, view); !ok {
+				t.Fatal("rejoin")
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 129)
+			if _, rooms, _ := engineTickAll(555); len(rooms) == 0 || rooms[0].LevelID != 129 {
+				t.Fatal("Keep locked after rejoin")
+			}
+
+		})
+	}
 }

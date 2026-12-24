@@ -45,6 +45,7 @@ func TestQuestService(t *testing.T) {
 			hero.Quests[tc.slot*2] = 1
 			if tc.service == 3 {
 				hero.Quests[74] = 1
+				hero.QuestStages[0][37] = 128 // Anya’s rescue reward already collected.
 			}
 			join := startProgressMode(t, hero, 0x01403123, 0, tc.act)
 			var npc uint32
@@ -257,6 +258,100 @@ func TestNPCTravel(t *testing.T) {
 			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
 			if !ok || s.CurrentAct != lr[0].Act || s.CurrentAct == tc.act {
 				t.Fatal("act snapshot")
+			}
+		})
+	}
+}
+
+func TestTownRewards(t *testing.T) {
+	talk := func(t *testing.T, join *engineJoinResult, id uint16) uint32 {
+		t.Helper()
+		for i := -1; i < len(join.Rooms); i++ {
+			if i >= 0 {
+				r := join.Rooms[i]
+				engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+			}
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != id {
+					continue
+				}
+				guid := binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				for range 2 {
+					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, guid)))
+				}
+				return guid
+			}
+		}
+		t.Fatal("missing NPC", id)
+		return 0
+	}
+	for _, mode := range []string{"locked", "free", "revivable"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Burial", Level: 8, Gold: 5000, StarterReceived: true}
+			if mode != "locked" {
+				hero.Quests[4] = 1
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, 0)
+			if mode == "revivable" && !engineLoadState(555, 1, nil, &d2rMerc{Kind: 338, Level: 7, NameID: 1019, HireID: 1019}) {
+				t.Fatal("load")
+			}
+			npc := talk(t, join, 150)
+			if mode == "locked" {
+				engineClientCmd(555, 1, goldRequest(0x36, npc, 3411))
+			}
+			snap, _, merc, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.Gold != 5000 || (snap.Stages[2]&128 != 0) != (mode != "locked") {
+				t.Fatal("claim or price")
+			}
+			switch mode {
+			case "locked":
+				if merc != nil {
+					t.Fatal("premature hire")
+				}
+			case "free":
+				if merc == nil || merc.Kind != 271 || !merc.Alive || merc.Level != 8 {
+					t.Fatal("no free rogue")
+				}
+			case "revivable":
+				if merc == nil || merc.Kind != 338 || merc.Alive {
+					t.Fatal("lost mercenary")
+				}
+			}
+		})
+	}
+	for class, prefix := range []string{"am", "ob", "ne", "pa", "ba", "dr", "claw"} {
+		t.Run(prefix, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Rescue", Level: 40, Class: uint64(class), StarterReceived: true}
+			hero.Quests[74] = 1
+			join := startProgressMode(t, hero, 0x01403123, 0, 4)
+			talk(t, join, 512)
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.Stages[37]&128 == 0 || len(items) != 1 || items[0].Quality != 6 || items[0].ItemSeed == 0 {
+				t.Fatal("rare reward missing or duplicated", items)
+			}
+			code := items[0].Code
+			if class == 6 {
+				switch code {
+				case "ktr", "wrb", "axf", "ces", "clw", "btl", "skr", "9ar", "9wb", "9xf", "9cs", "9lw", "9tw", "9qr":
+				default:
+					t.Fatal("expected claw", code)
+				}
+			} else if len(code) != 3 || code[:2] != prefix {
+				t.Fatal("wrong class", code)
+			}
+			if _, ok := engineRemoveClient(555, 1); !ok {
+				t.Fatal("leave")
+			}
+			hero.QuestStages[0] = snap.Stages
+			join, ok = engineAddClient(555, 1, hero)
+			if !ok || !engineLoadState(555, 1, items, nil) {
+				t.Fatal("rejoin")
+			}
+			talk(t, join, 512)
+			again, _, ok := engineQueryState(555, 1)
+			if !ok || len(again) != 1 || again[0] != items[0] {
+				t.Fatal("changed on rejoin", again)
 			}
 		})
 	}

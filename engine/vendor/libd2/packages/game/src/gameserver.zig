@@ -305,6 +305,10 @@ pub const Client = struct {
         self.stages[slot] |= bits;
         self.dirty_stages |= @as(u64, 1) << slot;
     }
+    fn claimReward(self: *Client, slot: u6) void {
+        self.stages[slot] |= 128;
+        self.dirty_stages |= @as(u64, 1) << slot;
+    }
     fn finish(self: *Client, slot: u6, requires: u8) void {
         if (!self.quests.isDone(slot) and self.stages[slot] & requires == requires) self.pending_quests |= @as(u64, 1) << slot;
     }
@@ -359,6 +363,11 @@ pub const Client = struct {
             else => {},
         }
     }
+    fn canEnterKeep(self: *const Client) bool {
+        // Older characters may already have defeated Baal before the Summit gate.
+        return self.quests.isDone(39) or self.quests.isDone(40);
+    }
+
     fn visibleInTown(self: *const Client, u: *const sim.Unit) bool {
         if (self.level_id != 109 or u.unit_type != .monster) return true;
         return switch (u.class_id) {
@@ -599,6 +608,7 @@ pub const GameInstance = struct {
     shrine_tables: ?sim.shrines.Table = null,
     tc_set: ?items.TCSet = null,
     torch_dropped: bool = false,
+    summit_cleared: bool = false,
     drop_seed: items.rng.Seed = .{},
     game_seed: items.rng.Seed = .{}, // per-item roll stream for rollDrop (distinct from the TC-walk drop_seed)
     combat_seed: sim.Seed = .{},
@@ -706,6 +716,7 @@ pub const GameInstance = struct {
             107 => &.{376},
             108 => &.{ 392, 393, 394, 395, 396 },
             114 => &.{558},
+            120 => &.{ 546, 547 },
             else => &.{},
         };
         const monsters: []const i32 = switch (ls.level_id) {
@@ -722,7 +733,6 @@ pub const GameInstance = struct {
 
             110 => &.{479},
             111 => &.{ 434, 434, 434 },
-            120 => &.{ 540, 541, 542 },
             124 => &.{526},
             132 => &.{544},
             39 => &.{391},
@@ -792,6 +802,7 @@ pub const GameInstance = struct {
         errdefer ls.deinit(self.gpa);
 
         for (pop.spawns) |spawn| {
+            if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue; // released by the fifth seal
             const guid = self.allocGuid();
             var u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
@@ -1040,6 +1051,8 @@ pub const GameInstance = struct {
 
     pub fn removeClient(self: *GameInstance, c: *Client) void {
         self.saveClient(c);
+        self.removePortalObject(c.tp_town_level, c.tp_town_guid);
+        self.removePortalObject(c.tp_field_level, c.tp_field_guid);
         for (self.clients.items, 0..) |it, i| {
             if (it == c) {
                 _ = self.clients.swapRemove(i);
@@ -1294,6 +1307,13 @@ pub const GameInstance = struct {
     /// deferred-delete + FreeUnusedItems path). Runs AFTER UpdateClients, exactly as the
     /// engine — so the client sees the death (RemoveObject) this frame, freed next.
     fn processUnitUpdateFlags(self: *GameInstance, ls: *LevelState) void {
+        if (ls.summitActive()) {
+            for (self.clients.items) |c| {
+                if (c.level_id != 120) continue;
+                const p = ls.units.getPtr(c.player_guid) orelse continue;
+                if (p.isAlive()) break;
+            } else self.resetSummit(ls);
+        }
         self.broadcastHpChanges(ls);
         self.sweepDeaths(ls);
     }
@@ -1764,7 +1784,7 @@ pub const GameInstance = struct {
                     .class_id = @truncate(@as(u32, @bitCast(o.class_id))),
                     .x = clampU16(o.x),
                     .y = clampU16(o.y),
-                    .state = if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
+                    .state = if (o.class_id == 547) (if (c.canEnterKeep()) @as(u8, 2) else 0) else if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
                     .interaction = @truncate(o.portal_dest_level),
                 });
             }
@@ -2047,6 +2067,8 @@ pub const GameInstance = struct {
                         },
                         else => {},
                     }
+                    // Hiring may grow the level unit map and invalidate actor and target.
+                    self.townReward(c, ls, target.class_id, actor);
                     self.openNpcInteraction(c, cmd.guid);
                     return n;
                 }
@@ -2195,6 +2217,7 @@ pub const GameInstance = struct {
     }
 
     pub fn warpClientTo(self: *GameInstance, c: *Client, dest_level: u16, target_x: ?i32, target_y: ?i32) void {
+        if (dest_level >= 128 and dest_level <= 132 and !c.canEnterKeep()) return;
         const src = self.levels.get(c.level_id) orelse return;
         const dst = self.ensureLevel(dest_level) catch return;
         if (dst == src) return;
@@ -2530,6 +2553,14 @@ pub const GameInstance = struct {
             if (o.portal_dest_level == 121 and !c.quests.isDone(37)) return;
             if (o.portal_dest_x != 0) self.warpClientTo(c, o.portal_dest_level, o.portal_dest_x, o.portal_dest_y) else self.warpClient(c, o.portal_dest_level);
             return;
+        }
+        if (ls.level_id == 120) {
+            switch (o.class_id) {
+                546 => return self.startSummit(ls, o.x, o.y),
+                547 => return self.warpClient(c, 128),
+                474...476 => return,
+                else => {},
+            }
         }
         if (ls.level_id == 54 and o.class_id == 298) {
             self.warpClient(c, 74);
@@ -3048,6 +3079,7 @@ pub const GameInstance = struct {
         if (self.levels.get(c.level_id)) |ls| {
             if (ls.units.getPtr(npc_guid)) |npc| {
                 const cid: i32 = @intCast(npc.class_id);
+                if (!canHire(c, ls, cid) and c.merc_kind == 0) return;
                 if (isMercCaptain(cid)) {
                     var clr: [sc.ClearMercList.SIZE]u8 = undefined;
                     self.queueToClient(c, (sc.ClearMercList{}).encode(&clr));
@@ -3099,6 +3131,7 @@ pub const GameInstance = struct {
         var scratch: [sc.ObjectState.SIZE]u8 = undefined;
         const wire = (sc.ObjectState{ .guid = o.guid, .active = 1, .anim_mode = o.anim_mode }).encode(&scratch);
         for (self.clients.items) |cl| {
+            if (o.class_id == 547 and !cl.canEnterKeep()) continue;
             if (cl.level_id == ls.level_id) self.queueToClient(cl, wire);
         }
     }
@@ -4594,6 +4627,67 @@ pub const GameInstance = struct {
         "fallenshaman5", "unraveler5", "baalhighpriest", "venomlord", "baalminion1",
     };
 
+    fn setSummitObjects(self: *GameInstance, ls: *LevelState, active: bool) void {
+        for (ls.objects.items) |*o| {
+            switch (o.class_id) {
+                474...476, 546 => o.anim_mode = if (active) 2 else 0,
+                547 => o.anim_mode = 2,
+                else => continue,
+            }
+            self.broadcastObjectState(ls, o);
+        }
+    }
+
+    fn removeGuardian(ls: *LevelState, guid: u32) void {
+        if (guid == 0) return;
+        ls.unsettle(guid);
+        _ = ls.units.remove(guid);
+        inline for (.{ "ai", "targets", "moved", "corpses", "sleeping", "regen_acc", "poison_dots", "curses", "aura_debuffs", "feared", "frozen", "chilled", "hp_pct_sent", "cast_rotation", "boss_teleport_cd" }) |name| {
+            _ = @field(ls, name).remove(guid);
+        }
+        var i: usize = 0;
+        while (i < ls.missiles.items.len) {
+            if (ls.missiles.items[i].owner_id == guid) _ = ls.missiles.swapRemove(i) else i += 1;
+        }
+    }
+
+    fn resetSummit(self: *GameInstance, ls: *LevelState) void {
+        for (ls.summit_guardians) |guid| removeGuardian(ls, guid);
+        ls.summit_guardians = @splat(0);
+        self.setSummitObjects(ls, false);
+    }
+
+    fn startSummit(self: *GameInstance, ls: *LevelState, x: i32, y: i32) void {
+        if (self.summit_cleared or ls.summitActive()) return;
+        const offsets = [_][2]i32{ .{ -6, 3 }, .{ 0, -6 }, .{ 6, 3 } };
+        for (offsets, 0..) |delta, i| {
+            var sx = x + delta[0];
+            var sy = y + delta[1];
+            for (ls.objects.items) |obj| {
+                if (obj.class_id == 474 + @as(i32, @intCast(i))) {
+                    sx = obj.x;
+                    sy = obj.y;
+                    break;
+                }
+            }
+            const id = self.spawnHostileMonster(ls, 120, 540 + @as(i32, @intCast(i)), sx, sy);
+            if (id == 0) return self.resetSummit(ls);
+            ls.summit_guardians[i] = id;
+            ls.units.getPtr(id).?.quest_unique = true;
+        }
+        // Removing the portal can invalidate the original altar pointer.
+        for (self.clients.items) |member| {
+            if (member.tp_field_level != 120) continue;
+            self.removePortalObject(member.tp_field_level, member.tp_field_guid);
+            self.removePortalObject(member.tp_town_level, member.tp_town_guid);
+            member.tp_field_level = 0;
+            member.tp_field_guid = 0;
+            member.tp_town_level = 0;
+            member.tp_town_guid = 0;
+        }
+        self.setSummitObjects(ls, true);
+    }
+
     /// Drive the Throne-of-Destruction wave sequence (AI_Function1_BaalThrone @0x5ef320): spawn the next
     /// wave boss once the room is clear of live hostile monsters, and after the fifth wave open the chamber.
     /// State lives on the LevelState (baal_wave / baal_spawned). A spawn mutates ls.units, so the room
@@ -5542,6 +5636,16 @@ pub const GameInstance = struct {
             }
             if (ls.units.getPtr(guid)) |u| {
                 if (!was_merc and !u.isPet()) {
+                    if (ls.level_id == 120 and u.class_id >= 540 and u.class_id <= 542 and ls.summit_guardians[u.class_id - 540] == guid) {
+                        ls.summit_guardians[u.class_id - 540] = 0;
+                        if (!ls.summitActive()) {
+                            self.summit_cleared = true;
+                            if (self.on_monster_death) |cb| cb(self.event_ctx, 120, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, true);
+                            self.setSummitObjects(ls, false);
+                        }
+                        removeGuardian(ls, guid);
+                        continue;
+                    }
                     if (ls.level_id == 8) ls.den_started = true;
                     self.rollMonsterDrops(ls, u.*);
                     if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
@@ -6892,6 +6996,7 @@ pub const GameInstance = struct {
         c.tp_field_guid = field_guid;
         c.tp_town_level = town_lvl;
         c.tp_town_guid = town_guid;
+        if (ls.summitActive()) self.resetSummit(ls);
     }
 
     fn despawnMerc(self: *GameInstance, c: *Client) void {
@@ -7018,14 +7123,25 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn canHire(c: *const Client, ls: *const LevelState, npc: i32) bool {
+        if (npc != 150 or c.quests.isDone(2)) return true;
+        const p = ls.units.get(c.player_guid) orelse return false;
+        return p.get(.level) >= 9;
+    }
+
     /// C2S 0x36 HireMerc: hire a new mercenary from an Act captain NPC.
     fn hireMerc(self: *GameInstance, c: *Client, ls: *LevelState, npc_guid: u32, hire_id: u32) void {
         const npc = townMerchant(c, ls, npc_guid) orelse return;
         const kind = mercKindForNpc(@intCast(npc.class_id)) orelse return;
         const base = mercHireBaseForNpc(@intCast(npc.class_id)) orelse return;
         if (hire_id < base or hire_id >= base + 6) return;
+        if (!canHire(c, ls, @intCast(npc.class_id))) return;
         const cost = online.hirePrice(actForLevelId(ls.level_id), @backingInt(self.difficulty));
         if (cost == 0 or !self.spendGold(c, ls, @intCast(cost))) return;
+        self.recruit(c, ls, kind, hire_id);
+    }
+
+    fn recruit(self: *GameInstance, c: *Client, ls: *LevelState, kind: u16, hire_id: u32) void {
         const plvl: u8 = if (ls.units.getPtr(c.player_guid)) |p| @intCast(@max(1, @min(99, p.get(.level)))) else 1;
         c.merc_kind = kind;
         c.merc_hire_id = @truncate(hire_id);
@@ -7255,14 +7371,56 @@ pub const GameInstance = struct {
         if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 5, it, 0, it.x, it.y, 1);
         it.* = result;
         self.emitOwnedItemPage(c, 4, it, 0, it.x, it.y, 1);
-        c.stages[slot] |= 128;
-        c.dirty_stages |= @as(u64, 1) << slot;
+        c.claimReward(slot);
+    }
+
+    fn townReward(self: *GameInstance, c: *Client, ls: *LevelState, npc: u32, p: *sim.Unit) void {
+        if (npc == 150 and ls.level_id == 1 and c.quests.isDone(2) and c.stages[2] & 128 == 0) {
+            // A dead hireling is still owned and can be revived.
+            if (c.merc_kind == 0) {
+                const id = @as(u32, mercHireBaseForNpc(150).?) + self.drop_seed.pick(6);
+                self.recruit(c, ls, mercKindForNpc(150).?, id);
+            }
+            c.claimReward(2);
+            return;
+        }
+        if (npc != 512 or ls.level_id != 109 or !c.quests.isDone(37) or c.stages[37] & 128 != 0) return;
+        self.ensureItemTables() catch return;
+        const tables = &self.item_tables.?;
+        const types = [_][]const u8{ "abow aspe ajav", "orb", "head", "ashd", "phlm", "pelt", "h2h h2h2" };
+        if (p.class_id >= types.len) return;
+        const tbl = if (p.class_id >= 2 and p.class_id <= 5) &tables.armor else &tables.weapons;
+        const ilvl = std.math.clamp(p.get(.level), 1, 99);
+        var selected: [4]u8 = @splat(0);
+        var count: u32 = 0;
+        for (0..tbl.rowCount()) |row| {
+            const key = tbl.str(row, "code");
+            if (key.len != 3 or tbl.int(row, "spawnable") == 0 or tbl.int(row, "level") > ilvl or tbl.int(row, "quest") != 0) continue;
+            var valid = std.mem.tokenizeScalar(u8, types[p.class_id], ' ');
+            while (valid.next()) |kind| {
+                if (!std.mem.eql(u8, kind, tbl.str(row, "type"))) continue;
+                count += 1;
+                if (self.drop_seed.pick(count) == 0) @memcpy(selected[0..3], key);
+                break;
+            }
+        }
+        if (count == 0) return;
+        var drop = items.Drop{ .kind = .item, .item_code = selected, .quality = .rare, .item_level = ilvl };
+        if (!self.rollMerchandise(&drop) or drop.quality != .rare) return;
+        if (self.giveReward(c, ls, p, drop)) c.claimReward(37);
     }
 
     pub fn questReward(self: *GameInstance, c: *Client, slot: u16) bool {
         const ls = self.levels.get(c.level_id) orelse return false;
         const p = ls.units.getPtr(c.player_guid) orelse return false;
         const diff: usize = @backingInt(self.difficulty);
+        // Reserve both destinations before starting a multi-item reward.
+        if (slot == 27 or slot == 36) {
+            self.ensureItemTables() catch return false;
+            const count: usize = if (slot == 27) 5 else 3;
+            c.inventory.ensureUnusedCapacity(self.gpa, count) catch return false;
+            ls.ground_items.ensureUnusedCapacity(self.gpa, count) catch return false;
+        }
         switch (slot) {
             10 => self.consumeQuestItems(c, ls, &.{ "msf", "vip", "hst" }),
             18 => self.consumeQuestItems(c, ls, &.{ "qey", "qbr", "qhr", "qf1", "qf2" }),
@@ -7270,31 +7428,38 @@ pub const GameInstance = struct {
                 var ring = items.Drop{ .kind = .item, .item_code = .{ 'r', 'i', 'n', 0 }, .quality = if (slot == 4 and diff == 0) .magic else .rare, .item_level = @min(99, p.get(.level) + 5) };
                 self.ensureItemTables() catch return false;
                 if (!self.rollMerchandise(&ring)) return false;
-                self.giveReward(c, ls, p, ring);
+                return self.giveReward(c, ls, p, ring);
             },
             27 => {
                 const first = [_]u32{ 1, 12, 15 };
                 const rune = first[diff] + self.drop_seed.pick(11);
-                self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', @intCast('0' + rune / 10), @intCast('0' + rune % 10), 0 }, .quality = .normal, .item_level = 1 });
+                _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', @intCast('0' + rune / 10), @intCast('0' + rune % 10), 0 }, .quality = .normal, .item_level = 1 });
                 const gems = [_]u8{ 'y', 'b', 'g', 'r', 'w', 'v' };
                 for ("plls") |grade| {
                     const color = gems[self.drop_seed.pick(gems.len)];
-                    self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'g', if (grade == 'l' and color == 'v') 'z' else grade, color, 0 }, .quality = .normal, .item_level = 1 });
+                    _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'g', if (grade == 'l' and color == 'v') 'z' else grade, color, 0 }, .quality = .normal, .item_level = 1 });
                 }
             },
-            36 => for ("798") |digit| self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', '0', digit, 0 }, .quality = .normal, .item_level = 1 }),
+            36 => for ("798") |digit| {
+                _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', '0', digit, 0 }, .quality = .normal, .item_level = 1 });
+            },
             else => {},
         }
         return true;
     }
 
-    fn giveReward(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, drop: items.Drop) void {
-        self.ensureItemTables() catch return;
-        const dims = self.item_tables.?.itemDims(drop.code()) orelse return;
-        const slot = c.invFindSlot(dims[0], dims[1]) orelse return self.spawnItemDrop(ls, p.x, p.y, drop);
+    fn giveReward(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, drop: items.Drop) bool {
+        self.ensureItemTables() catch return false;
+        const dims = self.item_tables.?.itemDims(drop.code()) orelse return false;
+        const slot = c.invFindSlot(dims[0], dims[1]) orelse {
+            const before = ls.ground_items.items.len;
+            self.spawnItemDrop(ls, p.x, p.y, drop);
+            return ls.ground_items.items.len > before;
+        };
         const si = StoredItem{ .guid = self.allocGuid(), .code = drop.item_code, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1], .item_seed = drop.item_seed, .drop = drop };
-        c.inventory.append(self.gpa, si) catch return;
+        c.inventory.append(self.gpa, si) catch return false;
         self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
+        return true;
     }
 
     fn rollMerchandise(self: *GameInstance, drop: *items.Drop) bool {
@@ -10507,4 +10672,46 @@ test "weapon combat chain lightning follows visible enemies once per cast and cr
     try std.testing.expect(ls.units.getPtr(7).?.life() < 10000);
     try std.testing.expectEqual(10000, ls.units.getPtr(8).?.life());
     try std.testing.expectEqual(100, ls.units.getPtr(10).?.life());
+}
+
+test "Summit encounter resets on a wipe and discards guardian state" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 4, .normal);
+    defer gi.deinit();
+    const c = try gi.addClient(-1, "", "");
+    gi.warpClient(c, 120);
+    const ls = gi.levels.get(120).?;
+    const altar = for (ls.objects.items) |o| {
+        if (o.class_id == 546) break o;
+    } else return error.MissingAltar;
+    gi.startSummit(ls, altar.x, altar.y);
+    const old = ls.summit_guardians;
+    try std.testing.expect(ls.summitActive());
+    ls.units.getPtr(old[0]).?.setLife(0);
+    gi.processUnitUpdateFlags(ls);
+    try std.testing.expect(!gi.summit_cleared and ls.summitActive());
+    try std.testing.expect(!ls.corpses.contains(old[0]));
+    try ls.frozen.put(gpa, old[1], 50);
+    try ls.missiles.append(gpa, .{ .owner_id = old[2] });
+    ls.units.getPtr(c.player_guid).?.setLife(0);
+    gi.processUnitUpdateFlags(ls);
+    try std.testing.expect(!ls.summitActive() and !gi.summit_cleared);
+    for (old) |id| {
+        try std.testing.expect(!ls.units.contains(id) and !ls.frozen.contains(id) and !ls.ai.contains(id));
+    }
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    ls.units.getPtr(c.player_guid).?.setLife(100);
+    gi.startSummit(ls, altar.x, altar.y);
+    for (ls.summit_guardians, old) |id, prev| {
+        try std.testing.expect(id != prev and ls.units.getPtr(id).?.isAlive());
+    }
+    for ([_]i32{ 20, 40, 60 }, 0..) |min, diff| {
+        try std.testing.expect(online.summitBonus(diff, min - 1, 0) == null);
+        try std.testing.expectEqual(online.threshold(min + 1) - online.threshold(min), online.summitBonus(diff, min, online.threshold(min - 1)).?);
+    }
+    try std.testing.expectEqual(1400000, online.summitBonus(0, 90, online.threshold(89)).?);
+    try std.testing.expectEqual(40, online.summitBonus(2, 98, online.threshold(98) - 40).?);
+    try std.testing.expectEqual(0, online.summitBonus(2, 99, online.threshold(98)).?);
 }

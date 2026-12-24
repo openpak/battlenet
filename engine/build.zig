@@ -104,6 +104,6 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
-    const combat_tests = b.addTest(.{ .root_module = game_mod, .filters = &.{ "Poison", "poison", "hostile", "pet", "Cube", "routes", "blocks the cell", "walk sets", "corpse claims", "blocked movement", "suicide rusher", "ranged kiter", "teleport lands", "merchant discounts", "weapon combat", "thorns/", "leech", "Find Potion" } });
+    const combat_tests = b.addTest(.{ .root_module = game_mod, .filters = &.{ "Poison", "poison", "hostile", "pet", "Cube", "routes", "blocks the cell", "walk sets", "corpse claims", "blocked movement", "suicide rusher", "ranged kiter", "teleport lands", "merchant discounts", "Summit", "weapon combat", "thorns/", "leech", "Find Potion" } });
     b.step("test-combat", "Run combat, loot and Cube tests").dependOn(&b.addRunArtifact(combat_tests).step);
 }

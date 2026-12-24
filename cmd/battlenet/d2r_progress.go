@@ -70,6 +70,9 @@ func (p *gsPlayer) takeWaypoint(level uint16) bool {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
 	i, b := waypointBit(level)
+	if level == 129 && p.char.Quests[39*2]&1 == 0 && p.char.Quests[40*2]&1 == 0 {
+		return false
+	}
 	if !p.waypointOpen || p.dead || p.char.Waypoints[i]&b == 0 {
 		return false
 	}

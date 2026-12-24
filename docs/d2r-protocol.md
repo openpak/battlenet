@@ -1065,6 +1065,29 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Arreat Summit and town rewards in v0.18.23
+
+In level 120, C2S 0x13 on altar 546 starts one encounter per game.
+Guardians 540–542 spawn together on the statues or near the altar.
+Activation closes Summit portals at both ends. Opening another Town
+Portal, a party wipe or an empty Summit resets the unfinished fight.
+Only the final kill triggers party credit. The guardians grant no
+individual XP, corpses or loot. Eligible living party members in range
+need level 20/40/60. The one-time bonus of 1,400,000/20,000,000/40,000,000
+XP is capped at one level and the level 99 ceiling. Quest 39, or prior
+Baal completion in slot 40, unlocks door 547, levels 128–132 and the
+Worldstone Keep waypoint in that difficulty.
+
+Switch talk 0x2F maps to 0x13. Kashya (150) grants a Rogue Scout after
+Blood Raven if the character has no mercenary. Dead hires remain available
+for revival. Paid Rogue recruitment requires quest 2 or level 9. Anya (512)
+rolls a rare class item after rescue. A full pack sends the reward to the
+ground. Stage bit 0x80 in slots 2 and 37 records collection separately
+from personalization in slot 38. The stage event checkpoints items and
+the mercenary. Class bases are sampled uniformly from spawnable rows up
+to character level. Exact selection weights and encounter timing remain
+unverified. No new configuration or schema changes are required.
+
 ### Controller source and destination grids in v0.18.22
 
 Preserve the complete 0x54, 0x56, 0x57 and 0x58 packets through the

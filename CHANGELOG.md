@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.23 — 2026-12-24
+
+- Start the Ancients at the altar, reset unfinished fights on a new portal
+  or a wipe, award eligible party members once and gate Worldstone Keep.
+- Give Kashya's free Rogue and Anya's class-specific rare item on town
+  visits. Preserve existing mercenaries and track claims per difficulty.
+
 ## v0.18.22 — 2026-12-24
 
 - Check source pages and cells for controller moves, equipment changes and swaps.

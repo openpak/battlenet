@@ -234,9 +234,7 @@ fn actBossAct(class_id: i32) ?u8 {
 const HostedClient = struct {
     conn_id: u32,
     client: *gs.Client,
-    last_level_id: u16,
     party: u16 = 0xffff,
-    ancients: u3 = 0,
     xp: u32 = 0,
     gold: u32 = 0,
     stat_pts: u16 = 0,
@@ -363,14 +361,17 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
     for (eligible[0..count]) |hc| {
         const player = ls.units.getPtr(hc.client.player_guid) orelse continue;
         const weight: u64 = @intCast(@max(1, player.get(.level)));
-        const xp_gain: u32 = @intCast(base * weight / weights);
-        hc.xp +|= xp_gain;
-        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);
-        // The three guardians must be defeated in the same summit encounter.
-        if (level_id == 120 and class_id >= 540 and class_id <= 542) {
-            hc.ancients |= @as(u3, 1) << @intCast(class_id - 540);
-            if (hc.ancients == 7) completeQuest(hg, hc, 39);
+        const summit = level_id == 120 and unique and class_id >= 540 and class_id <= 542;
+        if (summit) {
+            if (hc.client.quests.isDone(39)) continue;
+            const bonus = gs.online.summitBonus(@backingInt(hg.gi.difficulty), player.get(.level), hc.xp) orelse continue;
+            hc.xp +|= bonus;
+            completeQuest(hg, hc, 39);
+        } else {
+            const xp_gain: u32 = @intCast(base * weight / weights);
+            hc.xp +|= xp_gain;
         }
+        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);
         const client = hc.client;
         if (level_id == 107 and class_id == 409) client.advance(27, 1);
         if (level_id == 102 and class_id == 242) client.advance(27, 2);
@@ -825,7 +826,6 @@ pub fn main() !void {
                 const hc = HostedClient{
                     .conn_id = conn_id,
                     .client = cl,
-                    .last_level_id = cl.level_id,
                     .xp = xp,
                     .gold = gold,
                     .stat_pts = stat_pts,
@@ -934,8 +934,6 @@ pub fn main() !void {
                             _ = hg.gi.handleCommand(hc.client, cmd_bytes[0..9]);
                         } else _ = hg.gi.handleCommand(hc.client, cmd_bytes);
                         if (hc.client.level_id != prev_lvl) {
-                            if (prev_lvl == 120) hc.ancients = 0;
-                            hc.last_level_id = hc.client.level_id;
                             emitLevelRooms(gpa, hg, hc);
                         }
                     }
@@ -999,6 +997,7 @@ pub fn main() !void {
                                     }
                                     if (matched_dest != 0) {
                                         hg.gi.warpClient(hc.client, matched_dest);
+                                        if (hc.client.level_id != matched_dest) continue;
                                         if (hg.gi.levels.get(matched_dest)) |dls| {
                                             if (dls.units.getPtr(hc.client.player_guid)) |du| {
                                                 du.x = x;
@@ -1008,8 +1007,6 @@ pub fn main() !void {
                                                 dls.settle(hc.client.player_guid, du);
                                             }
                                         }
-                                        if (hc.last_level_id == 120 and matched_dest != 120) hc.ancients = 0;
-                                        hc.last_level_id = matched_dest;
                                         emitLevelRooms(gpa, hg, hc);
                                     }
                                 }
@@ -1095,6 +1092,7 @@ pub fn main() !void {
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         hg.gi.warpClient(hc.client, dest_level);
+                        if (hc.client.level_id != dest_level) continue;
                         if (isTownLevel(dest_level)) {
                             if (hg.gi.levels.get(hc.client.level_id)) |ls| {
                                 if (ls.units.getPtr(hc.client.player_guid)) |u| {
@@ -1105,8 +1103,6 @@ pub fn main() !void {
                                 }
                             }
                         }
-                        if (hc.last_level_id == 120 and hc.client.level_id != 120) hc.ancients = 0;
-                        hc.last_level_id = hc.client.level_id;
                         emitLevelRooms(gpa, hg, hc);
                     }
                 }

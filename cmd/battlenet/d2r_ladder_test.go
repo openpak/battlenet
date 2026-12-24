@@ -273,7 +273,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	}
 	defer engineDestroyGame(gameID)
 
-	hero := d2rCharacter{Name: "PortalHero", Gold: 10000, Class: 1, Level: 5, Flags: 0x40, Field4: 2}.withDefaults()
+	hero := d2rCharacter{Name: "PortalHero", Gold: 10000, Class: 1, Level: 9, Flags: 0x40, Field4: 2}.withDefaults()
 	joinRes, ok := engineAddClient(gameID, 1, hero)
 	if !ok {
 		t.Fatal("engineAddClient failed")
