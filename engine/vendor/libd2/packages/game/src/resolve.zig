@@ -97,7 +97,7 @@ pub fn resolve(
         const lvl = book.get(skill_id);
         const calc1 = skills.evalCalc(book, 0, skill_id, lvl, "calc1");
         const ws: ?effect_mod.Effect = switch (sd.doFunc()) {
-            .multi_hit_attack => .{ .weapon_strike = .{ .target_guid = target_guid, .skill_id = skill_id, .ed_percent = skills.evalCalc(book, 0, skill_id, lvl, "calc2"), .hits = meleeHitCount(skills, book, skill_id, lvl), .reposition = false } },
+            .strafe_continue, .multi_hit_attack => .{ .weapon_strike = .{ .target_guid = target_guid, .skill_id = skill_id, .ed_percent = skills.evalCalc(book, 0, skill_id, lvl, "calc2"), .hits = meleeHitCount(skills, book, skill_id, lvl), .reposition = false } },
             .sacrifice, .smite, .generic_melee_hit, .feral_rage, .hunger, .jab => .{ .weapon_strike = .{ .target_guid = target_guid, .skill_id = skill_id, .ed_percent = if (skill_id == 111) 0 else calc1, .hits = 1, .reposition = false } },
             .charge => .{ .weapon_strike = .{ .target_guid = target_guid, .skill_id = skill_id, .ed_percent = calc1, .hits = 1, .reposition = true } },
             .frenzy_melee_hit, .double_swing, .double_throw, .dragon_claw => .{ .weapon_strike = .{ .target_guid = target_guid, .skill_id = skill_id, .ed_percent = calc1, .hits = 2, .reposition = false } },

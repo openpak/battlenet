@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.18 — 2026-12-24
+
+- Schedule follow-up attacks across game frames and recheck targets before each hit.
+- Track Assassin charges independently and release their effects on successful finishers.
+- Scale Find Potion health and mana drops using the act and difficulty loot tables.
+
 ## v0.18.17 — 2026-12-24
 
 - Resolve controller weapon targets and center curses on the selected unit.

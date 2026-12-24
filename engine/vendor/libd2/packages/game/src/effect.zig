@@ -64,6 +64,7 @@ pub const Effect = union(enum) {
         skill_id: u16,
         ed_percent: i32,
         hits: i32,
+        index: u8 = 0,
         reposition: bool,
     },
     /// Grant `skill_id` as a timed self-buff (Frozen Armor / Battle Orders / Enchant / …).

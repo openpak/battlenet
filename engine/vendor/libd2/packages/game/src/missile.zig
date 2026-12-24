@@ -147,6 +147,24 @@ pub const Missiles = struct {
         return self.rowData(row);
     }
 
+    /// Progressive martial-arts skills store their release damage on the
+    /// missile rows. Their level columns use MinELev/MaxELev, unlike Skills.
+    pub fn elementalDamage(self: *const Missiles, name: []const u8) ?spell.ElementalDamage {
+        const t = &self.table;
+        const row = t.findRow("Missile", name) orelse return null;
+        var dmg = spell.ElementalDamage{
+            .etype = spell.Element.parse(t.get(row, "EType")),
+            .e_min = t.getInt(i32, row, "EMin") orelse 0,
+            .e_max = t.getInt(i32, row, "Emax") orelse 0,
+            .hit_shift = t.getInt(i32, row, "HitShift") orelse 0,
+        };
+        inline for (0..5) |i| {
+            dmg.e_min_lev[i] = t.getInt(i32, row, std.fmt.comptimePrint("MinELev{d}", .{i + 1})) orelse 0;
+            dmg.e_max_lev[i] = t.getInt(i32, row, std.fmt.comptimePrint("MaxELev{d}", .{i + 1})) orelse 0;
+        }
+        return dmg;
+    }
+
     /// Look up a missile by numeric Id.
     pub fn byId(self: *const Missiles, id: u16) ?MissileData {
         const row = self.table.findByInt("Id", id) orelse return null;
@@ -162,6 +180,7 @@ pub const Missile = struct {
     guid: u32 = 0, // assigned by the host when added to the game
     owner_id: u32 = 0xFFFFFFFF,
     weapon: ?unit.Weapon = null,
+    release_group: u32 = 0,
     x: i32 = 0,
     y: i32 = 0,
     vx: i32 = 0,

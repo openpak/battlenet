@@ -1064,6 +1064,35 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Follow-up strikes and finishers in v0.18.18
+
+Multi-hit casts charge mana once. The initial hit resolves immediately.
+Follow-up hits run during player timer dispatch on the 25 Hz game loop.
+The default spacing is five frames, adjusted by attack rate and increased
+attack speed. Repeated attack commands cannot restart an active sequence.
+A change of level, death or a different weapon GUID cancels pending hits.
+
+The selected target comes first. Additional candidates are ordered by
+distance and GUID and checked for range, hostility and visibility on each
+strike. Fend visits each target once. Zeal and Fury cycle over surviving
+targets. Strafe reads Skills.txt calc1, calc3, Param5 and SrcDam for the
+shot cap, minimum shots, range and weapon contribution. Dragon Talon uses
+its kick count. TestZealSequence exercises a repeated command and checks
+for a delayed kill through the engine connection.
+
+Assassin charges stack independently to three and expire using auralencalc.
+Normal attacks and Dragon finishers spend one of each active charge on a
+landed hit. Tiger and Cobra modify damage and recovery. Elemental releases
+use Skills.txt and Missiles.txt, including MinELev and MaxELev, with
+per-target resistance, cooldowns for rings and fractional fire damage.
+Attack animation breakpoints, bolt counts and chain propagation are
+approximate. The second Phoenix Strike release uses an area around impact.
+
+Find Potion keeps the Skills.txt family chances. For health and mana, the
+host samples matching entries by weight from the act's Potion treasure
+class in Normal and Potion 6 in Nightmare and Hell. This follows the act
+loot tables. Exact retail corpse-tier selection is unverified.
+
 ### Weapon skills and recovery in v0.18.17
 
 C2S 0x05 and 0x0C resolve weapon strikes to a living hostile near the

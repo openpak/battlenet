@@ -982,3 +982,51 @@ func TestWeaponSkillTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestZealSequence(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Knight", Class: 3, Level: 30, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 45, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{106: 4}})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var target uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] != 0xac {
+			continue
+		}
+		target = binary.LittleEndian.Uint32(b[1:])
+		engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+		break
+	}
+	if target == 0 {
+		t.Fatal("missing enemy")
+	}
+	engineClientCmd(555, 1, []byte{0x3c, 106, 0, 0, 0, 255, 255, 255, 255})
+	attack := translateC2SUPDTo114d(goldRequest(0x0d, 1, target))
+	snap := func() *charSnapshot {
+		s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+		if !ok {
+			t.Fatal("snapshot")
+		}
+		return s
+	}
+	engineClientCmd(555, 1, attack)
+	mana := snap().Mana
+	if mana >= 100 {
+		t.Fatal("no mana spent")
+	}
+	engineClientCmd(555, 1, attack)
+	if snap().Mana != mana {
+		t.Fatal("held input charged twice")
+	}
+	for frame := 1; frame <= 25; frame++ {
+		engineTickAll(555)
+		s := snap()
+		if s.XP > 0 {
+			if frame < 5 || s.Mana < mana {
+				t.Fatalf("invalid follow-up at frame %d: %+v", frame, s)
+			}
+			t.Logf("Zeal kill at frame %d, mana %d XP %d", frame, s.Mana, s.XP)
+			return
+		}
+	}
+	t.Fatal("no follow-up kill")
+}

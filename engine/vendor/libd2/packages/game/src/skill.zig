@@ -322,7 +322,10 @@ pub const Skills = struct {
     /// `char_level`. `level` is the bare `lvl` (the casting skill's effective level). Errors => 0.
     pub fn evalCalc(self: *const Skills, book: SkillBook, char_level: i32, skill_id: u16, level: i32, column: []const u8) i32 {
         const row = self.rowById(skill_id) orelse return 0;
-        const expr = self.table.get(row, column);
+        return self.evalBookExpr(book, char_level, skill_id, level, self.table.get(row, column));
+    }
+
+    pub fn evalBookExpr(self: *const Skills, book: SkillBook, char_level: i32, skill_id: u16, level: i32, expr: []const u8) i32 {
         if (expr.len == 0) return 0;
         const ev = calc.Evaluator(CalcCtx){ .ctx = .{ .skills = self, .book = book, .char_level = char_level } };
         return ev.eval(expr, skill_id, level) catch 0;
@@ -796,9 +799,10 @@ pub const castSpreadMissiles = @import("missilespawn.zig").castSpreadMissiles;
 /// Number of times a MULTI-HIT melee skill strikes: for the multi-hit do-functions (srvdofunc 12
 /// Strafe, 13 Fend/Zeal) the strike count is the skill's calc1 — a calc the VM evaluates (Zeal
 /// min(par5+lvl-1,par6) = min(lvl+1,5) => 2 hits @slvl1 up to 5; Strafe min(par3+lvl-1,par4) =
-/// min(lvl+3,10)). Any other skill is a single strike (1).
+/// min(lvl+3,10)). Dragon Talon uses its kick count. Other skills default to one strike.
 pub fn meleeHitCount(skills: *const Skills, book: SkillBook, skill_id: u16, level: i32) i32 {
     const sd = skills.byId(skill_id) orelse return 1;
+    if (sd.doFunc() == .dragon_talon) return @max(1, skills.evalCalc(book, 0, skill_id, level, "calc1"));
     if (sd.srvdofunc != 12 and sd.srvdofunc != 13) return 1;
     return @max(1, skills.evalCalc(book, 0, skill_id, level, "calc1"));
 }

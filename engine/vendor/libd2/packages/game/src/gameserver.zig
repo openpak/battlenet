@@ -128,6 +128,33 @@ const MoveTarget = sim.MoveTarget;
 /// model is pure game state, not hosting. The host still owns the per-tick logic that mutates it.
 pub const LevelState = sim.LevelState;
 
+const StrikeSequence = struct {
+    skill: u16,
+    ed: i32,
+    due: u64,
+    spacing: u64,
+    hands: [2]u32,
+    targets: [12]u32 = @splat(0),
+    count: usize = 0,
+    next: usize = 1,
+    limit: usize,
+    index: u8 = 1,
+
+    fn weapons(c: *const Client) [2]u32 {
+        var ids: [2]u32 = @splat(0);
+        for ([_]u8{ 4, 5 }, 0..) |slot, i| {
+            if (c.equipped.get(slot)) |item| ids[i] = item.guid;
+        }
+        return ids;
+    }
+};
+
+const Charge = struct {
+    count: u8 = 0,
+    expires: u64 = 0,
+};
+const charge_ids = [_]u16{ 254, 259, 265, 269, 274, 280 };
+
 /// A connected client. Carries its current level id, its player unit GUID, cached position,
 /// per-hand active skills, the visibility sets it currently knows (units/items/missiles/
 /// warps, each a separate diff space), its persisted identity + quest state, and an owned
@@ -180,6 +207,7 @@ pub const Client = struct {
     corpse_visible: bool = false,
     mana_fraction: i64 = 0,
     next_cast: u64 = 0,
+    sequence: ?StrikeSequence = null,
     light_phase: u8 = 255,
     pickup_target: u32 = 0,
     pickup_until: u64 = 0,
@@ -223,11 +251,8 @@ pub const Client = struct {
     /// form skill reverts to human; casting a different one swaps. The form grants its aurastat bonuses
     /// as a near-permanent buff (removed on revert).
     form_skill: u16 = 0,
-    /// Assassin martial-arts charge-up accumulator: the last charge-up skill struck with and how many
-    /// charges stand (same skill stacks up to 3, a different one resets). Each charge-up hit already
-    /// discharges its element; the count is tracked for the finisher-release refinement.
-    charge_skill: u16 = 0,
-    charge_count: u8 = 0,
+    charges: [charge_ids.len]Charge = @splat(.{}),
+
     /// Guids of this player's active Revived monsters, oldest-first — capped at the skill's petmax
     /// (=skill level); reviving past the cap retires the oldest. Distinct from skeleton/golem pets,
     /// which the summon column identifies, so revives need their own tally.
@@ -484,6 +509,19 @@ pub const Client = struct {
             }
         }
         return true;
+    }
+
+    fn expireCharges(c: *Client, now: u64) void {
+        for (&c.charges) |*charge| {
+            if (now >= charge.expires) charge.* = .{};
+        }
+    }
+
+    fn hasCharges(c: *const Client) bool {
+        for (c.charges) |charge| {
+            if (charge.count > 0) return true;
+        }
+        return false;
     }
 
     fn skillBook(self: *const Client, sk: *const sim.skill.Skills) sim.skill.SkillBook {
@@ -1124,6 +1162,8 @@ pub const GameInstance = struct {
             const player = zone.units.getPtr(c.player_guid) orelse continue;
             if (!player.isAlive()) {
                 c.pickup_target = 0;
+                c.sequence = null;
+                c.charges = @splat(.{});
                 if (!c.hardcore and c.learned != null and c.corpse_id == 0 and c.equipped.count() > 0 and !isTownLevelId(c.level_id)) {
                     c.corpse_id = self.allocGuid();
                     c.corpse_level = c.level_id;
@@ -1432,6 +1472,9 @@ pub const GameInstance = struct {
         ls.moved.clearRetainingCapacity();
         self.stepMissiles(ls); //  EVENT_DispatchMissileTimers @0x541240 (inline; TODO per-missile timer)
         self.playerPathStep(ls); // EVENT_DispatchPlayerTimers  @0x540f60 (path portion; TODO per-player path timer)
+        for (self.clients.items) |c| {
+            if (c.level_id == ls.level_id and c.sequence != null) self.nextStrike(c, ls);
+        }
         var ctx = FireCtx{ .gi = self, .ls = ls };
         ls.timers.dispatchAll(self.gpa, @intCast(self.tick_count), &ctx);
     }
@@ -2170,6 +2213,7 @@ pub const GameInstance = struct {
         if (dst == src) return;
 
         const removed = src.units.fetchRemove(c.player_guid) orelse return;
+        c.sequence = null;
         _ = src.targets.remove(c.player_guid);
         _ = src.moved.remove(c.player_guid);
         src.unsettle(c.player_guid);
@@ -2742,33 +2786,19 @@ pub const GameInstance = struct {
                 ls.poison_dots.put(self.gpa, pd.target_guid, dot) catch {};
             },
             .charge_up_strike => |cu| {
-                if (self.skills == null) return;
-                const sk = &self.skills.?;
-                const sdd = sk.byId(cu.skill_id) orelse return;
+                const sk = if (self.skills) |*sk| sk else return;
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
-                if (cu.target_guid == 0) return;
-                if (ls.units.getPtr(cu.target_guid)) |tu| {
-                    if (sim.select.isHostileMonster(tu)) {
-                        const book = c.skillBook(sk);
-                        const cc: i32 = @max(1, @as(i32, c.charge_count));
-                        const prgdam = if (sk.rowById(cu.skill_id)) |row| (sk.table.getInt(i32, row, "prgdam") orelse 0) else 0;
-                        const ed: i32 = if (prgdam == 1) sk.evalCalc(book, 0, cu.skill_id, cu.level, "calc1") * cc else 0;
-                        const pct = if (prgdam == 4) sk.evalCalc(book, 0, cu.skill_id, cu.level, "calc1") else 0;
-                        const r = sim.combat.resolveAttack(caster, tu, &self.combat_seed, .{ .ed_percent = ed, .defender_block_factor = 0, .convert_to = sdd.dmg.etype, .convert_pct = pct });
-                        if (!r.hit or r.blocked) return;
-                        if (prgdam == 4 and sdd.dmg.etype == .cold and cc >= 3) {
-                            const p4 = sk.param(cu.skill_id, 4);
-                            if (p4 > 0) ls.frozen.put(self.gpa, tu.unit_id, self.tick_count + @as(u64, @intCast(@max(1, @divTrunc(sdd.e_len, p4))))) catch {};
-                        }
-                        const stolen = if (prgdam == 2) sk.param(cu.skill_id, 1) * @as(i32, if (cc >= 3) 2 else 1) else 0;
-                        self.applyWeaponHit(ls, caster, tu, r, .{ .life = stolen, .mana = if (cc >= 2) stolen else 0 });
-                        if (c.charge_skill == cu.skill_id) {
-                            c.charge_count = @min(3, c.charge_count + 1);
-                        } else {
-                            c.charge_skill = cu.skill_id;
-                            c.charge_count = 1;
-                        }
-                    }
+                const enemy = ls.units.getPtr(cu.target_guid) orelse return;
+                if (!sim.select.isHostileMonster(enemy)) return;
+                const hit = sim.combat.resolveAttack(caster, enemy, &self.combat_seed, .{ .defender_block_factor = 0 });
+                if (!hit.hit or hit.blocked) return;
+                self.applyWeaponHit(ls, caster, enemy, hit, .{});
+                const duration = sk.evalCalc(c.skillBook(sk), 0, cu.skill_id, cu.level, "auralencalc");
+                if (duration <= 0) return;
+                for (charge_ids, &c.charges) |id, *charge| {
+                    if (id != cu.skill_id) continue;
+                    charge.count = @min(3, charge.count + 1);
+                    charge.expires = self.tick_count + @as(u64, @intCast(duration));
                 }
             },
             .warp_town => self.warpClient(c, townLevelForAct(self.act)),
@@ -2908,12 +2938,43 @@ pub const GameInstance = struct {
                     96 => costs.sacrifice = sk.evalCalc(book, 0, id, lvl, "calc2"),
                     else => {},
                 }
-                var h: i32 = 0;
-                while (h < @max(1, ws.hits) and tu.isAlive() and caster.isAlive()) : (h += 1) {
+                const finisher = switch (id) {
+                    0, 255, 260, 270, 275 => true,
+                    else => false,
+                };
+                c.expireCharges(self.tick_count);
+                if (finisher) {
+                    if (id == 255 or id == 275) params.ed_percent += sk.param(id, 1) + lvl * sk.param(id, 2);
+                    for (charge_ids, c.charges) |charge_id, charge| {
+                        if (charge.count == 0) continue;
+                        const rank = book.get(charge_id);
+                        const count: i32 = charge.count;
+                        params.bonus_ar += count * sk.evalCalc(book, 0, charge_id, rank, "aurastatcalc2");
+                        switch (charge_id) {
+                            254 => params.ed_percent += count * sim.skills_assassin.tigerStrikeDamagePercent(sk, rank),
+                            259 => {
+                                params.convert_to = .fire;
+                                params.convert_pct = sk.evalCalc(book, 0, charge_id, rank, "calc1");
+                            },
+                            265 => {
+                                const steal = sk.param(charge_id, 1) + rank * sk.param(charge_id, 2);
+                                costs.life += if (count == 3) 2 * steal else steal;
+                                if (count >= 2) costs.mana += costs.life;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+                if (id == 26) {
+                    const row = sk.rowById(id) orelse return;
+                    params.source_damage = sk.table.getInt(i32, row, "SrcDam") orelse 128;
+                }
+                if (ws.index == 0 and ws.hits > 1) self.beginStrikes(c, ls, caster, tu, id, ws.ed_percent, ws.hits);
+                {
                     var hand: sim.Unit = undefined;
                     var strike_costs = costs;
                     const source = if (pairedStrike(id) and c.learned != null) blk: {
-                        hand = self.pairedHand(c, caster, id, h == 1);
+                        hand = self.pairedHand(c, caster, id, ws.index == 1);
                         strike_costs.life += hand.get(.lifedrainmindam) - caster.get(.lifedrainmindam);
                         strike_costs.mana += hand.get(.manadrainmindam) - caster.get(.manadrainmindam);
                         break :blk &hand;
@@ -2925,6 +2986,13 @@ pub const GameInstance = struct {
                         r.elem_damage += elem.applied;
                     }
                     self.applyWeaponHit(ls, caster, tu, r, strike_costs);
+                    if (r.hit and !r.blocked and finisher) {
+                        if (id == 270) {
+                            const damage = sim.combat.applyPercent(r.damage - r.elem_damage, sim.skills_assassin.dragonTailDamagePercent(sk, lvl), 100);
+                            self.releaseArea(ls, c.player_guid, tu, sk.param(id, 3), .fire, damage, 0);
+                        }
+                        if (c.hasCharges()) self.releaseCharges(c, ls, tu);
+                    }
                 }
             },
             .elemental_area => |ea| {
@@ -3094,6 +3162,31 @@ pub const GameInstance = struct {
 
     const CastTarget = struct { x: u16 = 0, y: u16 = 0, guid: u32 = 0 };
 
+    // After Skills.txt selects a family, use the matching weights in the
+    // area's Potion treasure class. Potion 6 is used by Nightmare and Hell.
+    fn potionDrop(self: *GameInstance, level: u16, roll: u32) [4]u8 {
+        const base = self.findPotion(roll);
+        if (base[0] == 'r') return base;
+        self.ensureItemTables() catch return base;
+        const tier = if (self.difficulty == .normal) actForLevelId(level) else 5;
+        var name = "Potion 1".*;
+        name[7] += tier;
+        const tc = self.tc_set.?.byName(&name) orelse return base;
+        var total: u32 = 0;
+        for (tc.entries) |entry| {
+            if (entry.prob > 0 and entry.name.len == 3 and std.mem.startsWith(u8, entry.name, base[0..2])) total += @intCast(entry.prob);
+        }
+        if (total == 0) return base;
+        var n = self.drop_seed.pick(total);
+        for (tc.entries) |entry| {
+            if (entry.prob <= 0 or entry.name.len != 3 or !std.mem.startsWith(u8, entry.name, base[0..2])) continue;
+            const weight: u32 = @intCast(entry.prob);
+            if (n < weight) return .{ entry.name[0], entry.name[1], entry.name[2], 0 };
+            n -= weight;
+        }
+        return base;
+    }
+
     fn findPotion(self: *GameInstance, roll: u32) [4]u8 {
         const mana = std.math.clamp(self.skills.?.param(131, 3), 0, 100);
         const rejuv = std.math.clamp(self.skills.?.param(131, 4), 0, 100);
@@ -3161,7 +3254,7 @@ pub const GameInstance = struct {
                 const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
                 const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
                 if (self.combat_seed.pick(100) < chance) {
-                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, self.findPotion(self.combat_seed.pick(100)));
+                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, self.potionDrop(ls.level_id, self.combat_seed.pick(100)));
                 }
                 _ = ls.corpses.remove(guid);
                 _ = ls.units.remove(guid);
@@ -3172,10 +3265,170 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn releaseArea(self: *GameInstance, ls: *LevelState, owner: u32, center: *const sim.Unit, radius: i32, element: sim.spell.Element, damage: i32, freeze: i32) void {
+        var it = ls.units.valueIterator();
+        while (it.next()) |enemy| {
+            if (!sim.select.isHostileMonster(enemy)) continue;
+            const dx: i64 = enemy.x - center.x;
+            const dy: i64 = enemy.y - center.y;
+            if (dx * dx + dy * dy > radius * radius or !ls.hasLineOfSight(center.x, center.y, enemy.x, enemy.y)) continue;
+            const applied = sim.combat.applyDamageComponent(damage, element, enemy).applied;
+            if (applied <= 0) continue;
+            enemy.last_attacker = owner;
+            sim.combat.applyToLife(enemy, applied);
+            if (freeze > 0 and enemy.isAlive()) ls.frozen.put(self.gpa, enemy.unit_id, self.tick_count + @as(u64, @intCast(freeze))) catch {};
+        }
+    }
+
+    fn releaseCast(self: *GameInstance, book: sim.skill.SkillBook, id: u16, name: []const u8) ?sim.spell.Cast {
+        const missiles = &self.missile_data.?;
+        const row = missiles.table.findRow("Missile", name) orelse return null;
+        const rank = book.get(id);
+        const synergy = self.skills.?.evalBookExpr(book, 0, id, rank, missiles.table.get(row, "EDmgSymPerCalc"));
+        return .{ .dmg = missiles.elementalDamage(name) orelse return null, .skill_level = rank, .mastery_percent = synergy };
+    }
+
+    fn releaseRing(self: *GameInstance, ls: *LevelState, c: *Client, center: *const sim.Unit, id: u16, name: []const u8, n: usize) void {
+        const md = self.missile_data.?.byName(name) orelse return;
+        const cast = self.releaseCast(c.skillBook(&self.skills.?), id, name) orelse return;
+        const group = self.allocGuid();
+        for (0..n) |i| {
+            const dir = sim.skill.ringDir(i * 64 / n);
+            var shot = sim.Missile.create(md, c.player_guid, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
+            shot.guid = self.allocGuid();
+            shot.release_group = group;
+            shot.caster_derived = true;
+            shot.elem_cast = cast;
+            ls.missiles.append(self.gpa, shot) catch return;
+        }
+    }
+
+    fn releaseFire(self: *GameInstance, ls: *LevelState, c: *Client, center: *const sim.Unit, id: u16, name: []const u8, radius: i32) void {
+        const md = self.missile_data.?.byName(name) orelse return;
+        const sk = &self.skills.?;
+        const cast = self.releaseCast(c.skillBook(sk), id, name) orelse return;
+        const rank = cast.skill_level;
+        const lo: i32 = @intCast(cast.dmg.min256(rank));
+        const hi: i32 = @intCast(cast.dmg.max256(rank));
+        const fire = sim.combat.applyPercent(self.combat_seed.rollBetween(lo, @max(lo, hi)), 100 + cast.mastery_percent, 100);
+        const duration = if (id == 280) sk.param(id, 3) + rank * sk.param(id, 4) else md.range;
+        if (fire <= 0 or duration <= 0) return;
+        ls.ground_effects.append(self.gpa, .{ .skill_id = id, .level = rank, .fire256 = fire, .owner = c.player_guid, .x = center.x, .y = center.y, .radius = radius, .end_frame = self.tick_count + @as(u64, @intCast(duration)) }) catch {};
+    }
+
+    fn releaseCharges(self: *GameInstance, c: *Client, ls: *LevelState, center: *const sim.Unit) void {
+        const sk = &self.skills.?;
+        const book = c.skillBook(sk);
+        for (charge_ids, &c.charges) |id, *charge| {
+            if (charge.count == 0) continue;
+            const count = charge.count;
+            charge.count -= 1;
+            const rank = book.get(id);
+            if (id == 280) {
+                const names = [_][]const u8{ "royalstrikemeteor", "royalstrikechainlightning", "royalstrikechaosice" };
+                if (count == 3) {
+                    self.releaseRing(ls, c, center, id, names[2], @intCast(std.math.clamp(sk.param(id, 5), 1, 64)));
+                    continue;
+                }
+                if (count == 1) self.releaseFire(ls, c, center, id, "royalstrikemeteorfire", sk.param(id, 2));
+                const damage = self.releaseCast(book, id, names[count - 1]) orelse continue;
+                const hit = sim.skill.resolveElemental(damage, 0, &self.combat_seed);
+                self.releaseArea(ls, c.player_guid, center, sk.param(id, if (count == 1) 2 else 1), hit.element, hit.raw, 0);
+                continue;
+            }
+            if (id != 259 and id != 269 and id != 274) continue;
+            const hit = sim.skill.castDirectElemental(sk, book, id, rank, center, &self.combat_seed);
+            const radius = if (count >= 2 and id != 269) sk.param(id, 1) else 0;
+            const freeze = if (id == 274 and count == 3) @divTrunc(sk.byId(id).?.e_len, @max(1, sk.param(id, 5))) else 0;
+            self.releaseArea(ls, c.player_guid, center, radius, hit.element, hit.raw, freeze);
+            if (id == 259 and count == 3) self.releaseFire(ls, c, center, id, "fistsoffirefirewall", sk.param(id, 2));
+            if (id == 269 and count >= 2) {
+                self.releaseRing(ls, c, center, id, "clawsofthundernova", 64);
+                if (count == 3) self.releaseRing(ls, c, center, id, "clawsofthunderbolt", 8);
+            }
+        }
+    }
+
+    // The host runs at 25 frames/sec. Scale the follow-up interval with the
+    // character's attack rate and diminishing equipment speed bonus.
+    fn strikeSpacing(caster: *const sim.Unit) u64 {
+        const ias = std.math.clamp(caster.get(.item_fasterattackrate), 0, 1000);
+        const speed = std.math.clamp(100 + caster.get(.attackrate) + @divTrunc(120 * ias, 120 + ias), 25, 250);
+        return @intCast(@divTrunc(500 + speed - 1, speed));
+    }
+
+    fn beginStrikes(self: *GameInstance, c: *Client, ls: *LevelState, caster: *const sim.Unit, first: *const sim.Unit, id: u16, ed: i32, hits: i32) void {
+        const reach = self.strikeReach(c, id) orelse return;
+        const spacing = strikeSpacing(caster);
+        var seq = StrikeSequence{ .skill = id, .ed = ed, .due = self.tick_count + spacing, .spacing = spacing, .hands = StrikeSequence.weapons(c), .limit = @intCast(std.math.clamp(hits, 1, 12)) };
+        seq.targets[0] = first.unit_id;
+        seq.count = 1;
+        switch (id) {
+            26, 30, 106, 248 => {
+                // Keep the selected enemy first and the nearest additional targets
+                // in a deterministic order, independent of hash table traversal.
+                var distances: [12]i64 = undefined;
+                var it = ls.units.valueIterator();
+                while (it.next()) |other| {
+                    if (other.unit_id == first.unit_id or !canStrike(ls, caster, other, reach)) continue;
+                    const dx: i64 = other.x - caster.x;
+                    const dy: i64 = other.y - caster.y;
+                    const distance = dx * dx + dy * dy;
+                    var i: usize = 1;
+                    while (i < seq.count and (distances[i] < distance or (distances[i] == distance and seq.targets[i] < other.unit_id))) i += 1;
+                    if (i >= seq.limit) continue;
+                    seq.count = @min(seq.count + 1, seq.limit);
+                    var j = seq.count - 1;
+                    while (j > i) : (j -= 1) {
+                        seq.targets[j] = seq.targets[j - 1];
+                        distances[j] = distances[j - 1];
+                    }
+                    seq.targets[i] = other.unit_id;
+                    distances[i] = distance;
+                }
+                if (id == 30) seq.limit = seq.count;
+                if (id == 26) {
+                    const sk = &self.skills.?;
+                    const book = c.skillBook(sk);
+                    const minimum = sk.evalCalc(book, 0, id, book.get(id), "calc3");
+                    seq.limit = @min(seq.limit, @max(seq.count, @as(usize, @intCast(@max(1, minimum)))));
+                }
+            },
+            else => {},
+        }
+        if (seq.limit > 1) c.sequence = seq;
+    }
+
+    fn nextStrike(self: *GameInstance, c: *Client, ls: *LevelState) void {
+        var seq = c.sequence orelse return;
+        if (self.tick_count < seq.due) return;
+        c.sequence = null;
+        const caster = ls.units.getPtr(c.player_guid) orelse return;
+        if (!caster.isAlive() or c.corpse_id != 0 or c.level_id != ls.level_id or !std.meta.eql(seq.hands, StrikeSequence.weapons(c))) return;
+        const reach = self.strikeReach(c, seq.skill) orelse return;
+        for (0..seq.count) |_| {
+            if (seq.next >= seq.count) {
+                if (seq.skill == 30) return; // Fend visits a monster at most once.
+                seq.next = 0;
+            }
+            const guid = seq.targets[seq.next];
+            seq.next += 1;
+            const target = ls.units.getPtr(guid) orelse continue;
+            if (!canStrike(ls, caster, target, reach)) continue;
+            self.applyEffect(c, ls, .{ .weapon_strike = .{ .skill_id = seq.skill, .target_guid = guid, .ed_percent = seq.ed, .hits = 1, .index = seq.index, .reposition = false } });
+            seq.index += 1;
+            if (seq.index < seq.limit and caster.isAlive()) {
+                seq.due = self.tick_count + seq.spacing;
+                c.sequence = seq;
+            }
+            return;
+        }
+    }
+
     fn strikeReach(self: *GameInstance, c: *Client, id: u16) ?i32 {
         const melee = 14;
         const ranged = 40;
-        if (id == 26) return ranged; // Strafe
+        if (id == 26) return @max(1, self.skills.?.param(id, 5));
         if (id == 0) {
             if (self.item_tables) |*tables| {
                 for ([_]u8{ 4, 5 }) |slot| {
@@ -3353,6 +3606,8 @@ pub const GameInstance = struct {
         const caster = ls.units.getPtr(c.player_guid) orelse return;
         self.ensureSkillTables() catch return;
 
+        if (c.sequence != null) return;
+        c.expireCharges(self.tick_count);
         if (skill_id == 219 or skill_id == 220) {
             const code: *const [3]u8 = if (skill_id == 219) "tsc" else "tbk";
             for (c.inventory.items) |it| {
@@ -3387,6 +3642,11 @@ pub const GameInstance = struct {
             caster.weapon = self.attackWeapon(c, skill_id);
         }
 
+        if (skill_id == 0 and c.hasCharges()) {
+            self.applyEffect(c, ls, .{ .weapon_strike = .{ .skill_id = 0, .target_guid = target.guid, .hits = 1, .ed_percent = 0, .reposition = false } });
+            return;
+        }
+
         // Teleport (DOFUNC_TELEPORT): a pure host-side reposition. Resolve the destination:
         // entity-targeted casts jump to (near) the target unit, location casts to (x,y). The move
         // is applied by tryTeleport, which enforces dest-passable + range + mana; it ignores any
@@ -3404,7 +3664,7 @@ pub const GameInstance = struct {
         // Timed buff (Frozen Armor / Enchant / Battle Orders / ...): grant it to the caster with a
         // table-driven duration (auralencalc), refreshing rather than stacking. It modifies the
         // player's StatList (ticked down + removed on expiry in the per-frame loop). No missile.
-        if (self.skills != null and sim.buff.isTimedBuff(&self.skills.?, skill_id)) {
+        if (std.mem.indexOfScalar(u16, &charge_ids, skill_id) == null and self.skills != null and sim.buff.isTimedBuff(&self.skills.?, skill_id)) {
             self.applyEffect(c, ls, .{ .buff_self = .{ .skill_id = skill_id } });
             // Buff+attack skills carry a state AND strike on cast, so they fall through to the melee/
             // charge-up branch: Frenzy (9), Maul (120), martial-arts charge-ups (34/35). Others stop.
@@ -3577,14 +3837,8 @@ pub const GameInstance = struct {
             }
         }
 
-        // Martial-arts charge-ups (srvdofunc 35: Fists of Fire / Claws of Thunder / Blades of Ice): a
-        // melee weapon strike that ALSO discharges its element on the struck target (recon
-        // ChargeUpStackMelee: to-hit + weapon damage, then AddChargeUpStack; the charge's element
-        // releases on the hit via ApplyChargeUpDamage). The full accumulate-then-finisher-release timing
-        // + the release novas are a refinement; the melee + elemental hit resolves here, and the charge
-        // count is tracked on the Client.
-        // Martial-arts charge-ups (34 Tiger/Cobra/Phoenix, 35 Fists of Fire/Claws of Thunder/Blades of
-        // Ice): resolve() emits a charge_up_strike and applyEffect does the hit + prgdam charge effect.
+        // Each successful charge-up hit builds a stack with its own lifetime.
+        // A normal attack or martial-arts finisher releases one charge per stack.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 if (sdd.doFunc() == .elemental_charge_release or sdd.doFunc() == .charge_up_stack_melee) {
@@ -3602,7 +3856,7 @@ pub const GameInstance = struct {
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 switch (sdd.doFunc()) {
-                    .generic_melee_hit, .multi_hit_attack, .sacrifice, .smite, .charge, .dragon_flight, .frenzy_melee_hit, .double_swing, .throw_weapon_left_hand, .throw_weapon_right_hand, .jab, .charged_strike, .lightning_strike, .dragon_talon, .dragon_claw, .dragon_tail_fire_explosion, .double_throw, .melee_attack_with_missile_wrapper, .feral_rage, .rabies, .hunger => {
+                    .generic_melee_hit, .multi_hit_attack, .strafe_continue, .sacrifice, .smite, .charge, .dragon_flight, .frenzy_melee_hit, .double_swing, .throw_weapon_left_hand, .throw_weapon_right_hand, .jab, .charged_strike, .lightning_strike, .dragon_talon, .dragon_claw, .dragon_tail_fire_explosion, .double_throw, .melee_attack_with_missile_wrapper, .feral_rage, .rabies, .hunger => {
                         var ebuf: [4]sim.effect.Effect = undefined;
                         for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
                         return;
@@ -3873,6 +4127,7 @@ pub const GameInstance = struct {
             var it = self.ls.units.valueIterator();
             while (it.next()) |u| {
                 const valid = if (monster_side) sim.select.isMonsterEnemy(u) else sim.select.isHostileMonster(u);
+                if (m.release_group != 0 and m.release_group == u.release_group and self.gi.tick_count < u.release_until) continue;
                 if (valid and m.canHit(u)) return u;
             }
             return null;
@@ -3884,6 +4139,10 @@ pub const GameInstance = struct {
 
         pub fn applyHit(self: HitCtx, m: *const sim.Missile, victim: *sim.Unit) void {
             if (self.gi.evades(self.ls, victim, true)) return;
+            if (m.release_group != 0) {
+                victim.release_group = m.release_group;
+                victim.release_until = self.gi.tick_count + @as(u64, @intCast(@max(1, m.next_delay)));
+            }
             const before = victim.life();
             defer if (victim.life() < before) {
                 victim.last_attacker = m.owner_id;
@@ -9706,6 +9965,10 @@ test "weapon combat uses both hands, charges once and converts before resistance
     const cost = gi.skills.?.byId(147).?.manaCostAt(1);
     gi.castSkill(&c, &ls, 147, .{ .guid = 2 });
     try std.testing.expectEqual(500 - cost, u.get(.mana));
+    try std.testing.expect(m.life() >= 9970);
+    gi.tick_count = c.sequence.?.due;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expect(c.sequence == null);
     try std.testing.expect(m.life() < 9970);
     try std.testing.expectEqual(gi.attackWeapon(&c, 0).min_damage, u.weapon.min_damage);
     gi.applyItemMods(u, &other, false);
@@ -9732,4 +9995,163 @@ test "weapon combat uses both hands, charges once and converts before resistance
     try gi.ensureMonCombat();
     for (0..5) |_| gi.castSkill(&c, &ls, 242, .{ .guid = 2 });
     try std.testing.expect(u.life() > wounded);
+}
+
+test "weapon combat schedules follow-up strikes, skips dead targets and cancels changed weapons" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 1, testPlayer(1, 0, 0, 500));
+    for ([_]u32{ 6, 4, 3, 2, 5 }) |guid| try ls.units.put(gpa, guid, testMonster(guid, @intCast(guid), 1, 1000));
+    const u = ls.units.getPtr(1).?;
+    const a = ls.units.getPtr(2).?;
+    const b = ls.units.getPtr(3).?;
+    const d = ls.units.getPtr(4).?;
+    ls.units.getPtr(5).?.owner_id = 1;
+    ls.units.getPtr(6).?.x = 60;
+    u.set(.level, 50);
+    u.set(.tohit, 10035);
+    u.set(.mana, 500);
+    u.set(.maxmana, 500);
+    u.set(.strength, 1000);
+    for ([_]u16{ 26, 30, 106, 248, 255 }) |id| c.learned.?.set(id, 6);
+    gi.castSkill(&c, &ls, 106, .{ .guid = 4 });
+    const seq = c.sequence orelse return error.NoSequence;
+    try std.testing.expectEqualSlices(u32, &.{ 4, 2, 3 }, seq.targets[0..seq.count]);
+    try std.testing.expectEqual(@as(usize, 5), seq.limit);
+    try std.testing.expectEqual(@as(i32, 1000), a.life());
+    const mana = u.get(.mana);
+    gi.castSkill(&c, &ls, 106, .{ .guid = 4 });
+    try std.testing.expectEqual(mana, u.get(.mana));
+    gi.tick_count = seq.due - 1;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expectEqual(@as(u8, 1), c.sequence.?.index);
+    d.setLife(0);
+    a.x = 100;
+    gi.tick_count += 1;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expectEqual(@as(i32, 1000), a.life());
+    try std.testing.expectEqual(@as(u8, 2), c.sequence.?.index);
+    while (c.sequence) |pending| {
+        gi.tick_count = pending.due;
+        gi.nextStrike(&c, &ls);
+    }
+    try std.testing.expect(b.life() < 1000);
+    try std.testing.expectEqual(u.unit_id, b.last_attacker);
+    try std.testing.expectEqual(mana, u.get(.mana));
+    a.x = 2;
+    gi.castSkill(&c, &ls, 30, .{ .guid = 2 });
+    try std.testing.expectEqual(@as(usize, 2), c.sequence.?.limit);
+    gi.tick_count = c.sequence.?.due;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expect(c.sequence == null);
+    a.x = 100;
+    gi.castSkill(&c, &ls, 26, .{ .guid = 3 });
+    try std.testing.expectEqual(@as(usize, 3), c.sequence.?.limit);
+    try c.equipped.put(gpa, 4, .{ .guid = 90, .code = .{ 's', 's', 'd', 0 }, .x = 0, .y = 0, .w = 1, .h = 3 });
+    gi.tick_count = c.sequence.?.due;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expect(c.sequence == null);
+    u.set(.attackrate, 50);
+    gi.castSkill(&c, &ls, 248, .{ .guid = 3 });
+    try std.testing.expect(c.sequence.?.spacing < seq.spacing);
+    u.setLife(0);
+    gi.tick_count = c.sequence.?.due;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expect(c.sequence == null);
+    u.setLife(500);
+    gi.castSkill(&c, &ls, 255, .{ .guid = 3 });
+    try std.testing.expectEqual(@as(usize, 2), c.sequence.?.limit);
+}
+
+test "weapon combat stacks independent charges, expires and releases only on contact" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 1, testPlayer(1, 0, 0, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 1, 0, 10000));
+    try ls.units.put(gpa, 3, testMonster(3, 3, 0, 10000));
+    const u = ls.units.getPtr(1).?;
+    const m = ls.units.getPtr(2).?;
+    m.class_id = 5;
+    u.set(.level, 50);
+    u.set(.tohit, 10035);
+    u.set(.strength, 1000);
+    u.set(.mana, 500);
+    u.set(.maxmana, 500);
+    u.setLife(50);
+    for (charge_ids, 0..) |id, i| {
+        c.learned.?.set(id, 2);
+        for (0..6) |_| gi.castSkill(&c, &ls, id, .{ .guid = 2 });
+        try std.testing.expectEqual(@as(u8, 3), c.charges[i].count);
+        gi.tick_count += 1;
+    }
+    try std.testing.expectEqual(@as(i32, 50), u.life());
+    gi.castSkill(&c, &ls, 0, .{ .guid = 999 });
+    try std.testing.expectEqual(@as(u8, 3), c.charges[0].count);
+    for (0..6) |_| {
+        gi.castSkill(&c, &ls, 0, .{ .guid = 2 });
+        if (c.charges[0].count == 2) break;
+    }
+    for (c.charges) |charge| try std.testing.expectEqual(@as(u8, 2), charge.count);
+    try std.testing.expect(u.life() > 50);
+    try std.testing.expect(ls.units.getPtr(3).?.life() < 10000);
+    try std.testing.expect(ls.frozen.contains(3));
+    try std.testing.expectEqual(@as(usize, 88), ls.missiles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ls.ground_effects.items.len);
+    const nearby = ls.units.getPtr(3).?;
+    const hp = nearby.life();
+    const until = ls.ground_effects.items[0].end_frame;
+    for (gi.tick_count..until + 1) |frame| ls.tickGroundEffects(&gi.skills.?, &gi.combat_seed, frame, gpa);
+    try std.testing.expectEqual(@as(usize, 0), ls.ground_effects.items.len);
+    try std.testing.expect(nearby.life() < hp);
+    try std.testing.expectEqual(c.player_guid, nearby.last_attacker);
+    const ctx = GameInstance.HitCtx{ .gi = &gi, .ls = &ls };
+    const shot = &ls.missiles.items[0];
+    ctx.applyHit(shot, nearby);
+    try std.testing.expectEqual(shot.release_group, nearby.release_group);
+    try std.testing.expect(nearby.release_until > gi.tick_count);
+    c.expireCharges(375);
+    try std.testing.expectEqual(@as(u8, 0), c.charges[0].count);
+    try std.testing.expectEqual(@as(u8, 2), c.charges[1].count);
+    c.expireCharges(381);
+    try std.testing.expect(!c.hasCharges());
+}
+
+test "Find Potion weights higher tiers by act and difficulty without changing family" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    var gi = GameInstance.init(std.testing.allocator, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var seen: [6]bool = @splat(false);
+    for (0..100) |_| {
+        const first = gi.potionDrop(2, 40);
+        try std.testing.expectEqualStrings("hp", first[0..2]);
+        try std.testing.expect(first[2] == '1' or first[2] == '2');
+        seen[first[2] - '0'] = true;
+        try std.testing.expectEqualStrings("mp5", gi.potionDrop(110, 0)[0..3]);
+        try std.testing.expectEqualStrings("rvs", gi.potionDrop(110, 32)[0..3]);
+    }
+    try std.testing.expect(seen[1] and seen[2]);
+    gi.difficulty = .hell;
+    for (0..100) |_| {
+        const late = gi.potionDrop(2, 0);
+        try std.testing.expectEqualStrings("mp", late[0..2]);
+        try std.testing.expect(late[2] == '4' or late[2] == '5');
+    }
 }

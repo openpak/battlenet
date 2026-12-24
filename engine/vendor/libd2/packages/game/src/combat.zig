@@ -123,6 +123,8 @@ pub fn rollHit(seed: *Seed, chance: i32) bool {
 /// it is added to damagepercent(25) before the str/dex bonuses.
 pub const DamageParams = struct {
     ed_percent: i32 = 0,
+    source_damage: i32 = 128,
+    bonus_ar: i32 = 0,
     convert_to: Element = .none,
     convert_pct: i32 = 0,
     // Vengeance adds independent fire, cold and lightning rolls.
@@ -371,7 +373,8 @@ pub fn onHitElementalFromStats(attacker: *const Unit, defender: *const Unit, see
 }
 
 pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, params: DamageParams) AttackResult {
-    const ar = getAttackRating(attacker);
+    const rating = getAttackRating(attacker);
+    const ar = rating + applyPercent(rating, params.bonus_ar, 100);
     const def = getDefense(defender);
     const chance = chanceToHit(ar, def, attacker.level(), defender.level());
     const hit = rollHit(seed, chance);
@@ -391,7 +394,7 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     // uncapped). rollPhysicalDamage consumes one RNG step.
     const phys = rollPhysicalDamage(attacker, seed, params);
     // A successful critical or deadly strike doubles only physical damage, once.
-    var raw = phys.rolled256;
+    var raw = applyPercent(phys.rolled256, params.source_damage, 128);
     for ([_]i32{ attacker.weapon.mastery_critical, attacker.get(.passive_critical_strike), attacker.get(.item_deadlystrike) }) |pct| {
         if (pct > 0 and rollHit(seed, pct)) {
             raw *|= 2;

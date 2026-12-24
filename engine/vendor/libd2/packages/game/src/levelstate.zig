@@ -103,6 +103,8 @@ pub const EmitterState = struct {
 /// A persistent ground AoE (Fire Wall / Blaze / Blizzard): pulses its skill's staged elemental damage
 /// each frame to hostile monsters within `radius` of (x,y) until `end_frame`.
 pub const GroundEffect = struct {
+    // Per-frame fire from a release missile is measured in 1/256 HP.
+    fire256: i32 = 0,
     owner: u32 = 0,
     book: skill.SkillBook = .{},
     skill_id: u16,
@@ -422,9 +424,22 @@ pub const LevelState = struct {
             defer tgts.deinit(gpa);
             var it = self.units.valueIterator();
             while (it.next()) |u| {
-                if (select.isHostileMonster(u)) tgts.append(gpa, u) catch {};
+                if (!select.isHostileMonster(u)) continue;
+                if (ge.fire256 == 0) {
+                    tgts.append(gpa, u) catch {};
+                    continue;
+                }
+                const dx: i64 = u.x - ge.x;
+                const dy: i64 = u.y - ge.y;
+                if (dx * dx + dy * dy > ge.radius * ge.radius or !self.hasLineOfSight(ge.x, ge.y, u.x, u.y)) continue;
+                const damage = spell.applyResist(ge.fire256, u.get(.fireresist)) + u.fire_fraction;
+                u.fire_fraction = @intCast(damage & 255);
+                if (damage >= 256) {
+                    u.last_attacker = ge.owner;
+                    u.setLife(@max(0, u.life() - (damage >> 8)));
+                }
             }
-            _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner);
+            if (ge.fire256 == 0) _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner);
             i += 1;
         }
     }
