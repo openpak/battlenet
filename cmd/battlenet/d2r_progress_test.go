@@ -1036,3 +1036,35 @@ func TestZealSequence(t *testing.T) {
 	}
 	t.Fatal("no follow-up kill")
 }
+
+func TestChainLightningImpact(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Storm", Class: 1, Level: 45, HP: 500, MaxHP: 500, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{53: 20}})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var target uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] != 0xac {
+			continue
+		}
+		target = binary.LittleEndian.Uint32(b[1:])
+		engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+		break
+	}
+	if target == 0 {
+		t.Fatal("missing enemy")
+	}
+	engineClientCmd(555, 1, []byte{0x3c, 53, 0, 0, 0, 255, 255, 255, 255})
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+	for frame := 1; frame <= 10; frame++ {
+		engineTickAll(555)
+		s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+		if !ok || s.Mana >= 500 {
+			t.Fatal("missing cast")
+		}
+		if s.XP > 0 {
+			t.Logf("Chain Lightning frame %d XP %d mana %d", frame, s.XP, s.Mana)
+			return
+		}
+	}
+	t.Fatal("no credited lightning damage")
+}

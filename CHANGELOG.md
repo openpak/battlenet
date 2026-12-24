@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.20 — 2026-12-24
+
+- Chain lightning between visible enemies for Phoenix Strike and Sorceress Chain Lightning.
+- Apply elemental damage and mastery to projectile spells delivered through srvmissilea.
+
 ## v0.18.19 — 2026-12-24
 
 - Check distance for town services and reject expired shop offers.

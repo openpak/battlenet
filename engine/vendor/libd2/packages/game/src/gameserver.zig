@@ -3251,6 +3251,37 @@ pub const GameInstance = struct {
         }
     }
 
+    // The impact has already resolved, even when it killed the first target.
+    // Recenter each jump and keep a cast-local history so packs cannot loop.
+    fn chainLightning(self: *GameInstance, ls: *LevelState, owner: u32, first: *const sim.Unit, cast: sim.spell.Cast, radius: i32, jumps: i32) void {
+        if (radius <= 0 or jumps <= 0) return;
+        var seen: [65]u32 = undefined;
+        seen[0] = first.unit_id;
+        var origin = first;
+        for (0..@intCast(@min(64, jumps))) |i| {
+            var next: ?*sim.Unit = null;
+            var best = @as(i64, radius) * radius;
+            var it = ls.units.valueIterator();
+            while (it.next()) |candidate| {
+                if (!sim.select.isHostileMonster(candidate)) continue;
+                const d = sim.select.dist2(origin.x, origin.y, candidate.x, candidate.y);
+                if (d > best or (d == best and next != null and candidate.unit_id >= next.?.unit_id)) continue;
+                if (std.mem.indexOfScalar(u32, seen[0 .. i + 1], candidate.unit_id) != null) continue;
+                if (!ls.hasLineOfSight(origin.x, origin.y, candidate.x, candidate.y)) continue;
+                best = d;
+                next = candidate;
+            }
+            const victim = next orelse break;
+            seen[i + 1] = victim.unit_id;
+            origin = victim;
+            const hit = sim.skill.resolveElementalVsUnit(cast, victim, &self.combat_seed);
+            if (hit.applied > 0) {
+                victim.last_attacker = owner;
+                sim.combat.applyToLife(victim, hit.applied);
+            }
+        }
+    }
+
     fn releaseCast(self: *GameInstance, book: sim.skill.SkillBook, id: u16, name: []const u8) ?sim.spell.Cast {
         const missiles = &self.missile_data.?;
         const row = missiles.table.findRow("Missile", name) orelse return null;
@@ -3287,7 +3318,7 @@ pub const GameInstance = struct {
         ls.ground_effects.append(self.gpa, .{ .skill_id = id, .level = rank, .fire256 = fire, .owner = c.player_guid, .x = center.x, .y = center.y, .radius = radius, .end_frame = self.tick_count + @as(u64, @intCast(duration)) }) catch {};
     }
 
-    fn releaseCharges(self: *GameInstance, c: *Client, ls: *LevelState, center: *const sim.Unit) void {
+    fn releaseCharges(self: *GameInstance, c: *Client, ls: *LevelState, center: *sim.Unit) void {
         const sk = &self.skills.?;
         const book = c.skillBook(sk);
         for (charge_ids, &c.charges) |id, *charge| {
@@ -3303,8 +3334,17 @@ pub const GameInstance = struct {
                 }
                 if (count == 1) self.releaseFire(ls, c, center, id, "royalstrikemeteorfire", sk.param(id, 2));
                 const damage = self.releaseCast(book, id, names[count - 1]) orelse continue;
-                const hit = sim.skill.resolveElemental(damage, 0, &self.combat_seed);
-                self.releaseArea(ls, c.player_guid, center, sk.param(id, if (count == 1) 2 else 1), hit.element, hit.raw, 0);
+                if (count == 2) {
+                    if (sim.select.isHostileMonster(center)) {
+                        const hit = sim.skill.resolveElementalVsUnit(damage, center, &self.combat_seed);
+                        if (hit.applied > 0) center.last_attacker = c.player_guid;
+                        sim.skill.applyElementalHit(hit, center);
+                    }
+                    self.chainLightning(ls, c.player_guid, center, damage, sk.param(id, 1), sk.param(id, 6));
+                } else {
+                    const hit = sim.skill.resolveElemental(damage, 0, &self.combat_seed);
+                    self.releaseArea(ls, c.player_guid, center, sk.param(id, 2), hit.element, hit.raw, 0);
+                }
                 continue;
             }
             if (id != 259 and id != 269 and id != 274) continue;
@@ -3958,7 +3998,7 @@ pub const GameInstance = struct {
         }
 
         const sd = self.skills.?.byId(skill_id);
-        const is_elem_missile = sd != null and sd.?.dmg.etype != .none and sd.?.srvmissile.len != 0;
+        const is_elem_missile = sd != null and sd.?.dmg.etype != .none and sd.?.kind() == .missile;
         var elem_cst: sim.spell.Cast = undefined;
         var have_cst = false;
         const outcome = if (is_elem_missile) blk: {
@@ -3980,7 +4020,15 @@ pub const GameInstance = struct {
             // Frozen Orb & other pSrvDoFunc-15 EMITTERS: register a per-frame sub-missile emitter on the
             // orb's guid — it spawns SubMissile1 in a ring direction that rotates by Param2 each shot.
             if (have_cst) {
-                if (self.missile_data.?.byName(sd.?.srvmissile)) |md| {
+                if (skill_id == 53) {
+                    const book = c.skillBook(&self.skills.?);
+                    const hits = self.skills.?.evalCalc(book, caster.get(.level), skill_id, book.get(skill_id), "calc1");
+                    mm.chain_jumps = @intCast(std.math.clamp(hits - 1, 0, 64));
+                    mm.chain_radius = @intCast(std.math.clamp(self.skills.?.param(skill_id, 1), 0, 255));
+                    mm.collide_kill = true;
+                    mm.pierce = false;
+                }
+                if (self.missile_data.?.byName(sd.?.serverMissile())) |md| {
                     if ((md.srv_do_func == 15 or md.srv_do_func == 10) and md.sub_missile1.len != 0) {
                         const bk = c.skillBook(&self.skills.?);
                         const el = bk.get(skill_id);
@@ -4134,6 +4182,7 @@ pub const GameInstance = struct {
                 } else if (h.applied > 0) {
                     sim.combat.applyToLife(victim, h.applied);
                 }
+                if (m.chain_jumps != 0) self.gi.chainLightning(self.ls, m.owner_id, victim, m.elem_cast.?, m.chain_radius, m.chain_jumps);
             } else if (self.ls.units.getPtr(m.owner_id)) |owner| {
                 // A PHYSICAL missile (Guided Arrow, Multiple Shot arrow, a physical monster bolt) carries
                 // no elemental cast: resolve it as a weapon attack from the missile's owner against the
@@ -10246,4 +10295,58 @@ test "merchant discounts use AutoMagic and preserve rolled item identity on the 
             try std.testing.expectEqual(si.drop.rare_suffix_ids, got.rare_suffixes);
         }
     }
+}
+
+test "weapon combat chain lightning follows visible enemies once per cast and credits the owner" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 64, 5);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 0, 2, 100));
+    for (2..10) |i| {
+        const id: u32 = @intCast(i);
+        try ls.units.put(gpa, id, testMonster(id, @intCast((i - 2) * 8 + 1), 2, 10000));
+    }
+    try ls.units.put(gpa, 10, testMonster(10, 4, 2, 100));
+    ls.units.getPtr(10).?.owner_id = 1;
+    const player = ls.units.getPtr(1).?;
+    player.set(.mana, 500);
+    player.set(.maxmana, 500);
+    player.set(.level, 50);
+    c.learned.?.set(53, 1);
+    gi.castSkill(&c, &ls, 53, .{ .guid = 2 });
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    var bolt = ls.missiles.items[0];
+    try std.testing.expect(bolt.caster_derived and bolt.elem_cast != null);
+    try std.testing.expectEqual(4, bolt.chain_jumps);
+    try std.testing.expectEqual(20, bolt.chain_radius);
+    bolt.elem_cast = .{ .dmg = .{ .etype = .lightning, .e_min = 20, .e_max = 20, .hit_shift = 8 }, .skill_level = 1 };
+    const first = ls.units.getPtr(2).?;
+    first.setLife(1);
+    ls.units.getPtr(3).?.set(.lightresist, 50);
+    const ctx = GameInstance.HitCtx{ .gi = &gi, .ls = &ls };
+    ctx.applyHit(&bolt, first);
+    try std.testing.expect(!first.isAlive());
+    try std.testing.expectEqual(9990, ls.units.getPtr(3).?.life());
+    for ([_]u32{ 4, 5, 6 }) |id| {
+        try std.testing.expectEqual(9980, ls.units.getPtr(id).?.life());
+        try std.testing.expectEqual(1, ls.units.getPtr(id).?.last_attacker);
+    }
+    try std.testing.expectEqual(10000, ls.units.getPtr(7).?.life());
+    try std.testing.expectEqual(100, ls.units.getPtr(10).?.life());
+    lv.cells[2 * 64 + 45] = pf.Colbit.wall;
+    c.learned.?.set(280, 20);
+    c.charges[5].count = 2;
+    gi.releaseCharges(&c, &ls, first);
+    try std.testing.expectEqual(1, c.charges[5].count);
+    try std.testing.expect(ls.units.getPtr(7).?.life() < 10000);
+    try std.testing.expectEqual(10000, ls.units.getPtr(8).?.life());
+    try std.testing.expectEqual(100, ls.units.getPtr(10).?.life());
 }

@@ -1065,6 +1065,19 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Lightning propagation in v0.18.20
+
+Sorceress Chain Lightning uses the elemental cast for the projectile
+listed in srvmissilea. The first collision consumes one of the calc1 hits.
+Phoenix Strike's second charge starts at the melee target and allows
+Param6 jumps. Both skills read their own Param1 radius for each jump.
+
+Each jump selects the nearest visible living hostile outside the cast's
+hit list, breaking distance ties by GUID. Damage rolls, resistance and
+credit resolve per target. Even a lethal impact can start a chain.
+Follow-up hits resolve in the same frame. Exact projectile travel times
+and retail target selection are unverified.
+
 ### Town services and item identity in v0.18.19
 
 Opening a conversation requires a living player within 24 subtiles on
@@ -1109,8 +1122,8 @@ Normal attacks and Dragon finishers spend one of each active charge on a
 landed hit. Tiger and Cobra modify damage and recovery. Elemental releases
 use Skills.txt and Missiles.txt, including MinELev and MaxELev, with
 per-target resistance, cooldowns for rings and fractional fire damage.
-Attack animation breakpoints, bolt counts and chain propagation are
-approximate. The second Phoenix Strike release uses an area around impact.
+Attack animation breakpoints and bolt counts are approximate. See
+v0.18.20 for the second Phoenix Strike release.
 
 Find Potion keeps the Skills.txt family chances. For health and mana, the
 host samples matching entries by weight from the act's Potion treasure
