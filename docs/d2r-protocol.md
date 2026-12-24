@@ -1065,6 +1065,40 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Poison ownership, remedies and companions in v0.18.34
+
+Flat missile damage now assigns the projectile owner before death processing.
+Zero damage leaves the previous attacker intact. Poison Dagger, area attacks,
+elemental bolts, thrown weapons, clouds and monster projectiles share a
+per-target poison record. Compare resisted damage rates with 64-bit cross
+products. A weaker direct strike can occupy one damage frame. The stronger
+effect then continues with its original source. Equal or higher direct
+rates replace the effect. Repeated cloud contact cannot restart an equal
+rate. Fractional progress carries over when the duration changes.
+Overlapping attacks within one server frame still use one poison tick.
+See [poison damage](https://theamazonbasin.com/wiki/index.php/Poison_Damage).
+
+Ongoing poison stops at one life for players. Fresh hits and ordinary damage
+can kill. Mercenaries, other pets and monsters can die from ongoing poison.
+Life regeneration pauses during poison. Wells and healer interactions clear
+poison, chill and freeze. Antidote (yps), Thawing (wms) and Stamina (vps)
+read duration and bonuses from Misc.txt. Repeated doses extend duration.
+Resistance bonuses are removed on expiry or death. The player elemental
+cap is 75 plus the corresponding maximum-resistance bonus up to 95. Monster
+resistances stay uncapped. Stamina-only changes now produce a life update
+and the snapshot reads the live amount. Timed bonuses stay in the session.
+See Blizzard’s [potion reference](https://classic.battle.net/diablo2exp/items/potions.shtml)
+and [resistances](https://classic.battle.net/diablo2exp/basics/resistances.shtml).
+
+A level change moves living mobile pets with their owner, preserving
+poison progress, AI cooldowns and regeneration. Old timers and stationary
+pets are removed. A disconnect clears the departing player's units,
+projectiles, ground effects and poison across loaded maps. The gateway
+handles the player exit notification. TestPoisonPartyCredit checks the
+caster, a nearby ally and an unrelated caster. TestControllerRemedies covers
+36-byte Switch 0x26 requests, duplicate use and saved stamina. No new
+configuration or persistence format is required.
+
 ### Monster movement and attack pacing in v0.18.33
 
 In a private Switch v1.0.35.0 session on v0.18.32, the first life
@@ -1823,7 +1857,7 @@ the Act IV graph placed the entry 140 subtiles west of the level origin.
 
 ### Combat in v0.14.2
 
-Poison stores its source and divides remaining damage by remaining frames.
+Poison stores its source. See v0.18.34 for the current rate comparison and timing.
 Only damaging frames update the last attacker. Static Field credits each
 affected target separately. Summoned casters use their owner's faction for
 area spells and radial missiles. With BATTLENET_D2_DATA_DIR set to an

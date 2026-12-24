@@ -144,9 +144,7 @@ pub const LevelState = struct {
     /// 1/256 fixed point and adds the small hpregen delta each frame; our units track
     /// whole HP, so we bank the sub-1 remainder here and add a whole HP when it overflows.
     regen_acc: std.AutoHashMapUnmanaged(u32, i32) = .empty,
-    /// Active poison damage-over-time per unit (guid -> remaining PoisonDot). A poison hit registers
-    /// its resisted total spread over the skill's ELen; tickPoison deals per_frame each frame and
-    /// drops the entry at 0. Re-poisoning refreshes (overwrites), not stacks — faithful to D2.
+    /// One active poison per unit, including its original rate and source.
     poison_dots: std.AutoHashMapUnmanaged(u32, skill.PoisonDot) = .empty,
     /// Active Necromancer curse per enemy unit (guid -> the curse's stat debuffs as a one-slot buff
     /// list). A curse applies its aurastat debuff for auralencalc frames; recasting replaces it (one
@@ -378,14 +376,7 @@ pub const LevelState = struct {
                 }
                 continue;
             }
-            // Carry the remainder so even weak poison deals its full resisted damage.
-            const damage = @divTrunc(dot.total, dot.frames);
-            dot.total -= damage;
-            if (damage > 0) {
-                u.?.setLife(@max(0, u.?.life() - damage));
-                if (dot.owner != 0) u.?.last_attacker = dot.owner;
-            }
-            dot.frames -= 1;
+            dot.tick(u.?);
             if (dot.frames <= 0 and ne < expired.len) {
                 expired[ne] = guid;
                 ne += 1;
@@ -418,14 +409,17 @@ pub const LevelState = struct {
 
     pub fn exposePoison(self: *LevelState, gpa: std.mem.Allocator, u: *Unit, owner: u32, cast: spell.Cast, seed: *rng.Seed) void {
         const hit = skill.resolveElementalVsUnit(cast, u, seed);
-        if (hit.applied <= 0 or cast.e_len <= 0) return;
-        // Never reset a stronger poison or restart a fractional rate each frame.
-        if (self.poison_dots.get(u.unit_id)) |old| {
-            if (old.frames > 0 and @as(i64, old.total) * cast.e_len >= @as(i64, hit.applied) * old.frames) return;
-        }
-        var dot = skill.poisonOverTime(hit, cast.e_len);
-        dot.owner = owner;
-        self.poison_dots.put(gpa, u.unit_id, dot) catch {};
+        self.poisonSink(gpa).apply(u, owner, hit.applied, cast.e_len, true);
+    }
+
+    pub fn cure(self: *LevelState, guid: u32) void {
+        _ = self.poison_dots.remove(guid);
+        _ = self.frozen.remove(guid);
+        _ = self.chilled.remove(guid);
+    }
+
+    pub fn poisonSink(self: *LevelState, gpa: std.mem.Allocator) skill.PoisonSink {
+        return .{ .gpa = gpa, .dots = &self.poison_dots };
     }
 
     /// Pulse every active ground effect one frame: deal its skill's staged elemental damage to hostile

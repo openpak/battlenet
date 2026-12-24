@@ -302,7 +302,7 @@ pub fn applyDamageComponent(whole: i32, element: Element, defender: *const Unit)
         const applied = applyPhysicalFor(whole << 8, defender) >> 8;
         return .{ .element = .none, .raw = whole, .applied = applied, .resist = defender.get(.damageresist) };
     }
-    const resist = defender.get(element.resistStat());
+    const resist = spell.ResistProfile.fromUnit(defender, element).percent;
     return .{ .element = element, .raw = whole, .applied = spell.applyResist(whole, resist), .resist = resist };
 }
 

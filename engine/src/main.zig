@@ -628,6 +628,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
             dex = @intCast(@max(1, @min(65535, u.get(.dexterity))));
             vit = @intCast(@max(1, @min(65535, u.get(.vitality))));
             ene = @intCast(@max(1, @min(65535, u.get(.energy))));
+            hc.stamina = @intCast(std.math.clamp(u.get(.stamina), 0, @as(i64, hc.maxstamina)));
             gold = @intCast(@max(0, u.get(.gold)));
             hp = @intCast(@max(0, u.life()));
             maxhp = @intCast(@max(1, u.get(.maxhp)));
@@ -1119,6 +1120,8 @@ pub fn main() !void {
                                     u.setLife(u.get(.maxhp));
                                     u.set(.mana, u.get(.maxmana));
                                     hc.stamina = hc.maxstamina;
+                                    u.set(.stamina, u.get(.maxstamina));
+                                    ls.cure(hc.client.player_guid);
                                     hc.client.last_hp = -1;
                                 }
                             }
@@ -1138,6 +1141,8 @@ pub fn main() !void {
                                 u.setLife(u.get(.maxhp));
                                 u.set(.mana, u.get(.maxmana));
                                 hc.stamina = hc.maxstamina;
+                                u.set(.stamina, u.get(.maxstamina));
+                                ls.cure(hc.client.player_guid);
                                 hc.client.last_hp = -1;
                             }
                         }

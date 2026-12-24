@@ -682,7 +682,39 @@ pub fn applyElementalHit(hit: ElementalHit, target: *Unit) void {
 /// server frame. Poison is NOT instant — Poison Nova / Poison Dagger / poison gear apply their
 /// (poison-resist-reduced) damage over the skill's ELen. Re-poisoning refreshes rather than stacks
 /// (the host tracks the active poison per unit, like a buff).
-pub const PoisonDot = struct { owner: u32 = 0, total: i32 = 0, frames: i32 = 0, per_frame: i32 = 0 };
+pub const PoisonDot = struct {
+    owner: u32 = 0,
+    total: i32 = 0,
+    frames: i32 = 0,
+    per_frame: i32 = 0,
+    // Preserve the applied rate independently of integer rounding as
+    // damage is consumed. Progress is a numerator over the original length.
+    amount: i32 = 0,
+    length: i32 = 0,
+    progress: i64 = 0,
+    fresh: bool = false,
+    first: ?struct { owner: u32, damage: i32 } = null,
+
+    pub fn tick(self: *PoisonDot, target: *Unit) void {
+        const first = self.first;
+        self.first = null;
+        const damage = if (self.length > 0) blk: {
+            self.progress += self.amount;
+            const whole: i32 = @intCast(@divTrunc(self.progress, self.length));
+            self.progress = @rem(self.progress, self.length);
+            break :blk whole;
+        } else @divTrunc(self.total, self.frames);
+        self.total -= damage;
+        self.frames -= 1;
+        const dealt = if (first) |hit| hit.damage else damage;
+        const floor: i32 = if (target.unit_type == .player and !self.fresh and first == null) 1 else 0;
+        self.fresh = false;
+        if (dealt > 0 and target.life() > floor) {
+            target.setLife(@max(floor, target.life() - dealt));
+            target.last_attacker = if (first) |hit| hit.owner else self.owner;
+        }
+    }
+};
 
 /// Turn a POISON elemental hit into a DoT spread over `length_frames` (the skill's ELen). A
 /// non-poison hit, or zero length, is returned as an instant lump (frames 1). The host ticks
@@ -785,6 +817,29 @@ pub fn castDirectAreaElemental(skills: *const Skills, book: SkillBook, skill_id:
 pub const PoisonSink = struct {
     gpa: std.mem.Allocator,
     dots: *std.AutoHashMapUnmanaged(u32, PoisonDot),
+
+    pub fn apply(self: PoisonSink, target: *const Unit, owner: u32, total: i32, frames: i32, cloud: bool) void {
+        if (!target.isAlive() or total <= 0 or frames <= 0) return;
+        var dot = PoisonDot{ .owner = owner, .total = total, .frames = frames, .per_frame = @divTrunc(total, frames), .amount = total, .length = frames, .fresh = !cloud };
+        if (self.dots.getPtr(target.unit_id)) |old| {
+            if (old.frames > 0) {
+                const len = if (old.length > 0) old.length else old.frames;
+                const amount = if (old.length > 0) old.amount else old.total;
+                const incoming = @as(i64, total) * len;
+                const current = @as(i64, amount) * frames;
+                // Clouds touch every frame. Repeated exposure must not
+                // restart the duration or erase sub-point damage.
+                if (cloud and incoming <= current) return;
+                if (incoming < current) {
+                    if (!old.fresh and old.first == null)
+                        old.first = .{ .owner = owner, .damage = dot.per_frame };
+                    return;
+                }
+                dot.progress = @divTrunc(old.progress * frames, len);
+            }
+        }
+        self.dots.put(self.gpa, target.unit_id, dot) catch {};
+    }
 };
 
 pub fn castAreaOwned(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed, owner: u32, poison: ?PoisonSink) usize {
@@ -803,11 +858,7 @@ pub fn applyAreaOwned(c: spell.Cast, cx: i32, cy: i32, radius: i32, targets: []c
         if (dx * dx + dy * dy > r2) continue; // outside the ring
         const hit = resolveElementalVsUnit(c, t, seed);
         if (hit.element == .poison and c.e_len > 1 and poison != null) {
-            if (hit.applied > 0) {
-                var dot = poisonOverTime(hit, c.e_len);
-                dot.owner = owner;
-                poison.?.dots.put(poison.?.gpa, t.unit_id, dot) catch continue;
-            }
+            poison.?.apply(t, owner, hit.applied, c.e_len, false);
             hits += 1;
             continue;
         }

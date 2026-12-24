@@ -250,7 +250,16 @@ pub const ResistProfile = struct {
 
     /// Read the element-specific resist off a Unit's stat list (players / modelled monsters).
     pub fn fromUnit(u: *const Unit, element: Element) ResistProfile {
-        return .{ .percent = u.get(element.resistStat()) };
+        const raw = u.get(element.resistStat());
+        if (u.unit_type != .player) return .{ .percent = raw };
+        const bonus = switch (element) {
+            .fire => u.get(.maxfireresist),
+            .cold => u.get(.maxcoldresist),
+            .lightning => u.get(.maxlightresist),
+            .poison => u.get(.maxpoisonresist),
+            else => return .{ .percent = raw },
+        };
+        return .{ .percent = std.math.clamp(raw, -100, 75 + std.math.clamp(bonus, 0, 20)) };
     }
 };
 

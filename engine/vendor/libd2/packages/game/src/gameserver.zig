@@ -167,6 +167,38 @@ const charge_ids = [_]u16{ 254, 259, 265, 269, 274, 280 };
 /// outbound scratch buffer. `pending_loadact` flags a just-warped client so the next diff
 /// leads with a fresh LoadAct before re-populating its new surroundings.
 pub const Client = struct {
+    const Remedy = struct {
+        frames: u32 = 0,
+        bonus: i32 = 0,
+        cap: i32 = 0,
+
+        fn adjust(self: Remedy, u: *sim.Unit, slot: usize, sign: i32) void {
+            switch (slot) {
+                0 => {
+                    u.stats.add(.poisonresist, self.bonus * sign);
+                    u.stats.add(.maxpoisonresist, self.cap * sign);
+                },
+                1 => {
+                    u.stats.add(.coldresist, self.bonus * sign);
+                    u.stats.add(.maxcoldresist, self.cap * sign);
+                },
+                2 => u.stats.add(.staminarecoverybonus, self.bonus * sign),
+                else => unreachable,
+            }
+        }
+    };
+
+    fn tickRemedies(self: *Client, u: *sim.Unit) void {
+        for (&self.remedies, 0..) |*remedy, i| {
+            if (remedy.frames == 0) continue;
+            if (u.isAlive()) {
+                if (i == 2) u.set(.stamina, u.get(.maxstamina));
+                remedy.frames -= 1;
+            } else remedy.frames = 0;
+            if (remedy.frames == 0) remedy.adjust(u, i, -1);
+        }
+    }
+
     const Recovery = struct {
         remaining: i32 = 0,
         frames: i32 = 0,
@@ -202,6 +234,7 @@ pub const Client = struct {
     y: i32 = 0,
     last_hp: i32 = -1,
     last_mana: i32 = -1,
+    last_stamina: i32 = -1,
     starter_received: bool = false,
     expansion: bool = false,
     hardcore: bool = false,
@@ -239,6 +272,7 @@ pub const Client = struct {
     /// Populated at spawn from the standalone's stock Hell-Mephisto cold sorc.
     build: sim.character.SorcColdBuild = .{},
     learned: ?sim.skill.SkillBook = null,
+    remedies: [3]Remedy = @splat(.{}),
     life_potion: Recovery = .{},
     mana_potion: Recovery = .{},
     cursor: ?u32 = null,
@@ -1070,9 +1104,30 @@ pub const GameInstance = struct {
                 break;
             }
         }
-        if (self.levels.get(c.level_id)) |ls| {
-            if (ls.units.getPtr(c.player_guid)) |u| u.setLife(0);
-            _ = ls.targets.remove(c.player_guid);
+        // The gateway removes the player from peers. Do not send a
+        // monster removal or a death animation for a disconnected player.
+        for (self.clients.items) |peer| _ = peer.known.remove(c.player_guid);
+        var levels = self.levels.valueIterator();
+        while (levels.next()) |lp| {
+            const ls = lp.*;
+            var units = ls.units.valueIterator();
+            while (units.next()) |u| {
+                if (u.isPet() and u.owner_id == c.player_guid) removePet(ls, u.unit_id);
+            }
+            removeUnit(ls, c.player_guid);
+            var effects = &ls.ground_effects;
+            var i: usize = 0;
+            while (i < effects.items.len) {
+                if (effects.items[i].owner == c.player_guid) _ = effects.swapRemove(i) else i += 1;
+            }
+            var dots = ls.poison_dots.iterator();
+            while (dots.next()) |entry| {
+                if (entry.value_ptr.owner == c.player_guid) {
+                    _ = ls.poison_dots.remove(entry.key_ptr.*);
+                } else if (entry.value_ptr.first) |first| {
+                    if (first.owner == c.player_guid) entry.value_ptr.first = null;
+                }
+            }
         }
         c.deinit(self.gpa);
     }
@@ -1184,9 +1239,9 @@ pub const GameInstance = struct {
         self.tickAuras(); // refresh each paladin's active ally aura on itself (before the buff tick-down)
         self.tickBuffs(); // count down each player's timed buffs; expire (remove stats) at 0
         for (self.clients.items) |c| {
-            if (c.life_potion.frames == 0 and c.mana_potion.frames == 0) continue;
             const ls = self.levels.get(c.level_id) orelse continue;
             const u = ls.units.getPtr(c.player_guid) orelse continue;
+            c.tickRemedies(u);
             if (!u.isAlive()) {
                 c.life_potion = .{};
                 c.mana_potion = .{};
@@ -1202,6 +1257,10 @@ pub const GameInstance = struct {
             const zone = self.levels.get(c.level_id) orelse continue;
             const player = zone.units.getPtr(c.player_guid) orelse continue;
             if (!player.isAlive()) {
+                zone.cure(c.player_guid);
+                c.tickRemedies(player);
+                c.life_potion = .{};
+                c.mana_potion = .{};
                 c.pickup_target = 0;
                 c.sequence = null;
                 c.charges = @splat(.{});
@@ -1549,7 +1608,7 @@ pub const GameInstance = struct {
     /// broadcastHpChanges sends the health delta to existing viewers.
     fn statRegen(self: *GameInstance, ls: *LevelState, u: *sim.Unit) void {
         const delta = u.get(.hpregen); // <<8 per-frame life delta
-        if (delta <= 0) return;
+        if (delta <= 0 or ls.poison_dots.contains(u.unit_id)) return;
         const maxhp = u.get(.maxhp);
         if (u.life() >= maxhp) return;
         const acc = (ls.regen_acc.get(u.unit_id) orelse 0) + delta;
@@ -1907,7 +1966,8 @@ pub const GameInstance = struct {
 
         // Own player hp change -> Life packet.
         if (ls.units.getPtr(c.player_guid)) |pu| {
-            if (pu.life() != c.last_hp or pu.get(.mana) != c.last_mana) {
+            if (pu.life() != c.last_hp or pu.get(.mana) != c.last_mana or pu.get(.stamina) != c.last_stamina) {
+                c.last_stamina = pu.get(.stamina);
                 c.last_mana = pu.get(.mana);
                 c.last_hp = pu.life();
                 const stam = pu.get(.stamina);
@@ -1915,7 +1975,7 @@ pub const GameInstance = struct {
                     .opcode = sc.Life.OP_LIFE,
                     .hp = @intCast(@max(0, pu.life())),
                     .mp = @intCast(@max(0, pu.get(.mana))),
-                    .stamina = @intCast(if (stam > 0) stam else 84),
+                    .stamina = @intCast(if (pu.get(.maxstamina) > 0) @max(0, stam) else 84),
                     .x = clampU16(pu.x),
                     .y = clampU16(pu.y),
                 });
@@ -2090,6 +2150,7 @@ pub const GameInstance = struct {
                     c.questNpc(target.class_id);
                     switch (target.class_id) {
                         148, 178, 255, 405, 513 => {
+                            ls.cure(c.player_guid);
                             actor.setLife(actor.get(.maxhp));
                             actor.set(.mana, actor.get(.maxmana));
                         },
@@ -2244,12 +2305,27 @@ pub const GameInstance = struct {
         self.warpClientTo(c, dest_level, null, null);
     }
 
+    fn moveEffects(self: *GameInstance, src: *LevelState, dst: *LevelState, guid: u32) void {
+        inline for (.{ "poison_dots", "chilled", "frozen", "regen_acc", "cast_rotation" }) |name| {
+            if (@field(src, name).fetchRemove(guid)) |entry|
+                @field(dst, name).put(self.gpa, guid, entry.value) catch {};
+        }
+    }
+
     pub fn warpClientTo(self: *GameInstance, c: *Client, dest_level: u16, target_x: ?i32, target_y: ?i32) void {
         if (dest_level >= 128 and dest_level <= 132 and !c.canEnterKeep()) return;
         const src = self.levels.get(c.level_id) orelse return;
         const dst = self.ensureLevel(dest_level) catch return;
         if (dst == src) return;
 
+        var mobile: u32 = 0;
+        var pets = src.units.valueIterator();
+        while (pets.next()) |pet| {
+            if (pet.isPet() and pet.owner_id == c.player_guid and pet.isAlive() and !src.stationary.contains(pet.unit_id)) mobile += 1;
+        }
+        dst.units.ensureUnusedCapacity(self.gpa, mobile + 1) catch return;
+        dst.ai.ensureUnusedCapacity(self.gpa, mobile) catch return;
+        dst.timers.immediate[@backingInt(sim.UnitType.monster)].ensureUnusedCapacity(self.gpa, 2 * mobile) catch return;
         const removed = src.units.fetchRemove(c.player_guid) orelse return;
         c.sequence = null;
         _ = src.targets.remove(c.player_guid);
@@ -2300,33 +2376,28 @@ pub const GameInstance = struct {
         };
         dst.settle(c.player_guid, dst.units.getPtr(c.player_guid).?);
 
-        // Move the player's living mercenary into the destination level alongside them.
-        if (c.merc_guid != 0 and c.merc_alive) {
-            if (src.units.fetchRemove(c.merc_guid)) |mrem| {
-                _ = src.ai.remove(c.merc_guid);
-                _ = src.targets.remove(c.merc_guid);
-                _ = src.moved.remove(c.merc_guid);
-                src.unsettle(c.merc_guid);
-                var mu = mrem.value;
-                var mx = dest_x + 2;
-                var my = dest_y + 2;
-                if (dst.freeNear(mx, my, PLAYER_MASK, 10)) |free| {
-                    mx = free.x;
-                    my = free.y;
-                } else {
-                    mx = dest_x;
-                    my = dest_y;
-                }
-                mu.x = mx;
-                mu.y = my;
-                if (dst.units.put(self.gpa, c.merc_guid, mu)) |_| {
-                    dst.settle(c.merc_guid, dst.units.getPtr(c.merc_guid).?);
-                    dst.ai.put(self.gpa, c.merc_guid, .{}) catch {};
-                    dst.timers.trigger(self.gpa, c.merc_guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
-                    dst.timers.trigger(self.gpa, c.merc_guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
-                    _ = c.known.remove(c.merc_guid);
-                } else |_| {}
+        if (removed.value.isAlive()) self.moveEffects(src, dst, c.player_guid) else src.cure(c.player_guid);
+
+        // Mobile summons and hirelings travel together. A trap cannot keep
+        // attacking on a map where its caster can no longer receive credit.
+        var companions = src.units.valueIterator();
+        while (companions.next()) |pet| {
+            if (!pet.isPet() or pet.owner_id != c.player_guid or !pet.isAlive()) continue;
+            const guid = pet.unit_id;
+            if (!src.stationary.contains(guid)) {
+                var copy = pet.*;
+                const free = dst.freeNear(dest_x + 2, dest_y + 2, PLAYER_MASK, 10);
+                copy.x = if (free) |p| p.x else dest_x;
+                copy.y = if (free) |p| p.y else dest_y;
+                dst.units.putAssumeCapacity(guid, copy);
+                dst.settle(guid, &copy);
+                dst.ai.putAssumeCapacity(guid, src.ai.get(guid) orelse .{});
+                self.moveEffects(src, dst, guid);
+                dst.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch unreachable;
+                dst.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch unreachable;
             }
+            removePet(src, guid);
+            _ = c.known.remove(guid);
         }
 
         c.pickup_target = 0;
@@ -2700,7 +2771,9 @@ pub const GameInstance = struct {
             },
             .refill_life_mana => {
                 if (ls.units.getPtr(c.player_guid)) |p| {
+                    ls.cure(c.player_guid);
                     p.setLife(p.get(.maxhp));
+                    p.set(.stamina, p.get(.maxstamina));
                     p.set(.mana, p.get(.maxmana));
                 }
             },
@@ -2827,9 +2900,7 @@ pub const GameInstance = struct {
                 const hit = sim.skill.castDirectElemental(sk, c.skillBook(sk), pd.skill_id, pd.level, tu, &self.combat_seed);
                 const sd = sk.byId(pd.skill_id) orelse return;
                 if (hit.applied <= 0) return;
-                var dot = sim.skill.poisonOverTime(hit, sd.duration(pd.level));
-                dot.owner = c.player_guid;
-                ls.poison_dots.put(self.gpa, pd.target_guid, dot) catch {};
+                ls.poisonSink(self.gpa).apply(tu, c.player_guid, hit.applied, sd.duration(pd.level), false);
             },
             .charge_up_strike => |cu| {
                 const sk = if (self.skills) |*sk| sk else return;
@@ -2928,8 +2999,7 @@ pub const GameInstance = struct {
                         const cap = sk.summonInfo(csk.skill_id, csk.level).count;
                         while (cap > 0 and c.revives.items.len >= @as(usize, @intCast(cap))) {
                             const old = c.revives.orderedRemove(0);
-                            _ = ls.units.remove(old);
-                            _ = ls.ai.remove(old);
+                            removePet(ls, old);
                         }
                         if (self.spawnPet(ls, ls.level_id, @intCast(cclass), cx, cy, c.player_guid) catch null) |g| {
                             c.revives.append(self.gpa, g) catch {};
@@ -3086,8 +3156,7 @@ pub const GameInstance = struct {
                 switch (s.kind) {
                     .golem => {
                         if (c.golem_guid != 0) {
-                            _ = ls.units.remove(c.golem_guid);
-                            _ = ls.ai.remove(c.golem_guid);
+                            removePet(ls, c.golem_guid);
                         }
                         c.golem_guid = self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch 0;
                     },
@@ -3265,10 +3334,7 @@ pub const GameInstance = struct {
             3 => { // Unsummon only a minion belonging to this player.
                 const pet = ls.units.getPtr(target.guid) orelse return true;
                 if (!pet.isPet() or pet.owner_id != c.player_guid or c.merc_guid == target.guid) return true;
-                ls.unsettle(target.guid);
-                _ = ls.units.remove(target.guid);
-                _ = ls.ai.remove(target.guid);
-                _ = ls.stationary.remove(target.guid);
+                removePet(ls, target.guid);
                 if (c.golem_guid == target.guid) c.golem_guid = 0;
             },
             43 => {
@@ -4683,7 +4749,10 @@ pub const GameInstance = struct {
             if (f.skill == 35) return self.fury(m, victim);
             const cast = m.elem_cast orelse return;
             if (f.skill == 15 or f.skill == 25) {
-                if (landed) self.ls.exposePoison(self.gi.gpa, victim, m.owner_id, cast, &self.gi.combat_seed);
+                if (landed) {
+                    const poison = sim.skill.resolveElementalVsUnit(cast, victim, &self.gi.combat_seed);
+                    self.ls.poisonSink(self.gi.gpa).apply(victim, m.owner_id, poison.applied, cast.e_len, false);
+                }
                 return;
             }
             const radius: i32 = switch (f.skill) {
@@ -4739,7 +4808,7 @@ pub const GameInstance = struct {
                     if (flight.elem_damage > 0) {
                         const extra = sim.combat.applyDamageComponent(flight.elem_damage, flight.element, victim).applied;
                         if (flight.element == .poison and flight.duration > 1) {
-                            if (extra > 0) self.ls.poison_dots.put(self.gi.gpa, victim.unit_id, .{ .owner = m.owner_id, .total = extra, .frames = flight.duration, .per_frame = @divTrunc(extra, flight.duration) }) catch {};
+                            self.ls.poisonSink(self.gi.gpa).apply(victim, m.owner_id, extra, flight.duration, false);
                         } else damage += extra;
                     }
                     if (damage > 0) {
@@ -4759,14 +4828,7 @@ pub const GameInstance = struct {
             // stacking, ticked off by tickPoison. Every other element applies instantly on hit.
             if (sim.missile.elementalHitVs(m, victim, &self.gi.combat_seed)) |h| {
                 if (h.element == .poison and h.e_len > 1) {
-                    if (h.applied > 0) {
-                        self.ls.poison_dots.put(self.gi.gpa, victim.unit_id, .{
-                            .owner = m.owner_id,
-                            .total = h.applied,
-                            .frames = h.e_len,
-                            .per_frame = @divTrunc(h.applied, h.e_len),
-                        }) catch {};
-                    }
+                    self.ls.poisonSink(self.gi.gpa).apply(victim, m.owner_id, h.applied, h.e_len, false);
                 } else if (h.applied > 0) {
                     sim.combat.applyToLife(victim, h.applied);
                 }
@@ -5007,11 +5069,14 @@ pub const GameInstance = struct {
     }
 
     fn removePet(ls: *LevelState, guid: u32) void {
-        _ = ls.units.remove(guid);
-        _ = ls.ai.remove(guid);
-        _ = ls.poison_dots.remove(guid);
-        _ = ls.cast_rotation.remove(guid);
+        removeUnit(ls, guid);
         _ = ls.stationary.remove(guid);
+        // A pet may return to this map before dispatch can reap the old timers.
+        const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+        var i: usize = 0;
+        while (i < timers.items.len) {
+            if (timers.items[i].unit_guid == guid) _ = timers.swapRemove(i) else i += 1;
+        }
     }
 
     fn expireHeads(self: *GameInstance, ls: *LevelState) void {
@@ -5225,7 +5290,7 @@ pub const GameInstance = struct {
         }
     }
 
-    fn removeGuardian(ls: *LevelState, guid: u32) void {
+    fn removeUnit(ls: *LevelState, guid: u32) void {
         if (guid == 0) return;
         ls.unsettle(guid);
         _ = ls.units.remove(guid);
@@ -5239,7 +5304,7 @@ pub const GameInstance = struct {
     }
 
     fn resetSummit(self: *GameInstance, ls: *LevelState) void {
-        for (ls.summit_guardians) |guid| removeGuardian(ls, guid);
+        for (ls.summit_guardians) |guid| removeUnit(ls, guid);
         ls.summit_guardians = @splat(0);
         self.setSummitObjects(ls, false);
     }
@@ -6384,7 +6449,7 @@ pub const GameInstance = struct {
                             if (self.on_monster_death) |cb| cb(self.event_ctx, 120, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, true);
                             self.setSummitObjects(ls, false);
                         }
-                        removeGuardian(ls, guid);
+                        removeUnit(ls, guid);
                         continue;
                     }
                     if (ls.level_id == 8) ls.den_started = true;
@@ -7993,6 +8058,36 @@ pub const GameInstance = struct {
             }
             return;
         }
+        for ([_][]const u8{ "yps", "wms", "vps" }, 0..) |key, slot| {
+            if (!std.mem.eql(u8, code, key)) continue;
+            const player = ls.units.getPtr(c.player_guid) orelse return;
+            if (!player.isAlive()) return;
+            self.ensureItemTables() catch return;
+            const tables = &self.item_tables.?;
+            const ref = tables.itemRef(code) orelse return;
+            const table = tables.itemTable(ref.table);
+            const frames = table.int(ref.row, "len");
+            const amount = table.int(ref.row, "calc1");
+            if (frames <= 0 or amount <= 0) return;
+            switch (slot) {
+                0 => _ = ls.poison_dots.remove(c.player_guid),
+                1 => {
+                    _ = ls.chilled.remove(c.player_guid);
+                    _ = ls.frozen.remove(c.player_guid);
+                },
+                2 => player.set(.stamina, player.get(.maxstamina)),
+                else => unreachable,
+            }
+            const remedy = &c.remedies[slot];
+            if (remedy.frames == 0) {
+                remedy.bonus = @intCast(amount);
+                remedy.cap = @intCast(table.int(ref.row, "calc2"));
+                remedy.adjust(player, slot, 1);
+            }
+            remedy.frames +|= @intCast(frames);
+            self.consumeOwned(c, from_belt, i);
+            return;
+        }
         // Potions: hp1..hp5, mp1..mp5, rvs/rvl.
         if (code.len >= 3) {
             if (ls.units.getPtr(c.player_guid)) |p| {
@@ -8336,12 +8431,7 @@ pub const GameInstance = struct {
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
             const ls = lp.*;
-            if (ls.units.remove(old_guid)) {
-                _ = ls.ai.remove(old_guid);
-                _ = ls.targets.remove(old_guid);
-                _ = ls.moved.remove(old_guid);
-                ls.unsettle(old_guid);
-            }
+            if (ls.units.contains(old_guid)) removePet(ls, old_guid);
         }
         c.merc_guid = 0;
     }
@@ -12763,4 +12853,163 @@ test "weapon combat depleted ethereal javelins replenish and cap at the rolled s
     for (0..200) |_| gi.replenishThrows(&c);
     try std.testing.expectEqual(140, si.quantity);
     try std.testing.expectEqual(140, si.drop.quantity);
+}
+
+test "weapon combat flat projectile transfers credit only on positive damage" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 0, 0, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 4, 4, 5));
+    const victim = ls.units.getPtr(2).?;
+    victim.last_attacker = 9;
+    for ([_]i32{ 0, 5 }) |damage| {
+        try ls.missiles.append(gpa, .{ .guid = 3, .owner_id = 1, .x = 4, .y = 4, .dmg_min = damage, .dmg_max = damage, .range_left = 50, .collide_type = 1 });
+        gi.stepMissiles(&ls);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expectEqual(5 - damage, victim.life());
+        try std.testing.expectEqual(@as(u32, if (damage == 0) 9 else 1), victim.last_attacker);
+    }
+}
+
+test "weapon combat poison rate, credit, resisted fractions and living player floor" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 3, testMonster(3, 3, 3, 10));
+    try ls.units.put(gpa, 4, testPlayer(4, 4, 4, 3));
+    const target = ls.units.getPtr(3).?;
+    const player = ls.units.getPtr(4).?;
+    const sink = ls.poisonSink(gpa);
+    target.setLife(7);
+    target.set(.hpregen, 256);
+    sink.apply(target, 1, 20, 10, false);
+    gi.statRegen(&ls, target);
+    ls.tickPoison();
+    try std.testing.expectEqual(5, target.life());
+    sink.apply(target, 2, 30, 30, false);
+    ls.tickPoison();
+    try std.testing.expectEqual(4, target.life());
+    try std.testing.expectEqual(2, target.last_attacker);
+    try std.testing.expectEqual(1, ls.poison_dots.get(3).?.owner);
+    ls.tickPoison();
+    ls.tickPoison();
+    try std.testing.expectEqual(0, target.life());
+    try std.testing.expectEqual(1, target.last_attacker);
+
+    sink.apply(player, 5, 12, 6, false);
+    ls.tickPoison();
+    ls.tickPoison();
+    try std.testing.expectEqual(1, player.life());
+    sink.apply(player, 6, 6, 3, false);
+    ls.tickPoison();
+    try std.testing.expectEqual(0, player.life());
+    try std.testing.expectEqual(6, player.last_attacker);
+
+    target.setLife(10);
+    for (0..10) |frame| {
+        sink.apply(target, if (frame == 0) 1 else 2, 2, 10, false);
+        ls.tickPoison();
+    }
+    try std.testing.expectEqual(8, target.life());
+    try std.testing.expectEqual(2, target.last_attacker);
+    sink.apply(target, 7, 5, 10, true);
+    for (0..10) |_| {
+        sink.apply(target, 8, 2, 10, true);
+        ls.tickPoison();
+    }
+    try std.testing.expectEqual(3, target.life());
+    try std.testing.expectEqual(7, target.last_attacker);
+}
+
+test "weapon combat remedies cure, extend duration, expire independently and preserve equipment" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.inventory.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    defer c.belt.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 1, 1, 100));
+    const player = ls.units.getPtr(1).?;
+    player.set(.poisonresist, 60);
+    player.set(.maxstamina, 90);
+    ls.poisonSink(gpa).apply(player, 7, 99, 10, false);
+    try ls.chilled.put(gpa, 1, 99);
+    try ls.frozen.put(gpa, 1, 99);
+    for ([_]*const [3]u8{ "yps", "yps", "wms", "vps" }, 1..) |code, id| {
+        try c.belt.append(gpa, .{ .guid = @intCast(id), .code = code.* ++ [_]u8{0}, .x = 0, .y = 0, .w = 1, .h = 1 });
+        gi.useItem(&c, &ls, @intCast(id));
+        try std.testing.expectEqual(0, c.belt.items.len);
+    }
+    try std.testing.expect(!ls.poison_dots.contains(1) and !ls.frozen.contains(1) and !ls.chilled.contains(1));
+    try std.testing.expectEqual(90, player.get(.stamina));
+    try std.testing.expectEqual(5000, player.get(.staminarecoverybonus));
+    try std.testing.expectEqual(50, player.get(.coldresist));
+    try std.testing.expectEqual(10, player.get(.maxcoldresist));
+    try std.testing.expectEqual(110, player.get(.poisonresist));
+    try std.testing.expectEqual(15, sim.combat.applyDamageComponent(100, .poison, player).applied);
+    player.stats.add(.poisonresist, 5);
+    for (0..750) |_| c.tickRemedies(player);
+    try std.testing.expectEqual(0, player.get(.staminarecoverybonus));
+    try std.testing.expectEqual(0, player.get(.coldresist));
+    try std.testing.expectEqual(750, c.remedies[0].frames);
+    try std.testing.expectEqual(115, player.get(.poisonresist));
+    for (0..750) |_| c.tickRemedies(player);
+    try std.testing.expectEqual(65, player.get(.poisonresist));
+    try std.testing.expectEqual(0, player.get(.maxpoisonresist));
+}
+
+test "weapon combat mobile pets follow across levels without duplicate timers or orphan attacks" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+    gi.setLevel(29);
+    defer gi.deinit();
+    _ = try gi.generateLevel();
+    const c = try gi.addClient(-1, "", "");
+    const peer = try gi.addClient(-2, "", "");
+    const owner = c.player_guid;
+    const src = gi.levels.get(29).?;
+    const pet = try gi.spawnPet(src, 29, 289, c.x, c.y, owner);
+    const guard = try gi.spawnPet(src, 29, 289, c.x, c.y, peer.player_guid);
+    const trap = try gi.spawnPet(src, 29, 289, c.x, c.y, owner);
+    try src.stationary.put(gpa, trap, 0);
+    try src.chilled.put(gpa, pet, 40);
+    src.poisonSink(gpa).apply(src.units.getPtr(owner).?, guard, 10, 5, false);
+    src.poisonSink(gpa).apply(src.units.getPtr(pet).?, guard, 20, 10, false);
+    try src.missiles.append(gpa, .{ .owner_id = pet });
+    try src.missiles.append(gpa, .{ .owner_id = guard });
+    gi.warpClient(c, 30);
+    const dst = gi.levels.get(30).?;
+    try std.testing.expect(!src.units.contains(pet) and !src.units.contains(trap));
+    try std.testing.expect(!dst.units.contains(trap) and !src.stationary.contains(trap));
+    try std.testing.expect(dst.units.contains(pet) and src.units.contains(guard));
+    try std.testing.expectEqual(40, dst.chilled.get(pet).?);
+    try std.testing.expectEqual(10, dst.poison_dots.get(pet).?.frames);
+    try std.testing.expectEqual(5, dst.poison_dots.get(owner).?.frames);
+    try std.testing.expectEqual(1, src.missiles.items.len);
+    try std.testing.expectEqual(guard, src.missiles.items[0].owner_id);
+    gi.warpClient(c, 29);
+    var timers: usize = 0;
+    for (src.timers.immediate[@backingInt(sim.UnitType.monster)].items) |timer| {
+        if (timer.unit_guid == pet) timers += 1;
+    }
+    try std.testing.expectEqual(2, timers);
+    try std.testing.expect(!dst.units.contains(pet) and !dst.ai.contains(pet));
+    try peer.known.put(gpa, owner, .{ 0, 0 });
+    src.poisonSink(gpa).apply(src.units.getPtr(guard).?, owner, 10, 5, false);
+    try dst.missiles.append(gpa, .{ .owner_id = owner });
+    gi.removeClient(c);
+    try std.testing.expect(!peer.known.contains(owner));
+    try std.testing.expect(!src.units.contains(owner) and !src.units.contains(pet));
+    try std.testing.expect(!src.poison_dots.contains(guard) and !src.poison_dots.contains(owner));
+    try std.testing.expect(src.units.contains(guard) and src.units.contains(peer.player_guid));
+    try std.testing.expectEqual(0, dst.missiles.items.len);
 }

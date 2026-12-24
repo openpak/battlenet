@@ -488,7 +488,11 @@ pub fn stepAll(missiles: []Missile, seed: *Seed, ctx: anytype) usize {
                 if (m.caster_derived and @hasDecl(Ctx, "applyHit")) {
                     ctx.applyHit(&m, victim);
                 } else {
-                    combat.applyToLife(victim, m.rollDamage(seed));
+                    const damage = m.rollDamage(seed);
+                    if (damage > 0) {
+                        victim.last_attacker = m.owner_id;
+                        combat.applyToLife(victim, damage);
+                    }
                 }
                 m.last_hit = victim.unit_id;
                 m.hit_cd = m.next_delay;

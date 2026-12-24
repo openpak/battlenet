@@ -1068,3 +1068,102 @@ func TestChainLightningImpact(t *testing.T) {
 	}
 	t.Fatal("no credited lightning damage")
 }
+
+func TestPoisonPartyCredit(t *testing.T) {
+	c := d2rCharacter{Name: "Venom", Class: 2, Level: 30, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{73: 20}}
+	startProgressGame(t, c)
+	for id := uint32(1); id <= 3; id++ {
+		if id != 1 {
+			c.Name = []string{"", "", "Ally", "Other"}[id]
+			c.Skills = map[uint16]uint8{73: 1}
+			if _, ok := engineAddClient(555, id, c); !ok {
+				t.Fatal("join")
+			}
+		}
+		if !engineLoadState(555, id, []d2rSavedItem{{Container: 1, BodyLoc: 4, Code: "dgr", Quality: 2, Quantity: 1, ItemLevel: 1}}, nil) {
+			t.Fatal("gear")
+		}
+		if id < 3 {
+			engineParty(555, id, 1)
+		}
+	}
+	engineTickAll(555)
+	for id := uint32(1); id <= 3; id++ {
+		engineClientWarp(555, id, 2)
+	}
+	var target uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] != 0xac {
+			continue
+		}
+		target = binary.LittleEndian.Uint32(b[1:])
+		for id := uint32(1); id <= 3; id++ {
+			engineClientPos(555, id, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+		}
+		break
+	}
+	if target == 0 {
+		t.Fatal("no monster")
+	}
+	for _, id := range []uint32{1, 3} {
+		engineClientCmd(555, id, []byte{0x3c, 73, 0, 0, 0, 255, 255, 255, 255})
+		engineClientCmd(555, id, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+		snap, ok := engineSnapshot(555, id, engOpQuerySnap)
+		if !ok || snap.Mana >= 500 || snap.XP != 0 {
+			t.Fatalf("cast %d: %+v", id, snap)
+		}
+	}
+	kills := [4]int{}
+	for frame := 1; frame <= 60; frame++ {
+		_, _, events := engineTickAll(555)
+		for _, ev := range events {
+			if ev.Kind == engEventMonsterKill {
+				kills[ev.ConnID]++
+			}
+		}
+	}
+	if kills != [4]int{0, 1, 1, 0} {
+		t.Fatalf("kill events %v", kills)
+	}
+	for id := uint32(1); id <= 3; id++ {
+		s, ok := engineSnapshot(555, id, engOpQuerySnap)
+		if !ok || (s.XP > 0) != (id < 3) {
+			t.Fatalf("poison owner and party: player %d %+v", id, s)
+		}
+		t.Logf("player %d poison XP %d", id, s.XP)
+	}
+}
+
+func TestControllerRemedies(t *testing.T) {
+	for _, code := range []string{"yps", "wms", "vps"} {
+		t.Run(code, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Hero", Level: 1, Stamina: 12, MaxStamina: 99, StarterReceived: true})
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: code, Quality: 2, Quantity: 1, ItemLevel: 1}}, nil) {
+				t.Fatal("load")
+			}
+			var guid uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					guid = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if guid == 0 {
+				t.Fatal("missing remedy")
+			}
+			use := make([]byte, 36)
+			use[0] = 0x26
+			binary.LittleEndian.PutUint32(use[10:], guid)
+			for range 2 {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(use))
+			}
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			want := uint32(12)
+			if code == "vps" {
+				want = 99
+			}
+			if !ok || len(items) != 0 || snap.Stamina != want {
+				t.Fatalf("items %d, snapshot %+v", len(items), snap)
+			}
+		})
+	}
+}
