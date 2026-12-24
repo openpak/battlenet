@@ -1402,3 +1402,106 @@ func TestSpellArrival(t *testing.T) {
 		})
 	}
 }
+
+// Inspect server-side missiles before translation. Switch renders its
+// own spell effects and cannot consume type 3 CreateObject packets.
+func TestTimedSpells(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		skill         byte
+		parent, child uint16
+		frames        int
+		seed          uint32
+	}{
+		{"Meteor", 56, 101, 240, 61, 1},
+		{"Blizzard", 59, 158, 159, 101, 1},
+		{"OrbWall", 64, 260, 262, 31, 1},
+		{"OrbOpen", 64, 260, 262, 31, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Tundra", Class: 1, Level: 45, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{uint16(tc.skill): 20}}, tc.seed)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 63 {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+				engineClientPos(555, 1, x-12, y)
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing quill rat")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+			parents, children, first, credit := 0, 0, 0, 0
+			for frame := 1; frame <= tc.frames; frame++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0x51 || b[1] != 3 {
+						continue
+					}
+					switch binary.LittleEndian.Uint16(b[6:]) {
+					case tc.parent:
+						parents++
+						if tc.skill != 64 && (binary.LittleEndian.Uint16(b[8:]) != x || binary.LittleEndian.Uint16(b[10:]) != y) {
+							t.Fatalf("cast at wrong point %x", b)
+						}
+					case tc.child:
+						children++
+						if tc.skill == 64 {
+							// Seed 1 has a wall two cells behind the quill rat.
+							wantX := x + 6
+							if tc.seed == 1 {
+								wantX = x + 1
+							}
+							if binary.LittleEndian.Uint16(b[8:]) != wantX || binary.LittleEndian.Uint16(b[10:]) != y {
+								t.Fatalf("burst at wrong point %x", b)
+							}
+						}
+						if tc.skill == 59 && (frame-1)%4 != 0 {
+							t.Fatalf("shard emitted off cadence at frame %d", frame)
+						}
+						if first == 0 {
+							first = frame
+						}
+					}
+				}
+				if credit == 0 {
+					s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+					if !ok || s.Mana >= 500 {
+						t.Fatal("missing cast")
+					}
+					if s.XP > 0 {
+						credit = frame
+					}
+				}
+			}
+			t.Logf("parents %d children %d first emission %d first XP %d", parents, children, first, credit)
+			if parents != 1 || children == 0 {
+				t.Fatal("missing spell effects")
+			}
+			switch tc.skill {
+			case 56:
+				if first != 60 || children != 1 || credit != 60 {
+					t.Fatal("wrong impact time")
+				}
+			case 59:
+				if children > 25 || first != 1 || credit < 10 {
+					t.Fatal("wrong shard timing")
+				}
+			case 64:
+				wantFrame := 30
+				if tc.seed == 1 {
+					wantFrame = 23
+				}
+				if children != 16 || first != wantFrame || credit < 2 {
+					t.Fatal("wrong orb timing")
+				}
+			}
+		})
+	}
+}

@@ -40,6 +40,7 @@ pub const Effect = union(enum) {
     /// Apply a curse's debuff (its aurastat) to every hostile monster within `radius` of (x,y),
     /// replacing any existing curse, for `duration` frames.
     curse_area: struct { x: i32, y: i32, radius: i32, skill_id: u16, level: i32, duration: i32 },
+    falling: struct { skill: u16, rank: i32, x: i32, y: i32 },
     control: struct { skill: u16, rank: i32, x: i32, y: i32, guid: u32 },
     fear_area: struct { x: i32, y: i32, radius: i32, frames: i32, distance: i32, level_bonus: ?i32 },
     /// Make `skill_id` the caster's active aura (tickAuras applies it each frame).
@@ -48,10 +49,10 @@ pub const Effect = union(enum) {
     /// placement/cap rules; `count` is the pet cap (pet/trap kinds).
     summon: struct { monster: []const u8, x: i32, y: i32, count: i32, kind: SummonKind },
     /// Drop a lingering AoE at (x,y) that pulses `skill_id`'s elemental damage each frame for
-    /// `duration` frames (Fire Wall / Blaze / Blizzard / Volcano / Armageddon).
+    /// `duration` frames (Fire Wall / Blaze / Volcano / Armageddon).
     ground_effect: struct { skill_id: u16, level: i32, x: i32, y: i32, duration: i32 },
     /// One-shot elemental burst on every hostile within `radius` of (x,y). `static` selects Static
-    /// Field's %-of-current-life drain; otherwise the skill's staged element (Meteor / Fist of Heavens).
+    /// Field's %-of-current-life drain; otherwise the skill's staged element (Fist of the Heavens).
     elemental_area: struct { skill_id: u16, level: i32, x: i32, y: i32, radius: i32, static: bool },
     /// A weapon attack on `target_guid`: `hits` strikes at `ed_percent` enhanced damage. `reposition`
     /// first dashes onto the target (Charge / Dragon Flight).

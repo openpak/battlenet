@@ -1065,6 +1065,31 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Timed spell impacts in v0.18.39
+
+The host resolves 0x0D unit targets to their position at cast time.
+Falling spells retain that location, the launch side, damage credit,
+rank, synergies and mastery. Each timer advances with its own missile.
+Child missiles enter the simulation after the active list is compacted.
+The Switch translator still suppresses type 3 CreateObject packets.
+
+| Skill | Server behavior |
+| --- | --- |
+| Meteor (56), VampireMeteor (171), Phoenix Strike (280) first charge | Impact after 60 frames. Apply the blast once, then accumulate resisted fire in 1/256 HP for Param3 + rank × Param4 frames. |
+| Blizzard (59) | Emit a shard every four frames for 100 frames. Each shard lands nine frames after emission. Blocked sites are skipped. |
+| MonBlizzard (205) | Use the monster missile's physical and cold damage, level-scaled duration and shard interval. |
+| HellMeteor (213) | Use the missile's 225-frame fall time, fire damage and five-subtile radius. |
+| Frozen Orb (64) | Advance at Vel 10, emit one rotating bolt per frame and release 16 shards on frame 30 or at the last clear cell before an obstacle. |
+
+Claws of Thunder and Phoenix Strike rings use traveling shots and
+per-release hit tracking. Chaos ice bolts can freeze ordinary enemies.
+Storm scatter, monster interval scaling, flame coverage and chaos ice
+paths remain approximations. The simulation tests cover moving targets,
+resistance, pets, cast snapshots, walls and expiry. TestTimedSpells
+checks server missile IDs and timing on Blood Moor seeds 1 and 3.
+These checks do not establish client animation or audible playback.
+No new configuration or save format changes are required.
+
 ### Spell travel and collision in v0.18.38
 
 The hosted simulation uses the same fixed-point movement as weapon

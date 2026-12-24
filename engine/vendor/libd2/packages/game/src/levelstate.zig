@@ -83,24 +83,7 @@ pub const WorldObject = struct {
     portal_link_guid: u32 = 0,
 };
 
-/// Per-frame sub-missile emitter (Frozen Orb / Blizzard / Hydra), keyed by the parent missile's guid.
-pub const EmitterState = struct {
-    func: i32 = 15, // pSrvDoFunc: 15 = rotating single ring shot (Frozen Orb); 10 = N random area shots (Blizzard/Hydra)
-    interval: i32,
-    rotate: i32 = 0, // func 15: ring-angle step per shot
-    count: i32 = 1, // func 10: sub-missiles per pulse
-    radius: i32 = 8, // func 10: random spawn footprint
-    angle: i32 = 0,
-    owner: u32,
-    cast: spell.Cast,
-    sub: [24]u8 = @splat(0),
-    sub_len: u8 = 0,
-    pub fn subName(self: *const EmitterState) []const u8 {
-        return self.sub[0..self.sub_len];
-    }
-};
-
-/// A persistent ground AoE (Fire Wall / Blaze / Blizzard): pulses its skill's staged elemental damage
+/// A persistent ground AoE (Fire Wall / Blaze): pulses its skill's staged elemental damage
 /// each frame to hostile monsters within `radius` of (x,y) until `end_frame`.
 pub const GroundEffect = struct {
     cloud: ?spell.Cast = null,
@@ -168,13 +151,11 @@ pub const LevelState = struct {
     /// one-slot buff list) — e.g. Conviction dropping a monster's resistances. Re-applied each frame to
     /// units in the aura's range and lapses ~2 frames after they leave it or the aura stops.
     aura_debuffs: std.AutoHashMapUnmanaged(u32, buff.BuffList) = .empty,
-    /// Active persistent ground effects (Fire Wall / Blaze / Blizzard): each pulses its skill's staged
+    /// Active persistent ground effects (Fire Wall / Blaze): each pulses its skill's staged
     /// elemental damage to every hostile monster within `radius` of (x,y) EVERY frame (recon: the effect
     /// missile has NextDelay 0, so it re-hits overlapping units each frame) until `end_frame`. Duration
-    /// = the damage missile's Range (firewall/blaze 90f, blizzardcenter 100f).
+    /// = the damage missile's Range (firewall/blaze 90f).
     ground_effects: std.ArrayListUnmanaged(GroundEffect) = .empty,
-    /// Per-frame sub-missile emitters (Frozen Orb), keyed by the parent orb missile's guid.
-    emitters: std.AutoHashMapUnmanaged(u32, EmitterState) = .empty,
     /// Guids of STATIONARY pets — Assassin trap sentries (Lightning/Death/Inferno/... Sentry). They
     /// spawn as summons (their sentry monster carries the fire skill) but, unlike a following pet, they
     /// never move: they just fire their skill at any hostile monster that comes into cast range.
@@ -244,7 +225,6 @@ pub const LevelState = struct {
         self.waves.deinit(gpa);
         self.wards.deinit(gpa);
         self.ground_effects.deinit(gpa);
-        self.emitters.deinit(gpa);
         self.stationary.deinit(gpa);
         self.frozen.deinit(gpa);
         self.boss_teleport_cd.deinit(gpa);

@@ -1246,7 +1246,7 @@ pub const GameInstance = struct {
         // The engine tick-downs poison/curse/aura/buff via per-unit STATE-expiry events fired INSIDE
         // EVENT_DispatchAllTimers above; we drive them here as an explicit continuation of that phase —
         // still BEFORE UpdateClients, so the resulting hp/state changes broadcast the same frame.
-        self.tickGroundEffects(); // pulse Fire Wall / Blaze / Blizzard damage to foes standing in them
+        self.tickGroundEffects(); // pulse Fire Wall / Blaze damage to foes standing in them
         self.tickAuras(); // refresh each paladin's active ally aura on itself (before the buff tick-down)
         self.tickBuffs(); // count down each player's timed buffs; expire (remove stats) at 0
         for (self.clients.items) |c| {
@@ -3225,6 +3225,10 @@ pub const GameInstance = struct {
                     _ = sim.skill.castAreaOwned(sk, book, ea.skill_id, ea.level, ea.x, ea.y, ea.radius, tgts.items, &self.combat_seed, c.player_guid, .{ .gpa = self.gpa, .dots = &ls.poison_dots });
                 }
             },
+            .falling => |fx| {
+                const caster = ls.units.getPtr(c.player_guid) orelse return;
+                _ = self.fallingSpell(ls, caster, null, fx.x, fx.y, fx.skill, fx.rank, c.skillBook(&self.skills.?));
+            },
             .ground_effect => |g| {
                 ls.ground_effects.append(self.gpa, .{
                     .owner = c.player_guid,
@@ -3582,13 +3586,19 @@ pub const GameInstance = struct {
 
     fn releaseRing(self: *GameInstance, ls: *LevelState, c: *Client, center: *const sim.Unit, id: u16, name: []const u8, n: usize) void {
         const md = self.missile_data.?.byName(name) orelse return;
-        const cast = self.releaseCast(c.skillBook(&self.skills.?), id, name) orelse return;
+        var cast = self.releaseCast(c.skillBook(&self.skills.?), id, name) orelse return;
+        cast.e_len = self.missile_data.?.effectLength(name, cast.skill_level);
         const group = self.allocGuid();
+        ls.waves.append(self.gpa, .{ .id = group, .remaining = md.range }) catch return;
         for (0..n) |i| {
             const dir = sim.skill.ringDir(i * 64 / n);
             var shot = sim.Missile.create(md, c.player_guid, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
             shot.guid = self.allocGuid();
             shot.release_group = group;
+            shot.wave_id = group;
+            shot.flight = .{ .skill = id, .spell_hostile = false };
+            shot.range_left = md.range;
+            shot.collide_radius = @max(1, md.size);
             shot.caster_derived = true;
             shot.elem_cast = cast;
             ls.missiles.append(self.gpa, shot) catch return;
@@ -3603,7 +3613,7 @@ pub const GameInstance = struct {
         const lo: i32 = @intCast(cast.dmg.min256(rank));
         const hi: i32 = @intCast(cast.dmg.max256(rank));
         const fire = sim.combat.applyPercent(self.combat_seed.rollBetween(lo, @max(lo, hi)), 100 + cast.mastery_percent, 100);
-        const duration = if (id == 280) sk.param(id, 3) + rank * sk.param(id, 4) else md.range;
+        const duration = md.range;
         if (fire <= 0 or duration <= 0) return;
         ls.ground_effects.append(self.gpa, .{ .skill_id = id, .level = rank, .fire256 = fire, .owner = c.player_guid, .x = center.x, .y = center.y, .radius = radius, .end_frame = self.tick_count + @as(u64, @intCast(duration)) }) catch {};
     }
@@ -3617,24 +3627,23 @@ pub const GameInstance = struct {
             charge.count -= 1;
             const rank = book.get(id);
             if (id == 280) {
-                const names = [_][]const u8{ "royalstrikemeteor", "royalstrikechainlightning", "royalstrikechaosice" };
                 if (count == 3) {
-                    self.releaseRing(ls, c, center, id, names[2], @intCast(std.math.clamp(sk.param(id, 5), 1, 64)));
+                    self.releaseRing(ls, c, center, id, "royalstrikechaosice", @intCast(std.math.clamp(sk.param(id, 5), 1, 64)));
                     continue;
                 }
-                if (count == 1) self.releaseFire(ls, c, center, id, "royalstrikemeteorfire", sk.param(id, 2));
-                const damage = self.releaseCast(book, id, names[count - 1]) orelse continue;
-                if (count == 2) {
-                    if (sim.select.isHostileMonster(center)) {
-                        const hit = sim.skill.resolveElementalVsUnit(damage, center, &self.combat_seed);
-                        if (hit.applied > 0) center.last_attacker = c.player_guid;
-                        sim.skill.applyElementalHit(hit, center);
-                    }
-                    self.startChain(ls, c.player_guid, center, damage, names[1], sk.param(id, 1), sk.param(id, 6));
-                } else {
-                    const hit = sim.skill.resolveElemental(damage, 0, &self.combat_seed);
-                    self.releaseArea(ls, c.player_guid, center, sk.param(id, 2), hit.element, hit.raw, 0);
+                if (count == 1) {
+                    const caster = ls.units.getPtr(c.player_guid) orelse continue;
+                    _ = self.fallingSpell(ls, caster, null, center.x, center.y, id, rank, book);
+                    continue;
                 }
+                const name = "royalstrikechainlightning";
+                const damage = self.releaseCast(book, id, name) orelse continue;
+                if (sim.select.isHostileMonster(center)) {
+                    const hit = sim.skill.resolveElementalVsUnit(damage, center, &self.combat_seed);
+                    if (hit.applied > 0) center.last_attacker = c.player_guid;
+                    sim.skill.applyElementalHit(hit, center);
+                }
+                self.startChain(ls, c.player_guid, center, damage, name, sk.param(id, 1), sk.param(id, 6));
                 continue;
             }
             if (id != 259 and id != 269 and id != 274) continue;
@@ -4474,20 +4483,15 @@ pub const GameInstance = struct {
             }
         }
 
-        // Persistent ground effects (Fire Wall srvdofunc 24, Blaze 23, Blizzard 28-no-radius): drop a
-        // lingering AoE at the target that pulses the skill's staged elemental damage to hostile monsters
-        // in range EVERY frame (recon: the effect missile has NextDelay 0 -> re-hits each frame) for the
-        // effect's duration (damage-missile Range: firewall/blaze 90f, blizzardcenter 100f).
-        // castDirectAreaElemental replicates the engine's per-frame damage from the skill's E*/HitShift.
-        // Persistent ground effects (Fire Wall 24 / Blaze 23 / Blizzard 28 / Volcano 123 / Armageddon
-        // 124): resolve() decides which of these coarse candidates is actually a ground effect (Energy
-        // Shield 23 and Meteor 28 fall through with no effect).
+        // Ground casts keep the location selected at cast time, including
+        // unit-targeted inputs that supply a GUID without coordinates.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 switch (sdd.doFunc()) {
                     .blaze_energy_shield, .fire_wall, .meteor_blizzard, .volcano, .armageddon => {
                         var ebuf: [4]sim.effect.Effect = undefined;
-                        const effs = sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf);
+                        const aim = ls.units.getPtr(target.guid);
+                        const effs = sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, if (aim) |u| u.x else target.x, if (aim) |u| u.y else target.y, target.guid, &ebuf);
                         if (effs.len > 0) {
                             for (effs) |e| self.applyEffect(c, ls, e);
                             return;
@@ -4537,23 +4541,14 @@ pub const GameInstance = struct {
             }
         }
 
-        // Meteor (srvdofunc 28 with a radius): the fire impact deals the skill's staged fire damage to
-        // every hostile monster within aurarangecalc of the target point (recon Skills_SrvDoFunc_028
-        // spawns the meteor missile at the target; we resolve its impact AoE directly). The fall delay +
-        // lingering fire pool are refinements; Blizzard (srvdofunc 28, no aurarangecalc) is a duration
-        // effect that needs the missile-timer subsystem.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
-                // Meteor's ground burst (28 + aurarangecalc) and Fist of the Heavens (80 = the holy
-                // lightning nova, EType ltng, radius 20) both deal the skill's element to every hostile in
-                // the burst radius around the cast point. FoH's descending holy bolt (magic) is a refinement.
-                if (sdd.doFunc() == .meteor_blizzard or sdd.doFunc() == .fist_of_the_heavens) {
+                if (sdd.doFunc() == .fist_of_the_heavens) {
                     var ebuf: [4]sim.effect.Effect = undefined;
-                    const effs = sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf);
-                    if (effs.len > 0) {
-                        for (effs) |e| self.applyEffect(c, ls, e);
-                        return;
-                    }
+                    const aim = ls.units.getPtr(target.guid);
+                    const effs = sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, if (aim) |u| u.x else target.x, if (aim) |u| u.y else target.y, target.guid, &ebuf);
+                    for (effs) |e| self.applyEffect(c, ls, e);
+                    return;
                 }
             }
         }
@@ -4733,8 +4728,6 @@ pub const GameInstance = struct {
             var mm = m;
             mm.guid = self.allocGuid();
             mm.weapon = caster.weapon;
-            // Frozen Orb & other pSrvDoFunc-15 EMITTERS: register a per-frame sub-missile emitter on the
-            // orb's guid — it spawns SubMissile1 in a ring direction that rotates by Param2 each shot.
             if (have_cst) {
                 if (skill_id == 53) {
                     const book = c.skillBook(&self.skills.?);
@@ -4751,24 +4744,7 @@ pub const GameInstance = struct {
                     if (skill_id != 53 and md.srv_do_func == 1 and md.vel > 0 and md.collide_type != 0) {
                         if (!self.spellFlight(ls, &mm, md, false, skill_id, c.skillBook(&self.skills.?))) return;
                     }
-                    if ((md.srv_do_func == 15 or md.srv_do_func == 10) and md.sub_missile1.len != 0) {
-                        const bk = c.skillBook(&self.skills.?);
-                        const el = bk.get(skill_id);
-                        // func 15 (Frozen Orb): interval = missile Param1, 1 rotating shot. func 10
-                        // (Blizzard/Hydra): interval = skill calc[1], count = skill calc[0] random shots.
-                        var es = EmitterState{
-                            .func = md.srv_do_func,
-                            .owner = caster.unit_id,
-                            .cast = elem_cst,
-                            .rotate = md.param2,
-                            .interval = if (md.srv_do_func == 15) @max(1, md.param1) else @max(1, self.skills.?.evalCalc(bk, 0, skill_id, el, "calc2")),
-                            .count = if (md.srv_do_func == 10) @max(1, self.skills.?.evalCalc(bk, 0, skill_id, el, "calc1")) else 1,
-                        };
-                        const nlen = @min(md.sub_missile1.len, es.sub.len);
-                        @memcpy(es.sub[0..nlen], md.sub_missile1[0..nlen]);
-                        es.sub_len = @intCast(nlen);
-                        ls.emitters.put(self.gpa, mm.guid, es) catch {};
-                    }
+                    if (md.srv_do_func == 15 and !self.configureOrb(&mm, md, skill_id, false)) return;
                 }
             }
             ls.missiles.append(self.gpa, mm) catch {};
@@ -4922,8 +4898,100 @@ pub const GameInstance = struct {
             if (f.skill == 15 and @mod(m.range_left, 2) == 1) self.cloud(m, 2, 60);
         }
 
-        pub fn burst(self: HitCtx, m: *const sim.Missile) void {
+        fn child(self: HitCtx, parent: *const sim.Missile, id: u16, x: i32, y: i32, direction: ?usize) ?*sim.Missile {
+            const queue = self.children orelse return null;
+            const md = self.gi.missile_data.?.byId(id) orelse return null;
+            const dir = if (direction) |idx| sim.skill.ringDir(idx) else [2]i32{ 0, 0 };
+            var shot = sim.Missile.create(md, parent.owner_id, x, y, x + dir[0], y + dir[1], 0, 0);
+            if (direction == null) {
+                shot.vx = 0;
+                shot.vy = 0;
+                shot.vel = 0;
+            }
+            shot.guid = self.gi.allocGuid();
+            shot.allegiance = parent.allegiance;
+            shot.range_left = md.range;
+            shot.collide_radius = @max(1, md.size);
+            shot.elem_cast = parent.elem_cast;
+            shot.caster_derived = true;
+            shot.flight = .{ .skill = parent.flight.?.skill, .spell_hostile = parent.flight.?.spell_hostile };
+            queue.append(self.gi.gpa, shot) catch return null;
+            return &queue.items[queue.items.len - 1];
+        }
+
+        // Emission is timed from launch, independent of the global frame.
+        // Children join after compaction and start moving on the next tick.
+        pub fn emit(self: HitCtx, m: *sim.Missile) void {
+            switch (m.flight.?.pattern) {
+                .orb => |*orb| {
+                    defer orb.age += 1;
+                    if (@mod(orb.age, orb.interval) != 0) return;
+                    const angle = @mod(@divTrunc(orb.age, orb.interval) * orb.rotate, 64);
+                    _ = self.child(m, orb.child, m.x, m.y, @intCast(angle));
+                },
+                .storm => |*storm| {
+                    defer storm.age += 1;
+                    if (@mod(storm.age, storm.interval) != 0) return;
+                    const span: u32 = @intCast(storm.radius * 2 + 1);
+                    var dx: i32 = 0;
+                    var dy: i32 = 0;
+                    for (0..32) |_| {
+                        dx = @as(i32, @intCast(self.gi.combat_seed.pick(span))) - storm.radius;
+                        dy = @as(i32, @intCast(self.gi.combat_seed.pick(span))) - storm.radius;
+                        if (dx * dx + dy * dy <= storm.radius * storm.radius) break;
+                    } else return;
+                    const x = m.x + dx;
+                    const y = m.y + dy;
+                    if (self.blockedAt(x, y) or !self.ls.hasLineOfSight(m.x, m.y, x, y)) return;
+                    const shard = self.child(m, storm.child, x, y, null) orelse return;
+                    shard.dmg_min = m.dmg_min;
+                    shard.dmg_max = m.dmg_max;
+                    shard.flight.?.pattern = .shard;
+                    shard.flight.?.splash = shard.collide_radius;
+                },
+                .flames => |rate| self.impact(m, rate),
+                else => {},
+            }
+        }
+
+        fn impact(self: HitCtx, m: *sim.Missile, rate: ?i32) void {
+            const radius: i64 = m.flight.?.splash;
+            var units = self.ls.units.valueIterator();
+            while (units.next()) |u| {
+                if (!self.enemy(m, u) or sim.select.dist2(m.x, m.y, u.x, u.y) > radius * radius) continue;
+                if (!self.ls.hasLineOfSight(m.x, m.y, u.x, u.y)) continue;
+                if (rate) |fire| {
+                    const damage = sim.spell.applyResist(fire, u.get(.fireresist)) + u.fire_fraction;
+                    u.fire_fraction = @intCast(damage & 255);
+                    if (damage >= 256) {
+                        u.last_attacker = m.credit();
+                        sim.combat.applyToLife(u, damage >> 8);
+                    }
+                } else self.hitOne(m, u);
+            }
+        }
+
+        pub fn burst(self: HitCtx, m: *sim.Missile) void {
             const f = m.flight.?;
+            switch (f.pattern) {
+                .orb => |orb| {
+                    const md = self.gi.missile_data.?.byName(m.hit_sub[0]) orelse return;
+                    var i: usize = 0;
+                    while (i < 64) : (i += @intCast(orb.burst_step)) _ = self.child(m, md.id, m.x, m.y, i);
+                    return;
+                },
+                .meteor => |meteor| {
+                    self.impact(m, null);
+                    if (meteor.frames <= 0 or meteor.fire256 <= 0) return;
+                    const flames = self.child(m, meteor.child, m.x, m.y, null) orelse return;
+                    flames.range_left = meteor.frames;
+                    flames.flight.?.pattern = .{ .flames = meteor.fire256 };
+                    flames.flight.?.splash = f.splash;
+                    return;
+                },
+                .shard => return self.impact(m, null),
+                else => {},
+            }
             if (f.skill == 25) return self.cloud(m, 9, 60);
             if (!f.potion) return;
             const cast = m.elem_cast orelse return;
@@ -5049,6 +5117,16 @@ pub const GameInstance = struct {
 
         fn hitOne(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) void {
             if (self.gi.evades(self.ls, victim, true)) return;
+            if (m.flight) |*f| {
+                if (f.pattern == .shard and m.dmg_max > 0) {
+                    const damage = sim.combat.applyDamageComponent(m.rollDamage(&self.gi.combat_seed), .none, victim).applied;
+                    if (damage > 0) {
+                        victim.last_attacker = m.credit();
+                        sim.combat.applyToLife(victim, damage);
+                        if (!victim.isAlive()) return;
+                    }
+                }
+            }
             if (m.release_group != 0) {
                 victim.release_group = m.release_group;
                 victim.release_until = self.gi.tick_count + @as(u64, @intCast(@max(1, m.next_delay)));
@@ -5091,12 +5169,15 @@ pub const GameInstance = struct {
                     self.ls.poisonSink(self.gi.gpa).apply(victim, m.credit(), h.applied, h.e_len, false);
                 } else if (h.applied > 0) {
                     sim.combat.applyToLife(victim, h.applied);
+                    if (m.flight) |*f| {
+                        if (f.pattern == .shard and f.knockback) self.gi.knockPlayerBack(self.ls, victim, victim.x - m.x, victim.y - m.y);
+                    }
                 }
                 if (m.flight != null and h.element == .cold and h.applied > 0 and h.e_len > 0 and victim.isAlive()) {
                     const duration = sim.combat.applyPercent(h.e_len, 100 - std.math.clamp(victim.get(.coldresist), 0, 100), 100);
                     const until = self.gi.tick_count + @as(u64, @intCast(duration));
                     const skill = m.flight.?.skill;
-                    const freeze = (skill == 45 or skill == 55) and sim.select.isHostileMonster(victim) and !victim.quest_unique and !self.gi.isBoss(victim);
+                    const freeze = (skill == 45 or skill == 55 or skill == 280) and sim.select.isHostileMonster(victim) and !victim.quest_unique and !self.gi.isBoss(victim);
                     const timers = if (freeze) &self.ls.frozen else &self.ls.chilled;
                     if (duration > 0 and until > (timers.get(victim.unit_id) orelse 0)) timers.put(self.gi.gpa, victim.unit_id, until) catch {};
                 }
@@ -5119,57 +5200,86 @@ pub const GameInstance = struct {
     /// Retarget interval (frames) for a homing missile — Missiles_SrvDoFunc_007's Param1 (default 5).
     const HOMING_RETARGET_FRAMES: u64 = 5;
 
-    /// Frozen Orb & other pSrvDoFunc-15 emitters: every `interval` frames, spawn the emitter's SubMissile1
-    /// at the orb's position in a ring direction that rotates by `rotate` each shot (the spiral of bolts).
-    /// Reaped when the orb missile is gone. Faithful to Missiles_SrvDoFunc_015.
-    fn stepEmitters(self: *GameInstance, ls: *LevelState) void {
-        if (self.missile_data == null) return;
-        var expired: [64]u32 = undefined;
-        var ne: usize = 0;
-        var it = ls.emitters.iterator();
-        while (it.next()) |e| {
-            const orb_guid = e.key_ptr.*;
-            const es = e.value_ptr;
-            const orb = sim.missile.find(ls.missiles.items, orb_guid) orelse {
-                if (ne < expired.len) {
-                    expired[ne] = orb_guid;
-                    ne += 1;
-                }
-                continue;
-            };
-            if (self.tick_count % @as(u64, @intCast(@max(1, es.interval))) != 0) continue;
-            const smd = self.missile_data.?.byName(es.subName()) orelse continue;
-            const ox = orb.x;
-            const oy = orb.y;
-            if (es.func == 10) {
-                // Blizzard / Hydra: drop `count` sub-missiles at random positions within `radius`.
-                const span: u32 = @intCast(es.radius * 2 + 1);
-                var k: i32 = 0;
-                while (k < es.count) : (k += 1) {
-                    const rx = @as(i32, @intCast(self.combat_seed.pick(span))) - es.radius;
-                    const ry = @as(i32, @intCast(self.combat_seed.pick(span))) - es.radius;
-                    var bolt = sim.Missile.create(smd, es.owner, ox + rx, oy + ry, ox + rx + 1, oy + ry, smd.min_damage, smd.max_damage);
-                    bolt.caster_derived = true;
-                    bolt.elem_cast = es.cast;
-                    bolt.guid = self.allocGuid();
-                    ls.missiles.append(self.gpa, bolt) catch {};
-                }
+    fn configureOrb(self: *GameInstance, m: *sim.Missile, md: sim.missile.MissileData, skill: u16, hostile: bool) bool {
+        const child = self.missile_data.?.byName(md.sub_missile1) orelse return false;
+        m.range_left = md.range;
+        m.flight = .{ .skill = skill, .spell_hostile = hostile, .pattern = .{ .orb = .{
+            .child = child.id,
+            .interval = @max(1, md.param1),
+            .rotate = md.param2,
+            .burst_step = @max(1, md.hit_param1),
+        } } };
+        return true;
+    }
+
+    fn fallingSpell(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, target: ?*const sim.Unit, x: i32, y: i32, id: u16, rank: i32, book: sim.skill.SkillBook) bool {
+        const sk = &self.skills.?;
+        const missiles = if (self.missile_data) |*tables| tables else return false;
+        const sd = sk.byId(id) orelse return false;
+        const md = missiles.byName(if (id == 280) "royalstrikemeteor" else sd.serverMissile()) orelse return false;
+        var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+        const base = if (id == 280) self.releaseCast(book, id, "royalstrikemeteor") orelse return false else sim.skill.castElemental(sk, book, id, rank, &syn).seal();
+        const cast = if (caster.unit_type == .monster) monsterSpell(caster, base) else base;
+        var marker = sim.Missile{
+            .guid = self.allocGuid(),
+            .id = md.id,
+            .owner_id = if (caster.isPet()) caster.owner_id else caster.unit_id,
+            .x = x,
+            .y = y,
+            .elem_cast = cast,
+            .caster_derived = true,
+            .range_left = md.range,
+            .flight = .{ .skill = id, .spell_hostile = caster.unit_type == .monster and !caster.isPet() },
+        };
+        if (target) |t| marker.setAllegiance(caster, t);
+        const f = &marker.flight.?;
+        if (id == 205 or id == 213) {
+            // These monster skills carry their damage on the missile row.
+            const name = if (id == 205) md.sub_missile1 else sd.serverMissile();
+            marker.elem_cast = monsterSpell(caster, .{
+                .dmg = missiles.elementalDamage(name) orelse return false,
+                .skill_level = rank,
+                .e_len = missiles.effectLength(name, rank),
+            });
+            marker.range_left += @max(0, rank - 1) * md.lev_range;
+            if (id == 213) {
+                f.pattern = .shard;
+                f.splash = md.hit_param1;
+                f.knockback = true;
             } else {
-                // Frozen Orb: one bolt in the rotating ring direction; advance the angle by `rotate`.
-                const dir = sim.skill.ringDir(@intCast(@mod(es.angle, 64)));
-                var bolt = sim.Missile.create(smd, es.owner, ox, oy, ox + dir[0], oy + dir[1], smd.min_damage, smd.max_damage);
-                bolt.caster_derived = true;
-                bolt.elem_cast = es.cast;
-                bolt.guid = self.allocGuid();
-                ls.missiles.append(self.gpa, bolt) catch {};
-                es.angle = @mod(es.angle + es.rotate, 64);
+                const shard = missiles.byName(name) orelse return false;
+                const phys = missiles.physicalDamage(name) orelse return false;
+                marker.dmg_min = phys.minAt(rank);
+                marker.dmg_max = phys.maxAt(rank);
+                const bonus = @divTrunc(rank, @max(1, md.param3));
+                f.pattern = .{ .storm = .{ .child = shard.id, .interval = @max(1, md.param2 - bonus), .radius = md.param1 + bonus } };
             }
-        }
-        for (expired[0..ne]) |g| _ = ls.emitters.remove(g);
+        } else if (md.srv_do_func == 10) {
+            const shard = missiles.byName(md.sub_missile1) orelse return false;
+            f.pattern = .{ .storm = .{
+                .child = shard.id,
+                .interval = @max(1, sk.evalCalc(book, 0, id, rank, "calc2")),
+                .radius = @max(0, sk.evalCalc(book, 0, id, rank, "calc1")),
+            } };
+        } else if (md.hit_func == 14) {
+            const name = md.hit_sub[0];
+            const flame = missiles.byName(name) orelse return false;
+            const fire = self.releaseCast(book, id, name) orelse return false;
+            const lo: i32 = @intCast(fire.dmg.min256(rank));
+            const hi: i32 = @intCast(fire.dmg.max256(rank));
+            const rate = sim.combat.applyPercent(self.combat_seed.rollBetween(lo, @max(lo, hi)), 100 + fire.mastery_percent, 100);
+            f.splash = if (md.hit_param1 > 0) md.hit_param1 else sk.evalCalc(book, 0, id, rank, "aurarangecalc");
+            f.pattern = .{ .meteor = .{
+                .child = flame.id,
+                .fire256 = if (id == 280) rate else sim.combat.applyPercent(rate, 100 + cast.mastery_percent, 100),
+                .frames = sk.param(id, 3) + rank * sk.param(id, 4),
+            } };
+        } else return false;
+        ls.missiles.append(self.gpa, marker) catch return false;
+        return true;
     }
 
     fn stepMissiles(self: *GameInstance, ls: *LevelState) void {
-        self.stepEmitters(ls); // Frozen Orb: emit the rotating ice bolts before advancing everything
         // Homing missiles (Guided Arrow / Bone Spirit): every HOMING_RETARGET_FRAMES, re-aim toward the
         // nearest hostile monster while it is 4..24 subtiles away (recon Missiles_SrvDoFunc_007: refresh
         // target, recalc path when GetCollisionDistance-4 < 0x15), before the standard advance.
@@ -6467,7 +6577,7 @@ pub const GameInstance = struct {
     /// Attack range for a visible ranged target in world subtiles.
     const MONSTER_CAST_RANGE: i32 = 24;
 
-    /// Splash radius (subtiles) for a monster's direct-AoE cast (its nova / meteor / blizzard) — it hits
+    /// Splash radius (subtiles) for a monster's direct-AoE cast (its direct spell) — it hits
     /// every player + pet within this of the target, not only the primary target. Documented footprint.
     const MONSTER_AOE_RADIUS: i32 = 6;
 
@@ -6544,7 +6654,7 @@ pub const GameInstance = struct {
         ls.moved.put(self.gpa, guid, {}) catch {};
     }
 
-    /// Footprint radius (subtiles) of a persistent ground effect (Fire Wall / Blaze / Blizzard). The
+    /// Footprint radius (subtiles) of a persistent ground effect (Fire Wall / Blaze). The
     /// exact per-effect collision width isn't a clean table value (it emerges from the segment/shard
     /// collision registration); this is a documented modest footprint — the ONLY estimated value in the
     /// ground-effect port (its damage, duration and per-frame cadence are all RE'd from the recon/data).
@@ -6608,10 +6718,12 @@ pub const GameInstance = struct {
         // Committed to a cast this tick — advance the rotation so the next cast picks the next skill.
         ls.cast_rotation.put(self.gpa, m.unit_id, (slot + 1) % mc.count) catch {};
 
-        // A monster's DIRECT-AoE cast (nova / meteor / blizzard — EType, no missile) splashes onto every
+        // A monster's DIRECT-AoE cast (direct spell — EType, no missile) splashes onto every
         // player + pet within MONSTER_AOE_RADIUS of the target, re-resolving the element per victim — not
         // just the primary target. (Missile / single-hit casts fall through to cast below.)
         if (self.skills.?.byId(cast_id)) |csd| {
+            if (cast_id == 56 or cast_id == 59 or cast_id == 171 or cast_id == 205 or cast_id == 213)
+                return self.fallingSpell(ls, m, t, t.x, t.y, cast_id, lvl, mc.book);
             if (csd.doFunc() == .cast_curse_aoe) {
                 if (m.isPet() or !sim.select.isMonsterEnemy(t)) return false;
                 return self.monsterCurse(ls, t, cast_id, @max(1, lvl));
@@ -6657,6 +6769,7 @@ pub const GameInstance = struct {
         bolt.setAllegiance(m, t);
         if (m.isPet()) bolt.owner_id = m.owner_id;
         if (self.missile_data.?.byId(bolt.id)) |md| {
+            if (md.srv_do_func == 15 and !self.configureOrb(&bolt, md, cast_id, !m.isPet())) return false;
             if (md.vel > 1 and md.collide_type != 0 and (md.srv_do_func == 1 or (md.collide_kill and !md.pierce))) {
                 if (!self.spellFlight(ls, &bolt, md, !m.isPet(), cast_id, mc.book)) return false;
             }
@@ -9728,12 +9841,6 @@ pub const GameInstance = struct {
 
 // --- helpers ----------------------------------------------------------------
 
-/// A per-frame sub-missile EMITTER (Frozen Orb, missile pSrvDoFunc 15): keyed by the parent orb's guid,
-/// it spawns `sub` every `interval` frames at a ring direction that rotates by `rotate` each shot — the
-/// classic spiral of ice bolts. Dropped when the orb missile expires.
-/// Frozen-Orb/Blizzard/Hydra sub-missile emitter + persistent ground AoE — moved to d2-game
-/// (levelstate.zig); aliased here since the host's tick logic still drives them.
-const EmitterState = sim.EmitterState;
 const GroundEffect = sim.GroundEffect;
 
 /// Squared distance from point (px,py) to the segment [(ax,ay),(bx,by)] — for swept-path skills like
@@ -11543,7 +11650,6 @@ fn worldActivity(ls: *LevelState, c: *Client) u64 {
     a += ls.aura_debuffs.count();
     a += ls.moved.count();
     a += ls.wards.items.len;
-    a += ls.emitters.count();
     a += ls.stationary.count();
     a += ls.poison_dots.count(); // poison DoTs (Poison Dagger / Poison Explosion) tick over time
     a += c.active_aura;
@@ -11609,7 +11715,6 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         ls.curses.clearRetainingCapacity();
         ls.aura_debuffs.clearRetainingCapacity();
         ls.wards.clearRetainingCapacity();
-        ls.emitters.clearRetainingCapacity();
         ls.stationary.clearRetainingCapacity();
         ls.poison_dots.clearRetainingCapacity();
         ls.corpses.clearRetainingCapacity();
@@ -14131,5 +14236,249 @@ test "spell projectiles travel to impact, pierce packs and splash only nearby en
         if (id == 39) try std.testing.expect(ls.chilled.contains(2));
         if (id == 45 or id == 55) try std.testing.expect(ls.frozen.contains(2));
         if (id == 55) try std.testing.expect(ls.frozen.contains(3));
+    }
+}
+
+test "Meteor locks the cast point, impacts once and leaves resisted fractional fire" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    for (2..7) |id| try ls.units.put(gpa, @intCast(id), testMonster(@intCast(id), 20, 20, 5000));
+    ls.units.getPtr(1).?.set(.mana, 500);
+    ls.units.getPtr(4).?.owner_id = 1;
+    ls.units.getPtr(5).?.set(.fireresist, 50);
+    ls.units.getPtr(6).?.x = 24;
+    lv.cells[20 * 48 + 22] = pf.Colbit.wall;
+    c.learned.?.set(56, 1);
+    gi.castSkill(&c, &ls, 56, .{ .guid = 2 });
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    try std.testing.expectEqual(20, ls.missiles.items[0].x);
+    ls.units.getPtr(2).?.x = 5;
+    c.learned.?.set(56, 20);
+    const victim = ls.units.getPtr(3).?;
+    const resistant = ls.units.getPtr(5).?;
+    for (0..59) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(5000, victim.life());
+    gi.stepMissiles(&ls);
+    try std.testing.expect(victim.life() >= 4900 and victim.life() <= 4920);
+    try std.testing.expect(resistant.life() >= 4950 and resistant.life() <= 4960);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    const fire = ls.missiles.items[0];
+    try std.testing.expectEqual(45, fire.range_left);
+    const before = victim.life();
+    const reduced = resistant.life();
+    for (0..45) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    try std.testing.expectEqual((fire.flight.?.pattern.flames * 45) >> 8, before - victim.life());
+    try std.testing.expectEqual(((fire.flight.?.pattern.flames >> 1) * 45) >> 8, reduced - resistant.life());
+    try std.testing.expectEqual(1, victim.last_attacker);
+    for ([_]u32{ 2, 4, 6 }) |id| try std.testing.expectEqual(5000, ls.units.getPtr(id).?.life());
+}
+
+test "VampireMeteor targets the original player location and also burns pets" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 12, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 1, 10, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 12, 10, 500));
+    try ls.units.put(gpa, 4, testMonster(4, 12, 10, 500));
+    const pet = ls.units.getPtr(3).?;
+    pet.owner_id = 1;
+    const mc = sim.skill.resolveMonsterCaster(&gi.skills.?, &.{.{ .name = "VampireMeteor", .mode = "SC", .level = 1 }});
+    try gi.monster_casters.put(gpa, 0, mc);
+    const player = ls.units.getPtr(1).?;
+    try std.testing.expect(gi.tryMonsterCast(&ls, ls.units.getPtr(2).?, player));
+    player.x = 30;
+    for (0..59) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(500, pet.life());
+    gi.stepMissiles(&ls);
+    try std.testing.expect(pet.life() < 500);
+    try std.testing.expectEqual(500, player.life());
+    player.x = 12;
+    for (0..45) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(player.life() < 500);
+    try std.testing.expectEqual(2, player.last_attacker);
+    try std.testing.expectEqual(500, ls.units.getPtr(4).?.life());
+}
+
+test "Blizzard drops timed shards inside the storm and stops after 100 frames" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 20, 20, 5000));
+    ls.units.getPtr(1).?.set(.mana, 500);
+    c.learned.?.set(59, 1);
+    gi.tick_count = 7;
+    gi.castSkill(&c, &ls, 59, .{ .x = 20, .y = 20 });
+    const victim = ls.units.getPtr(2).?;
+    var count: usize = 0;
+    for (0..110) |frame| {
+        gi.tick_count += 1;
+        gi.stepMissiles(&ls);
+        for (ls.missiles.items) |m| {
+            if (m.flight.?.pattern != .shard or m.range_left != 9) continue;
+            try std.testing.expectEqual(count * 4, frame);
+            try std.testing.expect(sim.select.dist2(m.x, m.y, 20, 20) <= 49);
+            if (count == 0) {
+                victim.x = m.x;
+                victim.y = m.y;
+            }
+            count += 1;
+        }
+        if (frame < 9) try std.testing.expectEqual(5000, victim.life());
+        if (frame == 9) {
+            try std.testing.expect(victim.life() >= 4925 and victim.life() <= 4955);
+            try std.testing.expect(ls.chilled.contains(2));
+        }
+    }
+    try std.testing.expectEqual(25, count);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    try std.testing.expectEqual(1, victim.last_attacker);
+}
+
+test "Frozen Orb rotates its bolts then releases sixteen shards at expiry or a wall" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    for ([_]bool{ false, true }) |wall| {
+        var lv = try bareLevel(gpa, 80, 80);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        ls.level_id = 2;
+        if (wall) for (0..80) |y| {
+            lv.cells[y * 80 + 35] = pf.Colbit.wall;
+        };
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+        try ls.units.put(gpa, 1, testPlayer(1, 30, 40, 500));
+        try ls.units.put(gpa, 2, testMonster(2, 53, 40, 5000));
+        ls.units.getPtr(1).?.set(.mana, 500);
+        c.learned.?.set(64, 1);
+        gi.castSkill(&c, &ls, 64, .{ .guid = 2 });
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        const victim = ls.units.getPtr(2).?;
+        gi.stepMissiles(&ls);
+        try std.testing.expectEqual(2, ls.missiles.items.len);
+        const first = ls.missiles.items[1];
+        gi.stepMissiles(&ls);
+        const second = ls.missiles.items[2];
+        try std.testing.expect(first.vx != second.vx and first.vy != second.vy);
+        try std.testing.expectEqual(5000, victim.life());
+        const stop: usize = if (wall) 8 else 30;
+        for (2..stop) |_| gi.stepMissiles(&ls);
+        const nova = gi.missile_data.?.byName("frozenorbnova").?;
+        var total: usize = 0;
+        for (ls.missiles.items) |m| {
+            if (m.id != nova.id) continue;
+            try std.testing.expectEqual(if (wall) @as(i32, 34) else 48, m.x);
+            try std.testing.expectEqual(40, m.y);
+            total += 1;
+        }
+        try std.testing.expectEqual(16, total);
+        for (0..25) |_| gi.stepMissiles(&ls);
+        try std.testing.expectEqual(!wall, victim.life() < 5000);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+    }
+}
+
+test "Phoenix Strike delays the meteor and its third charge freezes on contact" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 12, 10, 5000));
+    try ls.units.put(gpa, 3, testMonster(3, 22, 10, 5000));
+    try ls.units.put(gpa, 4, testMonster(4, 12, 20, 5000));
+    const center = ls.units.getPtr(2).?;
+    const other = ls.units.getPtr(3).?;
+    c.learned.?.set(280, 1);
+    c.charges[5].count = 1;
+    gi.releaseCharges(&c, &ls, center);
+    for (0..59) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(5000, center.life());
+    gi.stepMissiles(&ls);
+    try std.testing.expect(center.life() >= 4960 and center.life() <= 4980);
+    const hp = center.life();
+    for (0..45) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(center.life() < hp);
+    try std.testing.expectEqual(5000, other.life());
+    c.charges[5].count = 3;
+    gi.releaseCharges(&c, &ls, center);
+    try std.testing.expectEqual(16, ls.missiles.items.len);
+    gi.stepMissiles(&ls);
+    try std.testing.expectEqual(5000, other.life());
+    for (0..12) |_| gi.stepMissiles(&ls);
+    // The first bolt travels east and is spent on the original victim.
+    // The perpendicular bolt continues to the enemy on the other axis.
+    try std.testing.expect(ls.frozen.contains(2));
+    try std.testing.expectEqual(5000, other.life());
+    try std.testing.expect(ls.units.getPtr(4).?.life() < 5000 and ls.frozen.contains(4));
+}
+
+test "monster storm uses missile damage and HellMeteor observes the fall delay" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    for ([_]bool{ false, true }) |storm| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 1, testPlayer(1, 12, 10, 500));
+        try ls.units.put(gpa, 2, testMonster(2, 1, 10, 500));
+        const mc = sim.skill.resolveMonsterCaster(&gi.skills.?, &.{.{ .name = if (storm) "MonBlizzard" else "HellMeteor", .mode = "SC", .level = 2 }});
+        try gi.monster_casters.put(gpa, 0, mc);
+        const player = ls.units.getPtr(1).?;
+        try std.testing.expect(gi.tryMonsterCast(&ls, ls.units.getPtr(2).?, player));
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        if (storm) {
+            try std.testing.expectEqual(40, ls.missiles.items[0].range_left);
+            gi.stepMissiles(&ls);
+            try std.testing.expectEqual(2, ls.missiles.items.len);
+            const shard = ls.missiles.items[1];
+            try std.testing.expectEqual(225, shard.elem_cast.?.e_len);
+            player.x = shard.x;
+            player.y = shard.y;
+            for (0..8) |_| gi.stepMissiles(&ls);
+        } else {
+            for (0..224) |_| gi.stepMissiles(&ls);
+        }
+        try std.testing.expectEqual(500, player.life());
+        gi.stepMissiles(&ls);
+        try std.testing.expectEqual(2, player.last_attacker);
+        if (storm) {
+            try std.testing.expect(player.life() >= 473 and player.life() <= 479);
+            try std.testing.expect(ls.chilled.contains(1));
+        } else try std.testing.expect(player.life() >= 480 and player.life() <= 490);
     }
 }

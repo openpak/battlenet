@@ -90,7 +90,6 @@ pub const Warp = levelstate.Warp;
 pub const WorldObject = levelstate.WorldObject;
 pub const GroundItem = levelstate.GroundItem;
 pub const GroundEffect = levelstate.GroundEffect;
-pub const EmitterState = levelstate.EmitterState;
 pub const MoveTarget = levelstate.MoveTarget;
 pub const SorcColdBuild = character.SorcColdBuild;
 pub const Element = spell.Element;

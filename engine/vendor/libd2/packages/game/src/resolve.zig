@@ -48,9 +48,12 @@ pub fn resolve(
         buf[0] = .{ .summon = .{ .monster = info.monster, .x = sx, .y = sy, .count = info.count, .kind = kind } };
         return buf[0..1];
     }
-    // Persistent ground effects (24 Fire Wall, 23 Blaze, 28 Blizzard-no-radius, 123 Volcano, 124
-    // Armageddon): a lingering AoE pulsing the skill's element. 23-without-EType is Energy Shield and
-    // 28-with-radius is Meteor — both fall through (return [] here).
+    if (skill_id == 56 or skill_id == 59 or skill_id == 171) {
+        buf[0] = .{ .falling = .{ .skill = skill_id, .rank = book.get(skill_id), .x = target_x, .y = target_y } };
+        return buf[0..1];
+    }
+    // Persistent ground effects (24 Fire Wall, 23 Blaze, 123 Volcano, 124
+    // Armageddon) and remaining area effects without a dedicated timer.
     {
         const no_radius = if (skills.rowById(skill_id)) |row| skills.table.get(row, "aurarangecalc").len == 0 else true;
         const is_armageddon = sd.doFunc() == .armageddon;
@@ -110,7 +113,7 @@ pub fn resolve(
             return buf[0..1];
         }
     }
-    // Area elemental burst: Meteor (28 WITH a radius) + Fist of the Heavens (80) hit hostiles at the
+    // Fist of the Heavens and other direct bursts hit hostiles at the
     // cursor; Static Field (20) drains %-current-life from monsters around the caster.
     if (sd.doFunc() == .fist_of_the_heavens or
         (sd.doFunc() == .meteor_blizzard and (if (skills.rowById(skill_id)) |row| skills.table.get(row, "aurarangecalc").len != 0 else false)))

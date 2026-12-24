@@ -6,18 +6,9 @@
 //!   MISSILE_CanHitTarget             @0x4ccf40  per-tick collision test vs a unit
 //!   Missiles_SrvHitFunc_*  (pattern)            on-hit -> combat damage
 //!
-//! Data is loaded from Missiles.txt (Vel/Range/Collide*). This pass models a
-//! STRAIGHT-LINE bolt only: constant velocity toward the cast target, a distance
-//! budget, and a radius collision test. Homing/guided, piercing (CollideKill=0),
-//! area-of-effect splash, per-frame acceleration (Accel/MaxVel ramp), sub-missiles
-//! (srvmissilea/b/c) and NextHit/NextDelay retargeting are explicit TODOs.
-//!
-//! COORDINATE NOTE: the engine tracks missiles in a fine position space; this slice
-//! works directly in world SUBTILES (the on-wire unit coordinate). Missiles.txt Vel
-//! is used as subtiles/tick and Range is scaled by RANGE_SCALE so a bolt crosses a
-//! room rather than dying after a couple of subtiles — a deliberate slice
-//! approximation of the fine->subtile conversion, kept until the precise position
-//! model lands.
+//! Moving flights accumulate sixteenths of a subtile per frame and test
+//! every crossed cell. Stationary timers share the same lifetime and
+//! child queue. Older flat missiles still spend a scaled distance budget.
 
 const std = @import("std");
 const rng = @import("rng.zig");
@@ -78,6 +69,7 @@ pub const MissileData = struct {
     hit_param1: i32 = 0,
     param1: i32 = 0,
     param2: i32 = 0,
+    param3: i32 = 0,
     /// SubMissile1 — the child a per-frame emitter spawns (Frozen Orb -> frozenorbbolt). Borrows the table.
     sub_missile1: []const u8 = "",
 };
@@ -132,6 +124,7 @@ pub const Missiles = struct {
             .hit_param1 = t.getInt(i32, row, "sHitPar1") orelse 0,
             .param1 = t.getInt(i32, row, "Param1") orelse 0,
             .param2 = t.getInt(i32, row, "Param2") orelse 0,
+            .param3 = t.getInt(i32, row, "Param3") orelse 0,
             .sub_missile1 = t.get(row, "SubMissile1"),
         };
     }
@@ -178,6 +171,28 @@ pub const Missiles = struct {
         return dmg;
     }
 
+    pub fn physicalDamage(self: *const Missiles, name: []const u8) ?spell.ElementalDamage {
+        const t = &self.table;
+        const row = t.findRow("Missile", name) orelse return null;
+        var dmg = spell.ElementalDamage{
+            .e_min = t.getInt(i32, row, "MinDamage") orelse 0,
+            .e_max = t.getInt(i32, row, "MaxDamage") orelse 0,
+            .hit_shift = t.getInt(i32, row, "HitShift") orelse 0,
+        };
+        inline for (0..5) |i| {
+            dmg.e_min_lev[i] = t.getInt(i32, row, std.fmt.comptimePrint("MinLevDam{d}", .{i + 1})) orelse 0;
+            dmg.e_max_lev[i] = t.getInt(i32, row, std.fmt.comptimePrint("MaxLevDam{d}", .{i + 1})) orelse 0;
+        }
+        return dmg;
+    }
+
+    pub fn effectLength(self: *const Missiles, name: []const u8, level: i32) i32 {
+        const t = &self.table;
+        const row = t.findRow("Missile", name) orelse return 0;
+        const n: i32 = @max(0, level - 1);
+        return (t.getInt(i32, row, "ELen") orelse 0) + @min(n, 7) * (t.getInt(i32, row, "ELevLen1") orelse 0) + std.math.clamp(n - 7, 0, 8) * (t.getInt(i32, row, "ELevLen2") orelse 0) + @max(n - 15, 0) * (t.getInt(i32, row, "ELevLen3") orelse 0);
+    }
+
     /// Look up a missile by numeric Id.
     pub fn byId(self: *const Missiles, id: u16) ?MissileData {
         const row = self.table.findByInt("Id", id) orelse return null;
@@ -215,6 +230,16 @@ pub const WeaponFlight = struct {
     check_accuracy: bool = true,
     knockback: bool = false,
     spell_hostile: ?bool = null,
+    // These timers belong to the missile, including casts that overlap or
+    // outlive the shooter. Only the emitted shards collide during travel.
+    pattern: union(enum) {
+        ordinary,
+        orb: struct { child: u16, interval: i32, rotate: i32, burst_step: i32, age: i32 = 0 },
+        storm: struct { child: u16, interval: i32, radius: i32, age: i32 = 0 },
+        shard,
+        meteor: struct { child: u16, fire256: i32, frames: i32 },
+        flames: i32,
+    } = .ordinary,
     splash: i32 = 0,
     params: combat.DamageParams = .{},
     skill: u16 = 0,
@@ -357,6 +382,7 @@ pub const Missile = struct {
     // stopping at the first obstruction or unit in travel order.
     fn advanceFlight(self: *Missile, ctx: anytype) bool {
         const f = &self.flight.?;
+        if (@hasDecl(@TypeOf(ctx), "emit") and f.pattern != .ordinary) ctx.emit(self);
         f.frac_x += self.vx;
         f.frac_y += self.vy;
         const dx = @divTrunc(f.frac_x, 16);
@@ -370,7 +396,15 @@ pub const Missile = struct {
         while (i <= steps) : (i += 1) {
             self.x = sx + @divTrunc(dx * i + @divTrunc(steps, 2) * std.math.sign(dx), steps);
             self.y = sy + @divTrunc(dy * i + @divTrunc(steps, 2) * std.math.sign(dy), steps);
-            if (self.collidesWalls() and ctx.blockedAt(self.x, self.y)) return false;
+            if (self.collidesWalls() and ctx.blockedAt(self.x, self.y)) {
+                if (@hasDecl(@TypeOf(ctx), "burst") and f.pattern == .orb) {
+                    self.x = sx;
+                    self.y = sy;
+                    ctx.burst(self);
+                }
+                return false;
+            }
+            if (f.pattern == .orb) continue;
             if (@hasDecl(@TypeOf(ctx), "travel")) ctx.travel(self);
             if (self.wave_id != 0) {
                 // target() excludes units already crossed by this cast. Drain
