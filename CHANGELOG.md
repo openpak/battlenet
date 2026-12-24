@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.28 — 2026-12-24
+
+- Equip mercenaries through cursor and quick transfers, save their
+  equipment through revival and return it safely when hiring a replacement.
+- Apply level-based hireling stats, weapon damage and socket bonuses.
+
 ## v0.18.27 — 2026-12-24
 
 - Switch weapon sets and save the active pair and skill choices together.

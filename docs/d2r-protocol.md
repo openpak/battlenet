@@ -1065,6 +1065,42 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Mercenary equipment in v0.18.28
+
+The update client checks pet subtype 7 at 0x3bedd8 (5f1d0071), compares
+the owner at 0x3bede4 (5f01096b), checks state at 0x3bedf0 (eafeff35)
+and loads the hireling GUID at 0x3bedf4 (140940b9). It reads the item
+in the requested slot at 0x3bf168–70 (185977f8, 1b0b40b9) or uses the
+empty sentinel at 0x3bf184 (1b008012).
+
+The inferred C2S layout uses little-endian u32 fields at offsets 1, 5,
+9 and 13 for incoming item, hireling, displaced item and body slot.
+Empty item references use 0xffffffff.
+
+- Cursor 0x51 (17 bytes) comes from 0x3bf220–24 (290a8052 21028052)
+  and stores at 0x3bf230–3c (fb9301b8 f7d301b8 e81301b8 f45301b8).
+- Quick transfer 0x5b (25 bytes) comes from 0x3bf2cc–d0
+  (6b0b8052 21038052) and stores at 0x3bf2dc–e8
+  (e91301b8 f45301b8 fb9301b8 f7d301b8). Offsets 17 and 21 hold
+  source and destination as pairs of u16 coordinates, based on
+  0x3bf2c4 (0a3d1033) and 0x3bf2ec–f0 (ea1302b8 e85302b8).
+  Removal sends an empty incoming GUID and zero source at
+  0x3bf6d0 (16008012), 0x3bf724 (f61301b8) and 0x3bf730–34
+  (ff1302b8 ea5302b8).
+
+The engine checks ownership, life, slot contents, item requirements
+and backpack space before committing. Replacement hires return the
+old gear to the backpack or leave the hire and gold unchanged.
+Saved container 5 uses body slots 1, 3, 4 and 5. On assignment or
+revival, the server sends 0x81 before 0x9d with monster owner type 1.
+The packet order is covered by synthetic tests. The resulting equipment
+display still needs client observation.
+
+Base combat stats use the normal expansion Hireling rows for the four
+advertised descriptors (0, 6, 15, 24). Other variants and mercenary
+experience progression remain incomplete. Rogue bow attacks use range
+and visibility checks with immediate hit resolution.
+
 ### Weapon sets and hand displacement in v0.18.27
 
 The hosted engine handles the 30-byte Switch C2S 0x50 request. The

@@ -581,7 +581,9 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
         mb[15] = if (hc.client.merc_alive) 1 else 0;
         out.appendSlice(gpa, &mb) catch return;
     }
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + hc.client.equipped.count()));
+    var hire_items: usize = 0;
+    for (hc.client.merc_gear) |it| hire_items += @intFromBool(it != null);
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + hc.client.equipped.count() + hire_items));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
@@ -596,6 +598,9 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     var eq_it = hc.client.equipped.iterator();
     while (eq_it.next()) |e| {
         appendSerializedItem(gpa, &out, 1, e.key_ptr.*, e.value_ptr) catch return;
+    }
+    for (&hc.client.merc_gear, 0..) |*gear, slot| {
+        if (gear.*) |*it| appendSerializedItem(gpa, &out, 5, @intCast(slot), it) catch return;
     }
     writeFrame(REP_CLIENT_STATE, out.items);
 }
@@ -932,6 +937,8 @@ pub fn main() !void {
                             const id = std.mem.readInt(u32, cmd_bytes[1..5], .little);
                             if (id != 0xffffffff and worn.guid != id) continue;
                             _ = hg.gi.handleCommand(hc.client, &.{ 0x1c, @intCast(slot), 0 });
+                        } else if (cmd_bytes[0] == 0x51 or cmd_bytes[0] == 0x5b) {
+                            hg.gi.hirelingGear(hc.client, cmd_bytes);
                         } else if ((cmd_bytes[0] == 0x19 and cmd_bytes.len == 17) or cmd_bytes[0] == 0x1b or cmd_bytes[0] == 0x50 or cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
                             hg.gi.controllerBatch(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x54 or cmd_bytes[0] == 0x56 or cmd_bytes[0] == 0x57 or cmd_bytes[0] == 0x58) {
@@ -1191,6 +1198,25 @@ pub fn main() !void {
                         }
                         const expected: usize = std.mem.readInt(u16, body[count_off..][0..2], .little);
                         if (expected > 512 or body.len != count_off + 2 + expected * item_record_size) {
+                            writeFrame(REP_OK, &.{});
+                            continue;
+                        }
+                        // Validate the entire hireling rack before installing any saved items.
+                        var occupied: [6]bool = @splat(false);
+                        var valid = true;
+                        for (0..expected) |i| {
+                            const rec = body[count_off + 2 + i * item_record_size ..];
+                            if (rec[0] != 5) continue;
+                            const slot = rec[1];
+                            if (has_merc == 0 or std.mem.readInt(u16, body[off..][0..2], .little) == 0 or
+                                !gs.validHireSlot(slot) or occupied[slot] or hc.client.merc_gear[slot] != null)
+                            {
+                                valid = false;
+                                break;
+                            }
+                            occupied[slot] = true;
+                        }
+                        if (!valid) {
                             writeFrame(REP_OK, &.{});
                             continue;
                         }

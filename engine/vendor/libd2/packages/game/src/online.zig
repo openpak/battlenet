@@ -15,6 +15,28 @@ pub fn treasureClass(level: u16, id: u32, diff: usize, unique: bool) []const u8 
 }
 var xpScale: [1024][3]u32 = @splat(@splat(0));
 pub var attackSound: [1024]u16 = @splat(0);
+pub const HireStats = struct {
+    strength: i32,
+    dexterity: i32,
+    hp: i32,
+    defense: i32,
+    ar: i32,
+    min: i32,
+    max: i32,
+    resist: i32,
+};
+
+// Match the descriptors advertised in AssignMerc. Later tiers replace
+// earlier ones starting at the level given in the row.
+const hireKinds = [_]u16{ 271, 338, 359, 561 };
+var hireLevels: [4][100]?HireStats = @splat(@splat(null));
+pub fn hireStats(kind: u16, level: u8) ?HireStats {
+    for (hireKinds, 0..) |k, i| {
+        if (kind == k) return hireLevels[i][@min(level, 99)];
+    }
+    return null;
+}
+
 var hirePrices: [6][3]u32 = @splat(@splat(0));
 
 const Merchant = struct {
@@ -135,6 +157,23 @@ pub fn init(gpa: std.mem.Allocator) !void {
     var hire = try data.open(gpa, "Hireling");
     defer hire.deinit();
     for (0..hire.rowCount()) |row| {
+        if (hire.getInt(u16, row, "Version") == 100) {
+            const id = hire.getInt(u16, row, "Id") orelse continue;
+            const start = hire.getInt(i32, row, "Level") orelse continue;
+            for ([_]u16{ 0, 6, 15, 24 }, 0..) |desc, index| {
+                if (desc != id) continue;
+                for (0..100) |level| {
+                    const delta = @as(i32, @intCast(level)) - start;
+                    if (delta < 0 and hireLevels[index][level] != null) continue;
+                    var stats: HireStats = undefined;
+                    inline for (.{ "Str", "Dex", "HP", "Defense", "AR", "Dmg-Min", "Dmg-Max", "Resist" }, .{ "Str/Lvl", "Dex/Lvl", "HP/Lvl", "Def/Lvl", "AR/Lvl", "Dmg/Lvl", "Dmg/Lvl", "Resist/Lvl" }, .{ 8, 8, 1, 1, 1, 8, 8, 4 }, .{ "strength", "dexterity", "hp", "defense", "ar", "min", "max", "resist" }) |base, growth, divisor, field| {
+                        @field(stats, field) = (hire.getInt(i32, row, base) orelse 0) +
+                            @divTrunc(@max(0, delta) * (hire.getInt(i32, row, growth) orelse 0), divisor);
+                    }
+                    hireLevels[index][level] = stats;
+                }
+            }
+        }
         const act = hire.getInt(u8, row, "Act") orelse continue;
         const diff = hire.getInt(u8, row, "Difficulty") orelse continue;
         if (act >= 6 or diff == 0 or diff > 3) continue;

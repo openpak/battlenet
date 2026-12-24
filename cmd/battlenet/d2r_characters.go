@@ -100,7 +100,7 @@ type socketFiller struct {
 }
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
-// (Container=1, BodyLoc=1..12), Belt (Container=2), Cube (Container=3), or Personal Stash (Container=4, 10x10 grid).
+// (Container=1, BodyLoc=1..12), Belt (Container=2), Cube (Container=3), or Personal Stash (Container=4, 10x10 grid) or hireling equipment (Container=5).
 type d2rSavedItem struct {
 	Container    uint8  `json:"container"`
 	BodyLoc      uint8  `json:"body_loc,omitempty"`

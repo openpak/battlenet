@@ -449,6 +449,15 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return pkt
+	case 0x51, 0x5b: // Hireling cursor and quick equipment.
+		if len(pkt) != clientPacketSizes[pkt[0]] {
+			return nil
+		}
+		switch binary.LittleEndian.Uint32(pkt[13:17]) {
+		case 1, 3, 4, 5:
+			return pkt
+		}
+		return nil
 	case 0x50: // Weapon sets, including the current set bit.
 		if len(pkt) != 30 || pkt[29] > 1 {
 			return nil

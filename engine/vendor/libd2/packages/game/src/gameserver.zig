@@ -282,6 +282,7 @@ pub const Client = struct {
     tp_town_guid: u32 = 0,
     /// Active or dead hired Mercenary state, persisted across sessions.
     merc_guid: u32 = 0,
+    merc_gear: [6]?StoredItem = @splat(null),
     merc_kind: u16 = 0,
     merc_hire_id: u16 = 0,
     merc_name_id: u16 = 0,
@@ -1566,6 +1567,7 @@ pub const GameInstance = struct {
                 _ = writeFn(c.conn, c.pending.items);
                 c.pending.clearRetainingCapacity();
             }
+            const knew_merc = c.known.contains(c.merc_guid);
             self.diffClient(c, ls, &pw);
             const bytes = pw.bytes();
             // Send the flush RAW — no length prefix. We declare AF00 (compression OFF) in the
@@ -1574,6 +1576,16 @@ pub const GameInstance = struct {
             // header of SendPacketToClient @0x52b330 is COMPRESSED-path (AF01) only; emitting it on
             // an AF00 stream desyncs the client (its length byte gets read as an opcode).
             if (bytes.len > 0) _ = writeFn(c.conn, bytes);
+            // The hireling must be assigned before the client sees its gear.
+            if (!knew_merc and c.merc_alive and c.known.contains(c.merc_guid)) {
+                for (&c.merc_gear, 0..) |*gear, slot| {
+                    if (gear.*) |*it| self.emitForOwner(c, true, 6, it, 1, @intCast(slot), 0, 1);
+                }
+                if (c.pending.items.len != 0) {
+                    _ = writeFn(c.conn, c.pending.items);
+                    c.pending.clearRetainingCapacity();
+                }
+            }
         }
     }
 
@@ -3549,7 +3561,7 @@ pub const GameInstance = struct {
         const physical = @min(victim.life(), @max(0, hit.damage - hit.elem_damage));
         victim.last_attacker = if (attacker.isPet()) attacker.owner_id else attacker.unit_id;
         sim.combat.applyToLife(victim, hit.damage);
-        if (physical == 0 or attacker.unit_type != .player or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
+        if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
         var heal: i32 = 0;
         var mana: i32 = 0;
@@ -5127,7 +5139,13 @@ pub const GameInstance = struct {
                 return;
             }
         }
-        switch (sim.ai.decideMonster(m, tgt, AI_CONFIG, self.tick_count, st)) {
+        var config = AI_CONFIG;
+        if (is_pet and m.class_id == 271 and m.weapon.max_damage > 0) {
+            if (tgt) |t| {
+                if (ls.hasLineOfSight(m.x, m.y, t.x, t.y)) config.melee_range = MONSTER_CAST_RANGE;
+            }
+        }
+        switch (sim.ai.decideMonster(m, tgt, config, self.tick_count, st)) {
             .idle => {},
             .approach => |a| _ = self.moveUnitToward(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false),
             .attack => if (tgt) |t| {
@@ -5158,10 +5176,7 @@ pub const GameInstance = struct {
                     // to-hit/physical swing (its MonLvl-scaled attack rating + A1 damage vs the foe).
                     if (!self.tryMonsterCast(ls, m, t)) {
                         const r = sim.combat.resolveAttack(m, t, &self.combat_seed, .{});
-                        if (r.hit) {
-                            t.last_attacker = m.owner_id;
-                            sim.combat.applyToLife(t, r.damage);
-                        }
+                        self.applyWeaponHit(ls, m, t, r, .{});
                     }
                 } else if (!self.tryMonsterCast(ls, m, t)) {
                     // A CASTER monster (Shaman / mage / Will-o-Wisp / ...) casts its MonStats skill at
@@ -5891,6 +5906,22 @@ pub const GameInstance = struct {
         return weapons == 1 and !ammo_present;
     }
 
+    fn meetsAttributes(self: *GameInstance, wearer: *const sim.Unit, si: StoredItem, tbl: *const items.txt.Table, row: usize) bool {
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        self.rolledItemStats(&stats, &si);
+        var percent: i64 = 0;
+        for (stats.items) |stat| {
+            if (stat.stat == 91) percent += stat.value;
+        }
+        for ([_][]const u8{ "reqstr", "reqdex" }, [_]sim.Stat{ .strength, .dexterity }) |column, stat| {
+            const base = tbl.int(row, column);
+            const reduction: i64 = if (si.drop.ethereal) 10 else 0;
+            if (wearer.get(stat) < @max(0, base + @divTrunc(base * percent, 100) - reduction)) return false;
+        }
+        return true;
+    }
+
     fn canWear(self: *GameInstance, c: *Client, player: *const sim.Unit, si: StoredItem, slot: u8, both: bool) bool {
         if (std.mem.eql(u8, si.code[0..3], "box")) return false;
         if (c.learned != null) {
@@ -5917,18 +5948,7 @@ pub const GameInstance = struct {
                 for ([_]u8{ 4, 5 }) |hand| if (c.equipped.getPtr(hand)) |weapon| self.applyItemMods(&wearer, weapon, false);
                 if (c.equipped.getPtr(if (slot == 11) 12 else 11)) |other| self.applyItemMods(&wearer, other, true);
             }
-            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
-            defer stats.deinit(self.gpa);
-            self.rolledItemStats(&stats, &si);
-            var percent: i64 = 0;
-            for (stats.items) |stat| {
-                if (stat.stat == 91) percent += stat.value;
-            }
-            for ([_][]const u8{ "reqstr", "reqdex" }, [_]sim.Stat{ .strength, .dexterity }) |column, stat| {
-                const base = tbl.int(ref.row, column);
-                const reduction: i64 = if (si.drop.ethereal) 10 else 0;
-                if (wearer.get(stat) < @max(0, base + @divTrunc(base * percent, 100) - reduction)) return false;
-            }
+            if (!self.meetsAttributes(&wearer, si, tbl, ref.row)) return false;
             const row = tables.itype_by_code.get(tbl.str(ref.row, "type")) orelse return false;
             const types = &tables.item_types;
             const locs = [_][]const u8{ "", "head", "neck", "tors", "rarm", "larm", "rrin", "lrin", "belt", "feet", "glov", "rarm", "larm" };
@@ -6056,6 +6076,10 @@ pub const GameInstance = struct {
     }
 
     fn emitOwnedItemPage(self: *GameInstance, c: *Client, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) void {
+        self.emitForOwner(c, false, action, si, dest, a, b, page_raw);
+    }
+
+    fn emitForOwner(self: *GameInstance, c: *Client, hireling: bool, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) void {
         var body: [239]u8 = @splat(0);
         var n: usize = 0;
         if (si.drop.quality != .invalid) {
@@ -6086,8 +6110,8 @@ pub const GameInstance = struct {
         self.queueToClient(c, (sc.ItemActionOwned{
             .action = action,
             .guid = si.guid,
-            .owner_type = 0,
-            .owner_guid = c.player_guid,
+            .owner_type = @intFromBool(hireling),
+            .owner_guid = if (hireling) c.merc_guid else c.player_guid,
             .body = body[0..n],
         }).encode(&abuf));
         if (action == 4 or action == 6) self.emitSocketContents(c, si);
@@ -6404,7 +6428,12 @@ pub const GameInstance = struct {
             .item_seed = item_seed,
         };
         for (si.drop.fillers[0..si.drop.filled()]) |*part| part.guid = self.allocGuid();
-        if (container == 1 and body_loc >= 1 and body_loc <= 12) {
+        if (container == 5 and validHireSlot(body_loc)) {
+            c.merc_gear[body_loc] = si;
+            if (self.levels.get(c.level_id)) |ls| {
+                if (ls.units.getPtr(c.merc_guid)) |merc| self.hireItemMods(merc, &si, true);
+            }
+        } else if (container == 1 and body_loc >= 1 and body_loc <= 12) {
             c.equipped.put(self.gpa, body_loc, si) catch return;
             if (self.levels.get(c.level_id)) |ls| {
                 if (body_loc <= 10) if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
@@ -7353,6 +7382,159 @@ pub const GameInstance = struct {
         if (ls.summitActive()) self.resetSummit(ls);
     }
 
+    fn hireItemMods(self: *GameInstance, merc: *sim.Unit, it: *const StoredItem, add: bool) void {
+        self.applyItemMods(merc, it, add);
+        const t = if (self.item_tables) |*tables| tables else return;
+        const ref = t.itemRef(std.mem.sliceTo(&it.code, 0)) orelse return;
+        if (ref.table != .weapons) return;
+        if (!add) {
+            merc.weapon = .{};
+            return;
+        }
+        const tbl = t.itemTable(.weapons);
+        const two = tbl.int(ref.row, "2handed") != 0;
+        var weapon: sim.Weapon = .{
+            .min_damage = @intCast(tbl.int(ref.row, if (two) "2handmindam" else "mindam")),
+            .max_damage = @intCast(tbl.int(ref.row, if (two) "2handmaxdam" else "maxdam")),
+            .str_bonus = @intCast(tbl.int(ref.row, "StrBonus")),
+            .dex_bonus = @intCast(tbl.int(ref.row, "DexBonus")),
+        };
+        if (it.drop.ethereal) {
+            weapon.min_damage += @divTrunc(weapon.min_damage, 2);
+            weapon.max_damage += @divTrunc(weapon.max_damage, 2);
+        }
+        merc.weapon = weapon;
+    }
+
+    fn hireCanWear(self: *GameInstance, c: *Client, merc: *const sim.Unit, slot: u8, it: StoredItem) bool {
+        const t = &self.item_tables.?;
+        const code = std.mem.sliceTo(&it.code, 0);
+        const ref = t.itemRef(code) orelse return false;
+        const tbl = t.itemTable(ref.table);
+        const kind = tbl.str(ref.row, "type");
+        const row = t.itype_by_code.get(kind) orelse return false;
+        const class = t.item_types.str(row, "Class");
+        if (class.len != 0 and !(c.merc_kind == 271 and std.mem.eql(u8, kind, "abow")) and
+            !(c.merc_kind == 561 and std.mem.eql(u8, kind, "phlm"))) return false;
+        var types = items.itemtype.typesForItem(self.gpa, t, code) catch return false;
+        defer types.deinit(self.gpa);
+        const allowed = switch (slot) {
+            1 => types.has("helm"),
+            3 => types.has("tors"),
+            4, 5 => switch (c.merc_kind) {
+                271 => types.has("bow"),
+                338 => types.has("pole") or types.has("spea"),
+                359 => types.has("shie") or (types.has("swor") and tbl.int(ref.row, "2handed") == 0),
+                561 => types.has("swor"),
+                else => false,
+            },
+            else => false,
+        };
+        if (!allowed or merc.get(.level) < requiredItemLevel(t, &it.drop)) return false;
+        if (slot >= 4) {
+            if (c.merc_gear[9 - slot]) |other| {
+                if (c.merc_kind != 359 or !self.handsCompatible(merc.class_id, &it, &other)) return false;
+            }
+        }
+        var wearer = merc.*;
+        if (c.merc_gear[slot]) |old| self.applyItemMods(&wearer, &old, false);
+        return self.meetsAttributes(&wearer, it, tbl, ref.row);
+    }
+
+    pub fn hirelingGear(self: *GameInstance, c: *Client, cmd: []const u8) void {
+        if (cmd.len == 0 or !c.merc_alive or c.merc_guid == 0) return;
+        const quick = cmd[0] == 0x5b;
+        if ((!quick and cmd[0] != 0x51) or cmd.len != @as(usize, if (quick) 25 else 17)) return;
+        const ls = self.levels.get(c.level_id) orelse return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        const merc = ls.units.getPtr(c.merc_guid) orelse return;
+        if (!player.isAlive() or !merc.isAlive() or merc.owner_id != c.player_guid) return;
+        if (std.mem.readInt(u32, cmd[5..9], .little) != c.merc_guid) return;
+        const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[13..17], .little)) orelse return;
+        if (!validHireSlot(slot)) return;
+        const id = std.mem.readInt(u32, cmd[1..5], .little);
+        const empty = 0xffffffff;
+        const old = c.merc_gear[slot];
+        if (std.mem.readInt(u32, cmd[9..13], .little) != (if (old) |it| it.guid else empty)) return;
+        if (id == empty and old == null) return;
+        if (quick or id == empty) {
+            if (c.cursor != null) return;
+        } else if (c.cursor != id) return;
+        self.ensureItemTables() catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 32 * 255) catch return;
+        c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return;
+        const src = if (id != empty) c.gridSource(ls, id) orelse return else null;
+        var incoming: ?StoredItem = null;
+        if (src) |source| {
+            const it = source.grid.items[source.index];
+            if (quick and (source.page != 0 or std.mem.readInt(u16, cmd[17..19], .little) != it.x or
+                std.mem.readInt(u16, cmd[19..21], .little) != it.y)) return;
+            if (!self.hireCanWear(c, merc, slot, it)) return;
+            incoming = source.grid.orderedRemove(source.index);
+        }
+        var committed = false;
+        defer if (!committed) {
+            if (src) |source| source.grid.insertAssumeCapacity(source.index, incoming.?);
+        };
+        var outgoing = old;
+        if (outgoing) |*item| {
+            const pos = if (quick) place: {
+                const x = std.math.cast(u8, std.mem.readInt(u16, cmd[21..23], .little)) orelse return;
+                const y = std.math.cast(u8, std.mem.readInt(u16, cmd[23..25], .little)) orelse return;
+                if (!c.invFitsAt(x, y, item.w, item.h)) return;
+                break :place [2]u8{ x, y };
+            } else c.invFindSlot(item.w, item.h) orelse return;
+            item.x = pos[0];
+            item.y = pos[1];
+        }
+        committed = true;
+        c.cursor = null;
+        if (incoming) |it| {
+            if (quick) self.emitOwnedItem(c, 5, &it, 0, it.x, it.y);
+        }
+        if (outgoing) |it| {
+            self.hireItemMods(merc, &it, false);
+            self.emitForOwner(c, true, 8, &it, 1, slot, 0, 1);
+            c.inventory.appendAssumeCapacity(it);
+            self.emitOwnedItem(c, 4, &it, 0, it.x, it.y);
+            if (!quick) {
+                c.cursor = it.guid;
+                self.emitOwnedItem(c, 5, &it, 4, 0, 0);
+            }
+        }
+        c.merc_gear[slot] = incoming;
+        if (incoming) |it| {
+            self.hireItemMods(merc, &it, true);
+            self.emitForOwner(c, true, 6, &it, 1, slot, 0, 1);
+        }
+        merc.setLife(@min(merc.life(), merc.get(.maxhp)));
+    }
+
+    // Reserve room for every item before charging for a replacement hire.
+    fn returnHireGear(self: *GameInstance, c: *Client) bool {
+        const start = c.inventory.items.len;
+        c.inventory.ensureUnusedCapacity(self.gpa, 4) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, 64 * 255) catch return false;
+        for (c.merc_gear) |gear| {
+            var it = gear orelse continue;
+            const pos = c.invFindSlot(it.w, it.h) orelse {
+                c.inventory.items.len = start;
+                return false;
+            };
+            it.x = pos[0];
+            it.y = pos[1];
+            c.inventory.appendAssumeCapacity(it);
+        }
+        for (&c.merc_gear, 0..) |*gear, slot| {
+            if (gear.*) |*it| {
+                if (c.merc_alive) self.emitForOwner(c, true, 8, it, 1, @intCast(slot), 0, 1);
+                gear.* = null;
+            }
+        }
+        for (c.inventory.items[start..]) |*it| self.emitOwnedItem(c, 4, it, 0, it.x, it.y);
+        return true;
+    }
+
     fn despawnMerc(self: *GameInstance, c: *Client) void {
         if (c.merc_guid == 0) return;
         const old_guid = c.merc_guid;
@@ -7387,13 +7569,22 @@ pub const GameInstance = struct {
         if (ls.units.getPtr(guid)) |mu| {
             const mlvl: i32 = @max(1, @as(i32, c.merc_level));
             mu.set(.level, mlvl);
-            const mhp: i32 = @max(80, mlvl * 25);
-            mu.set(.maxhp, mhp);
-            mu.setLife(mhp);
-            mu.set(.mindamage, @max(6, mlvl * 3));
-            mu.set(.maxdamage, @max(12, mlvl * 5));
-            mu.set(.tohit, @max(150, mlvl * 35));
-            mu.set(.hpregen, @max(16, @divTrunc(mhp, 8)));
+            if (online.hireStats(c.merc_kind, c.merc_level)) |base| {
+                mu.set(.strength, base.strength);
+                mu.set(.dexterity, base.dexterity);
+                mu.set(.armorclass, base.defense);
+                mu.set(.maxhp, base.hp);
+                mu.set(.mindamage, base.min);
+                mu.set(.maxdamage, base.max);
+                mu.set(.tohit, base.ar);
+                const penalty = sim.resistPenalty(@fromBackingInt(@intCast(@backingInt(self.difficulty))));
+                for ([_]sim.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| mu.set(stat, @min(75, base.resist + penalty));
+            }
+            for (&c.merc_gear) |*gear| {
+                if (gear.*) |*it| self.hireItemMods(mu, it, true);
+            }
+            mu.setLife(mu.get(.maxhp));
+            mu.set(.hpregen, @max(16, @divTrunc(mu.life(), 8)));
             ls.settle(guid, mu);
         }
         c.merc_guid = guid;
@@ -7491,7 +7682,9 @@ pub const GameInstance = struct {
         if (hire_id < base or hire_id >= base + 6) return;
         if (!canHire(c, ls, @intCast(npc.class_id))) return;
         const cost = online.hirePrice(actForLevelId(ls.level_id), @backingInt(self.difficulty));
-        if (cost == 0 or !self.spendGold(c, ls, @intCast(cost))) return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        if (!canPay(c, player, @intCast(cost)) or !self.returnHireGear(c)) return;
+        self.pay(c, player, @intCast(cost));
         self.recruit(c, ls, kind, hire_id);
     }
 
@@ -8114,6 +8307,10 @@ fn actForLevelId(level_id: u16) u8 {
 
 fn isMercCaptain(class_id: i32) bool {
     return class_id == 150 or class_id == 198 or class_id == 252 or class_id == 367 or class_id == 515;
+}
+
+pub fn validHireSlot(slot: u32) bool {
+    return slot == 1 or slot == 3 or slot == 4 or slot == 5;
 }
 
 fn mercKindForNpc(class_id: i32) ?u16 {
@@ -11199,4 +11396,44 @@ test "Summit encounter resets on a wipe and discards guardian state" {
     try std.testing.expectEqual(1400000, online.summitBonus(0, 90, online.threshold(89)).?);
     try std.testing.expectEqual(40, online.summitBonus(2, 98, online.threshold(98) - 40).?);
     try std.testing.expectEqual(0, online.summitBonus(2, 99, online.threshold(98)).?);
+}
+
+test "weapon combat hireling level tiers, class restrictions and socket removal" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    try online.init(gpa);
+    const base = online.hireStats(271, 36).?;
+    try std.testing.expectEqual(77, base.strength);
+    try std.testing.expectEqual(111, base.dexterity);
+    try std.testing.expectEqual(342, base.hp);
+    try std.testing.expectEqual(900, online.hireStats(271, 67).?.hp);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .merc_kind = 271 };
+    var u = testPlayer(1, 1, 1, 500);
+    u.set(.level, 36);
+    u.set(.strength, base.strength);
+    u.set(.dexterity, base.dexterity);
+    var it = StoredItem{ .guid = 10, .code = .{ 's', 'b', 'w', 0 }, .x = 0, .y = 0, .w = 2, .h = 3 };
+    it.drop = .{ .kind = .item, .quality = .normal, .item_code = it.code, .sockets = 1, .item_level = 25 };
+    it.drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = .{ 'r', '1', '1', 0 } });
+    try std.testing.expect(gi.hireCanWear(&c, &u, 4, it));
+    gi.hireItemMods(&u, &it, true);
+    try std.testing.expectEqual(7, u.get(.lifedrainmindam));
+    try std.testing.expectEqual(4, u.weapon.max_damage);
+    gi.hireItemMods(&u, &it, false);
+    try std.testing.expectEqual(0, u.get(.lifedrainmindam));
+    c.merc_kind = 338;
+    try std.testing.expect(!gi.hireCanWear(&c, &u, 4, it));
+    it.code = .{ 's', 'p', 'r', 0 };
+    it.drop.item_code = it.code;
+    try std.testing.expect(gi.hireCanWear(&c, &u, 4, it));
+    it.code = .{ 's', 's', 'd', 0 };
+    it.drop.item_code = it.code;
+    try std.testing.expect(!gi.hireCanWear(&c, &u, 4, it));
+    for ([_]u16{ 359, 561 }) |kind| {
+        c.merc_kind = kind;
+        try std.testing.expect(gi.hireCanWear(&c, &u, 4, it));
+    }
 }
