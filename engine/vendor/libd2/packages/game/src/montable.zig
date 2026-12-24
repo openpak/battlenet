@@ -32,6 +32,7 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 pub const MonCombat = struct {
     no_ratio: bool = false,
     // Basic ranged attacks are independent of the Skill1..8 rotation.
+    property: [32]u8 = @splat(0),
     projectile: [32]u8 = @splat(0),
     secondary: bool = false,
     element: @import("spell.zig").Element = .none,
@@ -169,6 +170,10 @@ pub const Tables = struct {
                         ai_params[p] = triple(&mt, r, col);
                     }
                 }
+                const prop = mt.str(r, "MonProp");
+                var property: [32]u8 = @splat(0);
+                if (prop.len > property.len) return error.InvalidPropertyName;
+                @memcpy(property[0..prop.len], prop);
                 const primary = mt.str(r, "MissA1");
                 const secondary = primary.len == 0;
                 const name = if (secondary) mt.str(r, "MissA2") else primary;
@@ -177,6 +182,7 @@ pub const Tables = struct {
                 @memcpy(projectile[0..name.len], name);
                 const mode = if (secondary) "A2" else "A1";
                 mon[out_i] = .{
+                    .property = property,
                     .projectile = projectile,
                     .secondary = secondary,
                     .element = if (std.mem.eql(u8, mt.str(r, "El1Mode"), mode)) @import("spell.zig").Element.parse(mt.str(r, "El1Type")) else .none,

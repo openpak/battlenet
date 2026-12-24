@@ -1065,6 +1065,31 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Stationary attacks and monster properties in v0.18.31
+
+Hostile stationary units try their configured skills first. A sentry with
+a MissA1 or MissA2 fallback can now launch it without moving. Passive NPCs
+stay excluded. Other hostile AI scripts can use their basic projectiles too.
+A launch requires line of sight and a target within the shorter of 24
+subtiles or the estimated travel distance plus collision radius.
+Missiles without SrcDamage can carry their own base physical and elemental
+damage. Poison uses HitShift and ELen before rounding the total.
+ToHit controls the attack rating check. Basic shots use the same 0x6C
+and 0x2C notifications as mobile archers.
+
+MonStats.MonProp selects the difficulty row on spawn. Ranges roll from
+the game seed and unit ID without advancing loot or attack rolls.
+Quill rat retaliation applies to physical melee hits only. Blunderbore
+[Crushing Blow](https://www.theamazonbasin.com/wiki/index.php/Crushing_Blow)
+uses current life before ordinary damage and positive physical resistance.
+Mephisto's attack and casting bonuses scale the simulation cooldown.
+Council fire bonuses apply to fire casts. Blood Raven's Hell knockback
+uses a one-cell landing check and 0x15 position update. The cooldown,
+knockback and projectile travel are approximations. The fade and raven
+blindness stats are recorded without dedicated visual or AI behavior.
+Static clouds and projectiles requiring a special server function still
+need their own handlers.
+
 ### Ranged combat and skill ranks in v0.18.30
 
 Weapon missiles advance in fixed point using Missiles.txt velocity

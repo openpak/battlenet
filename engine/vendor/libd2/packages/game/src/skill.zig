@@ -790,6 +790,10 @@ pub const PoisonSink = struct {
 pub fn castAreaOwned(skills: *const Skills, book: SkillBook, skill_id: u16, effective_level: i32, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed, owner: u32, poison: ?PoisonSink) usize {
     var syn: [spell.MAX_SYNERGIES]spell.Synergy = undefined;
     const c = castElemental(skills, book, skill_id, effective_level, &syn);
+    return applyAreaOwned(c, cx, cy, radius, targets, seed, owner, poison);
+}
+
+pub fn applyAreaOwned(c: spell.Cast, cx: i32, cy: i32, radius: i32, targets: []const *Unit, seed: *Seed, owner: u32, poison: ?PoisonSink) usize {
     const r2: i64 = @as(i64, radius) * radius;
     var hits: usize = 0;
     for (targets) |t| {

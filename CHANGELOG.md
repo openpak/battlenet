@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.31 — 2026-12-24
+
+- Let stationary traps and other hostile monsters fire their configured
+  projectiles. Respect range, cover, cooldowns and elemental resistance.
+- Apply difficulty-specific monster bonuses, including quill rat damage
+  reflection, Blunderbore Crushing Blow and Mephisto attack speed.
+
 ## v0.18.30 — 2026-12-24
 
 - Resolve bow and crossbow shots, Rogue attacks and monster projectiles

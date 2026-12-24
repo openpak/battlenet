@@ -39,6 +39,8 @@ pub const MIN_COLLIDE: i32 = 12;
 pub const MissileData = struct {
     id: u16 = 0,
     source_damage: i32 = 0,
+    to_hit: bool = false,
+    elem_len: i32 = 0,
     size: i32 = 1,
     /// Vel column — per-tick travel (subtiles, slice interpretation).
     vel: i32 = 0,
@@ -103,6 +105,8 @@ pub const Missiles = struct {
         const t = &self.table;
         return .{
             .id = @intCast(t.getInt(i32, row, "Id") orelse 0),
+            .to_hit = (t.getInt(i32, row, "ToHit") orelse 0) != 0,
+            .elem_len = t.getInt(i32, row, "ELen") orelse 0,
             .source_damage = t.getInt(i32, row, "SrcDamage") orelse 0,
             .size = t.getInt(i32, row, "Size") orelse 1,
             .vel = t.getInt(i32, row, "Vel") orelse 0,
@@ -181,6 +185,8 @@ pub const Missiles = struct {
 /// Monster attacks retain their launch stats even when the shooter dies.
 pub const WeaponFlight = struct {
     attack: ?combat.MonsterAttack = null,
+    check_accuracy: bool = true,
+    knockback: bool = false,
     spell_hostile: ?bool = null,
     params: combat.DamageParams = .{},
     skill: u16 = 0,
