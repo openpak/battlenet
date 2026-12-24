@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -203,7 +204,7 @@ func TestLastSeatReleasesQueue(t *testing.T) {
 	seatGame(old.ID, "100")
 	b, c := newGatewaySession("proxy"), newGatewaySession("proxy")
 	b.subject, c.subject = "200", "300"
-	if !reserveGameJoin(b, 2, old) {
+	if ok, _ := enqueueGameJoin(b, 2, old); !ok {
 		t.Fatal("guest")
 	}
 	result := make(chan bool, 1)
@@ -259,12 +260,72 @@ func TestJoinReplyReplacement(t *testing.T) {
 		t.Fatal("write")
 	}
 	join(14)
-	b := (<-s.out).admission
-	if !b.beginWrite() || a.finishWrite(true) || !takePendingJoin().at.IsZero() {
+	if a.finishWrite(true) || !takePendingJoin().at.IsZero() {
 		t.Fatal("obsolete completion published replacement")
 	}
-	if b.finishWrite(false) {
-		t.Fatal("failed write published")
+	select {
+	case f := <-s.out:
+		h, ok := parseD2RHeader(f.data)
+		if !ok || h.token != 14 || len(h.body) > 0 || f.admission != nil {
+			t.Fatal("retry admitted while obsolete reply still dialable")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retry never resolved")
 	}
 	waitForReservations(t, 0)
+}
+
+func TestDelayedDialAfterPublishedCancel(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "100", "200")
+	synctest.Test(t, func(t *testing.T) {
+		defer resetGameRegistry()
+		rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "room", MaxPlayers: 2})
+		a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+		a.subject, b.subject = "100", "200"
+		if !reserveGameJoin(a, 1, rec) {
+			t.Fatal("host")
+		}
+		start := time.Now()
+		time.Sleep(pendingJoinTTL - 3*time.Second)
+		cancelSessionJoins(a.done)
+		result := make(chan bool, 1)
+		go func() { result <- reserveGameJoin(b, 2, rec) }()
+		synctest.Wait()
+		server, client := net.Pipe()
+		defer client.Close()
+		go serveGame(server)
+		readN(t, client, 35)
+		if _, err := client.Write(append([]byte{0x6d}, make([]byte, 12)...)); err != nil {
+			t.Fatal(err)
+		}
+		client.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("delayed dial reached guest: %v", err)
+		}
+		if !<-result || time.Since(start) != pendingJoinTTL || takePendingJoin().subject != "200" {
+			t.Fatal("wrong guest or promotion time")
+		}
+	})
+}
+
+func TestCancelledWriteFailureReleasesNextJoin(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "100", "200")
+	defer resetGameRegistry()
+	rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "room", MaxPlayers: 2})
+	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+	a.subject, b.subject = "100", "200"
+	ok, first := enqueueGameJoin(a, 1, rec)
+	if !ok || !first.beginWrite() {
+		t.Fatal("begin")
+	}
+	cancelSessionJoins(a.done)
+	ok, second := enqueueGameJoin(b, 2, rec)
+	if !ok || second.wait == nil || second.beginWrite() {
+		t.Fatal("promoted during unresolved write")
+	}
+	if first.finishWrite(false) || !second.admitDirect() || takePendingJoin().subject != "200" {
+		t.Fatal("failed write blocked guest")
+	}
 }

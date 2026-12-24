@@ -408,16 +408,17 @@ func serveGateway(c net.Conn) {
 				// frame is the bnet RPC packet; the WebSocket envelope goes on
 				// here, at the single point every native write funnels through.
 				wire := encodeWSFrame(msg.opcode, frame)
+				var n int
 				err := c.SetWriteDeadline(time.Now().Add(8 * time.Second))
 				if err == nil {
-					var n int
 					n, err = c.Write(wire)
 					if err == nil && n != len(wire) {
 						err = io.ErrShortWrite
 					}
 				}
 				if joining {
-					msg.admission.finishWrite(err == nil)
+					// A full frame may reach the peer even if Write also returns an error.
+					msg.admission.finishWrite(n == len(wire))
 				}
 				if err != nil {
 					log.Printf("GATEWAY %s write: %s", ses.remote, redact.Err(err))

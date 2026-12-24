@@ -439,6 +439,10 @@ const pendingJoinTTL = 30 * time.Second
 var (
 	pendingMu    sync.Mutex
 	pendingJoins []pendingJoin
+	// A withdrawn reply may still reach the client. Never advertise another
+	// seat until the write outcome and any unconsumed dial window are known.
+	joinWriter *gameAdmission
+	joinResume time.Time
 )
 
 func newPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) pendingJoin {
@@ -489,7 +493,7 @@ func enqueueGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) (bo
 		}
 	}
 	pendingJoins = append(pendingJoins, j)
-	first := len(pendingJoins) == 1
+	first := len(pendingJoins) == 1 && joinWriter == nil && !time.Now().Before(joinResume)
 	pendingMu.Unlock()
 	wait := func() bool { return awaitGameJoin(j, deadline) }
 	if first {
@@ -540,13 +544,14 @@ func awaitGameJoin(j pendingJoin, deadline time.Time) bool {
 			pendingMu.Unlock()
 			return false
 		}
-		cancelled := !now.Before(deadline)
+		// Do not make a client wait for a window beyond its RPC deadline.
+		cancelled := !now.Before(deadline) || !joinResume.Before(deadline)
 		select {
 		case <-j.owner:
 			cancelled = true
 		default:
 		}
-		if cancelled || index == 0 {
+		if cancelled || (index == 0 && joinWriter == nil && !now.Before(joinResume)) {
 			ok := !cancelled && canSeatReservation(j, false)
 			if ok {
 				armJoinExpiryLocked(8 * time.Second)
@@ -557,6 +562,9 @@ func awaitGameJoin(j pendingJoin, deadline time.Time) bool {
 			return ok
 		}
 		until := deadline
+		if index == 0 && now.Before(joinResume) && joinResume.Before(until) {
+			until = joinResume
+		}
 		if at := pendingJoins[0].at; !at.IsZero() && at.Add(pendingJoinTTL).Before(until) {
 			until = at.Add(pendingJoinTTL)
 		}
@@ -606,7 +614,7 @@ func (a *gameAdmission) currentLocked() bool {
 func (a *gameAdmission) beginWrite() bool {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
-	if !a.currentLocked() {
+	if joinWriter != nil || time.Now().Before(joinResume) || !a.currentLocked() {
 		return false
 	}
 	head := &pendingJoins[0]
@@ -617,6 +625,7 @@ func (a *gameAdmission) beginWrite() bool {
 		removePendingLocked(0)
 		return false
 	}
+	joinWriter = a
 	head.expiry = nil // the socket write deadline now bounds delivery
 	return true
 }
@@ -624,7 +633,18 @@ func (a *gameAdmission) beginWrite() bool {
 func (a *gameAdmission) finishWrite(success bool) bool {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
-	if !a.currentLocked() || pendingJoins[0].expiry != nil {
+	if joinWriter != a {
+		return false
+	}
+	joinWriter = nil
+	if !a.currentLocked() {
+		// Cancellation can race with a completed WebSocket write.
+		if success {
+			joinResume = time.Now().Add(pendingJoinTTL)
+		}
+		if len(pendingJoins) > 0 {
+			wakeJoinLocked(pendingJoins[0])
+		}
 		return false
 	}
 	if !success {
@@ -640,22 +660,26 @@ func (a *gameAdmission) admitDirect() bool {
 	return (a.wait == nil || a.wait()) && a.beginWrite() && a.finishWrite(true)
 }
 
+func wakeJoinLocked(j pendingJoin) {
+	select {
+	case j.wake <- struct{}{}:
+	default:
+	}
+}
+
 func removePendingLocked(i int) {
-	notify := func(j pendingJoin) {
-		select {
-		case j.wake <- struct{}{}:
-		default:
-		}
+	if at := pendingJoins[i].at; !at.IsZero() && at.Add(pendingJoinTTL).After(joinResume) {
+		joinResume = at.Add(pendingJoinTTL)
 	}
 	if timer := pendingJoins[i].expiry; timer != nil {
 		timer.Stop()
 	}
-	notify(pendingJoins[i])
+	wakeJoinLocked(pendingJoins[i])
 	copy(pendingJoins[i:], pendingJoins[i+1:])
 	pendingJoins[len(pendingJoins)-1] = pendingJoin{}
 	pendingJoins = pendingJoins[:len(pendingJoins)-1]
 	if i == 0 && len(pendingJoins) > 0 {
-		notify(pendingJoins[0])
+		wakeJoinLocked(pendingJoins[0])
 	}
 }
 
@@ -676,6 +700,9 @@ func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 	if j.at.IsZero() || accepted.Before(j.at) || (name != "" && name != j.name) {
 		return pendingJoin{}
 	}
+	// A complete dial consumed the advertised opportunity, even if the
+	// roster or seat has since changed. No outstanding dial remains.
+	pendingJoins[0].at = time.Time{}
 	removePendingLocked(0)
 	select {
 	case <-j.owner:

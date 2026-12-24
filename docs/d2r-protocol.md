@@ -2019,6 +2019,27 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Cancelled game connections in v0.18.44
+
+A delivered GameJoin response authorizes one dial for 30 seconds. When
+a reservation is withdrawn before the first complete heartbeat, the shared
+listener keeps the rest of that window clear. This covers replacement,
+disconnect, cancellation, roster changes and game closure. The pending
+record is removed immediately. Only the original deadline remains.
+A new request receives an empty response if its eight-second wait cannot
+reach that deadline. Otherwise it can wait off the reader for promotion.
+
+Cancellation during a WebSocket write waits for the writer's byte count.
+A full frame can reach the client even when Write also reports an error.
+A short write, an unpublished cancellation or a consumed dial frees the
+listener immediately. TestDelayedDialAfterPublishedCancel checks a dial
+27 seconds into the original window and promotion at second 30.
+
+This applies across games on the same listener. A late connection after
+the window, a duplicate following a successful dial or a process restart
+still cannot be identified from 0x6D alone. No protocol fields, ports or
+storage formats changed.
+
 ### Join reply delivery in v0.18.40
 
 GameJoin stays provisional while its WebSocket response is queued or

@@ -508,6 +508,8 @@ func resetGameRegistry() {
 	for len(pendingJoins) > 0 {
 		removePendingLocked(0)
 	}
+	joinResume = time.Time{}
+	joinWriter = nil
 	pendingMu.Unlock()
 	gameMu.Lock()
 	defer gameMu.Unlock()

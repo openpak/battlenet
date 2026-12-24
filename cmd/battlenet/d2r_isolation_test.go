@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -209,6 +210,11 @@ func TestPendingJoinsQueuePerAccount(t *testing.T) {
 	testGameEnv(t)
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
+	synctest.Test(t, checkPendingJoinsQueuePerAccount)
+}
+
+func checkPendingJoinsQueuePerAccount(t *testing.T) {
+	defer resetGameRegistry()
 	ca, _ := addCharacter("1001", d2rCharacter{Name: "Hosta", Class: 4})
 	cb, _ := addCharacter("1002", d2rCharacter{Name: "Joina", Class: 1})
 	a := signIn(t, "proxy", d2rSessionToken("1001"))
@@ -222,6 +228,10 @@ func TestPendingJoinsQueuePerAccount(t *testing.T) {
 		t.Fatal("first join")
 	}
 	stale := time.Now()
+	if join(a, ca.ID) {
+		t.Fatal("retry exposed a second dial window")
+	}
+	time.Sleep(pendingJoinTTL)
 	if !join(a, ca.ID) {
 		t.Fatal("retry")
 	}
@@ -654,7 +664,7 @@ func TestCancelOnlyOwnUnclaimedGame(t *testing.T) {
 	cancel := func(s *gatewaySession) { handleGameRPC(s, d2rHeader{method: gameCreateCan}) }
 	old := create(a, "old")
 	next := create(b, "next")
-	if !reserveGameJoin(a, 1, old) {
+	if ok, _ := enqueueGameJoin(a, 1, old); !ok {
 		t.Fatal("first join")
 	}
 	done := make(chan bool, 1)
