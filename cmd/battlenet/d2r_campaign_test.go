@@ -344,7 +344,7 @@ func TestQuickUnequipByID(t *testing.T) {
 	cmd := make([]byte, 21)
 	cmd[0] = 0x58
 	binary.LittleEndian.PutUint32(cmd[1:], worn[0])
-	cmd[9] = 12
+	cmd[9] = 0
 	cmd[17], cmd[19] = 5, 1
 	engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
 	for _, b := range collectGamePackets(t) {

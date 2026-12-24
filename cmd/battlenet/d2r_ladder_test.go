@@ -55,20 +55,15 @@ func TestUPDWireTranslationsStashPortalMerc(t *testing.T) {
 		t.Fatalf("0x82 UPD mismatch: %x", upd82)
 	}
 
-	// C2S 0x54 Controller Quick-Move (21B UPD) -> 17B 1.14d 0x18
+	// C2S 0x54 Controller Quick-Move (21B hosted with source and destination)
 	c2s54 := make([]byte, 21)
 	c2s54[0] = 0x54
 	binary.LittleEndian.PutUint32(c2s54[1:5], 555)
 	binary.LittleEndian.PutUint32(c2s54[13:17], 4) // Personal Stash
 	binary.LittleEndian.PutUint16(c2s54[17:19], 3) // x=3
 	binary.LittleEndian.PutUint16(c2s54[19:21], 7) // y=7
-	out18 := translateC2SUPDTo114d(c2s54)
-	if len(out18) != 17 || out18[0] != 0x18 ||
-		binary.LittleEndian.Uint32(out18[1:5]) != 555 ||
-		binary.LittleEndian.Uint32(out18[5:9]) != 3 ||
-		binary.LittleEndian.Uint32(out18[9:13]) != 7 ||
-		binary.LittleEndian.Uint32(out18[13:17]) != 4 {
-		t.Fatalf("0x54->0x18 mismatch: %x", out18)
+	if got := translateC2SUPDTo114d(c2s54); string(got) != string(c2s54) {
+		t.Fatalf("quick-move lost fields %x", got)
 	}
 
 	// C2S 0x36 HireMerc (17B UPD) -> 9B 1.14d 0x36

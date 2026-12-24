@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.22 — 2026-12-24
+
+- Check source pages and cells for controller moves, equipment changes and swaps.
+- Route quick unequip to the selected personal stash, Cube or backpack grid.
+
 ## v0.18.21 — 2026-12-24
 
 - Equip items and move potions from an accessible Cube or personal stash.

@@ -365,13 +365,13 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("0x1C translate got %x", gotUe)
 	}
 
-	// 0x56 Controller Quick-Equip (21B UPD -> 9B 1.14d 0x1A) & 0x58 Controller Quick-Unequip (21B hosted)
+	// 0x56 Controller Quick-Equip (21B hosted) & 0x58 Controller Quick-Unequip (21B hosted)
 	c56 := make([]byte, 21)
 	c56[0] = 0x56
 	binary.LittleEndian.PutUint32(c56[1:5], 0x2d1)
 	binary.LittleEndian.PutUint32(c56[17:21], 4) // RightArm
 	got56 := translateC2SUPDTo114d(c56)
-	if len(got56) != 9 || got56[0] != 0x1A || binary.LittleEndian.Uint32(got56[1:5]) != 0x2d1 || got56[5] != 4 {
+	if !bytes.Equal(got56, c56) {
 		t.Fatalf("0x56 quick-equip translate got %x", got56)
 	}
 	c58 := make([]byte, 21)

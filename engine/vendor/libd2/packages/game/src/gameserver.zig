@@ -6263,6 +6263,50 @@ pub const GameInstance = struct {
     }
 
     /// Belts.txt indexes the capacity by the equipped waist item.
+    /// Controller packets carry both ends of a move. Do not resolve a
+    /// delayed request using only the item's current GUID.
+    pub fn controllerGear(self: *GameInstance, c: *Client, cmd: []const u8) void {
+        if (cmd.len == 0 or cmd.len != @as(usize, if (cmd[0] == 0x57) 29 else 21)) return;
+        const ls = self.levels.get(c.level_id) orelse return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        if (!player.isAlive()) return;
+        const guid = std.mem.readInt(u32, cmd[1..5], .little);
+        if (guid == 0 or guid == 0xffffffff) return;
+        if (cmd[0] == 0x58) {
+            if (c.corpse_id != 0) return;
+            var worn = c.equipped.valueIterator();
+            while (worn.next()) |item| {
+                if (item.guid == guid) break;
+            } else return;
+        } else {
+            const offset: usize = switch (cmd[0]) {
+                0x54 => 5,
+                0x56 => 9,
+                0x57 => 13,
+                else => return,
+            };
+            const source = c.gridSource(ls, guid) orelse return;
+            const item = source.grid.items[source.index];
+            const page = std.mem.readInt(u32, cmd[offset..][0..4], .little);
+            const xy = std.mem.readInt(u32, cmd[offset + 4 ..][0..4], .little);
+            if (page != source.page or xy != (@as(u32, item.x) | (@as(u32, item.y) << 16))) return;
+            if (cmd[0] != 0x54) {
+                if (c.corpse_id != 0) return;
+                const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[offset + 8 ..][0..4], .little)) orelse return;
+                if (cmd[0] == 0x57) {
+                    const old = c.equipped.get(slot) orelse return;
+                    if (old.guid != std.mem.readInt(u32, cmd[5..9], .little)) return;
+                }
+                _ = self.equipItem(c, ls, guid, slot);
+                return;
+            }
+        }
+        const dest = if (cmd[0] == 0x58) std.mem.readInt(u32, cmd[9..13], .little) else std.mem.readInt(u32, cmd[13..17], .little);
+        const x = bufferCoord(std.mem.readInt(u16, cmd[17..19], .little)) orelse return;
+        const y = bufferCoord(std.mem.readInt(u16, cmd[19..21], .little)) orelse return;
+        _ = self.moveItemToBuffer(c, ls, guid, x, y, if (dest == 5 and cmd[0] == 0x54) 4 else dest);
+    }
+
     fn bufferCoord(raw: u32) ?u8 {
         // Retain both controller and legacy auto-placement sentinels.
         return switch (raw) {

@@ -525,19 +525,29 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt[:5]...)
-	case 0x1d, 0x57:
-		if len(pkt) != 13 && pkt[0] == 0x1d || len(pkt) != 29 && pkt[0] == 0x57 {
+	case 0x1d, 0x54, 0x56, 0x57, 0x58, 0x1C, 0x1A:
+		// Keep both locations until the host can check current ownership.
+		if len(pkt) != clientPacketSizes[pkt[0]] || binary.LittleEndian.Uint32(pkt[1:]) == 0 {
 			return nil
 		}
-		at := 9
-		if pkt[0] == 0x57 {
+		var at int
+		switch pkt[0] {
+		case 0x1a, 0x1c:
+			at = 5
+		case 0x1d:
+			at = 9
+		case 0x56:
+			at = 17
+		case 0x57:
 			at = 21
 		}
-		slot := binary.LittleEndian.Uint32(pkt[at:])
-		if slot == 0 || slot > 12 {
-			return nil
+		if at != 0 {
+			slot := binary.LittleEndian.Uint32(pkt[at:])
+			if slot == 0 || slot > 12 {
+				return nil
+			}
 		}
-		return binary.LittleEndian.AppendUint32(append([]byte{0x1d}, pkt[1:9]...), slot)
+		return append([]byte(nil), pkt...)
 	case 0x5C: // Controller Y drop. Keep the page and cell for the hosted ownership check.
 		if len(pkt) != 17 {
 			return nil
@@ -557,22 +567,6 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt[:17]...)
-	case 0x54: // Controller Quick-Move (21B UPD: [54 | u32 itemId@1 | u32 src@5 | u32 srcPage@9 | u32 dst@13 | u16 x@17 | u16 y@19] -> 17B 1.14d 0x18)
-		if len(pkt) < 21 {
-			return nil
-		}
-		out := make([]byte, 17)
-		out[0] = 0x18
-		copy(out[1:5], pkt[1:5]) // itemId
-		binary.LittleEndian.PutUint32(out[5:9], uint32(binary.LittleEndian.Uint16(pkt[17:19])))
-		binary.LittleEndian.PutUint32(out[9:13], uint32(binary.LittleEndian.Uint16(pkt[19:21])))
-		dstContainer := binary.LittleEndian.Uint32(pkt[13:17])
-		// Client quick-move container ids: 0=inventory, 3=cube, 4=personal stash (also accept page_raw 5 -> 4).
-		if dstContainer == 5 {
-			dstContainer = 4
-		}
-		binary.LittleEndian.PutUint32(out[13:17], dstContainer)
-		return out
 	case 0x21, 0x28, 0x29, 0x2a: // Two owned items and destination information.
 		if len(pkt) != 21 {
 			return nil
@@ -713,30 +707,6 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		copy(out[5:9], pkt[1:5])
 		return out
 
-	case 0x56: // Controller Quick-Equip (21B UPD: [56 | u32 itemId@1 | u32 src@5 | u32 page@9 | u32 xy@13 | u32 bodyLoc@17] -> 9B 1.14d 0x1A)
-		if len(pkt) < 21 {
-			return nil
-		}
-		bodyLoc := binary.LittleEndian.Uint32(pkt[17:])
-		if bodyLoc == 0 || bodyLoc > 12 {
-			return nil
-		}
-		out := make([]byte, 9)
-		out[0] = 0x1A
-		copy(out[1:5], pkt[1:5]) // itemId
-		out[5] = byte(bodyLoc)
-		return out
-	case 0x58, 0x1C, 0x1A: // Keep the item identity until the engine can check the worn slot.
-		if len(pkt) != clientPacketSizes[pkt[0]] || binary.LittleEndian.Uint32(pkt[1:]) == 0 {
-			return nil
-		}
-		if pkt[0] != 0x58 {
-			slot := binary.LittleEndian.Uint32(pkt[5:])
-			if slot == 0 || slot > 12 {
-				return nil
-			}
-		}
-		return pkt
 	case 0x3C: // SelectSkill (9B -> 9B)
 		if len(pkt) < 9 {
 			return nil

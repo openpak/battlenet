@@ -223,6 +223,7 @@ func TestCubeStorage(t *testing.T) {
 	hero := d2rCharacter{Name: "Cube", Level: 20, HP: 100, MaxHP: 100, StarterReceived: true}
 	startProgressGame(t, hero)
 	engineTickAll(555)
+	sources := map[uint32][2]uint32{}
 	load := func(items []d2rSavedItem) []uint32 {
 		t.Helper()
 		if !engineLoadState(555, 1, items, nil) {
@@ -237,11 +238,17 @@ func TestCubeStorage(t *testing.T) {
 		if len(ids) != len(items) {
 			t.Fatalf("expected %d items got %v", len(items), ids)
 		}
+		for i, id := range ids {
+			item := items[i]
+			sources[id] = [2]uint32{uint32(item.Container), uint32(item.X) | uint32(item.Y)<<16}
+		}
 		return ids
 	}
 	move := func(id, page uint32, x, y uint16) {
 		p := make([]byte, 21)
 		p[0] = 0x54
+		binary.LittleEndian.PutUint32(p[5:], sources[id][0])
+		binary.LittleEndian.PutUint32(p[9:], sources[id][1])
 		binary.LittleEndian.PutUint32(p[1:], id)
 		binary.LittleEndian.PutUint32(p[13:], page)
 		binary.LittleEndian.PutUint16(p[17:], x)
@@ -271,8 +278,10 @@ func TestCubeStorage(t *testing.T) {
 	first := load([]d2rSavedItem{ring})[0]
 	move(first, 3, 2, 3)
 	check(1, 0)
-	gear := []d2rSavedItem{{Code: "box", Quality: 2, ItemLevel: 1}}
+	gear := []d2rSavedItem{{Code: "box", X: 1, Quality: 2, ItemLevel: 1}}
 	for i := 0; i < 12; i++ {
+		ring.X = uint8(3 + i%7)
+		ring.Y = uint8(i / 7)
 		gear = append(gear, ring)
 	}
 	ids := load(gear)
@@ -341,7 +350,7 @@ func TestBeltResize(t *testing.T) {
 			case "remove":
 				req = goldRequest(0x1c, worn, 8)
 			case "quick":
-				req = goldRequest(0x58, worn, 0, 8, 0, 2)
+				req = goldRequest(0x58, worn, 0, 0, 8, 2)
 			case "drop", "full":
 				req = goldRequest(0x5c, worn, 0, 255, 8)
 			default:
@@ -581,4 +590,74 @@ func TestBeltStorageSwap(t *testing.T) {
 	send(0x53, stash, cube, 0, 4, 0)
 	check("mp1", 0)
 	check("hp2", 2)
+}
+
+func TestQuickGearLocation(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Move", Level: 50, Strength: 70, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "box", Quality: 2}, {Code: "qui", Quality: 2, Container: 1, BodyLoc: 3},
+		{Code: "lea", Quality: 2, X: 5, Y: 1},
+	}, nil) {
+		t.Fatal("load")
+	}
+	var x, y uint16
+	var worn, bag uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+		if b[0] != 0x9d {
+			continue
+		}
+		if b[1] == 6 {
+			worn = binary.LittleEndian.Uint32(b[4:])
+		}
+		if b[1] == 4 && readBitsLE(b[13:], 49, 4) == 5 {
+			bag = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if x == 0 || worn == 0 || bag == 0 {
+		t.Fatal("missing gear")
+	}
+	send := func(op byte, v ...uint32) {
+		t.Helper()
+		raw := translateC2SUPDTo114d(goldRequest(op, v...))
+		if len(raw) == 0 {
+			t.Fatal("translation")
+		}
+		engineClientCmd(555, 1, raw)
+	}
+	check := func(code string, page, x, y byte) {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != 3 {
+			t.Fatal("lost items")
+		}
+		for _, it := range items {
+			if it.Code == code && it.Container == page && (page == 1 && it.BodyLoc == 3 || page != 1 && it.X == x && it.Y == y) {
+				return
+			}
+		}
+		t.Fatalf("%s not at page %d (%d,%d)", code, page, x, y)
+	}
+	engineClientPos(555, 1, x+65, y)
+	send(0x58, worn, 0, 4, 3, 1)
+	check("qui", 1, 0, 0)
+	send(0x57, bag, worn, 0, 0, 5, 3, 0)
+	send(0x56, bag, 0, 3, 65541, 3)
+	send(0x54, bag, 0, 5, 3, 1)
+	check("lea", 0, 5, 1)
+	send(0x54, bag, 0, 65541, 3, 1)
+	send(0x54, bag, 0, 65541, 0, 2)
+	check("lea", 3, 1, 0)
+	engineClientPos(555, 1, x+1, y)
+	send(0x58, worn, 0, 4, 3, 65539)
+	check("qui", 4, 3, 1)
+	send(0x56, bag, 0, 3, 1, 3)
+	check("lea", 1, 0, 0)
+	send(0x57, worn, bag, 0, 4, 65539, 3, 0)
+	check("qui", 1, 0, 0)
+	check("lea", 4, 3, 1)
+	send(0x58, worn, 0, 3, 3, 0)
+	check("qui", 3, 0, 0)
 }

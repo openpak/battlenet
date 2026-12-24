@@ -1065,6 +1065,30 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Controller source and destination grids in v0.18.22
+
+Preserve the complete 0x54, 0x56, 0x57 and 0x58 packets through the
+gateway. Check ownership and access in the engine before moving anything.
+Check the source page and packed cell (x in the low half) for quick move,
+quick equip and swap. Swap also requires the expected worn GUID and slot.
+The gateway checkpoints successful inventory state using these opcodes.
+
+| Action | Source page and cell | Destination |
+| --- | --- | --- |
+| 0x54 move | +5, +9 | page +13, cell +17 |
+| 0x56 equip | +9, +13 | body slot +17 |
+| 0x57 swap | +13, +17 | body slot +21 |
+| 0x58 unequip | worn GUID +1 | page +9, cell +17 |
+
+The 0x54 sender stores the packed source at 0x3bdf3c (e89301b8)
+and the destination at 0x3bdf50 and 0x3bdf54 (e8d301b8 ea1302b8).
+For 0x56 see 0x3bbc70–78 (a99200b8 aad200b8 b71201b8).
+For 0x57 see 0x3bc3ec–f4 (aad200b8 ab1201b8 b75201b8).
+The 0x58 destination page is inferred from the grid search argument
+at 0x3bc5d4–d8 (e503142a 128c0694) and the store at 0x3bc62c
+(749100b8). TestQuickGearLocation exercises all four paths with
+synthetic requests. Shared storage uses a separate owner transaction.
+
 ### Equipment and belt changes in v0.18.21
 
 Equipping gear or putting a potion on the belt resolves its GUID in the
