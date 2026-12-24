@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"maps"
 	"testing"
 )
 
@@ -325,5 +326,83 @@ func TestVendorDistanceAndTome(t *testing.T) {
 	}
 	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Gold != 250 {
 		t.Fatalf("book charge %+v", s)
+	}
+}
+
+func TestVendorSupplies(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		npc        uint16
+		difficulty byte
+		buys       []int
+		want       map[string]int
+		gold       uint32
+	}{
+		{"smith", 154, 0, []int{0, 1, 0}, map[string]int{"aqv": 400, "cqv": 150}, 10000 - 3*240},
+		{"remedies", 148, 0, []int{6, 7, 8, 9, 9}, map[string]int{"vps": 1, "yps": 1, "wms": 1, "key": 2}, 10000 - 25 - 40 - 25 - 90},
+		{"full backpack", 148, 0, []int{9, 9, 0}, map[string]int{"key": 12, "isc": 39}, 9955},
+		{"nightmare", 148, 1, []int{0, 1}, map[string]int{"hp4": 1, "mp4": 1}, 9250},
+		{"hell", 148, 2, []int{0, 1}, map[string]int{"hp5": 1, "mp5": 1}, 8500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := d2rCharacter{Name: "Supplies", Level: 70, Gold: 10000, StarterReceived: true}
+			startProgressMode(t, c.forDifficulty(tc.difficulty), 0x01403123, tc.difficulty, 0)
+			if tc.name == "full backpack" {
+				gear := []d2rSavedItem{{Code: "key", Quality: 2, Quantity: 11}}
+				for i := 1; i < 40; i++ {
+					gear = append(gear, d2rSavedItem{Code: "isc", Quality: 2, Quantity: 1, X: uint8(i % 10), Y: uint8(i / 10)})
+				}
+				if !engineLoadState(555, 1, gear, nil) {
+					t.Fatal("load full backpack")
+				}
+			}
+			var npc uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == tc.npc {
+					npc = binary.LittleEndian.Uint32(b[1:])
+					engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				}
+			}
+			if npc == 0 {
+				t.Fatal("missing vendor")
+			}
+			send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+			send(goldRequest(0x2f, npc))
+			send(goldRequest(0x38, 1, npc))
+			var offers []uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9c && b[1] == 11 {
+					offers = append(offers, binary.LittleEndian.Uint32(b[4:]))
+				}
+			}
+			for _, i := range tc.buys {
+				if i >= len(offers) {
+					t.Fatalf("missing offer %d of %d", i, len(offers))
+				}
+				buy := make([]byte, 24)
+				buy[0] = 0x32
+				binary.LittleEndian.PutUint32(buy[5:], offers[i])
+				binary.LittleEndian.PutUint32(buy[9:], npc)
+				send(buy)
+			}
+			items, _, ok := engineQueryState(555, 1)
+			if !ok {
+				t.Fatal("query")
+			}
+			got := map[string]int{}
+			keys := 0
+			for _, it := range items {
+				got[it.Code] += max(1, int(it.Quantity))
+				if it.Code == "key" {
+					keys++
+				}
+			}
+			if !maps.Equal(got, tc.want) || keys > 1 {
+				t.Fatalf("got %v in %d key stacks, want %v", got, keys, tc.want)
+			}
+			if snap, ok := engineRemoveClient(555, 1); !ok || snap.Gold != tc.gold {
+				t.Fatalf("balance %d want %d", snap.Gold, tc.gold)
+			}
+		})
 	}
 }

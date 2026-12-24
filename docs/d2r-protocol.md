@@ -1945,6 +1945,28 @@ send the heartbeat alone. No heartbeat field has been verified as a
 character identifier. An old dial beginning after another reservation
 is advertised remains ambiguous.
 
+### Merchant inventory in v0.18.41
+
+Opening a shop with 0x38 action 1 selects supplies from the merchant's
+Max column in Misc.txt. Permanent entries survive repeat 0x32 purchases.
+Quivers and tomes use spawnstack. A key purchase adds one key to an
+available backpack stack up to maxstack, skipping the cursor item. A
+full backpack can still accept a key in an existing stack. The engine
+charges only after finding a destination. Scrolls still refill tomes.
+
+Weapons and armor roll separate Min to Max and MagicMin to MagicMax
+counts at the merchant's MagicLvl threshold. Source rows select the
+merchant and count. NightmareUpgrade and HellUpgrade select the final
+base, dimensions, cost and affix eligibility. Multiple potion tiers that
+resolve to the same supply share a single offer. The game server packs
+up to 48 offers into a 10 by 10 grid, interleaving equipment categories.
+The grid can cut rolls short. Exact retail layout, sale valuations and
+repair costs remain unverified. Gambling keeps its separate six offers.
+
+Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
+Matching a two-letter prefix also admitted the Military Pick (mpi).
+Gold retains its separate pickup path.
+
 ### Join reply delivery in v0.18.40
 
 GameJoin stays provisional while its WebSocket response is queued or

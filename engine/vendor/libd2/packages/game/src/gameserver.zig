@@ -167,6 +167,7 @@ const charge_ids = [_]u16{ 254, 259, 265, 269, 274, 280 };
 /// outbound scratch buffer. `pending_loadact` flags a just-warped client so the next diff
 /// leads with a fresh LoadAct before re-populating its new surroundings.
 pub const Client = struct {
+    const stock_limit = 48;
     const Remedy = struct {
         frames: u32 = 0,
         bonus: i32 = 0,
@@ -258,8 +259,8 @@ pub const Client = struct {
     active_npc: u32 = 0,
     travel_npc: u32 = 0,
     travel_until: u64 = 0,
-    stock: [16]StoredItem = undefined,
-    shop: [16]u32 = @splat(0),
+    stock: [stock_limit]StoredItem = undefined,
+    shop: [stock_limit]u32 = @splat(0),
     gambling: bool = false,
     pending_loadact: bool = false,
     left_skill: u16 = DEFAULT_SKILL,
@@ -3419,6 +3420,13 @@ pub const GameInstance = struct {
         return .{ 'h', 'p', '1', 0 };
     }
 
+    fn telekinesisPickup(self: *GameInstance, code: []const u8) bool {
+        self.ensureItemTables() catch return false;
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(code) orelse return false;
+        return ref.table == .misc and tables.misc.int(ref.row, "belt") == 1;
+    }
+
     fn utilitySkill(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget) bool {
         const player = ls.units.getPtr(c.player_guid) orelse return true;
         switch (skill) {
@@ -3440,7 +3448,7 @@ pub const GameInstance = struct {
                     for (ls.ground_items.items) |it| {
                         if (it.guid != target.guid) continue;
                         const code = std.mem.sliceTo(&it.code, 0);
-                        if (it.is_gold or std.mem.startsWith(u8, code, "hp") or std.mem.startsWith(u8, code, "mp") or std.mem.eql(u8, code, "tsc") or std.mem.eql(u8, code, "isc"))
+                        if (it.is_gold or self.telekinesisPickup(code))
                             self.pickUpWithin(c, ls, .{ .guid = target.guid, .unit_type = 4 }, 25);
                         break;
                     }
@@ -9286,7 +9294,85 @@ pub const GameInstance = struct {
         self.spawnMercUnit(c, ls);
     }
 
-    const supplies = [_][4]u8{ .{ 'h', 'p', '1', 0 }, .{ 'm', 'p', '1', 0 }, .{ 't', 's', 'c', 0 }, .{ 'i', 's', 'c', 0 }, .{ 't', 'b', 'k', 0 }, .{ 'i', 'b', 'k', 0 } };
+    const ShopGrid = struct {
+        rows: [10]u16 = @splat(0),
+        count: usize = 0,
+
+        fn place(grid: *ShopGrid, w: u8, h: u8) ?[2]u8 {
+            if (w == 0 or h == 0 or w > 10 or h > 10 or grid.count >= Client.stock_limit) return null;
+            for (0..11 - h) |y| {
+                var occupied: u16 = 0;
+                for (grid.rows[y .. y + h]) |bits| occupied |= bits;
+                for (0..11 - w) |x| {
+                    const mask = ((@as(u16, 1) << @intCast(w)) - 1) << @intCast(x);
+                    if (occupied & mask != 0) continue;
+                    for (grid.rows[y .. y + h]) |*bits| bits.* |= mask;
+                    grid.count += 1;
+                    return .{ @intCast(x), @intCast(y) };
+                }
+            }
+            return null;
+        }
+    };
+
+    fn stockEntry(self: *GameInstance, c: *Client, grid: *ShopGrid, si: *StoredItem) void {
+        const index = grid.count;
+        const pos = grid.place(si.w, si.h) orelse return;
+        si.x = pos[0];
+        si.y = pos[1];
+        si.guid = self.allocGuid();
+        si.drop.quantity = si.quantity;
+        c.stock[index] = si.*;
+        c.shop[index] = si.guid;
+        self.shopEntry(c, si, 0x0b);
+    }
+
+    fn stockRow(self: *GameInstance, tbl: *const items.txt.Table, row: usize) usize {
+        const column = switch (self.difficulty) {
+            .normal => return row,
+            .nightmare => "NightmareUpgrade",
+            .hell => "HellUpgrade",
+        };
+        const code = tbl.str(row, column);
+        if (code.len != 3 or std.mem.eql(u8, code, "xxx")) return row;
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(code) orelse return row;
+        if (tables.itemTable(ref.table) != tbl or tbl.int(ref.row, "spawnable") == 0 or tbl.int(ref.row, "quest") != 0 or tbl.int(ref.row, "cost") <= 0) return row;
+        return ref.row;
+    }
+
+    fn stockSupplies(self: *GameInstance, c: *Client, grid: *ShopGrid, maxcol: []const u8) void {
+        const tables = &self.item_tables.?;
+        const tbl = &tables.misc;
+        // Put the strongest available potions and common travel supplies first.
+        // Several source rows can upgrade to the same permanent offer.
+        const order = [_][]const u8{ "hp5", "hp4", "hp3", "hp2", "hp1", "mp5", "mp4", "mp3", "mp2", "mp1", "tsc", "isc", "tbk", "ibk", "vps", "yps", "wms", "key", "aqv", "cqv" };
+        for (order) |source| {
+            const ref = tables.itemRef(source) orelse continue;
+            if (ref.table != .misc or tbl.int(ref.row, maxcol) <= 0) continue;
+            const row = self.stockRow(tbl, ref.row);
+            if (tbl.int(row, "PermStoreItem") == 0 or tbl.int(row, "spawnable") == 0 or tbl.int(row, "cost") <= 0) continue;
+            const name = tbl.str(row, "code");
+            if (name.len != 3) continue;
+            const code = name[0..3].* ++ [_]u8{0};
+            for (c.stock[0..grid.count]) |offer| {
+                if (std.mem.eql(u8, &offer.code, &code)) break;
+            } else {
+                const dims = tables.itemDims(name) orelse continue;
+                const qty = if (tbl.int(row, "multibuy") != 0) 1 else @max(1, tbl.int(row, "spawnstack"));
+                var si = StoredItem{ .guid = 0, .code = code, .quantity = @intCast(qty), .x = 0, .y = 0, .w = dims[0], .h = dims[1], .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
+                self.stockEntry(c, grid, &si);
+            }
+        }
+    }
+
+    fn stockCount(self: *GameInstance, tbl: *const items.txt.Table, row: usize, mincol: []const u8, maxcol: []const u8) usize {
+        const hi = std.math.clamp(tbl.int(row, maxcol), 0, Client.stock_limit);
+        const lo = std.math.clamp(tbl.int(row, mincol), 0, hi);
+        if (hi == lo) return @intCast(lo);
+        return @as(usize, @intCast(lo)) + self.drop_seed.pick(@intCast(hi - lo + 1));
+    }
+
     const gambles = [_][4]u8{ .{ 'r', 'i', 'n', 0 }, .{ 'a', 'm', 'u', 0 }, .{ 'c', 'a', 'p', 0 }, .{ 'b', 'u', 'c', 0 }, .{ 'b', 'o', 'o', 0 }, .{ 'g', 'l', 'v', 0 } };
 
     fn openShop(self: *GameInstance, c: *Client, ls: *LevelState, gamble: bool) void {
@@ -9301,35 +9387,31 @@ pub const GameInstance = struct {
         const tables = &self.item_tables.?;
         c.gambling = gamble;
         c.shop = @splat(0);
-        var codes = if (gamble) gambles else supplies;
         const p = ls.units.getPtr(c.player_guid) orelse return;
-        if (!gamble) {
-            const tier: u8 = if (self.difficulty == .normal) actForLevelId(ls.level_id) else 4;
-            codes[0][2] = '1' + tier;
-            codes[1][2] = '1' + tier;
-        }
-        for (&codes, 0..) |*entry, i| {
-            if (gamble and i >= 2 and online.gambleCount > 0) {
-                for (0..128) |_| {
-                    const candidate = online.gambleCodes[self.drop_seed.pick(@intCast(online.gambleCount))];
-                    const key = std.mem.sliceTo(&candidate, 0);
-                    const ref = tables.itemRef(key) orelse continue;
-                    if (tables.itemTable(ref.table).int(ref.row, "level") > p.get(.level) + 4 or tables.itemDims(key) == null) continue;
-                    entry.* = candidate;
-                    break;
+        if (gamble) {
+            var codes = gambles;
+            for (&codes, 0..) |*entry, i| {
+                if (i >= 2 and online.gambleCount > 0) {
+                    for (0..128) |_| {
+                        const candidate = online.gambleCodes[self.drop_seed.pick(@intCast(online.gambleCount))];
+                        const key = std.mem.sliceTo(&candidate, 0);
+                        const ref = tables.itemRef(key) orelse continue;
+                        if (tables.itemTable(ref.table).int(ref.row, "level") > p.get(.level) + 4 or tables.itemDims(key) == null) continue;
+                        entry.* = candidate;
+                        break;
+                    }
                 }
+                const code = entry.*;
+                const name = std.mem.sliceTo(&code, 0);
+                const dims = tables.itemDims(name) orelse continue;
+
+                const si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast(i % 3 * 3), .y = @intCast(i / 3 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
+                self.shopEntry(c, &si, 0x0b);
+                c.shop[i] = si.guid;
+                c.stock[i] = si;
             }
-            const code = entry.*;
-            const name = std.mem.sliceTo(&code, 0);
-            const dims = tables.itemDims(name) orelse continue;
-            const ref = tables.itemRef(name) orelse continue;
-            const qty: i32 = if (gamble) 1 else @intCast(@max(1, tables.itemTable(ref.table).int(ref.row, "spawnstack")));
-            const si = StoredItem{ .guid = self.allocGuid(), .code = code, .quantity = qty, .w = dims[0], .h = dims[1], .x = @intCast(if (gamble) i % 3 * 3 else i), .y = @intCast(if (gamble) i / 3 * 4 else 0), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
-            self.shopEntry(c, &si, 0x0b);
-            c.shop[i] = si.guid;
-            c.stock[i] = si;
+            return;
         }
-        if (gamble) return;
         const column: []const u8 = switch (npc.class_id) {
             147 => "Gheed",
             148 => "Akara",
@@ -9358,34 +9440,43 @@ pub const GameInstance = struct {
         const normal_caps = [_]i32{ 12, 20, 28, 36, 45 };
         const cap: i32 = if (self.difficulty == .normal) normal_caps[actForLevelId(ls.level_id)] else 99;
         const ilvl = std.math.clamp(p.get(.level) + 5, 1, cap);
-        var index: usize = 6;
-        for ([_]*const items.txt.Table{ &tables.weapons, &tables.armor }) |tbl| {
-            const count = tbl.rowCount();
-            if (count == 0) continue;
-            const start = self.drop_seed.pick(@intCast(count));
-            var offers: usize = 0;
-            for (0..count) |step| {
-                const row = (start + step) % count;
-                const magic = tbl.int(row, magiccol) > 0 and tbl.int(row, levelcol) <= ilvl;
-                if ((!magic and tbl.int(row, maxcol) <= 0) or tbl.int(row, "level") > ilvl or tbl.int(row, "spawnable") == 0 or tbl.int(row, "quest") != 0 or tbl.int(row, "cost") <= 0) continue;
-                const key = tbl.str(row, "code");
-                if (key.len != 3) continue;
-                const dims = tables.itemDims(key) orelse continue;
-                if (dims[0] > 2 or dims[1] > 4) continue;
-                const code = [4]u8{ key[0], key[1], key[2], 0 };
-                var si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast((index - 6) % 5 * 2), .y = @intCast(2 + (index - 6) / 5 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = ilvl } };
-                if (tbl.int(row, "stackable") != 0) si.quantity = @intCast(@max(1, tbl.int(row, "spawnstack")));
-                if (magic and (tbl.int(row, maxcol) <= 0 or self.drop_seed.pick(2) == 0)) {
-                    si.drop.quality = .magic;
-                    if (!self.rollMerchandise(&si.drop)) continue;
-                    si.item_seed = si.drop.item_seed;
+        var grid = ShopGrid{};
+        self.stockSupplies(c, &grid, maxcol);
+        var minbuf: [32]u8 = undefined;
+        const mincol = std.mem.print(&minbuf, "{s}Min", .{column}) catch return;
+        var magicbuf: [32]u8 = undefined;
+        const magicmin = std.mem.print(&magicbuf, "{s}MagicMin", .{column}) catch return;
+        // Interleave weapons and armor so a large weapon pool cannot fill
+        // every cell before the first armor roll.
+        const sources = [_]*const items.txt.Table{ &tables.weapons, &tables.armor };
+        var starts: [2]usize = @splat(0);
+        for (sources, 0..) |tbl, i| {
+            if (tbl.rowCount() > 0) starts[i] = self.drop_seed.pick(@intCast(tbl.rowCount()));
+        }
+        for (0..@max(sources[0].rowCount(), sources[1].rowCount())) |step| {
+            for (sources, starts) |tbl, start| {
+                if (step >= tbl.rowCount()) continue;
+                const source = (start + step) % tbl.rowCount();
+                if (tbl.int(source, maxcol) <= 0 and tbl.int(source, magiccol) <= 0) continue;
+                const row = self.stockRow(tbl, source);
+                if (tbl.int(row, "level") > ilvl or tbl.int(row, "spawnable") == 0 or tbl.int(row, "quest") != 0 or tbl.int(row, "cost") <= 0) continue;
+                const name = tbl.str(row, "code");
+                if (name.len != 3) continue;
+                const dims = tables.itemDims(name) orelse continue;
+                const code = name[0..3].* ++ [_]u8{0};
+                const plain = self.stockCount(tbl, source, mincol, maxcol);
+                const magic = if (tbl.int(source, levelcol) <= ilvl) self.stockCount(tbl, source, magicmin, magiccol) else 0;
+                for (0..plain + magic) |n| {
+                    if (grid.count == c.shop.len) return;
+                    var si = StoredItem{ .guid = 0, .code = code, .w = dims[0], .h = dims[1], .x = 0, .y = 0, .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = ilvl } };
+                    if (tbl.int(row, "stackable") != 0) si.quantity = @intCast(@max(1, tbl.int(row, "spawnstack")));
+                    if (n >= plain) {
+                        si.drop.quality = .magic;
+                        if (!self.rollMerchandise(&si.drop)) continue;
+                        si.item_seed = si.drop.item_seed;
+                    }
+                    self.stockEntry(c, &grid, &si);
                 }
-                c.stock[index] = si;
-                c.shop[index] = si.guid;
-                self.shopEntry(c, &si, 0x0b);
-                index += 1;
-                offers += 1;
-                if (offers == 5) break;
             }
         }
     }
@@ -9691,6 +9782,17 @@ pub const GameInstance = struct {
                 self.pay(c, p, price);
                 return 0;
             }
+            if (!c.gambling and std.mem.eql(u8, name, "key")) {
+                const limit = tbl.int(ref.row, "maxstack");
+                for (c.inventory.items) |*existing| {
+                    if (existing.guid == c.cursor or existing.quantity >= limit or !std.mem.eql(u8, &existing.code, &code)) continue;
+                    existing.quantity += 1;
+                    existing.drop.quantity = existing.quantity;
+                    self.pay(c, p, price);
+                    self.emitOwnedItemPage(c, 0x04, existing, 0, existing.x, existing.y, 1);
+                    return 0;
+                }
+            }
             const ilvl = @max(1, p.get(.level));
             var si = offer_item;
             if (c.invFindSlot(si.w, si.h) == null) return 0x0c;
@@ -9709,7 +9811,7 @@ pub const GameInstance = struct {
             si.x = slot[0];
             si.y = slot[1];
             c.inventory.append(self.gpa, si) catch return 0x0c;
-            if (c.gambling or index >= 6) {
+            if (c.gambling or tbl.int(ref.row, "PermStoreItem") == 0) {
                 c.shop[index] = 0;
                 self.shopEntry(c, &offer_item, 0x0c);
                 if (c.gambling) {
@@ -10785,6 +10887,66 @@ fn bareLevel(gpa: std.mem.Allocator, w: i32, h: i32) !drlg.Level {
     @memset(cells, 0);
     errdefer gpa.free(cells);
     return drlg.Level.initBare(gpa, w, h, cells);
+}
+
+test "merchant stock fits the shop and honors vendor and difficulty rows" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{}, .learned = .{}, .active_npc = 2 };
+    defer c.pending.deinit(gpa);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 1;
+    var hero = testPlayer(1, 1, 1, 100);
+    hero.set(.level, 75);
+    try ls.units.put(gpa, 1, hero);
+    try ls.units.put(gpa, 2, testMonster(2, 1, 2, 100));
+    const tables = &gi.item_tables.?;
+    try std.testing.expect(!gi.telekinesisPickup("mpi"));
+    for ([_][]const u8{ "hp1", "mp5", "tsc", "isc", "rvs", "rvl", "vps", "yps", "wms" }) |code| try std.testing.expect(gi.telekinesisPickup(code));
+    const cap = tables.itemRef("cap").?;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_][]const u8{ "cap", "skp", "ghm" }) |diff, expected| {
+        gi.difficulty = diff;
+        try std.testing.expectEqualStrings(expected, tables.armor.str(gi.stockRow(&tables.armor, cap.row), "code"));
+        for ([_]u16{ 147, 148, 154, 177, 178, 199, 202, 252, 253, 254, 255, 257, 405, 511, 512, 513 }, [_]u16{ 1, 1, 1, 40, 40, 40, 40, 75, 75, 75, 75, 103, 103, 109, 109, 109 }) |id, level| {
+            ls.level_id = level;
+            c.level_id = level;
+            ls.units.getPtr(2).?.class_id = id;
+            c.pending.clearRetainingCapacity();
+            gi.openShop(&c, &ls, false);
+            var cells: [10][10]bool = @splat(@splat(false));
+            var ammo: usize = 0;
+            var potions: usize = 0;
+            try std.testing.expect(c.shop[0] != 0);
+            for (c.shop, 0..) |guid, index| {
+                if (guid == 0) break;
+                const si = &c.stock[index];
+                try std.testing.expectEqual(guid, si.guid);
+                try std.testing.expect(si.x + si.w <= 10 and si.y + si.h <= 10);
+                for (cells[si.y .. si.y + si.h]) |*row| {
+                    for (row[si.x .. si.x + si.w]) |*cell| {
+                        try std.testing.expect(!cell.*);
+                        cell.* = true;
+                    }
+                }
+                const code = si.code[0..3];
+                if (std.mem.eql(u8, code, "aqv") or std.mem.eql(u8, code, "cqv")) ammo += 1;
+                const ref = tables.itemRef(code).?;
+                const kind = tables.itemTable(ref.table).str(ref.row, "type");
+                if (std.mem.eql(u8, kind, "hpot") or std.mem.eql(u8, kind, "mpot")) potions += 1;
+            }
+            try std.testing.expectEqual(@as(usize, switch (id) {
+                147, 154, 178, 199, 252, 253, 257, 511, 512 => 2,
+                else => 0,
+            }), ammo);
+            if (diff != .normal) try std.testing.expectEqual(@as(usize, switch (id) {
+                148, 177, 202, 255, 405, 513 => 2,
+                else => 0,
+            }), potions);
+        }
+    }
 }
 
 test "merchant discounts and gamble tier boundaries" {
