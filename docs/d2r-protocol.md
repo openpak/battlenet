@@ -1065,6 +1065,46 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Controller inventory batches in v0.18.25
+
+The gateway forwards these Switch commands intact to the hosted engine
+and checkpoints the resulting inventory. A failed validation leaves the
+entire batch untouched. The layouts below are inferred from the update
+client's senders. Offsets include the command byte.
+
+- **0x4E grid arrangement** uses page +1, owner GUID +2, count minus one
+  +6 and five-byte rows from +7. Each row has an item GUID and a cell
+  packed as x | y << 4. The sender writes the count at 0x3c2acc
+  (6b070051) and 0x3c2ae0 (ebdb0039), the page and owner at 0x3c2ae8
+  (f7c70039) and 0x3c2aec (ea2303b8), and packs each destination at
+  0x3c2b0c (ac110e0b). The engine checks the complete final grid,
+  including unmoved items. Send all removals before any placements.
+  Only the player's backpack, accessible Cube and personal stash qualify.
+- **0x5D belt refill** has a fixed length of 98, count +1 and up to
+  16 six-byte rows from +2. Each row contains an item GUID, packed
+  backpack source cell and belt index. See 0x3913c4 (a90b8052),
+  0x3913f8 (2dc11fb8), 0x391408 (ad110e0b), 0x391414 (2d050039)
+  and 0x391420 (410c8052). Check unique sources, belt eligibility,
+  capacity and empty destinations before the first move.
+- **0x5A two-hand exchange** has three GUIDs at +1/+5/+9 for the
+  incoming item, target hand and opposite hand. Owner +13, page +17,
+  source cell +21, hand +25 and displaced cells +29/+33 are 32-bit
+  words. Cell coordinates use two little-endian 16-bit components.
+  The opposite slot selection at 0x3bb3b0 (ff120071) through
+  0x3bb3c4 (5b01891a) maps hands 4 and 5 to one another. The sender
+  writes the two cells at 0x3bc964 (add201b8) and 0x3bc968 (a81202b8).
+  **0x1E** uses the three GUIDs, hand +13 and opposite cell +17
+  (0x3bc9c0 b7d200b8, 0x3bc9c4 ab1201b8). It requires a selected
+  incoming item. Reserve space for the displaced cursor item on save.
+  Neither outgoing item contributes to the replacement's requirements.
+
+Single-hand requests check the remaining weapon, shield or ammunition
+in the same set. TestControllerBatch covers framing, collisions, stale
+requests, item identity, hand pairing, access checks and reloads. These
+are synthetic requests. Visual confirmation of the controller UI and
+the separate weapon-set toggle remain outstanding. No schema or
+deployment settings changed.
+
 ### Join cancellation in v0.18.24
 
 GameManagement.GameJoin enqueues on the D2R-services reader. A request

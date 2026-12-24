@@ -922,6 +922,8 @@ pub fn main() !void {
                             const id = std.mem.readInt(u32, cmd_bytes[1..5], .little);
                             if (id != 0xffffffff and worn.guid != id) continue;
                             _ = hg.gi.handleCommand(hc.client, &.{ 0x1c, @intCast(slot), 0 });
+                        } else if (cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
+                            hg.gi.controllerBatch(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x54 or cmd_bytes[0] == 0x56 or cmd_bytes[0] == 0x57 or cmd_bytes[0] == 0x58) {
                             hg.gi.controllerGear(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x1d) {

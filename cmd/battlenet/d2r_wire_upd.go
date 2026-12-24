@@ -439,6 +439,16 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		return nil
 	}
 	switch pkt[0] {
+	case 0x4e:
+		if len(pkt) < 7 || len(pkt) != 12+5*int(pkt[6]) || pkt[6] >= 100 {
+			return nil
+		}
+		return pkt
+	case 0x5d:
+		if len(pkt) != 98 || pkt[1] == 0 || pkt[1] > 16 {
+			return nil
+		}
+		return pkt
 	case 0x27, 0x47, 0x2e, 0x37: // Hosted gold, quest service and NPC travel requests.
 		if len(pkt) != clientPacketSizes[pkt[0]] {
 			return nil
@@ -525,7 +535,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt[:5]...)
-	case 0x1d, 0x54, 0x56, 0x57, 0x58, 0x1C, 0x1A:
+	case 0x1e, 0x5a, 0x1d, 0x54, 0x56, 0x57, 0x58, 0x1C, 0x1A:
 		// Keep both locations until the host can check current ownership.
 		if len(pkt) != clientPacketSizes[pkt[0]] || binary.LittleEndian.Uint32(pkt[1:]) == 0 {
 			return nil
@@ -536,6 +546,10 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			at = 5
 		case 0x1d:
 			at = 9
+		case 0x1e:
+			at = 13
+		case 0x5a:
+			at = 25
 		case 0x56:
 			at = 17
 		case 0x57:

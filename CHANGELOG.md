@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.25 — 2026-12-24
+
+- Apply controller sorting, belt refill and two-handed weapon exchanges
+  as complete transactions, including inventory updates and persistence.
+- Reject incompatible weapon pairs and mismatched ammunition in both sets.
+
 ## v0.18.24 — 2026-12-24
 
 - Keep the lobby responsive while a join waits for another player. Release

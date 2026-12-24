@@ -5850,28 +5850,56 @@ pub const GameInstance = struct {
         return base;
     }
 
-    /// Equip inventory item `guid` into BodyLocs `slot`: pull it from the grid and add its mods to the
-    /// player. An occupied slot is unequipped back to the inventory first. Returns false when the item
-    /// isn't carried or a needed swap can't be placed. The InteractWithBody wire command is a follow-up;
-    /// this is the mechanic + stat effect that command will drive.
-    fn equipItem(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, slot: u8) bool {
-        if (slot == 0 or slot > 12) return false;
-        const player = ls.units.getPtr(c.player_guid) orelse return false;
-        const source = c.gridSource(ls, guid) orelse return false;
-        const page = source.page;
-        const grid = source.grid;
-        const i = source.index;
-        const si = grid.items[i];
+    // A one-slot request cannot silently leave incompatible gear in the
+    // other hand. A two-slot exchange checks both displaced items instead.
+    fn handsCompatible(self: *GameInstance, class: u32, first: *const StoredItem, second: *const StoredItem) bool {
+        const tables = &self.item_tables.?;
+        var weapons: u8 = 0;
+        var claws: u8 = 0;
+        var ammo_present = false;
+        for ([_]*const StoredItem{ first, second }, [_]*const StoredItem{ second, first }) |item, other| {
+            const ref = tables.itemRef(std.mem.sliceTo(&item.code, 0)) orelse return false;
+            const tbl = tables.itemTable(ref.table);
+            const kind = tbl.str(ref.row, "type");
+            const row = tables.itype_by_code.get(kind) orelse return false;
+            const shoots = tables.item_types.str(row, "Shoots");
+            if (shoots.len > 0) {
+                const ammo = tables.itemRef(std.mem.sliceTo(&other.code, 0)) orelse return false;
+                return std.mem.eql(u8, shoots, tables.itemTable(ammo.table).str(ammo.row, "type"));
+            }
+            if (ref.table == .misc) ammo_present = true;
+            if (ref.table != .weapons) continue;
+            if (tbl.int(ref.row, "2handed") != 0 and (class != 4 or tbl.int(ref.row, "1or2handed") == 0)) return false;
+            if (std.mem.eql(u8, kind, "h2h") or std.mem.eql(u8, kind, "h2h2")) claws += 1;
+            weapons += 1;
+        }
+        if (weapons == 2) return class == 4 or (class == 6 and claws == 2);
+        // Ammunition requires a matching launcher when the other hand is occupied.
+        return weapons == 1 and !ammo_present;
+    }
+
+    fn canWear(self: *GameInstance, c: *Client, player: *const sim.Unit, si: StoredItem, slot: u8, both: bool) bool {
         if (std.mem.eql(u8, si.code[0..3], "box")) return false;
         if (c.learned != null) {
             self.ensureItemTables() catch return false;
             const tables = &self.item_tables.?;
             const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
             const tbl = tables.itemTable(ref.table);
+            const opposite: u8 = switch (slot) {
+                4, 5 => 9 - slot,
+                11, 12 => 23 - slot,
+                else => 0,
+            };
+            if (!both and opposite != 0) {
+                if (c.equipped.getPtr(opposite)) |other| {
+                    if (!self.handsCompatible(player.class_id, &si, other)) return false;
+                }
+            }
             var wearer = player.*;
             // The outgoing item cannot supply attributes for its replacement.
             if (slot <= 10) {
                 if (c.equipped.getPtr(slot)) |prev| self.applyItemMods(&wearer, prev, false);
+                if (both) if (c.equipped.getPtr(9 - slot)) |other| self.applyItemMods(&wearer, other, false);
             } else {
                 for ([_]u8{ 4, 5 }) |hand| if (c.equipped.getPtr(hand)) |weapon| self.applyItemMods(&wearer, weapon, false);
                 if (c.equipped.getPtr(if (slot == 11) 12 else 11)) |other| self.applyItemMods(&wearer, other, true);
@@ -5903,6 +5931,22 @@ pub const GameInstance = struct {
             self.ensureItemTables() catch return false;
             if (player.get(.level) < requiredItemLevel(&self.item_tables.?, drop)) return false;
         }
+        return true;
+    }
+
+    /// Equip inventory item `guid` into BodyLocs `slot`: pull it from the grid and add its mods to the
+    /// player. An occupied slot is unequipped back to the inventory first. Returns false when the item
+    /// isn't carried or a needed swap can't be placed. The InteractWithBody wire command is a follow-up;
+    /// this is the mechanic + stat effect that command will drive.
+    fn equipItem(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, slot: u8) bool {
+        if (slot == 0 or slot > 12) return false;
+        const player = ls.units.getPtr(c.player_guid) orelse return false;
+        const source = c.gridSource(ls, guid) orelse return false;
+        const page = source.page;
+        const grid = source.grid;
+        const i = source.index;
+        const si = grid.items[i];
+        if (!self.canWear(c, player, si, slot, false)) return false;
         // A selected storage item can leave its reserved cells after walking
         // away, but displaced gear must never be deposited remotely.
         c.equipped.ensureUnusedCapacity(self.gpa, 1) catch return false;
@@ -6367,6 +6411,172 @@ pub const GameInstance = struct {
     }
 
     /// Belts.txt indexes the capacity by the equipped waist item.
+    pub fn controllerBatch(self: *GameInstance, c: *Client, cmd: []const u8) void {
+        if (cmd.len < 2 or (c.cursor != null and cmd[0] != 0x1e)) return;
+        const ls = self.levels.get(c.level_id) orelse return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        if (!player.isAlive()) return;
+        switch (cmd[0]) {
+            0x1e, 0x5a => self.exchangeHands(c, ls, player, cmd),
+            0x4e => self.arrangeGrid(c, ls, cmd),
+            0x5d => self.fillBelt(c, ls, cmd),
+            else => {},
+        }
+    }
+
+    // 0x5a returns both worn items to the source grid. 0x1e carries
+    // only the other hand's cell and leaves the target item on the cursor.
+    fn exchangeHands(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
+        const quick = cmd[0] == 0x5a;
+        if (cmd.len != @as(usize, if (quick) 37 else 21) or c.corpse_id != 0) return;
+        const guid = std.mem.readInt(u32, cmd[1..5], .little);
+        const src = c.gridSource(ls, guid) orelse return;
+        if (!c.canAccessGrid(ls, src.page)) return;
+        const incoming = src.grid.items[src.index];
+        const tail = if (quick) cmd[25..] else cmd[13..];
+        const raw_slot = std.mem.readInt(u32, tail[0..4], .little);
+        if (raw_slot != 4 and raw_slot != 5) return;
+        const slot: u8 = @intCast(raw_slot);
+        var target = c.equipped.get(slot) orelse return;
+        var other = c.equipped.get(9 - slot) orelse return;
+        if (target.guid != std.mem.readInt(u32, cmd[5..9], .little) or other.guid != std.mem.readInt(u32, cmd[9..13], .little)) return;
+        if (quick) {
+            const owner = std.mem.readInt(u32, cmd[13..17], .little);
+            if (owner != c.player_guid and owner != 0xffffffff) return;
+            if (std.mem.readInt(u32, cmd[17..21], .little) != src.page or std.mem.readInt(u16, cmd[21..23], .little) != incoming.x or std.mem.readInt(u16, cmd[23..25], .little) != incoming.y) return;
+        } else if (c.cursor != guid) return;
+        self.ensureItemTables() catch return;
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(std.mem.sliceTo(&incoming.code, 0)) orelse return;
+        if (ref.table != .weapons or tables.weapons.int(ref.row, "2handed") == 0 or !self.canWear(c, player, incoming, slot, true)) return;
+
+        // Reserve both destinations before updating equipment or queueing packets.
+        src.grid.ensureUnusedCapacity(self.gpa, 1) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 6 * 255) catch return;
+        _ = src.grid.orderedRemove(src.index);
+        const before = src.grid.items.len;
+        var committed = false;
+        defer if (!committed) {
+            src.grid.items.len = before;
+            src.grid.insertAssumeCapacity(src.index, incoming);
+        };
+        for ([_]*StoredItem{ &other, &target }, 0..) |item, i| {
+            const requested = quick or i == 0;
+            const x: u8 = if (requested) std.math.cast(u8, std.mem.readInt(u16, tail[4 + 4 * i ..][0..2], .little)) orelse return else incoming.x;
+            const y: u8 = if (requested) std.math.cast(u8, std.mem.readInt(u16, tail[6 + 4 * i ..][0..2], .little)) orelse return else incoming.y;
+            const pos = place: {
+                if (src.page != 0) break :place c.storageSlot(src.page, item.*, x, y) orelse return;
+                if (c.invFitsAt(x, y, item.w, item.h)) break :place [2]u8{ x, y };
+                if (requested) return;
+                break :place c.invFindSlot(item.w, item.h) orelse return;
+            };
+            if (requested and (x != pos[0] or y != pos[1])) return;
+            item.x = pos[0];
+            item.y = pos[1];
+            src.grid.appendAssumeCapacity(item.*);
+        }
+        committed = true;
+        if (quick) self.emitOwnedItemPage(c, 5, &incoming, 0, incoming.x, incoming.y, src.page + 1);
+        self.applyItemMods(player, &other, false);
+        self.applyItemMods(player, &target, false);
+        _ = c.equipped.remove(9 - slot);
+        c.equipped.getPtr(slot).?.* = incoming;
+        self.applyItemMods(player, &incoming, true);
+        self.emitOwnedItem(c, 8, &other, 1, 9 - slot, 0);
+        self.emitOwnedItem(c, 8, &target, 1, slot, 0);
+        self.emitOwnedItemPage(c, 4, &other, 0, other.x, other.y, src.page + 1);
+        self.emitOwnedItemPage(c, 4, &target, 0, target.x, target.y, src.page + 1);
+        self.emitOwnedItem(c, 6, &incoming, 1, slot, 0);
+        if (!quick) {
+            c.cursor = target.guid;
+            self.emitOwnedItemPage(c, 5, &target, 4, 0, 0, src.page + 1);
+        }
+    }
+
+    // Sort packets can exchange the positions of two items in a full grid.
+    // Validate the final layout, including stationary items, before emitting
+    // any removals. Only the player's own grids are supported here.
+    fn arrangeGrid(self: *GameInstance, c: *Client, ls: *LevelState, cmd: []const u8) void {
+        if (cmd.len < 7 or std.mem.readInt(u32, cmd[2..6], .little) != c.player_guid) return;
+        const count = @as(usize, cmd[6]) + 1;
+        if (cmd.len != 7 + 5 * count) return;
+        const page = cmd[1];
+        const grid = switch (page) {
+            0 => c.inventory.items,
+            3 => c.cube.items,
+            4 => c.stash.items,
+            else => return,
+        };
+        const width: usize = if (page == 3) 3 else if (page == 4) STASH_W else INV_W;
+        const height: usize = if (page == 3) 4 else if (page == 4) STASH_H else INV_H;
+        if (count > grid.len or grid.len > width * height or !c.canAccessGrid(ls, page)) return;
+        const max_cells = STASH_W * STASH_H;
+        var destinations: [max_cells]?u8 = @splat(null);
+        for (0..count) |i| {
+            const row = cmd[7 + i * 5 ..];
+            const guid = std.mem.readInt(u32, row[0..4], .little);
+            const index = for (grid, 0..) |item, index| {
+                if (item.guid == guid) break index;
+            } else return;
+            if (destinations[index] != null) return;
+            destinations[index] = row[4];
+        }
+        var occupied: [max_cells]bool = @splat(false);
+        var changes: usize = 0;
+        for (grid, 0..) |item, i| {
+            const x: usize = if (destinations[i]) |d| d & 15 else item.x;
+            const y: usize = if (destinations[i]) |d| d >> 4 else item.y;
+            if (item.w == 0 or item.h == 0 or x + item.w > width or y + item.h > height) return;
+            for (y..y + item.h) |r| {
+                for (x..x + item.w) |col| {
+                    const cell = r * width + col;
+                    if (occupied[cell]) return;
+                    occupied[cell] = true;
+                }
+            }
+            if (x == item.x and y == item.y) destinations[i] = null else changes += 1;
+        }
+        if (changes == 0) return;
+        c.pending.ensureUnusedCapacity(self.gpa, changes * 2 * 255) catch return;
+        for (grid, 0..) |*item, i| {
+            if (destinations[i] != null) self.emitOwnedItemPage(c, 5, item, 0, item.x, item.y, page + 1);
+        }
+        for (grid, 0..) |*item, i| {
+            const d = destinations[i] orelse continue;
+            item.x = d & 15;
+            item.y = d >> 4;
+            self.emitOwnedItemPage(c, 4, item, 0, item.x, item.y, page + 1);
+        }
+    }
+
+    // Each refill row identifies the original backpack cell and belt slot.
+    fn fillBelt(self: *GameInstance, c: *Client, ls: *LevelState, cmd: []const u8) void {
+        const count: usize = cmd[1];
+        if (cmd.len != 98 or count == 0 or count > 16) return;
+        self.ensureItemTables() catch return;
+        const cap = self.beltCapacity(c);
+        var used: [16]bool = @splat(false);
+        for (c.belt.items) |it| {
+            if (it.x >= used.len) return;
+            used[it.x] = true;
+        }
+        var ids: [16]u32 = undefined;
+        for (0..count) |i| {
+            const row = cmd[2 + i * 6 ..];
+            const guid = std.mem.readInt(u32, row[0..4], .little);
+            if (row[5] >= cap or used[row[5]] or std.mem.indexOfScalar(u32, ids[0..i], guid) != null) return;
+            const src = c.gridSource(ls, guid) orelse return;
+            if (src.page != 0) return;
+            const it = src.grid.items[src.index];
+            if (it.x != row[4] & 15 or it.y != row[4] >> 4 or !self.beltEligible(it)) return;
+            used[row[5]] = true;
+            ids[i] = guid;
+        }
+        c.belt.ensureUnusedCapacity(self.gpa, count) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, count * 2 * 255) catch return;
+        for (ids[0..count], 0..) |id, i| self.placeBelt(c, ls, id, 0, cmd[7 + i * 6]);
+    }
+
     /// Controller packets carry both ends of a move. Do not resolve a
     /// delayed request using only the item's current GUID.
     pub fn controllerGear(self: *GameInstance, c: *Client, cmd: []const u8) void {
@@ -6473,14 +6683,18 @@ pub const GameInstance = struct {
         }
     }
 
+    fn beltEligible(self: *GameInstance, si: StoredItem) bool {
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
+        return si.w == 1 and si.h == 1 and tables.itemTable(ref.table).int(ref.row, "belt") == 1;
+    }
+
     fn placeBelt(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, old: u32, slot: u32) void {
         self.ensureItemTables() catch return;
         if (slot >= self.beltCapacity(c)) return;
-        const tables = &self.item_tables.?;
         const source = c.gridSource(ls, guid) orelse return;
         const si = source.grid.items[source.index];
-        const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return;
-        if (si.w != 1 or si.h != 1 or tables.itemTable(ref.table).int(ref.row, "belt") != 1) return;
+        if (!self.beltEligible(si)) return;
         var incoming = si;
         incoming.x = @intCast(slot);
         incoming.y = 0;
