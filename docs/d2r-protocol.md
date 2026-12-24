@@ -1065,6 +1065,36 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Spell travel and collision in v0.18.38
+
+The hosted simulation uses the same fixed-point movement as weapon
+shots for moving Nova rings, Howl, elemental fans and ordinary moving
+spell missiles with pSrvDoFunc 1. Each frame adds Vel in sixteenths of
+a subtile and tests the crossed cells against the map. Range limits the
+number of frames. A wall can stop a shot before impact.
+
+Nova, Frost Nova, Poison Nova and Howl launch 64 rays. Howl reads the
+rank velocity bonus in calc1 and checks the level threshold at contact.
+The fear origin stays at the cast location. Monster Nova casts expand
+from the caster and the tower ring uses eight directions at the target.
+A per-cast hit set prevents adjacent rays and penetrating spells such
+as Lightning and Bone Spear from hitting a unit repeatedly. Separate
+casts have independent sets. The level releases them on expiry.
+
+Fire Ball uses sHitPar1 for its splash radius. Glacial Spike uses
+aurarangecalc and auralencalc. Each affected enemy needs line of sight
+from impact. Ice Blast and Glacial Spike freeze ordinary monsters.
+Bosses, quest uniques and players receive chill instead. The fan for
+Teeth and Charged Bolt uses the selected unit's coordinates when aimed
+by GUID. Fan spacing, missile velocity changes, cold durations and the
+paths of special missiles remain approximations.
+
+TestSpellArrival sends 0x3C and 0x0D on a seeded Blood Moor map, then
+checks mana and the first XP award at a distance of 12 subtiles.
+Simulation tests cover walls, stacked units, overlapping casts, monster
+Frost Nova, piercing, cold effects, splash and allied units. No new
+client commands, deployment settings or save format changes are needed.
+
 ### Monster targeting and temporary conversion in v0.18.37
 
 Control skills use the selected unit's current position or the ground

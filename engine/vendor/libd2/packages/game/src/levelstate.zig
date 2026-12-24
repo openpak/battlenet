@@ -118,7 +118,19 @@ pub const GroundEffect = struct {
 
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
+    // A unit crossed by adjacent rays is struck once per expanding wave.
+    pub const Wave = struct {
+        id: u32,
+        remaining: i32,
+        hits: std.AutoHashMapUnmanaged(u32, void) = .empty,
+        howl: ?struct { x: i32, y: i32, limit: i32, frames: i32, distance: i32 } = null,
+    };
+    pub fn wave(self: *LevelState, id: u32) ?*Wave {
+        for (self.waves.items) |*w| if (w.id == id) return w;
+        return null;
+    }
     pub const Ward = struct { caster: u32, x: i32, y: i32, radius: i32, distance: i32, frames: i32, next: u64, end: u64 };
+    waves: std.ArrayListUnmanaged(Wave) = .empty,
     wards: std.ArrayListUnmanaged(Ward) = .empty,
     seals: u5 = 0,
     summit_guardians: [3]u32 = @splat(0),
@@ -228,6 +240,8 @@ pub const LevelState = struct {
         self.poison_dots.deinit(gpa);
         self.curses.deinit(gpa);
         self.aura_debuffs.deinit(gpa);
+        for (self.waves.items) |*w| w.hits.deinit(gpa);
+        self.waves.deinit(gpa);
         self.wards.deinit(gpa);
         self.ground_effects.deinit(gpa);
         self.emitters.deinit(gpa);

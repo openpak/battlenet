@@ -1356,3 +1356,49 @@ func TestMonsterControl(t *testing.T) {
 		})
 	}
 }
+
+func TestSpellArrival(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		class    uint64
+		skill    byte
+		earliest int
+	}{
+		{"Nova", 1, 48, 7}, {"FireBall", 1, 47, 8}, {"IceBlast", 1, 45, 13}, {"BoneSpear", 2, 84, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Tempest", Class: tc.class, Level: 45, HP: 500, MaxHP: 500, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{uint16(tc.skill): 20}}, 1)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 63 {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])-12, binary.LittleEndian.Uint16(b[9:]))
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing enemy")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+			for frame := 1; frame <= 24; frame++ {
+				engineTickAll(555)
+				s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+				if !ok || s.Mana >= 500 {
+					t.Fatal("missing spell cast")
+				}
+				if s.XP > 0 {
+					if frame < tc.earliest {
+						t.Fatalf("hit too early on frame %d", frame)
+					}
+					t.Logf("spell arrived on frame %d, XP %d", frame, s.XP)
+					return
+				}
+			}
+			t.Fatal("no credited spell damage")
+		})
+	}
+}

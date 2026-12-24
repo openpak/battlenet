@@ -2910,7 +2910,13 @@ pub const GameInstance = struct {
             },
             .fear_area => |fear| {
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
-                self.fearPulse(ls, caster, fear.x, fear.y, fear.radius, fear.frames, fear.distance, fear.level_bonus);
+                if (fear.level_bonus) |bonus| {
+                    const sk = &self.skills.?;
+                    const book = c.skillBook(sk);
+                    const rank = book.get(130);
+                    const w = self.launchWave(ls, caster, null, 130, rank, book, 64) orelse return;
+                    w.howl = .{ .x = fear.x, .y = fear.y, .limit = caster.level() + bonus, .frames = fear.frames, .distance = fear.distance };
+                } else self.fearPulse(ls, caster, fear.x, fear.y, fear.radius, fear.frames, fear.distance);
             },
             .set_aura => |a| c.active_aura = a.skill_id,
             .reposition => |rp| {
@@ -3012,8 +3018,14 @@ pub const GameInstance = struct {
                     .spread => {
                         var fan: [24]sim.Missile = undefined;
                         const n = sim.skill.castSpreadMissiles(sk, md, c.player_guid, sm.skill_id, sm.x, sm.y, sm.tx, sm.ty, @min(sm.count, fan.len), MISSILE_FAN_SPACING, cst, &fan);
+                        const data = md.byName(sk.byId(sm.skill_id).?.serverMissile()) orelse return;
+                        const group = if (data.next_delay > 0) self.allocGuid() else 0;
                         for (fan[0..n]) |m| {
                             var mm = m;
+                            if (mm.elem_cast != null) {
+                                if (!self.spellFlight(ls, &mm, data, false, sm.skill_id, book)) continue;
+                                mm.release_group = group;
+                            }
                             mm.guid = self.allocGuid();
                             if (sm.homing) mm.homing = true;
                             if (ls.units.getPtr(c.player_guid)) |shooter| mm.weapon = shooter.weapon;
@@ -4192,13 +4204,66 @@ pub const GameInstance = struct {
         return true;
     }
 
-    fn fearPulse(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, x: i32, y: i32, radius: i32, frames: i32, distance: i32, level_bonus: ?i32) void {
+    fn spellFlight(self: *GameInstance, ls: *LevelState, bolt: *sim.Missile, md: sim.missile.MissileData, hostile: bool, id: u16, book: sim.skill.SkillBook) bool {
+        if (md.vel <= 0 or md.range <= 0 or md.collide_type == 0 or bolt.elem_cast == null) return false;
+        const sk = &self.skills.?;
+        const rank = bolt.elem_cast.?.skill_level;
+        bolt.flight = .{ .skill = id, .spell_hostile = hostile };
+        bolt.range_left = md.range;
+        bolt.collide_radius = @max(1, md.size);
+        if (!md.collide_kill) {
+            // Lightning and Bone Spear travel through entire packs. Track
+            // every victim for the life of the shot, as for a radial wave.
+            const group = self.allocGuid();
+            ls.waves.append(self.gpa, .{ .id = group, .remaining = md.range }) catch return false;
+            bolt.wave_id = group;
+        }
+        if (md.hit_func == 1) bolt.flight.?.splash = md.hit_param1;
+        if (id == 55) {
+            bolt.flight.?.splash = sk.evalCalc(book, 0, id, rank, "aurarangecalc");
+            bolt.elem_cast.?.e_len = sk.evalCalc(book, 0, id, rank, "auralencalc");
+        }
+        if (id == 45) {
+            const bonus = sk.evalCalc(book, 0, id, rank, "ELenSymPerCalc");
+            bolt.elem_cast.?.e_len = sim.combat.applyPercent(bolt.elem_cast.?.e_len, 100 + bonus, 100);
+        }
+        return true;
+    }
+
+    fn launchWave(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, target: ?*const sim.Unit, id: u16, rank: i32, book: sim.skill.SkillBook, count: usize) ?*LevelState.Wave {
+        const sk = &self.skills.?;
+        const missiles = if (self.missile_data) |*tables| tables else return null;
+        const row = sk.rowById(id) orelse return null;
+        var md = missiles.byName(sk.table.get(row, "srvmissilea")) orelse return null;
+        if (md.vel <= 0 or md.range <= 0 or count == 0) return null;
+        if (id == 130) md.vel += sk.evalCalc(book, caster.level(), id, rank, "calc1");
+        var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+        const base = sim.skill.castElemental(sk, book, id, rank, &syn);
+        const cast = if (caster.unit_type == .monster) monsterSpell(caster, base) else base;
+        const center = if (sk.byId(id).?.doFunc() == .fire_missile_ring_on_target) target orelse caster else caster;
+        const group = self.allocGuid();
+        ls.missiles.ensureUnusedCapacity(self.gpa, count) catch return null;
+        ls.waves.append(self.gpa, .{ .id = group, .remaining = md.range }) catch return null;
+        for (0..count) |i| {
+            const dir = sim.skill.ringDir(i * 64 / count);
+            var shot = sim.Missile.create(md, if (caster.isPet()) caster.owner_id else caster.unit_id, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
+            shot.guid = self.allocGuid();
+            shot.wave_id = group;
+            shot.range_left = md.range;
+            shot.collide_radius = @max(1, md.size);
+            shot.flight = .{ .skill = id, .spell_hostile = caster.unit_type == .monster and !caster.isPet() };
+            shot.caster_derived = true;
+            if (id != 130) shot.elem_cast = cast.seal();
+            if (target) |t| shot.setAllegiance(caster, t);
+            ls.missiles.appendAssumeCapacity(shot);
+        }
+        return &ls.waves.items[ls.waves.items.len - 1];
+    }
+
+    fn fearPulse(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, x: i32, y: i32, radius: i32, frames: i32, distance: i32) void {
         var units = ls.units.valueIterator();
         while (units.next()) |u| {
             if (sim.select.dist2(u.x, u.y, x, y) > @as(i64, radius) * radius) continue;
-            if (level_bonus) |bonus| {
-                if (u.level() >= caster.level() + bonus) continue;
-            }
             self.timedInfluence(ls, u, caster.unit_id, 77, 1, frames, distance, .{ x, y });
         }
     }
@@ -4212,7 +4277,7 @@ pub const GameInstance = struct {
                 continue;
             }
             if (self.tick_count >= ward.next) {
-                self.fearPulse(ls, ls.units.getPtr(ward.caster).?, ward.x, ward.y, ward.radius, ward.frames, ward.distance, null);
+                self.fearPulse(ls, ls.units.getPtr(ward.caster).?, ward.x, ward.y, ward.radius, ward.frames, ward.distance);
                 ward.next = self.tick_count + 25;
             }
             i += 1;
@@ -4501,7 +4566,8 @@ pub const GameInstance = struct {
             if (sk.byId(skill_id)) |sdd| {
                 if ((sdd.doFunc() == .multi_shot or sdd.doFunc() == .charged_bolt or sdd.doFunc() == .guided_arrow_launch) and self.missile_data != null) {
                     var ebuf: [4]sim.effect.Effect = undefined;
-                    for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
+                    const aim = ls.units.getPtr(target.guid);
+                    for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, if (aim) |u| u.x else target.x, if (aim) |u| u.y else target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
                     return;
                 }
             }
@@ -4599,16 +4665,8 @@ pub const GameInstance = struct {
         // carrying the skill's elemental cast (resolved per victim on hit). One guid per missile.
         if (self.skills.?.byId(skill_id)) |sdd| {
             if (sdd.doFunc() == .nova_frost_nova and sdd.dmg.etype != .none) { // elemental Nova ring; Howl (no element) falls through to the fear branch
-                var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
                 const book = c.skillBook(&self.skills.?);
-                const cst = sim.skill.castElemental(&self.skills.?, book, skill_id, book.get(skill_id), &syn);
-                var ring: [64]sim.Missile = undefined;
-                const n = sim.skill.castRadialMissiles(&self.skills.?, &self.missile_data.?, c.player_guid, skill_id, caster.x, caster.y, 64, cst, &ring);
-                for (ring[0..n]) |m| {
-                    var mm = m;
-                    mm.guid = self.allocGuid();
-                    ls.missiles.append(self.gpa, mm) catch {};
-                }
+                _ = self.launchWave(ls, caster, null, skill_id, book.get(skill_id), book, 64);
                 return;
             }
         }
@@ -4690,6 +4748,9 @@ pub const GameInstance = struct {
                     mm.pierce = false;
                 }
                 if (self.missile_data.?.byName(sd.?.serverMissile())) |md| {
+                    if (skill_id != 53 and md.srv_do_func == 1 and md.vel > 0 and md.collide_type != 0) {
+                        if (!self.spellFlight(ls, &mm, md, false, skill_id, c.skillBook(&self.skills.?))) return;
+                    }
                     if ((md.srv_do_func == 15 or md.srv_do_func == 10) and md.sub_missile1.len != 0) {
                         const bk = c.skillBook(&self.skills.?);
                         const el = bk.get(skill_id);
@@ -4800,24 +4861,42 @@ pub const GameInstance = struct {
 
         children: ?*std.ArrayListUnmanaged(sim.Missile) = null,
 
+        fn enemy(self: HitCtx, m: *const sim.Missile, u: *const sim.Unit) bool {
+            if (u.unit_id == m.owner_id) return false;
+            if (m.allegiance) |fx| return switch (fx.side) {
+                .converted => sim.select.isHostileMonster(u),
+                .confused => sim.select.isMonsterEnemy(u) or sim.select.isHostileMonster(u),
+                .monster => sim.select.isMonsterEnemy(u) or (sim.select.isHostileMonster(u) and (u.attacksBothSides() or fx.target == u.unit_id)),
+            };
+            const monster_side = if (m.flight) |flight| flight.spell_hostile orelse (flight.attack != null) else if (self.ls.units.getPtr(m.owner_id)) |o| o.unit_type == .monster and !o.isPet() else false;
+            return if (monster_side) sim.select.isMonsterEnemy(u) else sim.select.isHostileMonster(u);
+        }
+
         pub fn target(self: HitCtx, m: *const sim.Missile) ?*sim.Unit {
-            // Basic shots retain their faction even after the attacker dies.
-            const owner = self.ls.units.getPtr(m.owner_id);
-            const monster_side = if (m.flight) |flight| flight.spell_hostile orelse (flight.attack != null) else if (owner) |o| o.unit_type == .monster and !o.isPet() else false;
+            const wave = if (m.wave_id != 0) self.ls.wave(m.wave_id) orelse return null else null;
             var it = self.ls.units.valueIterator();
             while (it.next()) |u| {
-                const valid = if (m.allegiance) |fx| switch (fx.side) {
-                    .converted => sim.select.isHostileMonster(u),
-                    .confused => sim.select.isMonsterEnemy(u) or sim.select.isHostileMonster(u),
-                    .monster => sim.select.isMonsterEnemy(u) or (sim.select.isHostileMonster(u) and (u.attacksBothSides() or fx.target == u.unit_id)),
-                } else if (monster_side) sim.select.isMonsterEnemy(u) else sim.select.isHostileMonster(u);
+                if (!m.canHit(u) or !self.enemy(m, u)) continue;
                 if (m.flight) |*f| {
                     if (std.mem.indexOfScalar(u32, f.victims[0..f.pierced], u.unit_id) != null) continue;
                 }
+                if (wave) |w| {
+                    if (w.hits.contains(u.unit_id)) continue;
+                    if (w.howl) |howl| if (u.level() >= howl.limit or !self.gi.canBlind(u) or attracted(u)) continue;
+                }
                 if (m.release_group != 0 and m.release_group == u.release_group and self.gi.tick_count < u.release_until) continue;
-                if (valid and m.canHit(u) and (!m.collidesWalls() or self.ls.hasLineOfSight(m.x, m.y, u.x, u.y))) return u;
+                if (!m.collidesWalls() or self.ls.hasLineOfSight(m.x, m.y, u.x, u.y)) return u;
             }
             return null;
+        }
+
+        pub fn waveHit(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) bool {
+            const wave = self.ls.wave(m.wave_id) orelse return false;
+            wave.hits.put(self.gi.gpa, victim.unit_id, {}) catch return false;
+            if (wave.howl) |howl| {
+                if (liveCaster(self.ls, m.owner_id)) self.gi.timedInfluence(self.ls, victim, m.owner_id, 77, 1, howl.frames, howl.distance, .{ howl.x, howl.y });
+            } else self.applyHit(m, victim);
+            return true;
         }
 
         pub fn blockedAt(self: HitCtx, x: i32, y: i32) bool {
@@ -4954,6 +5033,21 @@ pub const GameInstance = struct {
         }
 
         pub fn applyHit(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) void {
+            if (m.flight) |*f| {
+                if (f.splash > 0) {
+                    const radius: i64 = f.splash;
+                    var units = self.ls.units.valueIterator();
+                    while (units.next()) |other| {
+                        if (other == victim or !self.enemy(m, other)) continue;
+                        if (sim.select.dist2(m.x, m.y, other.x, other.y) > radius * radius or !self.ls.hasLineOfSight(m.x, m.y, other.x, other.y)) continue;
+                        self.hitOne(m, other);
+                    }
+                }
+            }
+            self.hitOne(m, victim);
+        }
+
+        fn hitOne(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) void {
             if (self.gi.evades(self.ls, victim, true)) return;
             if (m.release_group != 0) {
                 victim.release_group = m.release_group;
@@ -4997,6 +5091,14 @@ pub const GameInstance = struct {
                     self.ls.poisonSink(self.gi.gpa).apply(victim, m.credit(), h.applied, h.e_len, false);
                 } else if (h.applied > 0) {
                     sim.combat.applyToLife(victim, h.applied);
+                }
+                if (m.flight != null and h.element == .cold and h.applied > 0 and h.e_len > 0 and victim.isAlive()) {
+                    const duration = sim.combat.applyPercent(h.e_len, 100 - std.math.clamp(victim.get(.coldresist), 0, 100), 100);
+                    const until = self.gi.tick_count + @as(u64, @intCast(duration));
+                    const skill = m.flight.?.skill;
+                    const freeze = (skill == 45 or skill == 55) and sim.select.isHostileMonster(victim) and !victim.quest_unique and !self.gi.isBoss(victim);
+                    const timers = if (freeze) &self.ls.frozen else &self.ls.chilled;
+                    if (duration > 0 and until > (timers.get(victim.unit_id) orelse 0)) timers.put(self.gi.gpa, victim.unit_id, until) catch {};
                 }
                 if (m.chain_jumps != 0) {
                     if (self.children) |queue| self.gi.chainLink(self.ls, queue, victim, m);
@@ -5086,6 +5188,15 @@ pub const GameInstance = struct {
         defer children.deinit(self.gpa);
         const surviving = sim.missile.stepAll(ls.missiles.items, &self.combat_seed, HitCtx{ .gi = self, .ls = ls, .children = &children });
         ls.missiles.shrinkRetainingCapacity(surviving);
+        var index: usize = 0;
+        while (index < ls.waves.items.len) {
+            const w = &ls.waves.items[index];
+            w.remaining -= 1;
+            if (w.remaining <= 0 or surviving == 0) {
+                w.hits.deinit(self.gpa);
+                _ = ls.waves.swapRemove(index);
+            } else index += 1;
+        }
         ls.missiles.appendSlice(self.gpa, children.items) catch {};
     }
 
@@ -6442,7 +6553,8 @@ pub const GameInstance = struct {
     /// Perpendicular step (subtiles) between adjacent arrows of a missile fan (Multiple Shot / Teeth).
     /// The exact engine spread lives in SKILLS_NormalizeDirectionPerp geometry, not a column — this is a
     /// documented approximation; the projectile COUNT (calc1) is faithful.
-    const MISSILE_FAN_SPACING: i32 = 3;
+    // Keep the inner pair of an even fan within one collision cell of the aim point.
+    const MISSILE_FAN_SPACING: i32 = 2;
 
     /// If monster `m` has a castable damaging skill (from its MonStats Skill1..8) and `t` is within
     /// cast range, cast it through the generic lib path and apply the outcome — spawn its missile
@@ -6504,10 +6616,12 @@ pub const GameInstance = struct {
                 if (m.isPet() or !sim.select.isMonsterEnemy(t)) return false;
                 return self.monsterCurse(ls, t, cast_id, @max(1, lvl));
             }
-            // Monster missile-RING skills (srvdofunc 99 = FireMissileRing8Dir, 106 = ring-on-target):
-            // fire the srvmissilea in 8 directions from the caster; faction targeting lands them on the
-            // player + pets (the recon's optional second inner ring is a refinement).
-            if (csd.doFunc() == .fire_missile_ring8_dir or csd.doFunc() == .fire_missile_ring_on_target) {
+            if (csd.doFunc() == .nova_frost_nova and csd.dmg.etype != .none)
+                return self.launchWave(ls, m, t, cast_id, lvl, mc.book, 64) != null;
+            if (csd.doFunc() == .fire_missile_ring_on_target)
+                return self.launchWave(ls, m, t, cast_id, lvl, mc.book, 8) != null;
+            // Stationary poison clouds retain their timed overlap behavior.
+            if (csd.doFunc() == .fire_missile_ring8_dir) {
                 var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
                 const cst = monsterSpell(m, sim.skill.castElemental(&self.skills.?, mc.book, cast_id, lvl, &syn));
                 var ring: [8]sim.Missile = undefined;
@@ -6518,7 +6632,7 @@ pub const GameInstance = struct {
                     x.guid = self.allocGuid();
                     ls.missiles.append(self.gpa, x) catch {};
                 }
-                return true;
+                return n != 0;
             }
             if (csd.kind() == .direct) {
                 var tgts: std.ArrayListUnmanaged(*sim.Unit) = .empty;
@@ -6542,10 +6656,10 @@ pub const GameInstance = struct {
         bolt.guid = self.allocGuid();
         bolt.setAllegiance(m, t);
         if (m.isPet()) bolt.owner_id = m.owner_id;
-        if (bolt.elem_cast != null and bolt.collide_kill and !bolt.pierce and bolt.collide_type != 0 and bolt.vel > 1) {
-            bolt.flight = .{ .spell_hostile = !m.isPet() };
-            bolt.range_left = @max(1, @divTrunc(bolt.range_left, sim.missile.RANGE_SCALE));
-            bolt.collide_radius = 1;
+        if (self.missile_data.?.byId(bolt.id)) |md| {
+            if (md.vel > 1 and md.collide_type != 0 and (md.srv_do_func == 1 or (md.collide_kill and !md.pierce))) {
+                if (!self.spellFlight(ls, &bolt, md, !m.isPet(), cast_id, mc.book)) return false;
+            }
         }
         ls.missiles.append(self.gpa, bolt) catch return false;
         return true;
@@ -13758,9 +13872,13 @@ test "curse targeting, resistance to replacement, Terror and Taunt" {
     a.set(.level, 12);
     c.learned.?.set(130, 1);
     gi.castSkill(&c, &ls, 130, .{});
+    for (0..12) |_| gi.stepMissiles(&ls);
     try std.testing.expect(a.influence == null);
     c.learned.?.set(130, 2);
     gi.castSkill(&c, &ls, 130, .{});
+    try std.testing.expect(a.influence == null);
+    try std.testing.expectEqual(14, ls.missiles.items[0].vel);
+    for (0..2) |_| gi.stepMissiles(&ls);
     try std.testing.expectEqual(29, a.influence.?.retreat);
     gi.tick_count += 100;
     gi.aiThinkMonster(&ls, 2);
@@ -13906,4 +14024,112 @@ test "Grim Ward consumes one corpse, catches later arrivals and expires" {
     gi.tick_count = 1000;
     gi.tickWards(&ls);
     try std.testing.expectEqual(0, ls.wards.items.len);
+}
+
+test "overlapping Novas cross cells once per cast, respect walls, resistance and range" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    for (0..64) |y| lv.cells[y * 64 + 25] = pf.Colbit.wall;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 30, 30, 500));
+    for ([_]i32{ 32, 42, 42, 20, 54, 38 }, 2..) |x, i| try ls.units.put(gpa, @intCast(i), testMonster(@intCast(i), x, 30, 500));
+    ls.units.getPtr(1).?.set(.mana, 500);
+    ls.units.getPtr(4).?.set(.lightresist, 50);
+    ls.units.getPtr(7).?.owner_id = 1;
+    c.learned.?.set(48, 5);
+    gi.castSkill(&c, &ls, 48, .{});
+    try std.testing.expectEqual(64, ls.missiles.items.len);
+    _ = gi.launchWave(&ls, ls.units.getPtr(1).?, null, 48, 5, c.learned.?, 64) orelse return error.NoWave;
+    try std.testing.expectEqual(2, ls.waves.items.len);
+    for (ls.missiles.items) |*bolt| bolt.elem_cast = .{ .dmg = .{ .etype = .lightning, .e_min = 20, .e_max = 20, .hit_shift = 8 }, .skill_level = 1 };
+    gi.stepMissiles(&ls);
+    try std.testing.expectEqual(460, ls.units.getPtr(2).?.life());
+    try std.testing.expectEqual(500, ls.units.getPtr(3).?.life());
+    for (0..12) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(460, ls.units.getPtr(2).?.life());
+    try std.testing.expectEqual(460, ls.units.getPtr(3).?.life());
+    try std.testing.expectEqual(480, ls.units.getPtr(4).?.life());
+    for ([_]u32{ 5, 6, 7 }) |id| try std.testing.expectEqual(500, ls.units.getPtr(id).?.life());
+    try std.testing.expectEqual(0, ls.waves.items.len);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+}
+
+test "monster Frost Nova radiates from its source and chills on arrival" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 12, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 1, 10, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 5, 10, 500));
+    const mc = sim.skill.resolveMonsterCaster(&gi.skills.?, &.{.{ .name = "Frost Nova", .mode = "SC", .level = 5 }});
+    try gi.monster_casters.put(gpa, 0, mc);
+    const player = ls.units.getPtr(1).?;
+    try std.testing.expect(gi.tryMonsterCast(&ls, ls.units.getPtr(2).?, player));
+    try std.testing.expectEqual(64, ls.missiles.items.len);
+    gi.stepMissiles(&ls);
+    try std.testing.expectEqual(500, player.life());
+    try std.testing.expect(!ls.chilled.contains(1));
+    for (0..14) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(player.life() < 500 and ls.chilled.contains(1));
+    try std.testing.expectEqual(2, player.last_attacker);
+    try std.testing.expectEqual(500, ls.units.getPtr(3).?.life());
+}
+
+test "spell projectiles travel to impact, pierce packs and splash only nearby enemies" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    for ([_]u16{ 36, 39, 45, 47, 49, 55, 84, 93, 67, 38 }) |id| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level_id = 2;
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+        try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+        try ls.units.put(gpa, 2, testMonster(2, 22, 10, 5000));
+        try ls.units.put(gpa, 3, testMonster(3, 22, 13, 5000));
+        try ls.units.put(gpa, 4, testMonster(4, 30, 10, 5000));
+        try ls.units.put(gpa, 5, testMonster(5, 22, 12, 5000));
+        ls.units.getPtr(1).?.set(.mana, 500);
+        ls.units.getPtr(5).?.owner_id = 1;
+        c.learned.?.set(id, 5);
+        gi.castSkill(&c, &ls, id, .{ .guid = 2 });
+        errdefer std.debug.print("spell {d}, shots {d}, hp {d}/{d}/{d}\n", .{ id, ls.missiles.items.len, ls.units.getPtr(2).?.life(), ls.units.getPtr(3).?.life(), ls.units.getPtr(4).?.life() });
+        try std.testing.expect(ls.missiles.items.len > 0);
+        const shot = ls.missiles.items[0];
+        try std.testing.expect(shot.flight != null);
+        const spread = id == 38 or id == 67;
+        if (spread) try std.testing.expect(ls.missiles.items.len > 1 and shot.vx > 0);
+        const splash = id == 47 or id == 55;
+        const through = id == 49 or id == 84;
+        if (splash) try std.testing.expectEqual(4, shot.flight.?.splash);
+        gi.stepMissiles(&ls);
+        try std.testing.expectEqual(5000, ls.units.getPtr(2).?.life());
+        for (0..40) |_| gi.stepMissiles(&ls);
+        try std.testing.expect(ls.units.getPtr(2).?.life() < 5000);
+        try std.testing.expectEqual(1, ls.units.getPtr(2).?.last_attacker);
+        if (!spread) {
+            try std.testing.expectEqual(splash, ls.units.getPtr(3).?.life() < 5000);
+            try std.testing.expectEqual(through, ls.units.getPtr(4).?.life() < 5000);
+        }
+        try std.testing.expectEqual(5000, ls.units.getPtr(5).?.life());
+        if (id == 39) try std.testing.expect(ls.chilled.contains(2));
+        if (id == 45 or id == 55) try std.testing.expect(ls.frozen.contains(2));
+        if (id == 55) try std.testing.expect(ls.frozen.contains(3));
+    }
 }

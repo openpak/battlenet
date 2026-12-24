@@ -74,6 +74,8 @@ pub const MissileData = struct {
     /// pSrvDoFunc — the server per-frame handler id. 15 = a spread sub-missile EMITTER (Frozen Orb):
     /// every `param1` frames it spawns `sub_missile1` at a ring direction that rotates by `param2`.
     srv_do_func: i32 = 0,
+    hit_func: i32 = 0,
+    hit_param1: i32 = 0,
     param1: i32 = 0,
     param2: i32 = 0,
     /// SubMissile1 — the child a per-frame emitter spawns (Frozen Orb -> frozenorbbolt). Borrows the table.
@@ -126,6 +128,8 @@ pub const Missiles = struct {
                 t.get(row, "HitSubMissile3"), t.get(row, "HitSubMissile4"),
             },
             .srv_do_func = t.getInt(i32, row, "pSrvDoFunc") orelse 0,
+            .hit_func = t.getInt(i32, row, "pSrvHitFunc") orelse 0,
+            .hit_param1 = t.getInt(i32, row, "sHitPar1") orelse 0,
             .param1 = t.getInt(i32, row, "Param1") orelse 0,
             .param2 = t.getInt(i32, row, "Param2") orelse 0,
             .sub_missile1 = t.get(row, "SubMissile1"),
@@ -211,6 +215,7 @@ pub const WeaponFlight = struct {
     check_accuracy: bool = true,
     knockback: bool = false,
     spell_hostile: ?bool = null,
+    splash: i32 = 0,
     params: combat.DamageParams = .{},
     skill: u16 = 0,
     pierce_chance: i32 = 0,
@@ -242,6 +247,7 @@ pub const Missile = struct {
     } = null,
     weapon: ?unit.Weapon = null,
     flight: ?WeaponFlight = null,
+    wave_id: u32 = 0,
     release_group: u32 = 0,
     chain_jumps: u8 = 0,
     chain_radius: u8 = 0,
@@ -366,6 +372,16 @@ pub const Missile = struct {
             self.y = sy + @divTrunc(dy * i + @divTrunc(steps, 2) * std.math.sign(dy), steps);
             if (self.collidesWalls() and ctx.blockedAt(self.x, self.y)) return false;
             if (@hasDecl(@TypeOf(ctx), "travel")) ctx.travel(self);
+            if (self.wave_id != 0) {
+                // target() excludes units already crossed by this cast. Drain
+                // stacked targets before leaving the cell, even at high speed.
+                if (@hasDecl(@TypeOf(ctx), "waveHit")) {
+                    while (ctx.target(self)) |victim| {
+                        if (!ctx.waveHit(self, victim) or self.collide_kill) return false;
+                    }
+                    continue;
+                }
+            }
             if (ctx.target(self)) |victim| {
                 ctx.applyHit(self, victim);
                 if (f.fury_bolt) {

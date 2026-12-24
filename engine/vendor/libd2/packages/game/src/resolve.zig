@@ -180,8 +180,7 @@ pub fn resolve(
     // Fear (Grim Ward, Howl = Nova-do-func with no element): hostiles near the CASTER flee for a while.
     if (sd.doFunc() == .grim_ward or (sd.doFunc() == .nova_frost_nova and sd.dmg.etype == .none)) {
         const lvl = book.get(skill_id);
-        var radius = skills.evalCalc(book, 0, skill_id, lvl, "aurarangecalc");
-        if (radius <= 0) radius = 12; // Howl has no aurarangecalc column
+        const radius = skills.evalCalc(book, 0, skill_id, lvl, "aurarangecalc");
         const howl = sd.doFunc() != .grim_ward;
         const extra = @max(0, @as(i32, lvl) - 1);
         buf[0] = .{ .fear_area = .{
