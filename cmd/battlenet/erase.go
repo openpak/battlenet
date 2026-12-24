@@ -110,7 +110,8 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 		return true
 	})
 
-	// Live state: seats, owned game records, pending joins. Ephemeral, but it names the account.
+	// Match admission lock order while removing seats and reservations.
+	pendingMu.Lock()
 	gameMu.Lock()
 	for key, rec := range gamesByKey {
 		for s := range rec.Seated {
@@ -124,10 +125,10 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 		}
 		if rec.EverSeated && len(rec.Seated) == 0 {
 			delete(gamesByKey, key)
+			removeGameReservationsLocked(rec)
 		}
 	}
 	gameMu.Unlock()
-	pendingMu.Lock()
 	for i := len(pendingJoins) - 1; i >= 0; i-- {
 		if isBN[pendingJoins[i].subject] {
 			removePendingLocked(i)

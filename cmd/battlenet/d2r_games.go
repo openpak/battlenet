@@ -32,16 +32,9 @@ const (
 // its own OpenSSL, trust pinned to a DigiCert bundle in the binary, and expects
 // a Diablo II game server there (server speaks first). Field 2 (port) and
 // field 6 are never read. This service keeps the lobby record and answers the
-// RPCs correctly up to that hand-off; the game server itself does not exist yet.
+// RPCs through the hand-off to the authoritative simulation in d2r_world.go.
 // The "GameMaster / UDP 6112" wording below is the earlier, wrong model and is
 // kept only because the env knobs carry those names.
-//
-// Direct-LAN limitation of this patch: GameJoin returns the creating
-// session's observed IP (or BATTLENET_GAMEMASTER_HOST when that IP is not
-// directly dialable, e.g. behind NAT or in a container) and UDP port 6112
-// (or BATTLENET_GAMEMASTER_PORT). Both consoles must be able to reach that
-// host:port over UDP. No game_proxy relay or NAT traversal is implemented
-// here; peers that cannot punch through will not connect.
 //
 // Request layouts below are the pinned mappings from docs/d2r-protocol.md.
 // GameCreate: {2 string key (lowercased name), 3 string password,
@@ -442,6 +435,8 @@ func seatGame(gameID uint32, subject string) {
 // leaves, the game is closed: removed from the lobby, no longer listed or
 // joinable.
 func leaveGame(gameID uint32, subject string) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
 	gameMu.Lock()
 	defer gameMu.Unlock()
 	for key, rec := range gamesByKey {
@@ -455,6 +450,7 @@ func leaveGame(gameID uint32, subject string) {
 		}
 		if len(rec.Seated) == 0 {
 			delete(gamesByKey, key)
+			removeGameReservationsLocked(rec)
 			log.Printf("GAME %d closed: last player left", gameID)
 		}
 		return
@@ -469,6 +465,8 @@ func leaveGame(gameID uint32, subject string) {
 // listed password game would publish exactly the games meant to be private.
 // Oldest first.
 func listedGames(viewerVersion string) []gameRecord {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
 	gameMu.Lock()
 	defer gameMu.Unlock()
 	now := time.Now()
@@ -476,6 +474,7 @@ func listedGames(viewerVersion string) []gameRecord {
 	for key, rec := range gamesByKey {
 		if !rec.liveLocked(now) {
 			delete(gamesByKey, key)
+			removeGameReservationsLocked(rec)
 			continue
 		}
 		if rec.Password != "" || rec.fullLocked() {
@@ -738,38 +737,13 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			s.remote, redact.Tag(req.Key), rec.ID, rec.Host, rec.Port, rec.MaxPlayers, rec.Password != "", len(body))
 		return body, true
 	case gameJoin:
-		t := loadGameDetailTune()
-		if body, present, ok := tunedGameBody(t.JoinHex, "GameJoin", s.remote); present {
-			if ok {
-				return body, true
-			}
-		}
-		req := parseGameJoin(h.body)
-		if s.subject == "" {
-			log.Printf("D2RSVC %s: GameJoin refused: session has no account", s.remote)
+		body, ok, wait := prepareGameJoin(s, h)
+		if wait != nil && !wait() {
 			return nil, false
 		}
-		rec, ok := lookupGame(req.Key)
-		if !ok {
-			log.Printf("D2RSVC %s: GameJoin %s -> unknown game", s.remote, redact.Tag(req.Key))
-			return nil, false
-		}
-		if !checkGamePassword(rec, req.Password) {
-			log.Printf("D2RSVC %s: GameJoin %s -> password mismatch", s.remote, redact.Tag(req.Key))
-			return nil, false
-		}
-		if gameIsFull(rec) {
-			log.Printf("D2RSVC %s: GameJoin %s -> full (%d players)", s.remote, redact.Tag(req.Key), rec.MaxPlayers)
-			return nil, false
-		}
-		body := gameJoinBody(rec.Host, rec.ID)
-		if !reserveGameJoin(s, req.CharacterID, rec) {
-			return nil, false
-		}
-		log.Printf("D2RSVC %s: GameJoin %s -> host=%s port=%d id=%d diff=%d (%d-byte body)",
-			s.remote, redact.Tag(req.Key), rec.Host, rec.Port, rec.ID, rec.Difficulty, len(body))
-		return body, true
+		return body, ok
 	case gameCreateCan:
+		cancelSessionJoins(s.done)
 		cancelCreatedGame(s)
 		log.Printf("D2RSVC %s: GameCreateCancel acknowledged", s.remote)
 		return []byte{}, true
@@ -1033,4 +1007,41 @@ func gameListBody(games []gameRecord, site string) []byte {
 		out = append(out, pbBytes(3, info)...)
 	}
 	return out
+}
+
+// prepareGameJoin validates the request on the session reader. When wait
+// is non-nil, the reply is provisional until wait returns true.
+func prepareGameJoin(s *gatewaySession, h d2rHeader) ([]byte, bool, func() bool) {
+	t := loadGameDetailTune()
+	if body, present, ok := tunedGameBody(t.JoinHex, "GameJoin", s.remote); present {
+		if ok {
+			return body, true, nil
+		}
+	}
+	req := parseGameJoin(h.body)
+	if s.subject == "" {
+		log.Printf("D2RSVC %s: GameJoin refused: session has no account", s.remote)
+		return nil, false, nil
+	}
+	rec, ok := lookupGame(req.Key)
+	if !ok {
+		log.Printf("D2RSVC %s: GameJoin %s -> unknown game", s.remote, redact.Tag(req.Key))
+		return nil, false, nil
+	}
+	if !checkGamePassword(rec, req.Password) {
+		log.Printf("D2RSVC %s: GameJoin %s -> password mismatch", s.remote, redact.Tag(req.Key))
+		return nil, false, nil
+	}
+	if gameIsFull(rec) {
+		log.Printf("D2RSVC %s: GameJoin %s -> full (%d players)", s.remote, redact.Tag(req.Key), rec.MaxPlayers)
+		return nil, false, nil
+	}
+	body := gameJoinBody(rec.Host, rec.ID)
+	ok, wait := enqueueGameJoin(s, req.CharacterID, rec)
+	if !ok {
+		return nil, false, nil
+	}
+	log.Printf("D2RSVC %s: GameJoin %s reservation host=%s port=%d id=%d diff=%d (%d-byte body)",
+		s.remote, redact.Tag(req.Key), rec.Host, rec.Port, rec.ID, rec.Difficulty, len(body))
+	return body, true, wait
 }

@@ -1,0 +1,202 @@
+package main
+
+import (
+	"bufio"
+	"encoding/binary"
+	"io"
+	"net"
+	"testing"
+	"time"
+)
+
+// Exercise the actual WebSocket reader. A synchronous reservation wait
+// prevents it from observing a close, cancel or replacement request.
+func TestJoinSocketLifecycle(t *testing.T) {
+	for _, mode := range []string{"queued-close", "cancel", "retry", "reauth", "published-close", "promote", "delete", "convert", "expire"} {
+		t.Run(mode, func(t *testing.T) {
+			testGameEnv(t)
+			seedJoinRoster(t, "100", "200")
+			rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "room", MaxPlayers: 3})
+			a := newGatewaySession("proxy")
+			a.subject = "100"
+			if !reserveGameJoin(a, 1, rec) {
+				t.Fatal("host")
+			}
+			defer resetGameRegistry()
+			server, client := net.Pipe()
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); serveGateway(server) }()
+			shutdown := func() {
+				client.Close()
+				select {
+				case <-stopped:
+				case <-time.After(2 * time.Second):
+					t.Fatal("reader stuck behind join")
+				}
+			}
+			defer shutdown()
+			client.SetDeadline(time.Now().Add(4 * time.Second))
+			send := func(b []byte) {
+				t.Helper()
+				if _, err := client.Write(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := bufio.NewReader(client)
+			read := func() d2rHeader {
+				t.Helper()
+				var header [2]byte
+				if _, err := io.ReadFull(r, header[:]); err != nil {
+					t.Fatal(err)
+				}
+				n := int(header[1])
+				if n == 126 {
+					if _, err := io.ReadFull(r, header[:]); err != nil {
+						t.Fatal(err)
+					}
+					n = int(binary.BigEndian.Uint16(header[:]))
+				}
+				b := make([]byte, n)
+				if _, err := io.ReadFull(r, b); err != nil {
+					t.Fatal(err)
+				}
+				h, ok := parseD2RHeader(b)
+				if !ok {
+					t.Fatal("bad RPC")
+				}
+				return h
+			}
+			auth := func(subject string) []byte {
+				return encodeWSFrame(2, d2rRequest(d2rServicesHash, d2rAuthSession, 10, pbBytes(1, []byte(d2rSessionToken(subject)))))
+			}
+			send(append([]byte("GET /OSI/v2/rpc/client HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"), auth("200")...))
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				if line == "\r\n" {
+					break
+				}
+			}
+			for range 5 {
+				read()
+			}
+			join := func(token uint32) {
+				send(encodeWSFrame(2, d2rRequest(gameManagementHash, gameJoin, token, append(pbVarint(1, 2), pbBytes(2, []byte("room"))...))))
+			}
+			join(11)
+			waitForReservations(t, 2)
+			switch mode {
+			case "delete", "convert":
+				method := charDelete
+				if mode == "convert" {
+					method = charConvert
+				}
+				send(encodeWSFrame(2, d2rRequest(characterHash, method, 12, pbVarint(1, 2))))
+				for range 2 {
+					if h := read(); len(h.body) > 0 {
+						t.Fatal("obsolete character admitted")
+					}
+				}
+			case "expire":
+				gameMu.Lock()
+				rec.CreatedAt = time.Now().Add(-staleGameAfter)
+				gameMu.Unlock()
+				listedGames("")
+				if h := read(); h.token != 11 || len(h.body) > 0 {
+					t.Fatal("expired game admitted")
+				}
+				waitForReservations(t, 0)
+				return
+			case "queued-close":
+				shutdown()
+			case "cancel":
+				send(encodeWSFrame(2, d2rRequest(gameManagementHash, gameCreateCan, 12, nil)))
+				seen := map[uint32]bool{}
+				for range 2 {
+					h := read()
+					seen[h.token] = true
+					if len(h.body) != 0 {
+						t.Fatal("advertised cancelled seat")
+					}
+				}
+				if !seen[11] || !seen[12] {
+					t.Fatal("missing response")
+				}
+			case "reauth":
+				send(auth("100"))
+				found := false
+				for range 6 {
+					h := read()
+					if h.method == gameJoin && h.token == 11 && len(h.body) == 0 {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("stale identity")
+				}
+			case "retry", "promote", "published-close":
+				token := uint32(11)
+				if mode == "retry" {
+					token++
+					join(token)
+					if h := read(); h.token != 11 || len(h.body) != 0 {
+						t.Fatal("superseded join")
+					}
+				}
+				if takePendingJoin().subject != "100" {
+					t.Fatal("host displaced")
+				}
+				if h := read(); h.token != token || len(h.body) == 0 {
+					t.Fatal("missing promotion")
+				}
+				if mode == "published-close" {
+					shutdown()
+					if !takePendingJoin().at.IsZero() {
+						t.Fatal("claimed disconnected player")
+					}
+				} else if takePendingJoin().subject != "200" {
+					t.Fatal("guest displaced")
+				}
+				waitForReservations(t, 0)
+				return
+			}
+			waitForReservations(t, 1)
+			if takePendingJoin().subject != "100" {
+				t.Fatal("wrong session cancelled")
+			}
+		})
+	}
+}
+
+func TestLastSeatReleasesQueue(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "100", "200", "300")
+	defer resetGameRegistry()
+	old := mustCreateGame(t, "proxy", gameCreateRequest{Key: "old", MaxPlayers: 3})
+	next := mustCreateGame(t, "proxy", gameCreateRequest{Key: "next", MaxPlayers: 3})
+	seatGame(old.ID, "100")
+	b, c := newGatewaySession("proxy"), newGatewaySession("proxy")
+	b.subject, c.subject = "200", "300"
+	if !reserveGameJoin(b, 2, old) {
+		t.Fatal("guest")
+	}
+	result := make(chan bool, 1)
+	go func() { result <- reserveGameJoin(c, 3, next) }()
+	waitForReservations(t, 2)
+	leaveGame(old.ID, "100")
+	select {
+	case ok := <-result:
+		if !ok || takePendingJoin().record != next {
+			t.Fatal("wrong game")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("closed game blocked unrelated join")
+	}
+}
+
+func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) bool {
+	ok, wait := enqueueGameJoin(s, characterID, rec)
+	return ok && (wait == nil || wait())
+}

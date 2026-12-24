@@ -243,7 +243,12 @@ func handleD2RServices(s *gatewaySession, payload []byte) bool {
 			return false
 		}
 		sessionID := hex.EncodeToString(id)
-		s.subject = authSessionSubject(h.body)
+		subject := authSessionSubject(h.body)
+		if subject != s.subject {
+			cancelSessionJoins(s.done)
+			s.createdGame = nil
+		}
+		s.subject = subject
 		if s.subject == "" {
 			// No account: the session stays up (the title tolerates it) but
 			// owns no characters and cannot create or join games.
@@ -263,7 +268,20 @@ func handleD2RServices(s *gatewaySession, payload []byte) bool {
 			body = b
 		}
 	}
-	if h.service == gameManagementHash {
+	if h.service == gameManagementHash && h.method == gameJoin {
+		reply, _, wait := prepareGameJoin(s, h)
+		if wait != nil {
+			h.body = nil
+			go func() {
+				if !wait() {
+					reply = nil
+				}
+				s.send(d2rResponse(h, reply))
+			}()
+			return true
+		}
+		body = reply
+	} else if h.service == gameManagementHash {
 		if b, ok := handleGameRPC(s, h); ok {
 			body = b
 		}

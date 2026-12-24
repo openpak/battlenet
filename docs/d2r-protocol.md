@@ -1065,6 +1065,28 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Join cancellation in v0.18.24
+
+GameManagement.GameJoin enqueues on the D2R-services reader. A request
+behind another player waits up to eight seconds off the reader so the same
+socket can cancel, retry or close. Responses retain the original RPC token.
+Only the head publishes an endpoint. Its 30-second timer runs even if no
+further requests arrive. GameJoin still returns fields 1, 3 and 4.
+
+A reservation belongs to its requesting services connection. Closing that
+connection, switching accounts or cancelling clears its outstanding request.
+A successful retry replaces a previous request on that connection or for
+that account and character. Removing a character or converting it from Classic
+invalidates outstanding requests using its old state. Closing a game releases
+its queue entries and wakes the next player. These changes do not evict an
+already seated player. The listener also retains frames coalesced with the
+WebSocket upgrade. TestJoinSocketLifecycle exercises admission over the
+gateway socket and TestLastSeatReleasesQueue covers unrelated games.
+
+The 0x6D heartbeat still carries no verified account identifier. A fresh
+connection opened late after a different response is advertised remains
+ambiguous. No ports, deployment settings or storage formats changed.
+
 ### Arreat Summit and town rewards in v0.18.23
 
 In level 120, C2S 0x13 on altar 546 starts one encounter per game.

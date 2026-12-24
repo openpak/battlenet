@@ -13,8 +13,10 @@ import (
 // token, name, game name or address in the log.
 func TestLogsCarryNoPersonalData(t *testing.T) {
 	var out bytes.Buffer
-	log.SetOutput(&out)
+	testGameEnv(t)
+	t.Cleanup(resetGameRegistry)
 	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
 
@@ -33,7 +35,9 @@ func TestLogsCarryNoPersonalData(t *testing.T) {
 	d2rCall(t, s, characterHash, charReadList, nil)
 	createGameAs(t, s, gname, "", 8)
 	d2rCall(t, s, gameManagementHash, gameDetail, pbBytes(1, []byte(gname)))
-	d2rCall(t, s, gameManagementHash, gameJoin, append(pbVarint(1, 1), pbBytes(2, []byte(gname))...))
+	if response := d2rCall(t, s, gameManagementHash, gameJoin, append(pbVarint(1, 1), pbBytes(2, []byte(gname))...)); len(response) == 0 {
+		t.Fatal("missing join response")
+	}
 
 	// The web tier: headers, query and body are tokens in this protocol.
 	req := httptest.NewRequest(http.MethodPost, "/login/check_token?access_token="+query, strings.NewReader(`{"token":"body-token-123"}`))

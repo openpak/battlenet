@@ -152,7 +152,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		id, err := r.ReadByte()
 		if err != nil {
-			log.Printf("D2GS %s closed: %v", remote, err)
+			log.Printf("D2GS %s closed: %s", remote, redact.Err(err))
 			return
 		}
 		hdr := make([]byte, 0x19)
@@ -160,7 +160,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		total, need, ok := clientPacketLen(id, hdr)
 		if ok && need > 1 {
 			if _, err := io.ReadFull(r, hdr[1:need]); err != nil {
-				log.Printf("D2GS %s: short header %#x: %v", remote, id, err)
+				log.Printf("D2GS %s: short header %#x: %s", remote, id, redact.Err(err))
 				return
 			}
 			total, need, ok = clientPacketLen(id, hdr)
@@ -177,7 +177,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		pkt := make([]byte, total)
 		copy(pkt, hdr[:need])
 		if _, err := io.ReadFull(r, pkt[need:]); err != nil {
-			log.Printf("D2GS %s: short packet %#x: %v", remote, id, err)
+			log.Printf("D2GS %s: short packet %#x: %s", remote, id, redact.Err(err))
 			return
 		}
 		worldsMu.Lock()
@@ -418,6 +418,8 @@ func npcDialog(npcID uint32, quests [96]byte) []byte {
 
 type pendingJoin struct {
 	record     *gameRecord
+	owner      <-chan struct{} // services connection that requested the seat
+	expiry     *time.Timer
 	wake       chan struct{} // only the head can publish a GameJoin response
 	name       string
 	class      byte
@@ -460,25 +462,62 @@ func newPendingJoin(subject string, characterID uint64, gameID uint32, difficult
 	return j
 }
 
-// Only the first reservation is advertised. The game socket's heartbeat
-// carries no account ID, so two outstanding responses would be ambiguous.
-func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) bool {
+// The heartbeat has no account ID. Advertise only the head of the queue.
+// Enqueue synchronously to preserve request order. Only the wait for an
+// earlier dial runs off the services reader, which must keep reading cancels.
+func enqueueGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) (bool, func() bool) {
 	j := newPendingJoin(s.subject, characterID, rec.ID, byte(rec.Difficulty))
 	if j.char.ID == 0 || j.char.fallen() || rec.Difficulty > 2 || (s.gameVersion != "" && rec.Version != "" && s.gameVersion != rec.Version) {
-		return false
+		return false, nil
 	}
 	j.record = rec
+	j.owner = s.done
 	j.wake = make(chan struct{}, 1)
 	j.at = time.Time{}
 	deadline := time.Now().Add(8 * time.Second)
 	pendingMu.Lock()
-	for i, old := range pendingJoins {
-		if old.subject == j.subject && old.charID == characterID {
+	for i := len(pendingJoins) - 1; i >= 0; i-- {
+		old := pendingJoins[i]
+		if (j.owner != nil && old.owner == j.owner) || (old.subject == j.subject && old.charID == characterID) {
 			removePendingLocked(i)
-			break
 		}
 	}
 	pendingJoins = append(pendingJoins, j)
+	first := len(pendingJoins) == 1
+	pendingMu.Unlock()
+	wait := func() bool { return awaitGameJoin(j, deadline) }
+	if first {
+		return wait(), nil
+	}
+	return true, wait
+}
+
+func cancelSessionJoins(done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	for i := len(pendingJoins) - 1; i >= 0; i-- {
+		if pendingJoins[i].owner == done {
+			removePendingLocked(i)
+		}
+	}
+}
+
+func cancelCharacterJoins(subject string, id uint64, classicOnly bool) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	for i := len(pendingJoins) - 1; i >= 0; i-- {
+		j := pendingJoins[i]
+		if j.subject == subject && j.charID == id && (!classicOnly || j.edition == 1) {
+			removePendingLocked(i)
+		}
+	}
+}
+
+func awaitGameJoin(j pendingJoin, deadline time.Time) bool {
+	pendingMu.Lock()
 	for {
 		now := time.Now()
 		if len(pendingJoins) > 0 && !pendingJoins[0].at.IsZero() && !now.Before(pendingJoins[0].at.Add(pendingJoinTTL)) {
@@ -497,7 +536,7 @@ func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) boo
 		}
 		cancelled := !now.Before(deadline)
 		select {
-		case <-s.done:
+		case <-j.owner:
 			cancelled = true
 		default:
 		}
@@ -505,6 +544,14 @@ func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) boo
 			ok := !cancelled && canSeatReservation(j, false)
 			if ok {
 				pendingJoins[0].at = now
+				wake := j.wake
+				pendingJoins[0].expiry = time.AfterFunc(pendingJoinTTL, func() {
+					pendingMu.Lock()
+					defer pendingMu.Unlock()
+					if len(pendingJoins) > 0 && pendingJoins[0].wake == wake {
+						removePendingLocked(0)
+					}
+				})
 			} else {
 				removePendingLocked(index)
 			}
@@ -520,7 +567,7 @@ func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) boo
 		select {
 		case <-j.wake:
 		case <-timer.C:
-		case <-s.done:
+		case <-j.owner:
 		}
 		timer.Stop()
 		pendingMu.Lock()
@@ -533,6 +580,9 @@ func removePendingLocked(i int) {
 		case j.wake <- struct{}{}:
 		default:
 		}
+	}
+	if timer := pendingJoins[i].expiry; timer != nil {
+		timer.Stop()
 	}
 	notify(pendingJoins[i])
 	copy(pendingJoins[i:], pendingJoins[i+1:])
@@ -561,6 +611,11 @@ func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 		return pendingJoin{}
 	}
 	removePendingLocked(0)
+	select {
+	case <-j.owner:
+		return pendingJoin{}
+	default:
+	}
 	if !time.Now().Before(j.at.Add(pendingJoinTTL)) || !canSeatReservation(j, true) {
 		return pendingJoin{}
 	}

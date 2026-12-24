@@ -3,6 +3,13 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.24 — 2026-12-24
+
+- Keep the lobby responsive while a join waits for another player. Release
+  abandoned reservations on disconnect, account change, cancellation,
+  character changes, game closure and timeout.
+- Preserve the first request when it arrives with the WebSocket upgrade.
+
 ## v0.18.23 — 2026-12-24
 
 - Start the Ancients at the altar, reset unfinished fights on a new portal

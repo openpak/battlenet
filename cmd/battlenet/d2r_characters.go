@@ -1032,6 +1032,9 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		removed, count := false, 0
 		if s.subject != "" {
 			removed, count = removeCharacter(s.subject, id)
+			if removed {
+				cancelCharacterJoins(s.subject, id, false)
+			}
 		}
 		log.Printf("D2RSVC %s: DeleteCharacter id=%d removed=%v (%d on this account's roster)",
 			s.remote, id, removed, count)
@@ -1041,6 +1044,9 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		converted := false
 		if s.subject != "" {
 			converted = convertCharacterToExpansion(s.subject, id)
+			if converted {
+				cancelCharacterJoins(s.subject, id, true)
+			}
 		}
 		log.Printf("D2RSVC %s: ConvertCharacter id=%d converted=%v", s.remote, id, converted)
 		return []byte{}, true

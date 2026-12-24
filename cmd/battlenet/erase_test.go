@@ -21,6 +21,8 @@ const (
 
 func eraseFixture(t *testing.T) fakeLinks {
 	t.Helper()
+	resetGameRegistry()
+	t.Cleanup(resetGameRegistry)
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	rewardsDB = nil
 	resetCharacters()
@@ -62,7 +64,9 @@ func TestEraseAccountOnlyThatAccount(t *testing.T) {
 	}
 }
 
-func contains(b []byte, s string) bool { return len(s) > 0 && string(b) != "" && indexOf(string(b), s) >= 0 }
+func contains(b []byte, s string) bool {
+	return len(s) > 0 && string(b) != "" && indexOf(string(b), s) >= 0
+}
 
 func indexOf(h, n string) int {
 	for i := 0; i+len(n) <= len(h); i++ {

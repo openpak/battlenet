@@ -382,6 +382,7 @@ func gatewaySink(ctx context.Context, addr string) {
 func serveGateway(c net.Conn) {
 	ses := newGatewaySession(c.RemoteAddr().String())
 	defer c.Close()
+	defer cancelSessionJoins(ses.done)
 	defer close(ses.done)
 	remote := ses.remote
 	sinkTrace := env("BATTLENET_SINK_TRACE", "") != ""
@@ -402,6 +403,7 @@ func serveGateway(c net.Conn) {
 				// here, at the single point every native write funnels through.
 				if _, err := c.Write(encodeWSFrame(2, frame)); err != nil {
 					log.Printf("GATEWAY %s write: %s", ses.remote, redact.Err(err))
+					_ = c.Close()
 					return
 				}
 			}
@@ -426,6 +428,7 @@ func serveGateway(c net.Conn) {
 			return
 		}
 	}
+	request, first, _ := bytes.Cut(request, []byte("\r\n\r\n"))
 	// Only the request line: the headers can carry cookies and tokens.
 	log.Printf("GATEWAY %s upgrade request: %s", remote, bytes.SplitN(request, []byte("\r\n"), 2)[0])
 
@@ -464,10 +467,18 @@ func serveGateway(c net.Conn) {
 	// Header + message. ConnectionService.Connect (service 0, method 1) is
 	// answered so the client proceeds to its next request — each new frame is
 	// the next protocol capture.
+	// A client may send its first frame in the same read as the upgrade.
 	var pending []byte
 	for {
 		c.SetReadDeadline(time.Now().Add(120 * time.Second))
-		n, err := c.Read(buf)
+		var n int
+		var err error
+		if len(first) > 0 {
+			n = copy(buf, first)
+			first = first[n:]
+		} else {
+			n, err = c.Read(buf)
+		}
 		if n > 0 {
 			if sinkTrace {
 				if traceBodies && !bytes.Contains(buf[:n], []byte("eyJ")) {
@@ -556,7 +567,7 @@ func serveGateway(c net.Conn) {
 			}
 		}
 		if err != nil {
-			log.Printf("GATEWAY %s closed (%v)", remote, err)
+			log.Printf("GATEWAY %s closed (%s)", remote, redact.Err(err))
 			return
 		}
 	}
