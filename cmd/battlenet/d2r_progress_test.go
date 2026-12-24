@@ -778,3 +778,94 @@ func TestPotionRecovery(t *testing.T) {
 		engineTickAll(555)
 	}
 }
+
+func TestWornIdentity(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Ward", Level: 60, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 1}, {Code: "hp1", X: 3, Quality: 2, ItemLevel: 1}, {Code: "ba1", X: 4, Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if len(ids) != 3 {
+		t.Fatal(ids)
+	}
+	send := func(op byte, words ...uint32) {
+		t.Helper()
+		cmd := translateC2SUPDTo114d(goldRequest(op, words...))
+		if cmd == nil {
+			t.Fatal("packet")
+		}
+		engineClientCmd(555, 1, cmd)
+	}
+	check := func(worn bool) {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != 3 {
+			t.Fatal("gear lost")
+		}
+		for _, it := range items {
+			if (it.Container == 1) != (worn && it.Code == "cap") || it.Container == 1 && it.BodyLoc != 1 {
+				t.Fatalf("unexpected gear %s %d", it.Code, it.BodyLoc)
+			}
+		}
+	}
+	for _, op := range []byte{0x1a, 0x1c} {
+		if translateC2SUPDTo114d(goldRequest(op, ids[0], 257)) != nil {
+			t.Fatal("truncated slot")
+		}
+	}
+	send(0x58, ids[0], 0, 0, 0, 7)
+	before, _, ok := engineQueryState(555, 1)
+	if !ok || len(before) != 3 || before[0].X != 0 {
+		t.Fatal("stale quick unequip moved backpack item")
+	}
+	send(0x1a, ids[0], 3)
+	send(0x1a, ids[1], 1)
+	send(0x1a, ids[2], 1)
+	check(false)
+	send(0x1a, ids[0], 1)
+	send(0x1c, ids[1], 1)
+	check(true)
+	send(0x1c, ids[0], 1)
+	check(false)
+	send(0x1a, ids[0], 1)
+	send(0x1c, ^uint32(0), 1)
+	check(false)
+}
+
+func TestStorageCursor(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Bag", Level: 12, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "box", Quality: 2, ItemLevel: 1}, {Code: "rin", Quality: 2, ItemLevel: 1, Container: 3}, {Code: "amu", Quality: 2, ItemLevel: 1, Container: 4}}, nil) {
+		t.Fatal("load")
+	}
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[8:])+1, binary.LittleEndian.Uint16(b[10:]))
+		}
+		if b[0] == 0x9d && b[1] == 4 && readBitsLE(b[13:], 57, 3) > 1 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatal(ids)
+	}
+	for i, id := range ids {
+		engineClientCmd(555, 1, selectItemDrop(id))
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, id, 0, 0, 0)))
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != 3-i {
+			t.Fatal("lost reserved item")
+		}
+		engineClientCmd(555, 1, selectItemDrop(id))
+		engineClientCmd(555, 1, selectItemDrop(id))
+		items, _, ok = engineQueryState(555, 1)
+		if !ok || len(items) != 2-i {
+			t.Fatal("failed storage drop")
+		}
+	}
+}

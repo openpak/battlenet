@@ -868,8 +868,7 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 - **Controller equipment** uses 0x56 for quick equip and 0x58 for quick unequip.
   At 0x3bc638 the Switch sender writes the item GUID at +1 and packed x/y at
-  +17. The gateway translates unequip to 0x18 with inventory coordinates.
-  The engine uses the GUID to locate equipment. 0x43 dispatches by unit type.
+  +17. The host checks the worn GUID before converting to 0x18 with inventory coordinates. 0x43 dispatches by unit type.
 - **Multi-act Waypoint tabs (`S2C 0x28`):** D2R's Waypoint UI gates Act II–V tabs on quest
   completion state delivered by `S2C 0x28` (`QuestUpdate`, 103 B) rather than `0x52` alone.
   Sending `0x28` alongside `0x52` in `engineJoinBurst`, `joinBurst`, and `dispatchEngineLevelRooms`
@@ -1065,6 +1064,28 @@ quest. A full inventory leaves the chest available for another attempt.
 Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
+### Optional logon and equipment in v0.18.14
+
+For an optional 85-byte 0x68 logon, require a nonempty NUL-terminated
+name in bytes 24–84 matching the advertised character. Check under the
+reservation lock before consuming the seat. A mismatched or truncated
+connection leaves the queue intact. A matching name cannot authenticate
+a player. Heartbeat-only openings still lack an identity.
+
+The 0x1C sender at 0x3bbe08 loads the all-ones sentinel (`08008012`).
+At 0x3bbe1c and 0x3bbe20 (`481100b8 5b5100b8`) it stores that value
+at +1 and a slot at +5. Keep the 9-byte form until the host checks the
+slot. Allow the sentinel and reject other values unless they match the
+worn GUID. At 0x3bc614 (`681100b8`) and 0x3bc634 (`691101b8`), 0x58
+stores the GUID at +1 and packed destination at +17. Only a currently
+equipped GUID can reach the movement path. Hosted equip checks Body,
+BodyLoc1, BodyLoc2 and Class from ItemTypes before displacing gear.
+
+0x19 reserves an owned item in the backpack, Cube or nearby personal
+stash. Keep its original grid cells until placement or drop succeeds.
+A short 0x17 can release a storage item only with the same cursor GUID.
+The separate 0x5C controller path still checks the source page and cell.
+
 ### NPC travel in v0.18.13
 
 The Switch calls 0x4320d0 to close the NPC dialog with 0x30, then

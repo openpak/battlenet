@@ -1994,11 +1994,15 @@ pub const GameInstance = struct {
                 // Reserve the original cells until placement succeeds. Disconnects restore the item.
                 const guid = std.mem.readInt(u32, buf[1..5], .little);
                 if (c.cursor != null) return n;
-                for (c.inventory.items) |si| {
-                    if (si.guid != guid) continue;
-                    c.cursor = guid;
-                    self.emitOwnedItem(c, 0x05, &si, 4, 0, 0);
-                    break;
+                for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }, [_]u8{ 1, 4, 5 }) |grid, page| {
+                    if (page == 5 and !nearStash(ls, actor)) continue;
+                    if (page == 4 and !c.hasCube()) continue;
+                    for (grid) |si| {
+                        if (si.guid != guid) continue;
+                        c.cursor = guid;
+                        self.emitOwnedItemPage(c, 0x05, &si, 4, 0, 0, page);
+                        return n;
+                    }
                 }
             },
             .swap_body => {
@@ -5186,6 +5190,22 @@ pub const GameInstance = struct {
         }
         const i = idx orelse return false;
         if (slot == 0 or slot > 12 or std.mem.eql(u8, c.inventory.items[i].code[0..3], "box")) return false;
+        if (c.cursor != null and c.cursor != guid) return false;
+        if (c.learned != null) {
+            self.ensureItemTables() catch return false;
+            const tables = &self.item_tables.?;
+            const ref = tables.itemRef(std.mem.sliceTo(&c.inventory.items[i].code, 0)) orelse return false;
+            const row = tables.itype_by_code.get(tables.itemTable(ref.table).str(ref.row, "type")) orelse return false;
+            const types = &tables.item_types;
+            const locs = [_][]const u8{ "", "head", "neck", "tors", "rarm", "larm", "rrin", "lrin", "belt", "feet", "glov", "rarm", "larm" };
+            if (types.int(row, "Body") == 0 or (!std.mem.eql(u8, types.str(row, "BodyLoc1"), locs[slot]) and !std.mem.eql(u8, types.str(row, "BodyLoc2"), locs[slot]))) return false;
+            const required = types.str(row, "Class");
+            if (required.len != 0) {
+                const player = ls.units.getPtr(c.player_guid) orelse return false;
+                const classes = [_][]const u8{ "ama", "sor", "nec", "pal", "bar", "dru", "ass" };
+                if (player.class_id >= classes.len or !std.mem.eql(u8, classes[player.class_id], required)) return false;
+            }
+        }
         const drop = &c.inventory.items[i].drop;
         if (drop.quality != .invalid) {
             self.ensureItemTables() catch return false;
@@ -5385,6 +5405,7 @@ pub const GameInstance = struct {
     /// Move an owned item between inventory (0), Cube (3) and personal stash
     /// (`container=4`, `page_raw=5`), or reposition it inside the same grid (C2S 0x18 / 0x54).
     pub fn moveItemToBuffer(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, req_x: u8, req_y: u8, container: u32) bool {
+        if (c.cursor != null and c.cursor != guid) return false;
         if (container != 0 and container != 3 and container != 4) return false;
         if (container == 3) {
             if (!c.hasCube()) return false;
@@ -5713,8 +5734,16 @@ pub const GameInstance = struct {
         const id = std.mem.readInt(u32, packet[1..5], .little);
         if (c.cursor != null and c.cursor != id) return;
         // The controller sends the source page and packed position. The
-        // short cursor command can only release an inventory item.
-        const page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
+        // short command may use storage only for the reserved cursor item.
+        var page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
+        if (packet.len == 5 and c.cursor == id) {
+            for (c.cube.items) |it| {
+                if (it.guid == id) page = 3;
+            }
+            for (c.stash.items) |it| {
+                if (it.guid == id) page = 4;
+            }
+        }
         const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
         const grid = switch (page) {
             0 => &c.inventory,
@@ -6607,6 +6636,17 @@ pub const GameInstance = struct {
         self.setGold(c, p, @max(0, carried - cost));
     }
 
+    fn nearStash(ls: *LevelState, p: *const sim.Unit) bool {
+        if (!isTownLevelId(ls.level_id)) return false;
+        for (ls.objects.items) |o| {
+            if (o.class_id != 267) continue;
+            const dx: i64 = p.x - o.x;
+            const dy: i64 = p.y - o.y;
+            if (dx * dx + dy * dy <= OBJECT_INTERACT_RANGE * OBJECT_INTERACT_RANGE and ls.hasLineOfSight(p.x, p.y, o.x, o.y)) return true;
+        }
+        return false;
+    }
+
     pub fn goldCommand(self: *GameInstance, c: *Client, cmd: []const u8) void {
         const ls = self.levels.get(c.level_id) orelse return;
         const p = ls.units.getPtr(c.player_guid) orelse return;
@@ -6624,12 +6664,7 @@ pub const GameInstance = struct {
         if (std.mem.readInt(u32, cmd[1..5], .little) != c.player_guid or
             std.mem.readInt(u32, cmd[5..9], .little) != c.stash_gold or
             std.mem.readInt(u32, cmd[9..13], .little) != carried) return;
-        for (ls.objects.items) |o| {
-            if (o.class_id != 267) continue;
-            const dx: i64 = p.x - o.x;
-            const dy: i64 = p.y - o.y;
-            if (dx * dx + dy * dy <= OBJECT_INTERACT_RANGE * OBJECT_INTERACT_RANGE and ls.hasLineOfSight(p.x, p.y, o.x, o.y)) break;
-        } else return;
+        if (!nearStash(ls, p)) return;
         const encoded: i64 = std.mem.readInt(i32, cmd[13..17], .little);
         const delta = if (encoded < 0) encoded else encoded + 1;
         const next_gold = @as(i64, carried) + delta;

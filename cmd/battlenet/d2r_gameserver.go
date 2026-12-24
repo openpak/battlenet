@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -106,10 +107,20 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	if err != nil || header[offset] != 0x6d {
 		return
 	}
-	if _, err := r.Peek(offset + clientPacketSizes[0x6d]); err != nil {
+	opening, err := r.Peek(offset + clientPacketSizes[0x6d])
+	if err != nil {
 		return
 	}
-	join := takePendingJoinAt(accepted)
+	var name string
+	if offset != 0 {
+		field := opening[24:offset]
+		end := bytes.IndexByte(field, 0)
+		if end <= 0 {
+			return
+		}
+		name = string(field[:end])
+	}
+	join := claimPendingJoin(accepted, name)
 	if join.at.IsZero() {
 		return
 	}
@@ -231,7 +242,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 					engineClientCmd(player.world.gameID, player.connID, raw)
 					switch raw[0] {
-					case 0x1d, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x32, 0x33, 0x35, 0x36, 0x62:
+					case 0x1d, 0x58, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x32, 0x33, 0x35, 0x36, 0x62:
 						if snap, items, merc, ok := d2Engine.checkpoint(player.world.gameID, player.connID, false); ok {
 							worldsMu.Lock()
 							player.char.Items = items
@@ -533,6 +544,10 @@ func removePendingLocked(i int) {
 }
 
 func takePendingJoinAt(accepted time.Time) pendingJoin {
+	return claimPendingJoin(accepted, "")
+}
+
+func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
 	if len(pendingJoins) == 0 {
@@ -541,7 +556,8 @@ func takePendingJoinAt(accepted time.Time) pendingJoin {
 	j := pendingJoins[0]
 	// A socket already open before a reservation was advertised can never
 	// consume it, even if its heartbeat finishes after another socket's.
-	if j.at.IsZero() || accepted.Before(j.at) {
+	// An optional logon can disprove a match. It cannot prove ownership.
+	if j.at.IsZero() || accepted.Before(j.at) || (name != "" && name != j.name) {
 		return pendingJoin{}
 	}
 	removePendingLocked(0)

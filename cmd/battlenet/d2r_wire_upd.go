@@ -712,42 +712,31 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		binary.LittleEndian.PutUint32(out[1:5], 2) // object
 		copy(out[5:9], pkt[1:5])
 		return out
-	case 0x1A: // EquipItem (9B -> 9B: [1A | u32 itemId | u8 bodyLoc | 0 0 0])
-		if len(pkt) < 9 {
-			return nil
-		}
-		return append([]byte(nil), pkt[:9]...)
+
 	case 0x56: // Controller Quick-Equip (21B UPD: [56 | u32 itemId@1 | u32 src@5 | u32 page@9 | u32 xy@13 | u32 bodyLoc@17] -> 9B 1.14d 0x1A)
 		if len(pkt) < 21 {
 			return nil
 		}
-		bodyLoc := pkt[17]
+		bodyLoc := binary.LittleEndian.Uint32(pkt[17:])
 		if bodyLoc == 0 || bodyLoc > 12 {
 			return nil
 		}
 		out := make([]byte, 9)
 		out[0] = 0x1A
 		copy(out[1:5], pkt[1:5]) // itemId
-		out[5] = bodyLoc
+		out[5] = byte(bodyLoc)
 		return out
-	case 0x58: // Quick unequip identifies the worn item and packs destination coordinates at +17.
-		if len(pkt) < 21 || binary.LittleEndian.Uint32(pkt[1:]) == 0 {
+	case 0x58, 0x1C, 0x1A: // Keep the item identity until the engine can check the worn slot.
+		if len(pkt) != clientPacketSizes[pkt[0]] || binary.LittleEndian.Uint32(pkt[1:]) == 0 {
 			return nil
 		}
-		out := make([]byte, 17)
-		out[0] = 0x18
-		copy(out[1:5], pkt[1:5])
-		copy(out[5:7], pkt[17:19])
-		copy(out[9:11], pkt[19:21])
-		return out
-	case 0x1C: // UnequipItem (9B UPD: [1C | u32 itemId@1 | u32 bodyLoc@5] -> 3B 1.14d: [1C | u16 bodyLoc])
-		if len(pkt) >= 7 {
-			return []byte{0x1C, pkt[5], pkt[6]}
+		if pkt[0] != 0x58 {
+			slot := binary.LittleEndian.Uint32(pkt[5:])
+			if slot == 0 || slot > 12 {
+				return nil
+			}
 		}
-		if len(pkt) < 3 {
-			return nil
-		}
-		return []byte{0x1C, pkt[1], pkt[2]}
+		return pkt
 	case 0x3C: // SelectSkill (9B -> 9B)
 		if len(pkt) < 9 {
 			return nil

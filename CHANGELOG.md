@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.14 — 2026-12-24
+
+- Preserve pending joins when an optional character logon names someone else.
+- Validate equipment slots and class restrictions and reject stale unequip requests.
+- Support cursor selection and drops from the Cube and nearby personal stash.
+
 ## v0.18.13 — 2026-12-23
 
 - Enable travel with Warriv, Meshif and Tyrael after closing their dialogs.

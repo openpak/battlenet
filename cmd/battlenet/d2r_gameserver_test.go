@@ -43,7 +43,16 @@ func TestInterruptedHandshakePreservesJoin(t *testing.T) {
 	defer func() { pendingMu.Lock(); pendingJoins = saved; pendingMu.Unlock() }()
 	seedJoinRoster(t, "partial")
 	rememberPendingJoin("partial", 1, 7, 0)
-	for _, packet := range [][]byte{nil, []byte("GET / HTTP/1.1"), {0x6d, 1}, append(append([]byte{0x68}, make([]byte, 84)...), 0x6d)} {
+	wrong := make([]byte, 98)
+	wrong[0], wrong[85] = 0x68, 0x6d
+	copy(wrong[24:], "Another")
+	empty := append([]byte(nil), wrong...)
+	clear(empty[24:85])
+	unterminated := append([]byte(nil), wrong...)
+	for i := 24; i < 85; i++ {
+		unterminated[i] = 'X'
+	}
+	for _, packet := range [][]byte{wrong, empty, unterminated, nil, []byte("GET / HTTP/1.1"), {0x6d, 1}, append(append([]byte{0x68}, make([]byte, 84)...), 0x6d)} {
 		server, client := net.Pipe()
 		done := make(chan struct{})
 		go func() { defer close(done); serveGame(server) }()
@@ -62,7 +71,7 @@ func TestInterruptedHandshakePreservesJoin(t *testing.T) {
 		}
 	}
 	if j := takePendingJoin(); j.gameID != 7 {
-		t.Fatal("incomplete connection consumed a queued join")
+		t.Fatal("invalid connection consumed a queued join")
 	}
 }
 

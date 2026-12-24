@@ -355,17 +355,17 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 		t.Fatalf("0x1A translate got %x", gotEq)
 	}
 
-	// 0x1C UnequipItem (9B UPD: [1C | u32 itemId@1 | u32 bodyLoc@5] -> 3B 1.14d: [1C | u16 bodyLoc])
+	// 0x1C UnequipItem (9B UPD: [1C | u32 itemId@1 | u32 bodyLoc@5], preserved until the slot check)
 	ue := make([]byte, 9)
 	ue[0] = 0x1C
 	binary.LittleEndian.PutUint32(ue[1:5], 0x1234)
 	binary.LittleEndian.PutUint32(ue[5:9], 4)
 	gotUe := translateC2SUPDTo114d(ue)
-	if len(gotUe) != 3 || gotUe[0] != 0x1C || binary.LittleEndian.Uint16(gotUe[1:3]) != 4 {
+	if !bytes.Equal(gotUe, ue) {
 		t.Fatalf("0x1C translate got %x", gotUe)
 	}
 
-	// 0x56 Controller Quick-Equip (21B UPD -> 9B 1.14d 0x1A) & 0x58 Controller Quick-Unequip (21B -> 17B 0x18)
+	// 0x56 Controller Quick-Equip (21B UPD -> 9B 1.14d 0x1A) & 0x58 Controller Quick-Unequip (21B hosted)
 	c56 := make([]byte, 21)
 	c56[0] = 0x56
 	binary.LittleEndian.PutUint32(c56[1:5], 0x2d1)
@@ -380,7 +380,7 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	binary.LittleEndian.PutUint32(c58[9:13], 4) // RightArm
 	c58[17], c58[19] = 7, 2
 	got58 := translateC2SUPDTo114d(c58)
-	if len(got58) != 17 || got58[0] != 0x18 || binary.LittleEndian.Uint32(got58[1:]) != 0x2d1 || got58[5] != 7 || got58[9] != 2 {
+	if !bytes.Equal(got58, c58) {
 		t.Fatalf("0x58 quick-unequip translate got %x", got58)
 	}
 

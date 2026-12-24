@@ -907,6 +907,27 @@ pub fn main() !void {
                             hg.gi.npcTravel(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x2e) {
                             hg.gi.questService(hc.client, cmd_bytes);
+                        } else if (cmd_bytes[0] == 0x1c and cmd_bytes.len == 9) {
+                            const slot = std.mem.readInt(u32, cmd_bytes[5..9], .little);
+                            if (slot == 0 or slot > 12) continue;
+                            const worn = hc.client.equipped.get(@intCast(slot)) orelse continue;
+                            const id = std.mem.readInt(u32, cmd_bytes[1..5], .little);
+                            if (id != 0xffffffff and worn.guid != id) continue;
+                            _ = hg.gi.handleCommand(hc.client, &.{ 0x1c, @intCast(slot), 0 });
+                        } else if (cmd_bytes[0] == 0x58) {
+                            if (cmd_bytes.len != 21) continue;
+                            const id = std.mem.readInt(u32, cmd_bytes[1..5], .little);
+                            var worn = hc.client.equipped.valueIterator();
+                            while (worn.next()) |item| {
+                                if (item.guid != id) continue;
+                                var move: [17]u8 = @splat(0);
+                                move[0] = 0x18;
+                                @memcpy(move[1..5], cmd_bytes[1..5]);
+                                @memcpy(move[5..7], cmd_bytes[17..19]);
+                                @memcpy(move[9..11], cmd_bytes[19..21]);
+                                _ = hg.gi.handleCommand(hc.client, &move);
+                                break;
+                            }
                         } else if (cmd_bytes[0] == 0x1d) {
                             // Validate the requested slot before forwarding the two GUIDs.
                             if (cmd_bytes.len != 13) continue;
