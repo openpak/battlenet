@@ -737,8 +737,8 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			s.remote, redact.Tag(req.Key), rec.ID, rec.Host, rec.Port, rec.MaxPlayers, rec.Password != "", len(body))
 		return body, true
 	case gameJoin:
-		body, ok, wait := prepareGameJoin(s, h)
-		if wait != nil && !wait() {
+		body, ok, admission := prepareGameJoin(s, h)
+		if ok && admission != nil && !admission.admitDirect() {
 			return nil, false
 		}
 		return body, ok
@@ -1009,9 +1009,9 @@ func gameListBody(games []gameRecord, site string) []byte {
 	return out
 }
 
-// prepareGameJoin validates the request on the session reader. When wait
-// is non-nil, the reply is provisional until wait returns true.
-func prepareGameJoin(s *gatewaySession, h d2rHeader) ([]byte, bool, func() bool) {
+// prepareGameJoin validates the request on the session reader. A reservation
+// remains provisional through the final WebSocket write.
+func prepareGameJoin(s *gatewaySession, h d2rHeader) ([]byte, bool, *gameAdmission) {
 	t := loadGameDetailTune()
 	if body, present, ok := tunedGameBody(t.JoinHex, "GameJoin", s.remote); present {
 		if ok {
@@ -1037,11 +1037,11 @@ func prepareGameJoin(s *gatewaySession, h d2rHeader) ([]byte, bool, func() bool)
 		return nil, false, nil
 	}
 	body := gameJoinBody(rec.Host, rec.ID)
-	ok, wait := enqueueGameJoin(s, req.CharacterID, rec)
+	ok, admission := enqueueGameJoin(s, req.CharacterID, rec)
 	if !ok {
 		return nil, false, nil
 	}
 	log.Printf("D2RSVC %s: GameJoin %s reservation host=%s port=%d id=%d diff=%d (%d-byte body)",
 		s.remote, redact.Tag(req.Key), rec.Host, rec.Port, rec.ID, rec.Difficulty, len(body))
-	return body, true, wait
+	return body, true, admission
 }

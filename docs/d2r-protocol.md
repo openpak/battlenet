@@ -481,8 +481,8 @@ diagnostic (0x1685080), not to the join path. Traced end to end (full report wit
 
 - After GameJoin the category-2 update (0x1b8b04) calls `GameConnectionObject` slot 0x20 (0x6b2ed4)
   -> the SDK game-server connection 0x1635958. It builds the endpoint `{host = field 1, port = 443}`:
-  **field 2 (port) and field 6 are never read**, the port is the constant 0x1bb. Field 3 becomes
-  bytes 1-4 of the client's first packet, field 4 (must be non-zero) bytes 5-6. Field 7 is display
+  **field 2 (port) and field 6 are never read**, the port is the constant 0x1bb. The earlier inference that fields 3
+  and 4 identify the first packet is superseded by the v0.18.40 observations below. Field 7 is display
   flags, 8/9 the level range, 5 a display string, 10 unread. No self-host, loopback, STUN, UPnP,
   NAT-punch or game_proxy branch exists on this path; the local connect (slot 0x28) is only reached
   from the offline `.d2s` start (0x28f7d0).
@@ -1944,6 +1944,28 @@ and 13-byte heartbeat even if TCP splits them. Ordinary observed joins
 send the heartbeat alone. No heartbeat field has been verified as a
 character identifier. An old dial beginning after another reservation
 is advertised remains ambiguous.
+
+### Join reply delivery in v0.18.40
+
+GameJoin stays provisional while its WebSocket response is queued or
+partly written. The gateway gives the queue head eight seconds to reach
+the writer and bounds each write to eight seconds. Only a complete local
+write starts the 30-second connection window. This does not confirm
+receipt by the client. A socket accepted earlier cannot claim the seat.
+Cancellation before dispatch produces an empty response for the original
+token. Cancellation during a write cannot recall bytes already sent, but
+a late completion cannot activate a replacement. A failed write releases
+the seat. The gateway holds no reservation lock during network I/O.
+
+In the Switch update, the 0x6D senders store the opcode at 0x2c1198
+(`ea430039`) and 0x2c1db0 (`eaa30139`). Stores at 0x2c1190
+(`e81301b8`) and 0x2c1da8 (`e89306b8`) put a word at +1. Both paths
+shift a counter right by one (`297d0153` at 0x2c11a0 and 0x2c1db8)
+before storing at +5. The +9 stores are at 0x2c119c (`f79301b8`)
+and 0x2c1db4 (`f41307b8`). The optional 0x68 path writes one byte at
++1 (0x2cdb8c, `e8070039`) and clears +4 through +11 (0x2cdba8,
+`ff4300f8`). These observations do not establish a GameJoin ticket
+in a heartbeat. A delayed new dial after publication remains ambiguous.
 
 ### Game admission and process recovery in v0.17.2
 

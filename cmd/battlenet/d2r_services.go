@@ -269,15 +269,21 @@ func handleD2RServices(s *gatewaySession, payload []byte) bool {
 		}
 	}
 	if h.service == gameManagementHash && h.method == gameJoin {
-		reply, _, wait := prepareGameJoin(s, h)
-		if wait != nil {
+		reply, ok, admission := prepareGameJoin(s, h)
+		if ok && admission != nil {
 			h.body = nil
-			go func() {
-				if !wait() {
-					reply = nil
+			send := func() {
+				if admission.wait != nil && !admission.wait() {
+					s.send(d2rResponse(h, nil))
+					return
 				}
-				s.send(d2rResponse(h, reply))
-			}()
+				s.queue(gatewayFrame{opcode: 2, data: d2rResponse(h, reply), admission: admission, cancelled: d2rResponse(h, nil)})
+			}
+			if admission.wait != nil {
+				go send()
+			} else {
+				send()
+			}
 			return true
 		}
 		body = reply

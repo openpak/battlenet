@@ -210,7 +210,7 @@ func TestD2RAuthSessionAndPushes(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		select {
 		case f := <-s.out:
-			frames = append(frames, f)
+			frames = append(frames, f.data)
 		default:
 			t.Fatalf("frame %d missing (got %d)", i, len(frames))
 		}

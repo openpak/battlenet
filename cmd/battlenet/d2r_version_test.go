@@ -143,7 +143,14 @@ func drain(s *gatewaySession) [][]byte {
 	for {
 		select {
 		case f := <-s.out:
-			frames = append(frames, f)
+			if f.admission != nil {
+				if f.admission.beginWrite() {
+					f.admission.finishWrite(true)
+				} else {
+					f.data = f.cancelled
+				}
+			}
+			frames = append(frames, f.data)
 		default:
 			return frames
 		}

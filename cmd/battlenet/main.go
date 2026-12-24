@@ -387,11 +387,17 @@ func serveGateway(c net.Conn) {
 	remote := ses.remote
 	sinkTrace := env("BATTLENET_SINK_TRACE", "") != ""
 	go func() {
+		defer close(ses.writerDone)
 		for {
 			select {
 			case <-ses.done:
 				return
-			case frame := <-ses.out:
+			case msg := <-ses.out:
+				frame := msg.data
+				joining := msg.admission != nil && msg.admission.beginWrite()
+				if msg.admission != nil && !joining {
+					frame = msg.cancelled
+				}
 				if sinkTrace {
 					if traceBodies {
 						log.Printf("SINKTX %s: %x", remote, frame)
@@ -401,7 +407,19 @@ func serveGateway(c net.Conn) {
 				}
 				// frame is the bnet RPC packet; the WebSocket envelope goes on
 				// here, at the single point every native write funnels through.
-				if _, err := c.Write(encodeWSFrame(2, frame)); err != nil {
+				wire := encodeWSFrame(msg.opcode, frame)
+				err := c.SetWriteDeadline(time.Now().Add(8 * time.Second))
+				if err == nil {
+					var n int
+					n, err = c.Write(wire)
+					if err == nil && n != len(wire) {
+						err = io.ErrShortWrite
+					}
+				}
+				if joining {
+					msg.admission.finishWrite(err == nil)
+				}
+				if err != nil {
 					log.Printf("GATEWAY %s write: %s", ses.remote, redact.Err(err))
 					_ = c.Close()
 					return
@@ -500,7 +518,7 @@ func serveGateway(c net.Conn) {
 					log.Printf("GATEWAY %s: close frame", remote)
 					return
 				case 9: // ping
-					c.Write(encodeWSFrame(10, frame.payload))
+					ses.queue(gatewayFrame{opcode: 10, data: bytes.Clone(frame.payload)})
 					log.Printf("GATEWAY %s: ping answered", remote)
 					continue
 				case 2: // binary

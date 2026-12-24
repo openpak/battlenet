@@ -463,10 +463,15 @@ func newPendingJoin(subject string, characterID uint64, gameID uint32, difficult
 	return j
 }
 
-// The heartbeat has no account ID. Advertise only the head of the queue.
+type gameAdmission struct {
+	key  chan struct{}
+	wait func() bool
+}
+
+// The heartbeat has no verified account ID. Advertise only the head of the queue.
 // Enqueue synchronously to preserve request order. Only the wait for an
 // earlier dial runs off the services reader, which must keep reading cancels.
-func enqueueGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) (bool, func() bool) {
+func enqueueGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) (bool, *gameAdmission) {
 	j := newPendingJoin(s.subject, characterID, rec.ID, byte(rec.Difficulty))
 	if j.char.ID == 0 || j.char.fallen() || rec.Difficulty > 2 || (s.gameVersion != "" && rec.Version != "" && s.gameVersion != rec.Version) {
 		return false, nil
@@ -488,9 +493,9 @@ func enqueueGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) (bo
 	pendingMu.Unlock()
 	wait := func() bool { return awaitGameJoin(j, deadline) }
 	if first {
-		return wait(), nil
+		return wait(), &gameAdmission{key: j.wake}
 	}
-	return true, wait
+	return true, &gameAdmission{key: j.wake, wait: wait}
 }
 
 func cancelSessionJoins(done <-chan struct{}) {
@@ -544,15 +549,7 @@ func awaitGameJoin(j pendingJoin, deadline time.Time) bool {
 		if cancelled || index == 0 {
 			ok := !cancelled && canSeatReservation(j, false)
 			if ok {
-				pendingJoins[0].at = now
-				wake := j.wake
-				pendingJoins[0].expiry = time.AfterFunc(pendingJoinTTL, func() {
-					pendingMu.Lock()
-					defer pendingMu.Unlock()
-					if len(pendingJoins) > 0 && pendingJoins[0].wake == wake {
-						removePendingLocked(0)
-					}
-				})
+				armJoinExpiryLocked(8 * time.Second)
 			} else {
 				removePendingLocked(index)
 			}
@@ -573,6 +570,74 @@ func awaitGameJoin(j pendingJoin, deadline time.Time) bool {
 		timer.Stop()
 		pendingMu.Lock()
 	}
+}
+
+// A stopped timer may already be waiting for pendingMu. Match both the
+// reservation and the timer so delivery gets its full connection window.
+func armJoinExpiryLocked(ttl time.Duration) {
+	head := &pendingJoins[0]
+	key := head.wake
+	var timer *time.Timer
+	timer = time.AfterFunc(ttl, func() {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		if len(pendingJoins) > 0 && pendingJoins[0].wake == key && pendingJoins[0].expiry == timer {
+			removePendingLocked(0)
+		}
+	})
+	head.expiry = timer
+}
+
+// Check the exact reservation before writing and again on completion.
+// Never hold the queue lock over socket I/O.
+func (a *gameAdmission) currentLocked() bool {
+	if len(pendingJoins) == 0 || pendingJoins[0].wake != a.key || !pendingJoins[0].at.IsZero() {
+		return false
+	}
+	select {
+	case <-pendingJoins[0].owner:
+		removePendingLocked(0)
+		return false
+	default:
+	}
+	return true
+}
+
+func (a *gameAdmission) beginWrite() bool {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if !a.currentLocked() {
+		return false
+	}
+	head := &pendingJoins[0]
+	if head.expiry == nil {
+		return false
+	}
+	if !head.expiry.Stop() {
+		removePendingLocked(0)
+		return false
+	}
+	head.expiry = nil // the socket write deadline now bounds delivery
+	return true
+}
+
+func (a *gameAdmission) finishWrite(success bool) bool {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if !a.currentLocked() || pendingJoins[0].expiry != nil {
+		return false
+	}
+	if !success {
+		removePendingLocked(0)
+		return false
+	}
+	pendingJoins[0].at = time.Now()
+	armJoinExpiryLocked(pendingJoinTTL)
+	return true
+}
+
+func (a *gameAdmission) admitDirect() bool {
+	return (a.wait == nil || a.wait()) && a.beginWrite() && a.finishWrite(true)
 }
 
 func removePendingLocked(i int) {

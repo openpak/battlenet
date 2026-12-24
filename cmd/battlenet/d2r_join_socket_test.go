@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
@@ -148,8 +149,31 @@ func TestJoinSocketLifecycle(t *testing.T) {
 				if takePendingJoin().subject != "100" {
 					t.Fatal("host displaced")
 				}
+				if mode == "promote" {
+					var first [1]byte
+					if _, err := io.ReadFull(client, first[:]); err != nil {
+						t.Fatal(err)
+					}
+					if !takePendingJoin().at.IsZero() {
+						t.Fatal("claimed before complete join reply")
+					}
+					r = bufio.NewReader(io.MultiReader(bytes.NewReader(first[:]), r))
+				}
 				if h := read(); h.token != token || len(h.body) == 0 {
 					t.Fatal("missing promotion")
+				}
+				deadline := time.Now().Add(time.Second)
+				for {
+					pendingMu.Lock()
+					published := len(pendingJoins) > 0 && !pendingJoins[0].at.IsZero()
+					pendingMu.Unlock()
+					if published {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("reply never published")
+					}
+					time.Sleep(time.Millisecond)
 				}
 				if mode == "published-close" {
 					shutdown()
@@ -197,6 +221,50 @@ func TestLastSeatReleasesQueue(t *testing.T) {
 }
 
 func reserveGameJoin(s *gatewaySession, characterID uint64, rec *gameRecord) bool {
-	ok, wait := enqueueGameJoin(s, characterID, rec)
-	return ok && (wait == nil || wait())
+	ok, admission := enqueueGameJoin(s, characterID, rec)
+	return ok && admission.admitDirect()
+}
+
+func TestJoinReplyReplacement(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "100")
+	defer resetGameRegistry()
+	rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "room", MaxPlayers: 3})
+	s := newGatewaySession("proxy")
+	s.subject = "100"
+	join := func(token uint32) {
+		t.Helper()
+		if !handleD2RServices(s, d2rRequest(gameManagementHash, gameJoin, token, append(pbVarint(1, 1), pbBytes(2, []byte("room"))...))) {
+			t.Fatal("request")
+		}
+	}
+	join(11)
+	join(12)
+	frames := drain(s)
+	if len(frames) != 2 {
+		t.Fatal("missing response")
+	}
+	for i, b := range frames {
+		h, ok := parseD2RHeader(b)
+		if !ok || h.token != uint32(11+i) || (len(h.body) == 0) != (i == 0) {
+			t.Fatal("wrong reply for superseded join")
+		}
+	}
+	if takePendingJoin().record != rec {
+		t.Fatal("retry lost")
+	}
+	join(13)
+	a := (<-s.out).admission
+	if !a.beginWrite() {
+		t.Fatal("write")
+	}
+	join(14)
+	b := (<-s.out).admission
+	if !b.beginWrite() || a.finishWrite(true) || !takePendingJoin().at.IsZero() {
+		t.Fatal("obsolete completion published replacement")
+	}
+	if b.finishWrite(false) {
+		t.Fatal("failed write published")
+	}
+	waitForReservations(t, 0)
 }

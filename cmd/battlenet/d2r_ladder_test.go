@@ -122,7 +122,7 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 	_, _ = addCharacter("1004", d2rCharacter{Name: "NonLadder", Class: 0, Flags: 0x00, Field4: 2})
 
 	// 1. D2R-services GetServerTime & GetLeaderboardIds
-	sess := &gatewaySession{remote: "test", out: make(chan []byte, 8), done: make(chan struct{})}
+	sess := &gatewaySession{remote: "test", out: make(chan gatewayFrame, 8), done: make(chan struct{})}
 	timeBody, ok := handleD2RLeaderboardRPC(sess, d2rHeader{service: d2rLeaderboardHash, method: d2rLeaderboardServerTime})
 	if !ok || len(timeBody) == 0 {
 		t.Fatalf("GetServerTime failed: ok=%v len=%d", ok, len(timeBody))
@@ -134,7 +134,7 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 	pushSeasonInfo(sess)
 	select {
 	case frame := <-sess.out:
-		hdr, ok := parseD2RHeader(frame)
+		hdr, ok := parseD2RHeader(frame.data)
 		if !ok || hdr.service != d2rLeaderboardHash || hdr.method != d2rLeaderboardSetSeason {
 			t.Fatalf("unexpected SetSeasonInfo push: ok=%v svc=%#x m=%#x", ok, hdr.service, hdr.method)
 		}

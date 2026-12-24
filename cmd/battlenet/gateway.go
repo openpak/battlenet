@@ -120,14 +120,15 @@ var sessionIDCounter atomic.Uint64
 // serializes every write to the connection — replies, scheduled frames and
 // timers all push onto it, and one writer goroutine drains it.
 type gatewaySession struct {
-	stage   int
-	subject string
-	remote  string
-	sid     string
-	a       uint32 // session id high u32 (random per connection)
-	c       uint64 // session id counter component (this connection's value)
-	out     chan []byte
-	done    chan struct{} // closed when the connection is over; timers watch it
+	stage      int
+	subject    string
+	remote     string
+	sid        string
+	a          uint32 // session id high u32 (random per connection)
+	c          uint64 // session id counter component (this connection's value)
+	out        chan gatewayFrame
+	writerDone chan struct{}
+	done       chan struct{} // closed when the connection is over; timers watch it
 
 	// gameVersion is the D2R-services session's SetGameVersion string, used to
 	// list only games of the same version.
@@ -144,21 +145,31 @@ func newGatewaySession(remote string) *gatewaySession {
 	a := binary.BigEndian.Uint32(raw[:])
 	c := sessionIDCounter.Add(1)
 	s := &gatewaySession{
-		remote: redact.Tag(remote), // addresses never reach the log
-		a:      a,
-		c:      c,
-		sid:    fmt.Sprintf("%08X%08X-%016X", a, gatewayInstance, c),
-		out:    make(chan []byte, 16),
-		done:   make(chan struct{}),
+		remote:     redact.Tag(remote), // addresses never reach the log
+		a:          a,
+		c:          c,
+		sid:        fmt.Sprintf("%08X%08X-%016X", a, gatewayInstance, c),
+		out:        make(chan gatewayFrame, 16),
+		writerDone: make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	log.Printf("GATEWAY %s: session opened", s.remote)
 	return s
 }
 
+type gatewayFrame struct {
+	opcode    byte
+	data      []byte
+	admission *gameAdmission
+	cancelled []byte
+}
+
 // send queues one frame for the writer goroutine. It abandons the frame if
 // the connection is already over rather than leak a timer's write.
-func (s *gatewaySession) send(frame []byte) {
+func (s *gatewaySession) send(frame []byte) { s.queue(gatewayFrame{opcode: 2, data: frame}) }
+func (s *gatewaySession) queue(frame gatewayFrame) {
 	select {
+	case <-s.writerDone:
 	case <-s.done:
 	case s.out <- frame:
 	}
