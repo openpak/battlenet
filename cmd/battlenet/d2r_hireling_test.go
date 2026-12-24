@@ -234,3 +234,77 @@ func TestHirelingExperience(t *testing.T) {
 		t.Fatalf("restored level %d xp %d", level, xp)
 	}
 }
+
+func TestHirelingProfiles(t *testing.T) {
+	hero := d2rCharacter{Name: "Captain", Level: 88, Gold: 200000, StarterReceived: true, Flags: 0x20}
+	startProgressGame(t, hero)
+	for _, tc := range []struct {
+		kind, name    uint16
+		profile, desc byte
+		rate          uint32
+	}{
+		{271, 3411, 4, 3, 115}, {338, 1019, 11, 10, 120}, {359, 1040, 53, 22, 140}, {561, 22751, 30, 29, 140}, {338, 1019, 0, 6, 110},
+	} {
+		for _, alive := range []bool{false, true} {
+			m := &d2rMerc{Kind: tc.kind, NameID: tc.name, HireID: tc.name, Profile: tc.profile, Seed: 8585, Level: 80, Alive: alive}
+			if !engineLoadState(555, 1, nil, m) {
+				t.Fatalf("load %+v", m)
+			}
+			assigned := false
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0x81 {
+					continue
+				}
+				upd := translateS2C114dToUPD(b, 0, false)
+				if len(upd) != 24 || binary.LittleEndian.Uint32(upd[12:]) != uint32(tc.desc) || binary.LittleEndian.Uint32(upd[20:]) != uint32(tc.name) {
+					t.Fatalf("assignment %x", upd)
+				}
+				assigned = true
+			}
+			_, saved, ok := engineQueryState(555, 1)
+			m.XP = tc.rate * 80 * 80 * 81
+			if !ok || saved == nil || *saved != *m || assigned != alive {
+				t.Fatalf("want %+v, got %+v assigned %v", m, saved, assigned)
+			}
+			if _, ok := engineRemoveClient(555, 1); !ok {
+				t.Fatal("leave")
+			}
+			if _, ok := engineAddClient(555, 1, hero); !ok {
+				t.Fatal("rejoin")
+			}
+		}
+	}
+	for _, profile := range []byte{7, 61, 128} {
+		if engineLoadState(555, 1, nil, &d2rMerc{Kind: 271, Profile: profile, Level: 20, Alive: true}) {
+			t.Fatalf("accepted invalid Rogue profile %d", profile)
+		}
+	}
+}
+
+func TestHirelingPrayer(t *testing.T) {
+	hero := d2rCharacter{Name: "Guard", Level: 45, HP: 40, MaxHP: 200, Mana: 12, MaxMana: 100, StarterReceived: true, Flags: 0x20}
+	join := startProgressMode(t, hero, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, nil, &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 7, Level: 45, Alive: true}) {
+		t.Fatal("load guard")
+	}
+	seen := map[uint32]bool{}
+	var guard uint32
+	for range 50 {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x81:
+				guard = binary.LittleEndian.Uint32(b[8:])
+			case 0xa7:
+				upd := translateS2C114dToUPD(b, join.PlayerGUID, false)
+				if len(upd) == 8 && binary.LittleEndian.Uint16(upd[6:]) == 34 {
+					seen[binary.LittleEndian.Uint32(upd[2:])] = true
+				}
+			}
+		}
+	}
+	snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+	if !ok || !seen[join.PlayerGUID] || guard == 0 || !seen[guard] || snap.HP <= 40 || snap.Mana < 12 {
+		t.Fatalf("guard %d player %d Prayer %v HP %d mana %d", guard, join.PlayerGUID, seen, snap.HP, snap.Mana)
+	}
+	t.Logf("Prayer after 50 frames HP %d mana %d", snap.HP, snap.Mana)
+}

@@ -202,9 +202,14 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			default: // Act I Rogue Scout (271)
 				hireDescID = 0
 			}
+			// Internal 0x81 carries descriptor + 1 in the high half of the name.
+			// Legacy frames leave it zero and use the original class default.
+			if encoded := binary.LittleEndian.Uint16(pkt[14:16]); encoded > 0 && encoded <= 30 {
+				hireDescID = uint32(encoded - 1)
+			}
 			binary.LittleEndian.PutUint32(b[12:16], hireDescID)
 			copy(b[16:20], pkt[16:20]) // seed
-			copy(b[20:24], pkt[12:16]) // name_id (Hireling.txt NameFirst..NameLast)
+			copy(b[20:22], pkt[12:14]) // name_id (Hireling.txt NameFirst..NameLast)
 			out = append(out, b...)
 		case 0x82: // PortalOwnership: 1.14d 29B -> UPD 80B (0x2ec150, ownerName[61])
 			b := make([]byte, 80)

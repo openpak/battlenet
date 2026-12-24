@@ -368,6 +368,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 	engineClientCmd(gameID, 1, moveToInv)
 
 	// 3. Mercenary: talk to Kashya (0x13) -> verify 0x4F + 0x4E; hire merc (0x36) -> verify 0x81 + persisted merc!
+	var offerSeed uint32
 	if kashyaGUID != 0 {
 		engineClientPos(gameID, 1, kashyaX+1, kashyaY)
 		talk := make([]byte, 9)
@@ -387,6 +388,9 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 				case 0x4F:
 					saw4F++
 				case 0x4E:
+					if binary.LittleEndian.Uint16(p.Raw114d[off+1:]) == 3411 {
+						offerSeed = binary.LittleEndian.Uint32(p.Raw114d[off+3:])
+					}
 					saw4E++
 				}
 				off += n
@@ -397,6 +401,14 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 		}
 	}
 
+	// This fixture selects the second expansion Rogue profile (Cold Arrow).
+	if offerSeed != 0x0f1e2737 {
+		t.Fatalf("offer seed %#x", offerSeed)
+	}
+	beforeHire, ok := engineSnapshot(gameID, 1, engOpQuerySnap)
+	if !ok {
+		t.Fatal("pre-hire snapshot")
+	}
 	hire := make([]byte, 9)
 	hire[0] = 0x36
 	binary.LittleEndian.PutUint32(hire[1:5], kashyaGUID)
@@ -416,7 +428,7 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 					t.Fatalf("expected S2C 0x81 subtype=7 (PETTYPE_HIRELING), got %d", pkt[1])
 				}
 				upd := translateS2C114dToUPD(pkt, 0, false)
-				if len(upd) != 24 || upd[1] != 7 || binary.LittleEndian.Uint32(upd[12:16]) != 0 || binary.LittleEndian.Uint32(upd[20:24]) != 3411 {
+				if len(upd) != 24 || upd[1] != 7 || binary.LittleEndian.Uint32(upd[12:16]) != 1 || binary.LittleEndian.Uint32(upd[16:20]) != offerSeed || binary.LittleEndian.Uint32(upd[20:24]) != 3411 {
 					t.Fatalf("unexpected 0x81 UPD translation: %x", upd)
 				}
 				saw81 = true
@@ -428,10 +440,14 @@ func TestEngineStashTownPortalMercIntegration(t *testing.T) {
 		t.Fatal("expected S2C 0x81 AssignMerc after hiring mercenary")
 	}
 	_, merc, ok = engineQueryState(gameID, 1)
-	if !ok || merc == nil || merc.Kind != 271 || !merc.Alive {
+	if !ok || merc == nil || merc.Kind != 271 || !merc.Alive || merc.Profile != 2 || merc.Seed != offerSeed || merc.XP != 105*9*9*10 {
 		t.Fatalf("expected persisted Act 1 Rogue merc (271, alive), got %+v", merc)
 	}
 
+	afterHire, ok := engineSnapshot(gameID, 1, engOpQuerySnap)
+	if !ok || beforeHire.Gold-afterHire.Gold != 285 {
+		t.Fatalf("level 9 Ice Rogue charge %d", beforeHire.Gold-afterHire.Gold)
+	}
 	// 4. Town Portals: warp to Blood Moor (level 2), cast Town Portal via C2S 0x20 UseItem on tbk,
 	// verify 0x51(class=59) + 0x60 + 0x82 emitted, click portal (0x13) -> returns to Town (level 1)!
 	engineClientWarp(gameID, 1, 2)

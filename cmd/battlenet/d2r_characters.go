@@ -130,13 +130,14 @@ type d2rSavedItem struct {
 
 // d2rMerc persists a character's hired mercenary across sessions.
 type d2rMerc struct {
-	Kind   uint16 `json:"kind"`
-	HireID uint16 `json:"hire_id"`
-	NameID uint16 `json:"name_id"`
-	Seed   uint32 `json:"seed"`
-	Level  uint8  `json:"level"`
-	XP     uint32 `json:"xp,omitempty"`
-	Alive  bool   `json:"alive"`
+	Profile uint8  `json:"profile,omitempty"` // 1..30 Expansion, 31..60 Classic, 0 legacy
+	Kind    uint16 `json:"kind"`
+	HireID  uint16 `json:"hire_id"`
+	NameID  uint16 `json:"name_id"`
+	Seed    uint32 `json:"seed"`
+	Level   uint8  `json:"level"`
+	XP      uint32 `json:"xp,omitempty"`
+	Alive   bool   `json:"alive"`
 }
 
 type d2rLadderChar struct {

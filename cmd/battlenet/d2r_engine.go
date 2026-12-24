@@ -784,8 +784,12 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		binary.LittleEndian.PutUint32(body[off+6:off+10], merc.Seed)
 		body[off+10] = merc.Level
 		binary.LittleEndian.PutUint32(body[off+11:off+15], merc.XP)
+		if merc.Profile > 60 {
+			return false
+		}
+		body[off+15] = merc.Profile << 1
 		if merc.Alive {
-			body[off+15] = 1
+			body[off+15] |= 1
 		}
 		off += 16
 	}
@@ -898,13 +902,14 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 			return nil, nil, false
 		}
 		merc = &d2rMerc{
-			Kind:   binary.LittleEndian.Uint16(rep[off : off+2]),
-			HireID: binary.LittleEndian.Uint16(rep[off+2 : off+4]),
-			NameID: binary.LittleEndian.Uint16(rep[off+4 : off+6]),
-			Seed:   binary.LittleEndian.Uint32(rep[off+6 : off+10]),
-			Level:  rep[off+10],
-			XP:     binary.LittleEndian.Uint32(rep[off+11 : off+15]),
-			Alive:  rep[off+15] != 0,
+			Kind:    binary.LittleEndian.Uint16(rep[off : off+2]),
+			HireID:  binary.LittleEndian.Uint16(rep[off+2 : off+4]),
+			NameID:  binary.LittleEndian.Uint16(rep[off+4 : off+6]),
+			Seed:    binary.LittleEndian.Uint32(rep[off+6 : off+10]),
+			Level:   rep[off+10],
+			XP:      binary.LittleEndian.Uint32(rep[off+11 : off+15]),
+			Alive:   rep[off+15]&1 != 0,
+			Profile: rep[off+15] >> 1,
 		}
 		off += 16
 	}

@@ -16,7 +16,10 @@ pub fn treasureClass(level: u16, id: u32, diff: usize, unique: bool) []const u8 
 var xpScale: [1024][3]u32 = @splat(@splat(0));
 pub var attackSound: [1024]u16 = @splat(0);
 pub var secondarySound: [1024]u16 = @splat(0);
+pub const HireSkill = struct { id: u16 = 0, rank: i16 = 0, weight: u32 = 0 };
 pub const HireStats = struct {
+    skills: [6]HireSkill = @splat(.{}),
+    basic: u32 = 0,
     strength: i32,
     dexterity: i32,
     hp: i32,
@@ -27,26 +30,62 @@ pub const HireStats = struct {
     resist: i32,
 };
 
-// Match the descriptors advertised in AssignMerc. Later tiers replace
-// earlier ones starting at the level given in the row.
-const hireKinds = [_]u16{ 271, 338, 359, 561 };
-var hireRates: [4]u32 = @splat(0);
-var expRatio: [100]u32 = @splat(1024);
-
-pub fn hireThreshold(kind: u16, level: u32) u32 {
-    for (hireKinds, 0..) |k, i| {
-        if (kind == k) return hireRates[i] * level * level * (level + 1);
-    }
-    return 0;
+// One-based indices keep zero available for saves from before profiles.
+// Expansion uses 1..30 and Classic uses 31..60.
+const HireProfile = struct {
+    kind: u16 = 0,
+    rate: u32 = 0,
+    start: u8 = 0,
+    cost: u32 = 0,
+    spread: u8 = 0,
+    levels: [100]?HireStats = @splat(null),
+};
+var profiles: [61]HireProfile = @splat(.{});
+pub fn legacyProfile(kind: u16) u8 {
+    return switch (kind) {
+        271 => 1,
+        338 => 7,
+        359 => 16,
+        561 => 25,
+        else => 0,
+    };
+}
+pub fn validProfile(kind: u16, index: u8) bool {
+    return kind != 0 and index < profiles.len and profiles[index].kind == kind;
+}
+pub const HireOffer = struct { profile: u8, level: u8, cost: i32 };
+pub fn hireOffer(kind: u16, expansion: bool, difficulty: u8, level: i32, seed: u32) ?HireOffer {
+    const count: u8 = switch (kind) {
+        271, 561 => 2,
+        338, 359 => 3,
+        else => return null,
+    };
+    if (difficulty > 2) return null;
+    const roll = @as(u64, seed) * 0x6ac690c5 + 0x29a;
+    const pick: u8 = @intCast(@as(u32, @truncate(roll)) % count);
+    const index = legacyProfile(kind) + difficulty * count + pick + @as(u8, if (expansion) 0 else 30);
+    if (!validProfile(kind, index)) return null;
+    const row = &profiles[index];
+    const next: u32 = @truncate(roll *% 0x6ac690c5 +% (roll >> 32));
+    const offset: i32 = if (row.spread == 0) 0 else @intCast(row.spread - next % row.spread);
+    const hired = std.math.clamp(level - offset, 2, 99);
+    const cost = @as(i64, row.cost) * (100 + 15 * @as(i64, @max(0, hired - row.start)));
+    return .{ .profile = index, .level = @intCast(hired), .cost = @intCast(@min(std.math.maxInt(i32), @divTrunc(cost, 100))) };
 }
 
-pub fn hireGain(kind: u16, level: u8, monster: i32, base: u64, direct: bool) u32 {
+var expRatio: [100]u32 = @splat(1024);
+
+pub fn hireThreshold(profile: u8, level: u32) u32 {
+    return profiles[profile].rate * level * level * (level + 1);
+}
+
+pub fn hireGain(profile: u8, level: u8, monster: i32, base: u64, direct: bool) u32 {
     if (level == 0 or level >= 99 or monster <= 0) return 0;
     const below = [_]u32{ 256, 256, 256, 256, 256, 256, 207, 159, 110, 61, 13 };
     const above = [_]u32{ 256, 256, 256, 256, 256, 256, 225, 174, 92, 38, 5 };
     const gap = @min(10, @abs(@as(i32, level) - monster));
     const scaled = if (monster <= level) base * below[gap] / 256 else if (level < 25) base * above[gap] / 256 else base * level / @as(u64, @intCast(monster));
-    const limit = (hireThreshold(kind, level + 1) - hireThreshold(kind, level)) / 64;
+    const limit = (hireThreshold(profile, level + 1) - hireThreshold(profile, level)) / 64;
     const amount = @min(limit, scaled * expRatio[level] / 1024);
     return @intCast(if (direct) amount else amount * 86 / 256);
 }
@@ -55,15 +94,9 @@ pub fn reviveCost(level: u8) u32 {
     return @min(50000, @as(u32, level) * level * 15);
 }
 
-var hireLevels: [4][100]?HireStats = @splat(@splat(null));
-pub fn hireStats(kind: u16, level: u8) ?HireStats {
-    for (hireKinds, 0..) |k, i| {
-        if (kind == k) return hireLevels[i][@min(level, 99)];
-    }
-    return null;
+pub fn hireStats(profile: u8, level: u8) ?HireStats {
+    return profiles[profile].levels[@min(level, 99)];
 }
-
-var hirePrices: [6][3]u32 = @splat(@splat(0));
 
 const Merchant = struct {
     buy: i64 = 512,
@@ -185,35 +218,54 @@ pub fn init(gpa: std.mem.Allocator) !void {
     }
     var hire = try data.open(gpa, "Hireling");
     defer hire.deinit();
+    profiles = @splat(.{});
     for (0..hire.rowCount()) |row| {
-        if (hire.getInt(u16, row, "Version") == 100) {
-            const id = hire.getInt(u16, row, "Id") orelse continue;
-            const start = hire.getInt(i32, row, "Level") orelse continue;
-            for ([_]u16{ 0, 6, 15, 24 }, 0..) |desc, index| {
-                if (desc != id) continue;
-                hireRates[index] = hire.getInt(u32, row, "Exp/Lvl") orelse return error.InvalidExperience;
-                for (0..100) |level| {
-                    const delta = @as(i32, @intCast(level)) - start;
-                    if (delta < 0 and hireLevels[index][level] != null) continue;
-                    var stats: HireStats = undefined;
-                    inline for (.{ "Str", "Dex", "HP", "Defense", "AR", "Dmg-Min", "Dmg-Max", "Resist" }, .{ "Str/Lvl", "Dex/Lvl", "HP/Lvl", "Def/Lvl", "AR/Lvl", "Dmg/Lvl", "Dmg/Lvl", "Resist/Lvl" }, .{ 8, 8, 1, 1, 1, 8, 8, 4 }, .{ "strength", "dexterity", "hp", "defense", "ar", "min", "max", "resist" }) |base, growth, divisor, field| {
-                        @field(stats, field) = (hire.getInt(i32, row, base) orelse 0) +
-                            @divTrunc(@max(0, delta) * (hire.getInt(i32, row, growth) orelse 0), divisor);
-                    }
-                    hireLevels[index][level] = stats;
+        const version = hire.getInt(u16, row, "Version") orelse continue;
+        const id = hire.getInt(u8, row, "Id") orelse continue;
+        if (id >= 30 or (version != 0 and version != 100)) continue;
+        const index = id + @as(u8, if (version == 100) 1 else 31);
+        const start = hire.getInt(u8, row, "Level") orelse continue;
+        const profile = &profiles[index];
+        if (profile.kind == 0) {
+            profile.kind = hire.getInt(u16, row, "Class") orelse return error.InvalidHireling;
+            profile.rate = hire.getInt(u32, row, "Exp/Lvl") orelse return error.InvalidExperience;
+            if (profile.rate == 0 or profile.rate > 4000) return error.InvalidExperience;
+            profile.cost = hire.getInt(u32, row, "Gold") orelse return error.InvalidHireling;
+            profile.start = start;
+            profile.spread = hire.getInt(u8, row, "HiringMaxLevelDifference") orelse 0;
+        }
+        var abilities: [6]HireSkill = @splat(.{});
+        var growth_rates: [6]i32 = @splat(0);
+        var weights: [6]i32 = @splat(0);
+        inline for (.{ "1", "2", "3", "4", "5", "6" }, 0..) |n, i| {
+            const name = hire.get(row, "Skill" ++ n);
+            if (name.len != 0) {
+                if (skills.findRow("skill", name)) |idx| {
+                    abilities[i].id = skills.getInt(u16, idx, "Id") orelse 0;
+                    abilities[i].rank = hire.getInt(i16, row, "Level" ++ n) orelse 0;
+                    abilities[i].weight = hire.getInt(u16, row, "Chance" ++ n) orelse 0;
+                    growth_rates[i] = hire.getInt(i16, row, "LvlPerLvl" ++ n) orelse 0;
+                    weights[i] = hire.getInt(i16, row, "ChancePerLvl" ++ n) orelse 0;
                 }
             }
         }
-        const act = hire.getInt(u8, row, "Act") orelse continue;
-        const diff = hire.getInt(u8, row, "Difficulty") orelse continue;
-        if (act >= 6 or diff == 0 or diff > 3) continue;
-        const cost = hire.getInt(u32, row, "Gold") orelse continue;
-        if (cost > 0 and hirePrices[act][diff - 1] == 0) hirePrices[act][diff - 1] = cost;
+        for (0..100) |level| {
+            const delta = @as(i32, @intCast(level)) - start;
+            if (delta < 0 and profile.levels[level] != null) continue;
+            var stats: HireStats = undefined;
+            inline for (.{ "Str", "Dex", "HP", "Defense", "AR", "Dmg-Min", "Dmg-Max", "Resist" }, .{ "Str/Lvl", "Dex/Lvl", "HP/Lvl", "Def/Lvl", "AR/Lvl", "Dmg/Lvl", "Dmg/Lvl", "Resist/Lvl" }, .{ 8, 8, 1, 1, 1, 8, 8, 4 }, .{ "strength", "dexterity", "hp", "defense", "ar", "min", "max", "resist" }, .{ 10, 10, 40, 0, 0, 0, 1, -100 }) |base, growth, divisor, field, floor| {
+                @field(stats, field) = @max(floor, (hire.getInt(i32, row, base) orelse 0) + @divFloor(delta * (hire.getInt(i32, row, growth) orelse 0), divisor));
+            }
+            stats.basic = hire.getInt(u16, row, "DefaultChance") orelse 0;
+            stats.skills = abilities;
+            for (&stats.skills, 0..) |*skill, i| {
+                if (skill.id == 0) continue;
+                skill.rank = @intCast(std.math.clamp(skill.rank + @divFloor(growth_rates[i] * delta, 32), 1, 99));
+                skill.weight = @intCast(@max(0, @as(i32, @intCast(skill.weight)) + @divFloor(weights[i] * delta, 4)));
+            }
+            profile.levels[level] = stats;
+        }
     }
-}
-pub fn hirePrice(act: u8, difficulty: usize) u32 {
-    const prices = hirePrices[act + 1];
-    return if (prices[difficulty] != 0) prices[difficulty] else prices[0];
 }
 // Hosted games use Resurrected 2.4 rules over the classic Skills.txt data.
 // A game tick is one frame (25 Hz).

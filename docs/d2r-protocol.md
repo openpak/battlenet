@@ -1378,6 +1378,47 @@ directory, run `zig build test-game` from engine for the full suite or
 The v105 decoder reads the quantity flag and eight-bit personalization
 characters separately from legacy item and character save formats.
 
+### Mercenary offers and skills in v0.18.42
+
+The server uses the same seed for a candidate in 0x4E and for the hire
+on 0x36. The Switch list reader loads a halfword at +1 and a word at +3
+(0x2e9234 `08104078`, 0x2e9238 `093040b8`). The hire UI passes the seed
+at 0xc58518 (`020540b9`) to the call at 0xc58520 (`1c10e597`).
+The inferred selection at 0x59c590 filters Act, Difficulty and Version
+(0x59c628 `8c0c40b9`, 0x59c634 `8c1040b9`, 0x59c640 `8c004079`).
+The iterator compares the starting level at 0x51768c (`0d1c40b9`).
+Use the low word of seed × 0x6ac690c5 + 666 modulo the number of matching
+first-tier profiles (0x59c684 `a87eb69b`, 0x59c688 `17690a91`,
+0x59c69c `08dd191b`, 0x59c6c4 `0801170a`). The selected row supplies
+the descriptor at +4 (0x59c6d0 `a80640b9`).
+
+The second roll uses HiringMaxLevelDifference (0x516f20 `890f8052`,
+0x59c6e8 `a97e40b9`). Without that column the server uses the player's
+level with a floor of two. Price increases by 15 percent of the first
+row's Gold per level above that row's Level, rounding down once and
+keeping the base as a minimum (0x59c794 `6b01094b`, 0x59c798 `6b910111`,
+0x59c7c4 `6ac18a1a`). The Blood Raven reward remains free.
+
+The optional merc.profile field stores descriptor + 1 in Expansion or
+descriptor + 31 in Classic. Zero keeps the former default expansion
+profile for existing saves. The 16-byte engine record stores this index
+in bits 1–7 of byte 15 and the alive flag in bit 0. Check the profile
+against the class before loading equipment. Internal 0x81 uses the high
+half of the name word for descriptor + 1 and preserves the low name
+half. The gateway expands these into independent words at +12 and +20,
+leaving the seed at +16. The client reads these at 0x2ec10c
+(`09a84129`) and 0x2ec114 (`0b1440b9`). Deploy both binaries together.
+
+Hireling.txt drives stats, XP, skill ranks and relative attack weights.
+The engine uses rank growth in 32nds and weight growth in quarters.
+Rogues use Inner Sight and elemental arrows. Iron Wolves select spells
+from their element and can use Frozen Armor. Desert Guards use Jab and
+project their aura from their own position. Barbarians can Bash and Stun.
+Auras, Inner Sight and Frozen Armor emit 0xA7 and 0xA9 state changes.
+Guard auras activate immediately. Jab resolves two hits on one tick.
+The exact attack cadence, spell presentation and profile availability
+with other data packs still need comparison with the update client.
+
 ### Mercenary progression and following in v0.18.29
 
 Only the killer's living mercenary receives credit, up to the owner's
@@ -1433,7 +1474,7 @@ The packet order is covered by synthetic tests. The resulting equipment
 display still needs client observation.
 
 Base combat stats use the normal expansion Hireling rows for the four
-advertised descriptors (0, 6, 15, 24). Other variants remain incomplete.
+advertised descriptors (0, 6, 15, 24). See v0.18.42 for variant support.
 For experience progression see v0.18.29. Rogue bow attacks gained travel time in v0.18.30.
 
 ### Weapon sets and hand displacement in v0.18.27

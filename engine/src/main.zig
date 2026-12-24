@@ -579,7 +579,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
         std.mem.writeInt(u32, mb[6..10], hc.client.merc_seed, .little);
         mb[10] = hc.client.merc_level;
         std.mem.writeInt(u32, mb[11..15], hc.client.merc_xp, .little);
-        mb[15] = if (hc.client.merc_alive) 1 else 0;
+        mb[15] = (hc.client.merc_profile << 1) | @as(u8, @intFromBool(hc.client.merc_alive));
         out.appendSlice(gpa, &mb) catch return;
     }
     var hire_items: usize = 0;
@@ -1233,9 +1233,14 @@ pub fn main() !void {
                             const mseed = std.mem.readInt(u32, body[off + 6 ..][0..4], .little);
                             const mlvl = body[off + 10];
                             const mxp = std.mem.readInt(u32, body[off + 11 ..][0..4], .little);
-                            const malive = body[off + 15] != 0;
+                            const malive = body[off + 15] & 1 != 0;
+                            const profile = body[off + 15] >> 1;
+                            if (!gs.online.validProfile(kind, if (profile == 0) gs.online.legacyProfile(kind) else profile)) {
+                                writeFrame(REP_OK, &.{});
+                                continue;
+                            }
                             off += 16;
-                            hg.gi.loadPersistedMerc(hc.client, kind, hire_id, name_id, mseed, mlvl, mxp, malive);
+                            hg.gi.loadPersistedMerc(hc.client, kind, profile, hire_id, name_id, mseed, mlvl, mxp, malive);
                         }
                         off += 2;
                         for (0..expected) |_| {
