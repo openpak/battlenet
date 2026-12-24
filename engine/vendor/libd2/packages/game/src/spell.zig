@@ -226,6 +226,8 @@ pub const Cast = struct {
     /// damage is identical (`damage` sums the inline store). Extra synergies beyond MAX_SYNERGIES
     /// are dropped (no real skill exceeds it).
     pub fn seal(self: Cast) Cast {
+        // Child missiles can inherit a cast whose synergy data is already inline.
+        if (self.synergies.len == 0) return self;
         var out = self;
         const n = @min(self.synergies.len, MAX_SYNERGIES);
         @memcpy(out.syn_store[0..n], self.synergies[0..n]);
@@ -356,6 +358,7 @@ test "Cast.seal makes the cast self-contained (identical damage, no borrowed syn
     const live = coldCast(20, &five, 40);
     try testing.expectEqual(live.damage().min, sealed.damage().min);
     try testing.expectEqual(live.damage().max, sealed.damage().max);
+    try testing.expectEqual(live.damage().max, sealed.seal().damage().max);
     try testing.expectEqual(@as(usize, 0), sealed.synergies.len); // slice cleared
     try testing.expectEqual(@as(u8, 5), sealed.syn_count); // 5 synergies moved inline
     try testing.expectEqual(live.pierce_percent, sealed.pierce_percent);

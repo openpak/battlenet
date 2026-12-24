@@ -217,6 +217,29 @@ pub fn hirePrice(act: u8, difficulty: usize) u32 {
 }
 // Hosted games use Resurrected 2.4 rules over the classic Skills.txt data.
 // A game tick is one frame (25 Hz).
+// Expansion Throwing Mastery adds conservation and piercing to the
+// classic table and changes the base attack rating.
+pub fn throwingMastery(rank: i32) struct { rating: i32 = 0, conserve: i32 = 0, pierce: i32 = 0 } {
+    if (rank <= 0) return .{};
+    const diminishing = @import("calc.zig").diminishing;
+    return .{
+        .rating = 44 + 8 * (rank - 1),
+        .conserve = @intCast(diminishing(rank, 0, 66)),
+        .pierce = @intCast(diminishing(rank, 0, 55)),
+    };
+}
+
+test "weapon combat Throwing Mastery rank progression" {
+    const expect = std.testing.expectEqual;
+    try expect(0, throwingMastery(0).conserve);
+    try expect(9, throwingMastery(1).conserve);
+    try expect(8, throwingMastery(1).pierce);
+    try expect(44, throwingMastery(1).rating);
+    try expect(55, throwingMastery(20).conserve);
+    try expect(46, throwingMastery(20).pierce);
+    try expect(196, throwingMastery(20).rating);
+}
+
 pub fn castDelay(id: u16, classic: i32) u64 {
     return switch (id) {
         25, 229, 257 => 25, // Plague Javelin, Molten Boulder, Blade Sentinel

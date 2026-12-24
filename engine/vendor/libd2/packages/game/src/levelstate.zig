@@ -103,6 +103,7 @@ pub const EmitterState = struct {
 /// A persistent ground AoE (Fire Wall / Blaze / Blizzard): pulses its skill's staged elemental damage
 /// each frame to hostile monsters within `radius` of (x,y) until `end_frame`.
 pub const GroundEffect = struct {
+    cloud: ?spell.Cast = null,
     // Per-frame fire from a release missile is measured in 1/256 HP.
     fire256: i32 = 0,
     owner: u32 = 0,
@@ -415,6 +416,18 @@ pub const LevelState = struct {
         for (expired[0..ne]) |g| _ = self.curses.remove(g);
     }
 
+    pub fn exposePoison(self: *LevelState, gpa: std.mem.Allocator, u: *Unit, owner: u32, cast: spell.Cast, seed: *rng.Seed) void {
+        const hit = skill.resolveElementalVsUnit(cast, u, seed);
+        if (hit.applied <= 0 or cast.e_len <= 0) return;
+        // Never reset a stronger poison or restart a fractional rate each frame.
+        if (self.poison_dots.get(u.unit_id)) |old| {
+            if (old.frames > 0 and @as(i64, old.total) * cast.e_len >= @as(i64, hit.applied) * old.frames) return;
+        }
+        var dot = skill.poisonOverTime(hit, cast.e_len);
+        dot.owner = owner;
+        self.poison_dots.put(gpa, u.unit_id, dot) catch {};
+    }
+
     /// Pulse every active ground effect one frame: deal its skill's staged elemental damage to hostile
     /// monsters within radius of its centre (castDirectAreaElemental, replicating the engine's per-frame
     /// re-hit) and reap it once past end_frame. `frame` is the current game tick; `seed` drives the
@@ -432,6 +445,13 @@ pub const LevelState = struct {
             var it = self.units.valueIterator();
             while (it.next()) |u| {
                 if (!select.isHostileMonster(u)) continue;
+                if (ge.cloud) |cast| {
+                    const dx: i64 = u.x - ge.x;
+                    const dy: i64 = u.y - ge.y;
+                    if (dx * dx + dy * dy <= ge.radius * ge.radius and self.hasLineOfSight(ge.x, ge.y, u.x, u.y))
+                        self.exposePoison(gpa, u, ge.owner, cast, seed);
+                    continue;
+                }
                 if (ge.fire256 == 0) {
                     tgts.append(gpa, u) catch {};
                     continue;
@@ -446,7 +466,7 @@ pub const LevelState = struct {
                     u.setLife(@max(0, u.life() - (damage >> 8)));
                 }
             }
-            if (ge.fire256 == 0) _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner, .{ .gpa = gpa, .dots = &self.poison_dots });
+            if (ge.cloud == null and ge.fire256 == 0) _ = skill.castAreaOwned(skills, ge.book, ge.skill_id, ge.level, ge.x, ge.y, ge.radius, tgts.items, seed, ge.owner, .{ .gpa = gpa, .dots = &self.poison_dots });
             i += 1;
         }
     }

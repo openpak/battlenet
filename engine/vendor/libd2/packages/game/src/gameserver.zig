@@ -57,14 +57,20 @@ const INV_H: u8 = 4;
 const STASH_W: u8 = 10;
 const STASH_H: u8 = 10;
 
-/// One item held in a player's server-side inventory or stash: its base code + stack, the top-left grid cell it
-/// occupies, and its footprint (invwidth x invheight). Replaces "picked items cease to exist".
 pub const Filler = items.model.Filler;
 
+const ThrowStats = struct {
+    capacity: i32 = 0,
+    replenish: i32 = 0,
+};
+
+/// Owned item with its rolled identity, stack, footprint and grid position.
 pub const StoredItem = struct {
     guid: u32,
     code: [4]u8,
     quantity: i32 = 1,
+    refill_progress: i32 = 0,
+    throw_stats: ?ThrowStats = null,
     x: u8,
     y: u8,
     w: u8,
@@ -1216,6 +1222,7 @@ pub const GameInstance = struct {
             // Player units have no monster timer registration. Apply gear
             // regeneration once per living player, including after warps.
             self.statRegen(zone, player);
+            if (player.isAlive()) self.replenishThrows(c);
             if (c.learned != null and player.get(.mana) < player.get(.maxmana)) {
                 c.mana_fraction += @as(i64, @max(0, player.get(.maxmana))) * std.math.clamp(100 + player.get(.manarecoverybonus), 0, 10000);
                 const gain: i32 = @intCast(@divTrunc(c.mana_fraction, 300000));
@@ -2406,7 +2413,7 @@ pub const GameInstance = struct {
                 .guid = gi.guid,
                 .code = gi.code,
                 .wear = gi.wear,
-                .quantity = stackQuantity(code_slice, gi.quantity),
+                .quantity = self.stackQuantity(code_slice, gi.quantity),
                 .x = slot[0],
                 .y = slot[1],
                 .w = dims[0],
@@ -2954,6 +2961,8 @@ pub const GameInstance = struct {
                 if (ws.target_guid == 0 or self.skills == null) return;
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
                 const tu = ls.units.getPtr(ws.target_guid) orelse return;
+                const slot: u8 = if (ws.skill_id == 5 or (pairedStrike(ws.skill_id) and ws.index == 1)) 5 else 4;
+                if (self.throwEmpty(c, slot)) return;
                 if (ws.reposition) self.repositionPlayer(ls, c, caster, tu.x, tu.y);
                 if (!sim.select.isHostileMonster(tu)) return;
                 const sk = &self.skills.?;
@@ -2961,10 +2970,7 @@ pub const GameInstance = struct {
                 const id = ws.skill_id;
                 const lvl = book.get(id);
                 var params = sim.combat.DamageParams{ .ed_percent = ws.ed_percent, .defender_block_factor = 0 };
-                var costs = StrikeCosts{ .ranged = switch (id) {
-                    2, 4, 10, 14, 25, 30, 133 => true,
-                    else => false,
-                } };
+                var costs = StrikeCosts{ .ranged = thrownSkill(id), .slot = slot, .impale = id == 19 };
                 switch (id) {
                     144, 147, 152 => {
                         params.convert_to = .magic;
@@ -3036,6 +3042,7 @@ pub const GameInstance = struct {
                         r.elem_damage += elem.applied;
                     }
                     self.applyWeaponHit(ls, caster, tu, r, strike_costs);
+                    if (id == 24 or id == 34) self.spearLightning(ls, caster, tu, book, id);
                     if (r.hit and !r.blocked and finisher) {
                         if (id == 270) {
                             const damage = sim.combat.applyPercent(r.damage - r.elem_damage, sim.skills_assassin.dragonTailDamagePercent(sk, lvl), 100);
@@ -3337,34 +3344,78 @@ pub const GameInstance = struct {
         }
     }
 
-    // The impact has already resolved, even when it killed the first target.
-    // Recenter each jump and keep a cast-local history so packs cannot loop.
-    fn chainLightning(self: *GameInstance, ls: *LevelState, owner: u32, first: *const sim.Unit, cast: sim.spell.Cast, radius: i32, jumps: i32) void {
-        if (radius <= 0 or jumps <= 0) return;
-        var seen: [65]u32 = undefined;
-        seen[0] = first.unit_id;
-        var origin = first;
-        for (0..@intCast(@min(64, jumps))) |i| {
-            var next: ?*sim.Unit = null;
-            var best = @as(i64, radius) * radius;
-            var it = ls.units.valueIterator();
-            while (it.next()) |candidate| {
-                if (!sim.select.isHostileMonster(candidate)) continue;
-                const d = sim.select.dist2(origin.x, origin.y, candidate.x, candidate.y);
-                if (d > best or (d == best and next != null and candidate.unit_id >= next.?.unit_id)) continue;
-                if (std.mem.indexOfScalar(u32, seen[0 .. i + 1], candidate.unit_id) != null) continue;
-                if (!ls.hasLineOfSight(origin.x, origin.y, candidate.x, candidate.y)) continue;
-                best = d;
-                next = candidate;
-            }
-            const victim = next orelse break;
-            seen[i + 1] = victim.unit_id;
-            origin = victim;
-            const hit = sim.skill.resolveElementalVsUnit(cast, victim, &self.combat_seed);
-            if (hit.applied > 0) {
-                victim.last_attacker = owner;
-                sim.combat.applyToLife(victim, hit.applied);
-            }
+    // Each jump is a new projectile. Only enqueue it after hit resolution
+    // so a lethal impact can still supply the origin and a target can move.
+    fn chainLink(self: *GameInstance, ls: *LevelState, queue: *std.ArrayListUnmanaged(sim.Missile), origin: *const sim.Unit, parent: *const sim.Missile) void {
+        if (parent.chain_jumps == 0) return;
+        const md = self.missile_data.?.byId(parent.id) orelse return;
+        var flight = parent.flight orelse return;
+        if (flight.pierced >= flight.victims.len) return;
+        flight.victims[flight.pierced] = origin.unit_id;
+        flight.pierced += 1;
+        flight.frac_x = 0;
+        flight.frac_y = 0;
+        var best = @as(i64, parent.chain_radius) * parent.chain_radius;
+        var next: ?*sim.Unit = null;
+        var it = ls.units.valueIterator();
+        while (it.next()) |candidate| {
+            if (!sim.select.isHostileMonster(candidate)) continue;
+            if (std.mem.indexOfScalar(u32, flight.victims[0..flight.pierced], candidate.unit_id) != null) continue;
+            const d = sim.select.dist2(origin.x, origin.y, candidate.x, candidate.y);
+            if (d > best or (d == best and next != null and candidate.unit_id >= next.?.unit_id)) continue;
+            if (!ls.hasLineOfSight(origin.x, origin.y, candidate.x, candidate.y)) continue;
+            next = candidate;
+            best = d;
+        }
+        const victim = next orelse return;
+        var bolt = sim.Missile.launch(md, origin, victim, flight);
+        bolt.owner_id = parent.owner_id;
+        bolt.guid = self.allocGuid();
+        bolt.elem_cast = parent.elem_cast;
+        bolt.chain_jumps = parent.chain_jumps - 1;
+        bolt.chain_radius = parent.chain_radius;
+        queue.append(self.gpa, bolt) catch {};
+    }
+
+    fn startChain(self: *GameInstance, ls: *LevelState, owner: u32, first: *const sim.Unit, cast: sim.spell.Cast, name: []const u8, radius: i32, jumps: i32) void {
+        const md = self.missile_data.?.byName(name) orelse return;
+        const parent = sim.Missile{
+            .id = md.id,
+            .owner_id = owner,
+            .elem_cast = cast.seal(),
+            .flight = .{ .spell_hostile = false },
+            .chain_jumps = @intCast(std.math.clamp(jumps, 0, 64)),
+            .chain_radius = @intCast(std.math.clamp(radius, 0, 255)),
+        };
+        self.chainLink(ls, &ls.missiles, first, &parent);
+    }
+
+    fn spearLightning(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, target: *sim.Unit, book: sim.skill.SkillBook, id: u16) void {
+        const sk = &self.skills.?;
+        const rank = book.get(id);
+        const row = sk.rowById(id) orelse return;
+        const name = sk.table.get(row, "srvmissilea");
+        var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+        const cast = sim.skill.castElemental(sk, book, id, rank, &syn).seal();
+        if (id == 34) {
+            const hit = sim.skill.resolveElementalVsUnit(cast, target, &self.combat_seed);
+            if (hit.applied > 0) target.last_attacker = caster.unit_id;
+            sim.skill.applyElementalHit(hit, target);
+            const hits = sk.evalCalc(book, 0, id, rank, "calc2");
+            return self.startChain(ls, caster.unit_id, target, cast, name, sk.param(id, 1), hits - 1);
+        }
+        const md = self.missile_data.?.byName(name) orelse return;
+        const count: usize = @intCast(std.math.clamp(sim.skills_amazon.chargedStrikeBolts(sk, book, rank), 1, 64));
+        ls.missiles.ensureUnusedCapacity(self.gpa, count) catch return;
+        for (0..count) |i| {
+            var bolt = sim.Missile.launch(md, caster, target, .{ .spell_hostile = false });
+            bolt.guid = self.allocGuid();
+            bolt.elem_cast = cast;
+            const dx = target.x - caster.x;
+            const dy = target.y - caster.y;
+            const offset = @as(i32, @intCast(i * 2 + 1)) - @as(i32, @intCast(count));
+            bolt.reaim(caster.x + dx * 8 - dy * offset, caster.y + dy * 8 + dx * offset);
+            ls.missiles.appendAssumeCapacity(bolt);
         }
     }
 
@@ -3426,7 +3477,7 @@ pub const GameInstance = struct {
                         if (hit.applied > 0) center.last_attacker = c.player_guid;
                         sim.skill.applyElementalHit(hit, center);
                     }
-                    self.chainLightning(ls, c.player_guid, center, damage, sk.param(id, 1), sk.param(id, 6));
+                    self.startChain(ls, c.player_guid, center, damage, names[1], sk.param(id, 1), sk.param(id, 6));
                 } else {
                     const hit = sim.skill.resolveElemental(damage, 0, &self.combat_seed);
                     self.releaseArea(ls, c.player_guid, center, sk.param(id, 2), hit.element, hit.raw, 0);
@@ -3519,6 +3570,151 @@ pub const GameInstance = struct {
                 c.sequence = seq;
             }
             return;
+        }
+    }
+
+    fn throwEmpty(self: *GameInstance, c: *Client, slot: u8) bool {
+        const it = c.equipped.getPtr(slot) orelse return false;
+        return it.quantity <= 0 and self.throwBase(std.mem.sliceTo(&it.code, 0)) != null;
+    }
+
+    fn wearThrow(self: *GameInstance, c: *Client, slot: u8, impale: bool) void {
+        const si = c.equipped.getPtr(slot) orelse return;
+        const row = self.throwBase(std.mem.sliceTo(&si.code, 0)) orelse return;
+        if (si.quantity <= 0 or self.throwStats(si).capacity == 0) return;
+        const dur = self.item_tables.?.itemTable(.weapons).int(row, "durability");
+        if (dur <= 0 or self.indestructible(si)) return;
+        const book = c.learned orelse return;
+        const chance = if (impale) self.skills.?.evalCalc(book, 0, 19, book.get(19), "calc2") else 10;
+        if (!sim.combat.rollHit(&self.combat_seed, chance)) return;
+        if (impale or @as(i32, si.wear) + 1 >= dur) {
+            si.quantity -= 1;
+            si.drop.quantity = si.quantity;
+            si.wear = 0;
+        } else si.wear += 1;
+        self.emitOwnedItem(c, 6, si, 1, slot, 0);
+    }
+
+    fn thrownSkill(id: u16) bool {
+        return switch (id) {
+            2, 4, 15, 20, 25, 35, 140 => true,
+            else => false,
+        };
+    }
+
+    const ThrowPlan = struct {
+        rounds: [2]sim.Missile = undefined,
+        slots: [2]u8 = .{ 4, 5 },
+        count: usize = 1,
+    };
+
+    // Validate both hands and reserve space before charging mana or quantity.
+    fn planThrow(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, id: u16, guid: u32) ?ThrowPlan {
+        if (c.corpse_id != 0 or !player.isAlive() or self.tick_count < c.next_cast[0]) return null;
+        const target = ls.units.getPtr(guid) orelse return null;
+        if (!canStrike(ls, player, target, 40)) return null;
+        self.ensureItemTables() catch return null;
+        const tables = &self.item_tables.?;
+        const sk = &self.skills.?;
+        const missiles = &self.missile_data.?;
+        const book = c.learned.?;
+        const rank = book.get(id);
+        const javelin = id == 15 or id == 20 or id == 25 or id == 35;
+        const skill_row = sk.rowById(id) orelse return null;
+        var plan = ThrowPlan{};
+        if (id == 4) plan.slots[0] = 5;
+        if (id == 140) plan.count = 2;
+        for (0..plan.count) |i| {
+            const slot = plan.slots[i];
+            const si = c.equipped.getPtr(slot) orelse return null;
+            if (si.quantity <= 0 or c.cursor == si.guid) return null;
+            const code = std.mem.sliceTo(&si.code, 0);
+            const row = self.throwBase(code) orelse return null;
+            const weapons = tables.itemTable(.weapons);
+            const potion = std.mem.eql(u8, weapons.str(row, "type"), "tpot");
+            if (javelin) {
+                var types = items.itemtype.typesForItem(self.gpa, tables, code) catch return null;
+                defer types.deinit(self.gpa);
+                if (!types.has("jave")) return null;
+            }
+            if (potion and id == 140) return null;
+            const md = if (javelin) missiles.byName(sk.table.get(skill_row, "srvmissile")) orelse return null else missiles.byId(@intCast(weapons.int(row, "missiletype"))) orelse return null;
+            const other = c.equipped.getPtr(9 - slot);
+            const ref = if (other) |it| tables.itemRef(std.mem.sliceTo(&it.code, 0)) else null;
+            var hand = player.*;
+            if (ref != null and ref.?.table == .weapons) {
+                hand = self.pairedHand(c, player, id, slot == 5);
+            } else hand.weapon = self.handWeapon(c, id, slot == 5);
+            const mastery = if (potion) 0 else book.get(135);
+            var f = sim.missile.WeaponFlight{ .skill = id, .throw_item = si.guid, .potion = potion };
+            f.thrown_stats = sim.missile.ThrownStats.capture(&hand);
+            f.params.always_hit = !md.to_hit;
+            f.params.source_damage = sk.table.getInt(i32, skill_row, "SrcDam") orelse 128;
+            f.params.bonus_ar = (sk.table.getInt(i32, skill_row, "ToHit") orelse 0) + @max(0, rank - 1) * (sk.table.getInt(i32, skill_row, "LevToHit") orelse 0);
+            if (id == 140) f.params.ed_percent = sk.evalCalc(book, 0, id, rank, "calc1");
+            if (id == 20) {
+                f.params.convert_to = .lightning;
+                f.params.convert_pct = 100;
+            }
+            if (md.pierce) {
+                if (book.get(33) > 0) f.pierce_chance = sim.skills_amazon.pierceChance(sk, book.get(33));
+                if (mastery > 0) f.pierce_chance += online.throwingMastery(mastery).pierce;
+            }
+            var shot = sim.Missile.launch(md, &hand, target, f);
+            if (javelin) {
+                var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+                shot.elem_cast = sim.skill.castElemental(sk, book, id, rank, &syn).seal();
+            } else if (potion) {
+                const idx = missiles.table.findByInt("Id", md.id) orelse return null;
+                const name = missiles.table.get(idx, "Missile");
+                shot.flight.?.cloud_frames = missiles.table.getInt(i32, idx, "Param1") orelse 1;
+                const distance = @max(@abs(target.x - player.x), @abs(target.y - player.y));
+                shot.range_left = @min(shot.range_left, @as(i32, @intCast(@max(1, distance))));
+                var dmg = missiles.elementalDamage(name) orelse return null;
+                // Gas potion fields are fixed-point poison rates.
+                if (dmg.etype == .poison) dmg.hit_shift = 0;
+                shot.elem_cast = .{ .dmg = dmg, .skill_level = 1, .e_len = md.elem_len };
+            }
+            plan.rounds[i] = shot;
+        }
+        ls.missiles.ensureUnusedCapacity(self.gpa, plan.count) catch return null;
+        return plan;
+    }
+
+    fn fireThrow(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, plan: ThrowPlan) void {
+        c.next_cast[0] = self.tick_count + strikeSpacing(player);
+        for (0..plan.count) |i| {
+            var shot = plan.rounds[i];
+            const slot = plan.slots[i];
+            const item = c.equipped.getPtr(slot).?;
+            const mastery = c.learned.?.get(135);
+            const conserve = mastery > 0 and !shot.flight.?.potion and sim.combat.rollHit(&self.combat_seed, online.throwingMastery(mastery).conserve);
+            if (!conserve) {
+                item.quantity -= 1;
+                item.drop.quantity = item.quantity;
+                if (item.quantity == 0 and shot.flight.?.potion) {
+                    const old = item.*;
+                    _ = c.equipped.remove(slot);
+                    self.applyItemMods(player, &old, false);
+                    self.emitOwnedItem(c, 8, &old, 1, slot, 0);
+                } else self.emitOwnedItem(c, 6, item, 1, slot, 0);
+            }
+            shot.guid = self.allocGuid();
+            ls.missiles.appendAssumeCapacity(shot);
+        }
+    }
+
+    fn replenishCritical(self: *GameInstance, owner: u32, guid: u32) void {
+        for (self.clients.items) |cl| {
+            if (cl.player_guid != owner or cl.corpse_id != 0) continue;
+            for ([_]u8{ 4, 5, 11, 12 }) |slot| {
+                const si = cl.equipped.getPtr(slot) orelse continue;
+                if (si.guid != guid or si.quantity >= self.throwStats(si).capacity) continue;
+                si.quantity += 1;
+                si.drop.quantity = si.quantity;
+                self.emitOwnedItem(cl, 6, si, 1, slot, 0);
+                return;
+            }
         }
     }
 
@@ -3628,6 +3824,7 @@ pub const GameInstance = struct {
             6, 7, 11, 12, 16, 21, 22, 27, 31 => return ranged,
             else => {},
         };
+        if (c.learned != null and thrownSkill(id)) return ranged;
         if (id == 0) return if (self.launcher(c) != null) ranged else melee;
         const sd = self.skills.?.byId(id) orelse return null;
         return switch (sd.doFunc()) {
@@ -3651,11 +3848,21 @@ pub const GameInstance = struct {
         mana: i32 = 0,
         sacrifice: i32 = 0,
         ranged: bool = false,
+        slot: u8 = 4,
+        impale: bool = false,
     };
 
     // Account for each landed hit before a follow-up can overkill the target.
     fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, costs: StrikeCosts) void {
         if (!hit.hit or hit.blocked or hit.damage <= 0 or !victim.isAlive()) return;
+        if (!costs.ranged and attacker.unit_type == .player) {
+            for (self.clients.items) |cl| {
+                if (cl.player_guid == attacker.unit_id) {
+                    self.wearThrow(cl, costs.slot, costs.impale);
+                    break;
+                }
+            }
+        }
         const physical = @min(victim.life(), @max(0, hit.damage - hit.elem_damage));
         // Retain the finishing hireling for experience. The host resolves
         // the owner for party and quest credit.
@@ -3755,7 +3962,7 @@ pub const GameInstance = struct {
     // Resolve from live slots on each cast so death, recovery, swaps and new
     // skill ranks cannot leave stale damage or mastery bonuses on the player.
     fn attackWeapon(self: *GameInstance, c: *Client, skill: u16) sim.Weapon {
-        return self.handWeapon(c, skill, skill == 4);
+        return self.handWeapon(c, skill, skill == 4 or skill == 5);
     }
 
     fn handWeapon(self: *GameInstance, c: *Client, skill: u16, left: bool) sim.Weapon {
@@ -3764,10 +3971,7 @@ pub const GameInstance = struct {
         self.ensureItemTables() catch return fists;
         const t = &self.item_tables.?;
         const sk = &self.skills.?;
-        const throwing = switch (skill) {
-            2, 4, 15, 25, 35, 140 => true,
-            else => false,
-        };
+        const throwing = thrownSkill(skill);
         const hands = if (left) [_]u8{ 5, 4 } else [_]u8{ 4, 5 };
         for (hands) |slot| {
             const it = c.equipped.getPtr(slot) orelse continue;
@@ -3797,6 +4001,7 @@ pub const GameInstance = struct {
                 const r = sk.rowById(id) orelse continue;
                 if (!types.has(sk.table.get(r, "passiveitype"))) continue;
                 w.mastery_ar = sk.evalCalc(book, 0, id, rank, "passivecalc1");
+                if (id == 135) w.mastery_ar = online.throwingMastery(rank).rating;
                 w.mastery_damage = sk.evalCalc(book, 0, id, rank, "passivecalc2");
                 w.mastery_critical = sk.evalCalc(book, 0, id, rank, "passivecalc3");
                 break;
@@ -3816,6 +4021,9 @@ pub const GameInstance = struct {
 
         if (c.sequence != null) return;
         c.expireCharges(self.tick_count);
+        if (c.learned != null and !thrownSkill(skill_id) and self.strikeReach(c, skill_id) != null) {
+            if (self.throwEmpty(c, if (skill_id == 5) 5 else 4) or (pairedStrike(skill_id) and self.throwEmpty(c, 5))) return;
+        }
         if (skill_id == 219 or skill_id == 220) {
             const code: *const [3]u8 = if (skill_id == 219) "tsc" else "tbk";
             for (c.inventory.items) |it| {
@@ -3826,6 +4034,7 @@ pub const GameInstance = struct {
             }
             return;
         }
+        const throwing = if (c.learned != null and thrownSkill(skill_id)) self.planThrow(c, ls, caster, skill_id, target.guid) orelse return else null;
         const bow = if (c.learned != null) self.launcher(c) else null;
         const shoot = c.learned != null and switch (skill_id) {
             0 => bow != null,
@@ -3862,6 +4071,7 @@ pub const GameInstance = struct {
                 c.next_cast[skill_id] = self.tick_count + online.castDelay(skill_id, skill.delay);
             }
         }
+        if (throwing) |plan| return self.fireThrow(c, ls, caster, plan);
         if (self.utilitySkill(c, ls, skill_id, target)) return;
         if (c.learned != null) {
             caster.weapon = self.attackWeapon(c, skill_id);
@@ -4242,6 +4452,9 @@ pub const GameInstance = struct {
                 if (skill_id == 53) {
                     const book = c.skillBook(&self.skills.?);
                     const hits = self.skills.?.evalCalc(book, caster.get(.level), skill_id, book.get(skill_id), "calc1");
+                    mm.flight = .{ .spell_hostile = false };
+                    mm.range_left = @max(1, @divTrunc(mm.range_left, sim.missile.RANGE_SCALE));
+                    mm.collide_radius = 2;
                     mm.chain_jumps = @intCast(std.math.clamp(hits - 1, 0, 64));
                     mm.chain_radius = @intCast(std.math.clamp(self.skills.?.param(skill_id, 1), 0, 255));
                     mm.collide_kill = true;
@@ -4357,6 +4570,8 @@ pub const GameInstance = struct {
         gi: *GameInstance,
         ls: *LevelState,
 
+        children: ?*std.ArrayListUnmanaged(sim.Missile) = null,
+
         pub fn target(self: HitCtx, m: *const sim.Missile) ?*sim.Unit {
             // Basic shots retain their faction even after the attacker dies.
             const owner = self.ls.units.getPtr(m.owner_id);
@@ -4377,19 +4592,100 @@ pub const GameInstance = struct {
             return !self.ls.passable(x, y, MISSILE_MASK);
         }
 
+        fn cloud(self: HitCtx, m: *const sim.Missile, radius: i32, duration: i32) void {
+            const cast = m.elem_cast orelse return;
+            self.ls.ground_effects.append(self.gi.gpa, .{
+                .owner = m.owner_id,
+                .skill_id = m.flight.?.skill,
+                .level = cast.skill_level,
+                .x = m.x,
+                .y = m.y,
+                .radius = radius,
+                .cloud = cast,
+                .end_frame = self.gi.tick_count + @as(u64, @intCast(@max(1, duration))),
+            }) catch {};
+        }
+
+        pub fn travel(self: HitCtx, m: *const sim.Missile) void {
+            const f = m.flight.?;
+            if (f.skill == 15 and @mod(m.range_left, 2) == 1) self.cloud(m, 2, 60);
+        }
+
+        pub fn burst(self: HitCtx, m: *const sim.Missile) void {
+            const f = m.flight.?;
+            if (f.skill == 25) return self.cloud(m, 9, 60);
+            if (!f.potion) return;
+            const cast = m.elem_cast orelse return;
+            if (cast.dmg.etype == .poison) return self.cloud(m, 4, f.cloud_frames);
+            var it = self.ls.units.valueIterator();
+            while (it.next()) |u| {
+                if (!sim.select.isHostileMonster(u)) continue;
+                const dx: i64 = m.x - u.x;
+                const dy: i64 = m.y - u.y;
+                if (dx * dx + dy * dy > 16 or !self.ls.hasLineOfSight(m.x, m.y, u.x, u.y)) continue;
+                const hit = sim.skill.resolveElementalVsUnit(cast, u, &self.gi.combat_seed);
+                if (hit.applied > 0) u.last_attacker = m.owner_id;
+                sim.skill.applyElementalHit(hit, u);
+            }
+        }
+
+        // Defer child insertion until the parent slice is no longer being compacted.
+        fn fury(self: HitCtx, m: *const sim.Missile, victim: *sim.Unit) void {
+            const queue = self.children orelse return;
+            const cast = m.elem_cast orelse return;
+            const md = self.gi.missile_data.?.byName("furylightning") orelse return;
+            const sk = &self.gi.skills.?;
+            const radius = sk.param(35, 3);
+            var book = sim.skill.SkillBook{};
+            book.set(35, @intCast(cast.skill_level));
+            var remaining = sim.skills_amazon.lightningFuryChains(sk, book, cast.skill_level);
+            // The first bolt is aimed at the struck unit.
+            const hit = sim.skill.resolveElementalVsUnit(cast, victim, &self.gi.combat_seed);
+            if (hit.applied > 0) victim.last_attacker = m.owner_id;
+            sim.skill.applyElementalHit(hit, victim);
+            remaining -= 1;
+            var it = self.ls.units.valueIterator();
+            while (it.next()) |u| {
+                if (remaining <= 0) break;
+                if (u == victim or !sim.select.isHostileMonster(u)) continue;
+                const dx: i64 = victim.x - u.x;
+                const dy: i64 = victim.y - u.y;
+                if (dx * dx + dy * dy > radius * radius or !self.ls.hasLineOfSight(victim.x, victim.y, u.x, u.y)) continue;
+                var bolt = sim.Missile.launch(md, victim, u, .{ .spell_hostile = false, .fury_bolt = true, .pierced = 1 });
+                bolt.flight.?.victims[0] = victim.unit_id;
+                bolt.owner_id = m.owner_id;
+                bolt.guid = self.gi.allocGuid();
+                bolt.elem_cast = cast;
+                queue.append(self.gi.gpa, bolt) catch return;
+                remaining -= 1;
+            }
+        }
+
         fn arrowHit(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) void {
             const owner = self.ls.units.getPtr(m.owner_id) orelse return;
             const f = m.flight.?;
-            const previous = owner.weapon;
-            defer owner.weapon = previous;
-            if (m.weapon) |weapon| owner.weapon = weapon;
+            if (f.potion) return self.burst(m);
+            if (f.skill == 25) self.burst(m);
+            var hand = owner.*;
+            if (m.weapon) |weapon| hand.weapon = weapon;
+            if (f.throw_item != 0) f.thrown_stats.restore(&hand);
             var params = f.params;
-            params.defender_block_factor = self.gi.blockFactor(victim);
-            const hit = sim.combat.resolveAttack(owner, victim, &self.gi.combat_seed, params);
+            if (f.skill != 20) params.defender_block_factor = self.gi.blockFactor(victim);
+            const hit = sim.combat.resolveAttack(&hand, victim, &self.gi.combat_seed, params);
+            if (hit.mastery_critical and f.throw_item != 0) self.gi.replenishCritical(m.owner_id, f.throw_item);
             const landed = hit.hit and !hit.blocked;
             if (landed and f.pierce_chance > 0) m.pierce = sim.combat.rollHit(&self.gi.combat_seed, f.pierce_chance);
-            self.gi.applyWeaponHit(self.ls, owner, victim, hit, .{ .ranged = true });
+            self.gi.applyWeaponHit(self.ls, owner, victim, hit, .{
+                .ranged = true,
+                .life = hand.get(.lifedrainmindam) - owner.get(.lifedrainmindam),
+                .mana = hand.get(.manadrainmindam) - owner.get(.manadrainmindam),
+            });
+            if (f.skill == 35) return self.fury(m, victim);
             const cast = m.elem_cast orelse return;
+            if (f.skill == 15 or f.skill == 25) {
+                if (landed) self.ls.exposePoison(self.gi.gpa, victim, m.owner_id, cast, &self.gi.combat_seed);
+                return;
+            }
             const radius: i32 = switch (f.skill) {
                 16 => 3,
                 27, 31 => self.gi.skills.?.param(f.skill, 1),
@@ -4474,7 +4770,9 @@ pub const GameInstance = struct {
                 } else if (h.applied > 0) {
                     sim.combat.applyToLife(victim, h.applied);
                 }
-                if (m.chain_jumps != 0) self.gi.chainLightning(self.ls, m.owner_id, victim, m.elem_cast.?, m.chain_radius, m.chain_jumps);
+                if (m.chain_jumps != 0) {
+                    if (self.children) |queue| self.gi.chainLink(self.ls, queue, victim, m);
+                }
             } else if (self.ls.units.getPtr(m.owner_id)) |owner| {
                 // A PHYSICAL missile (Guided Arrow, Multiple Shot arrow, a physical monster bolt) carries
                 // no elemental cast: resolve it as a weapon attack from the missile's owner against the
@@ -4556,8 +4854,11 @@ pub const GameInstance = struct {
                 if (d2 >= 4 * 4 and d2 <= 24 * 24) m.reaim(tgt.x, tgt.y);
             }
         }
-        const surviving = sim.missile.stepAll(ls.missiles.items, &self.combat_seed, HitCtx{ .gi = self, .ls = ls });
+        var children: std.ArrayListUnmanaged(sim.Missile) = .empty;
+        defer children.deinit(self.gpa);
+        const surviving = sim.missile.stepAll(ls.missiles.items, &self.combat_seed, HitCtx{ .gi = self, .ls = ls, .children = &children });
         ls.missiles.shrinkRetainingCapacity(surviving);
+        ls.missiles.appendSlice(self.gpa, children.items) catch {};
     }
 
     // --- monster AI + combat ------------------------------------------------
@@ -6468,7 +6769,7 @@ pub const GameInstance = struct {
                 .dest = dest,
                 .code = si.code,
                 .compact = true,
-                .quantity = @intCast(@min(65535, stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity))),
+                .quantity = @intCast(@min(65535, self.stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity))),
                 .d2r_v105 = true,
             };
             if (dest == 0 or dest == 2) {
@@ -6528,7 +6829,7 @@ pub const GameInstance = struct {
         while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
         it.code_len = cl;
         it.ilvl = @intCast(std.math.clamp(si.drop.item_level, 0, 127));
-        it.quantity = @intCast(@min(65535, stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity)));
+        it.quantity = @intCast(@min(65535, self.stackQuantity(std.mem.sliceTo(&si.code, 0), si.quantity)));
         it.quality = @fromBackingInt(@backingInt(si.drop.quality));
         if (si.drop.personalized[0] != 0) {
             it.flags |= items.wire.flag.PLAYERNAME;
@@ -6788,7 +7089,7 @@ pub const GameInstance = struct {
                 .suffix_id = suffix_id,
                 .unique_id = unique_id,
                 .set_id = set_id,
-                .quantity = stackQuantity(code_slice, quantity),
+                .quantity = self.stackQuantity(code_slice, quantity),
                 .item_seed = item_seed,
             };
         }
@@ -6796,7 +7097,7 @@ pub const GameInstance = struct {
             .wear = wear,
             .guid = self.allocGuid(),
             .code = code,
-            .quantity = stackQuantity(code_slice, quantity),
+            .quantity = self.stackQuantity(code_slice, quantity),
             .x = x,
             .y = y,
             .w = dims[0],
@@ -7292,9 +7593,54 @@ pub const GameInstance = struct {
         return null;
     }
 
-    fn stackQuantity(code: []const u8, qty: i32) i32 {
+    fn stackQuantity(self: *GameInstance, code: []const u8, qty: i32) i32 {
         if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "ibk")) return std.math.clamp(qty, 0, 20);
+        if (qty <= 0 and self.throwBase(code) != null) return 0;
         return @max(1, qty);
+    }
+
+    fn throwBase(self: *GameInstance, code: []const u8) ?usize {
+        const tables = if (self.item_tables) |*t| t else return null;
+        const ref = tables.itemRef(code) orelse return null;
+        if (ref.table != .weapons) return null;
+        const weapons = tables.itemTable(.weapons);
+        if (weapons.int(ref.row, "stackable") == 0 or weapons.int(ref.row, "missiletype") <= 0) return null;
+        return ref.row;
+    }
+
+    fn throwStats(self: *GameInstance, si: *StoredItem) ThrowStats {
+        if (si.throw_stats) |cached| return cached;
+        const row = self.throwBase(std.mem.sliceTo(&si.code, 0)) orelse return .{};
+        const weapons = self.item_tables.?.itemTable(.weapons);
+        if (std.mem.eql(u8, weapons.str(row, "type"), "tpot")) return .{};
+        var info = ThrowStats{ .capacity = @intCast(weapons.int(row, "maxstack")) };
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        self.rolledItemStats(&stats, si);
+        for (stats.items) |stat| switch (stat.stat) {
+            253 => info.replenish += stat.value,
+            254 => info.capacity += stat.value,
+            else => {},
+        };
+        info.capacity = std.math.clamp(info.capacity, 0, 511);
+        si.throw_stats = info;
+        return info;
+    }
+
+    fn replenishThrows(self: *GameInstance, c: *Client) void {
+        if (c.corpse_id != 0 or self.item_tables == null) return;
+        for ([_]u8{ 4, 5, 11, 12 }) |slot| {
+            const si = c.equipped.getPtr(slot) orelse continue;
+            const info = self.throwStats(si);
+            if (info.replenish <= 0 or si.quantity >= info.capacity) continue;
+            // Properties.txt specifies one unit per 100/rate seconds at 25 Hz.
+            si.refill_progress += info.replenish;
+            if (si.refill_progress < 2500) continue;
+            si.refill_progress -= 2500;
+            si.quantity += 1;
+            si.drop.quantity = si.quantity;
+            self.emitOwnedItem(c, 6, si, 1, slot, 0);
+        }
     }
 
     fn refillBook(self: *GameInstance, c: *Client, code: []const u8, expected: ?[]const u8) bool {
@@ -8038,7 +8384,7 @@ pub const GameInstance = struct {
         self.ensureItemTables() catch return false;
         const tables = &self.item_tables.?;
         // Collect the exact targets before spending. Repair all covers body slots only.
-        const Target = struct { item: *StoredItem, slot: ?u8 };
+        const Target = struct { item: *StoredItem, slot: ?u8, refill: i32 = 0 };
         var targets: std.ArrayListUnmanaged(Target) = .empty;
         defer targets.deinit(self.gpa);
         var gear = c.equipped.iterator();
@@ -8058,7 +8404,16 @@ pub const GameInstance = struct {
         var count: usize = 0;
         for (targets.items) |target| {
             const si = target.item;
-            if (si.wear == 0 or si.drop.ethereal) continue;
+            if (si.drop.ethereal) continue;
+            const capacity = self.throwStats(si).capacity;
+            if (capacity > si.quantity and capacity > 0) {
+                total += 1;
+                targets.items[count] = target;
+                targets.items[count].refill = capacity;
+                count += 1;
+                continue;
+            }
+            if (si.wear == 0) continue;
             const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
             const tbl = tables.itemTable(ref.table);
             const durability = tbl.int(ref.row, "durability");
@@ -8073,6 +8428,11 @@ pub const GameInstance = struct {
         for (targets.items[0..count]) |target| {
             const si = target.item;
             si.wear = 0;
+            if (target.refill > 0) {
+                si.quantity = target.refill;
+                si.drop.quantity = si.quantity;
+                si.refill_progress = 0;
+            }
             if (target.slot) |slot| {
                 self.emitOwnedItem(c, 0x06, si, 1, slot, 0);
             } else {
@@ -10144,6 +10504,13 @@ test "serializeItem emits a wire item that parses back with its quality + stats"
     const decoded = items.wire.parseV105(&reader);
     try std.testing.expectEqualStrings("Bow", decoded.ownerSlice());
     try std.testing.expectEqual(@as(u32, 123), decoded.quantity);
+    stack.code = .{ 'j', 'a', 'v', 0 };
+    stack.quantity = 0;
+    @memset(&buf, 0);
+    reader = items.WireBitReader.init(buf[0..items.wire.writeItemInto(&buf, &stack)]);
+    const empty = items.wire.parseV105(&reader);
+    try std.testing.expectEqualStrings("jav", empty.codeSlice());
+    try std.testing.expectEqual(@as(u32, 0), empty.quantity);
 }
 
 test "a rolled ground item is announced to the client as a full item bitstream (0x9C)" {
@@ -11788,8 +12155,10 @@ test "weapon combat chain lightning follows visible enemies once per cast and cr
     const first = ls.units.getPtr(2).?;
     first.setLife(1);
     ls.units.getPtr(3).?.set(.lightresist, 50);
-    const ctx = GameInstance.HitCtx{ .gi = &gi, .ls = &ls };
-    ctx.applyHit(&bolt, first);
+    ls.missiles.items[0] = bolt;
+    gi.stepMissiles(&ls);
+    try std.testing.expectEqual(10000, ls.units.getPtr(3).?.life());
+    for (0..30) |_| gi.stepMissiles(&ls);
     try std.testing.expect(!first.isAlive());
     try std.testing.expectEqual(9990, ls.units.getPtr(3).?.life());
     for ([_]u32{ 4, 5, 6 }) |id| {
@@ -11802,6 +12171,8 @@ test "weapon combat chain lightning follows visible enemies once per cast and cr
     c.learned.?.set(280, 20);
     c.charges[5].count = 2;
     gi.releaseCharges(&c, &ls, first);
+    try std.testing.expectEqual(10000, ls.units.getPtr(7).?.life());
+    for (0..40) |_| gi.stepMissiles(&ls);
     try std.testing.expectEqual(1, c.charges[5].count);
     try std.testing.expect(ls.units.getPtr(7).?.life() < 10000);
     try std.testing.expectEqual(10000, ls.units.getPtr(8).?.life());
@@ -12124,7 +12495,10 @@ test "weapon combat piercing cannot hit an earlier victim again in a crowd" {
     try ls.units.put(gpa, 11, testMonster(11, 0, 0, 100));
     try ls.units.put(gpa, 12, testMonster(12, 1, 0, 100));
     const ctx = GameInstance.HitCtx{ .gi = &gi, .ls = &ls };
-    var shot = sim.Missile{ .owner_id = 1, .collide_type = 1, .collide_radius = 2, .flight = .{ .pierced = 2, .victims = .{ 11, 12, 0, 0 } } };
+    var shot = sim.Missile{ .owner_id = 1, .collide_type = 1, .collide_radius = 2, .flight = .{
+        .pierced = 2,
+    } };
+    shot.flight.?.victims[0..2].* = .{ 11, 12 };
     try std.testing.expect(ctx.target(&shot) == null);
     shot.flight.?.pierced = 1;
     try std.testing.expectEqual(@as(u32, 12), ctx.target(&shot).?.unit_id);
@@ -12205,4 +12579,112 @@ test "weapon combat grants difficulty properties and separates melee from ranged
     gi.grantMonsterProperties(&boss);
     try std.testing.expectEqual(15, boss.get(.item_fasterattackrate));
     try std.testing.expectEqual(15, boss.get(.item_fastercastrate));
+}
+
+test "weapon combat javelin poison trails, plague expiry and Fury child bolts" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 5, 10, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 35, 10, 1000));
+    try ls.units.put(gpa, 3, testMonster(3, 10, 17, 1000));
+    const u = ls.units.getPtr(1).?;
+    const enemy = ls.units.getPtr(2).?;
+    const other = ls.units.getPtr(3).?;
+    u.set(.level, 50);
+    u.set(.mana, 500);
+    u.set(.maxmana, 500);
+    u.set(.tohit, 9999);
+    try c.equipped.put(gpa, 4, .{ .guid = 81, .code = .{ 'j', 'a', 'v', 0 }, .quantity = 10, .x = 0, .y = 0, .w = 1, .h = 3 });
+    c.learned.?.set(15, 1);
+    gi.castSkill(&c, &ls, 15, .{ .guid = 2 });
+    for (0..6) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(ls.ground_effects.items.len > 0);
+    other.y = 10;
+    ls.tickGroundEffects(&gi.skills.?, &gi.combat_seed, gi.tick_count, gpa);
+    const dot = ls.poison_dots.get(3).?;
+    try std.testing.expectEqual(1, dot.owner);
+    try std.testing.expectEqual(200, dot.frames);
+    try std.testing.expect(dot.total >= 25 and dot.total <= 37);
+    for (0..200) |_| ls.tickPoison();
+    try std.testing.expectEqual(1000 - dot.total, other.life());
+    try std.testing.expectEqual(1, other.last_attacker);
+    ls.ground_effects.clearRetainingCapacity();
+    ls.missiles.clearRetainingCapacity();
+    gi.tick_count += 200;
+    other.x = 27;
+    other.y = 16;
+    c.learned.?.set(25, 1);
+    gi.castSkill(&c, &ls, 25, .{ .guid = 2 });
+    for (0..16) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(1, ls.ground_effects.items.len);
+    ls.tickGroundEffects(&gi.skills.?, &gi.combat_seed, gi.tick_count, gpa);
+    try std.testing.expect(ls.poison_dots.contains(3));
+    try std.testing.expectEqual(1000, enemy.life());
+
+    gi.tick_count += 200;
+    enemy.x = 15;
+    other.x = 15;
+    const before = other.life();
+    c.learned.?.set(35, 1);
+    gi.castSkill(&c, &ls, 35, .{ .guid = 2 });
+    for (0..5) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(enemy.life() < 1000);
+    try std.testing.expectEqual(before, other.life());
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    try std.testing.expect(ls.missiles.items[0].flight.?.fury_bolt);
+    for (0..10) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(other.life() < before);
+    try std.testing.expectEqual(1, other.last_attacker);
+    try std.testing.expectEqual(7, c.equipped.get(4).?.quantity);
+    ls.missiles.clearRetainingCapacity();
+    enemy.x = u.x + 2;
+    gi.tick_count += 100;
+    c.learned.?.set(24, 5);
+    gi.castSkill(&c, &ls, 24, .{ .guid = 2 });
+    try std.testing.expectEqual(4, ls.missiles.items.len);
+    const after_melee = enemy.life();
+    for (0..4) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(enemy.life() < after_melee);
+    ls.missiles.clearRetainingCapacity();
+    gi.tick_count += 100;
+    c.learned.?.set(34, 1);
+    const before_chain = other.life();
+    gi.castSkill(&c, &ls, 34, .{ .guid = 2 });
+    try std.testing.expectEqual(before_chain, other.life());
+    for (0..15) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(other.life() < before_chain);
+}
+
+test "weapon combat depleted ethereal javelins replenish and cap at the rolled stack size" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    const row = gi.item_tables.?.unique_items.findByStr("index", "Titan's Revenge").?;
+    const code = [4]u8{ 'a', 'm', 'a', 0 };
+    try c.equipped.put(gpa, 4, .{ .guid = 12, .code = code, .quantity = 0, .x = 0, .y = 0, .w = 1, .h = 3, .drop = .{ .kind = .item, .quality = .unique, .item_code = code, .ethereal = true, .unique_id = @intCast(row + 1) } });
+    const si = c.equipped.getPtr(4).?;
+    const stats = gi.throwStats(si);
+    try std.testing.expectEqual(30, stats.replenish);
+    try std.testing.expectEqual(140, stats.capacity);
+    for (0..83) |_| gi.replenishThrows(&c);
+    try std.testing.expectEqual(0, si.quantity);
+    gi.replenishThrows(&c);
+    try std.testing.expectEqual(1, si.quantity);
+    si.quantity = 139;
+    for (0..200) |_| gi.replenishThrows(&c);
+    try std.testing.expectEqual(140, si.quantity);
+    try std.testing.expectEqual(140, si.drop.quantity);
 }

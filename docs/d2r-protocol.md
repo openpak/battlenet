@@ -1065,6 +1065,48 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Throwing weapons and lightning in v0.18.32
+
+Throw (2), Left Hand Throw (4), Double Throw (140) and the four Amazon
+javelin throws (15, 20, 25 and 35) use moving projectiles. Each throw
+checks the target, hand, base type, quantity and cooldown before spending
+mana. Double Throw checks both hands before committing either round.
+The missile keeps its hand's weapon and attack modifiers through equipment
+swaps. Potion throws consume the last item. A depleted weapon retains its
+identity and zero count in the v105 quantity field, the 0x9D equipment
+update and the signed quantity at offset 8 of the engine item record.
+The engine resolves missing counts on nonstackable items from the base type.
+
+A smith can refill a non-ethereal throwing weapon for one gold.
+Replenishing equipment uses ItemStatCost 253 and 254. Each active game
+frame adds the rolled rate toward 2500 for one unit. This also applies
+to the alternate set. Fractional progress resets on reconnect.
+Melee hits can wear down one weapon in a stack. Throwing Mastery
+adds conservation, critical replenishment and piercing. See
+[the expansion changes](https://news.blizzard.com/en-us/article/23788293/diablo-ii-resurrected-patch-2-4-ladder-now-live),
+[rank values](https://d2rdrops.com/wiki/skills/throwing-mastery/),
+[replenishment](https://theamazonbasin.com/wiki/index.php/Replenishes_Quantity)
+and [durability](https://theamazonbasin.com/wiki/index.php/Durability).
+
+Poison Javelin leaves a trail and Plague Javelin creates a cloud on
+impact or expiry. Lightning Bolt converts physical damage to lightning.
+Lightning Fury emits piercing secondary bolts. Charged Strike releases
+bolts in a fan. Lightning Strike, Chain Lightning and Phoenix Strike's
+second charge now propagate one projectile at a time. Children inherit
+the cast's synergies and resolve resistance, cover and kill credit on
+impact. We still approximate cloud shapes, projectile paths and target
+selection. Each chain visits a target at most once. See
+[Plague Javelin](https://theamazonbasin.com/wiki/index.php?title=Plague_Javelin),
+[Lightning Bolt](https://www.theamazonbasin.com/wiki/index.php/Lightning_Bolt),
+[Lightning Fury](https://www.theamazonbasin.com/wiki/index.php/Lightning_Fury),
+[Charged Strike](https://theamazonbasin.com/wiki/index.php/Charged_Strike)
+and [Lightning Strike](https://theamazonbasin.com/wiki/index.php/Lightning_Strike).
+
+TestThrowingWeapons covers the launch and save paths. TestThrowRepair
+checks the smith transaction and ethereal exclusion. TestQuillRatAttackSounds
+uses Blood Moor seeds 1 and 3 to compare class 63 attack and sound packets
+frame by frame through the translator. This cannot confirm client playback.
+
 ### Stationary attacks and monster properties in v0.18.31
 
 Hostile stationary units try their configured skills first. A sentry with
@@ -1413,7 +1455,7 @@ Param6 jumps. Both skills read their own Param1 radius for each jump.
 Each jump selects the nearest visible living hostile outside the cast's
 hit list, breaking distance ties by GUID. Damage rolls, resistance and
 credit resolve per target. Even a lethal impact can start a chain.
-Follow-up hits resolve in the same frame. Exact projectile travel times
+Before v0.18.32 follow-up hits resolved in the same frame. Exact travel times
 and retail target selection are unverified.
 
 ### Town services and item identity in v0.18.19

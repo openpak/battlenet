@@ -799,11 +799,9 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		rec[2] = it.X
 		rec[3] = it.Y
 		copy(rec[4:8], it.Code)
-		qty := it.Quantity
-		if qty < 0 || (qty == 0 && it.Code != "tbk" && it.Code != "ibk") {
-			qty = 1
-		}
-		binary.LittleEndian.PutUint32(rec[8:12], uint32(qty))
+		// The engine uses its item tables to distinguish empty stacks
+		// from unstackable gear with an omitted count.
+		binary.LittleEndian.PutUint32(rec[8:12], uint32(max(0, it.Quantity)))
 		rec[12] = it.Quality
 		rec[13] = it.ItemLevel
 		binary.LittleEndian.PutUint16(rec[14:16], it.PrefixID)

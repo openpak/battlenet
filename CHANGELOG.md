@@ -3,6 +3,15 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.32 — 2026-12-24
+
+- Check thrown weapon stacks before spending mana, keep empty counts
+  through reconnects and support repairs and automatic replenishment.
+- Resolve thrown attacks, poison trails, potion bursts and lightning
+  bolts in flight. Preserve weapon stats and synergy bonuses between hits.
+- Check secondary attacks and matching sound events through the gateway
+  on two seeded Blood Moor maps.
+
 ## v0.18.31 — 2026-12-24
 
 - Let stationary traps and other hostile monsters fire their configured

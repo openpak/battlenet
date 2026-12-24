@@ -180,6 +180,28 @@ pub const Missiles = struct {
     }
 };
 
+// A throw can land after a weapon swap. Keep just the combat stats
+// used by the launch hand, without retaining pointers into character gear.
+pub const ThrownStats = struct {
+    const keys = [_]@import("stat.zig").Stat{
+        .level,             .strength,               .dexterity,              .tohit,      .item_tohit_percent, .mindamage,               .maxdamage,
+        .item_normaldamage, .item_mindamage_percent, .item_maxdamage_percent, .firemindam, .firemaxdam,         .lightmindam,             .lightmaxdam,
+        .magicmindam,       .magicmaxdam,            .coldmindam,             .coldmaxdam, .item_deadlystrike,  .passive_critical_strike, .lifedrainmindam,
+        .manadrainmindam,   .damagepercent,
+    };
+    values: [keys.len]i32 = @splat(0),
+
+    pub fn capture(u: *const Unit) ThrownStats {
+        var result = ThrownStats{};
+        for (keys, 0..) |key, i| result.values[i] = u.get(key);
+        return result;
+    }
+
+    pub fn restore(self: ThrownStats, u: *Unit) void {
+        for (keys, 0..) |key, i| u.set(key, self.values[i]);
+    }
+};
+
 /// Fixed-point movement for basic ranged attacks. Keep the fractional
 /// part across ticks so slow quills and diagonal shots stay on course.
 /// Monster attacks retain their launch stats even when the shooter dies.
@@ -191,8 +213,13 @@ pub const WeaponFlight = struct {
     params: combat.DamageParams = .{},
     skill: u16 = 0,
     pierce_chance: i32 = 0,
+    throw_item: u32 = 0,
+    potion: bool = false,
+    cloud_frames: i32 = 0,
+    fury_bolt: bool = false,
+    thrown_stats: ThrownStats = .{},
     pierced: u8 = 0,
-    victims: [4]u32 = @splat(0),
+    victims: [65]u32 = @splat(0),
     element: spell.Element = .none,
     elem_damage: i32 = 0,
     duration: i32 = 0,
@@ -329,15 +356,21 @@ pub const Missile = struct {
             self.x = sx + @divTrunc(dx * i + @divTrunc(steps, 2) * std.math.sign(dx), steps);
             self.y = sy + @divTrunc(dy * i + @divTrunc(steps, 2) * std.math.sign(dy), steps);
             if (self.collidesWalls() and ctx.blockedAt(self.x, self.y)) return false;
+            if (@hasDecl(@TypeOf(ctx), "travel")) ctx.travel(self);
             if (ctx.target(self)) |victim| {
                 ctx.applyHit(self, victim);
-                if (!self.pierce or f.pierced >= 4) return false;
+                if (f.fury_bolt) {
+                    if (f.pierced >= f.victims.len) return false;
+                } else if (!self.pierce or f.pierced >= 4) return false;
                 f.victims[f.pierced] = victim.unit_id;
                 f.pierced += 1;
                 self.pierce = false;
             }
         }
         self.range_left -= 1;
+        if (@hasDecl(@TypeOf(ctx), "burst")) {
+            if (self.expired()) ctx.burst(self);
+        }
         return !self.expired();
     }
 

@@ -327,6 +327,7 @@ pub fn applyPhysicalFor(incoming256: i32, defender: *const Unit) i32 {
 // ---------------------------------------------------------------------------
 
 pub const AttackResult = struct {
+    mastery_critical: bool = false,
     hit: bool,
     blocked: bool = false, // defender blocked the (landed) hit -> no damage
     chance: i32, // clamped hit chance used
@@ -396,8 +397,10 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     const phys = rollPhysicalDamage(attacker, seed, params);
     // A successful critical or deadly strike doubles only physical damage, once.
     var raw = applyPercent(phys.rolled256, params.source_damage, 128);
-    for ([_]i32{ attacker.weapon.mastery_critical, attacker.get(.passive_critical_strike), attacker.get(.item_deadlystrike) }) |pct| {
+    var mastery_critical = false;
+    for ([_]i32{ attacker.weapon.mastery_critical, attacker.get(.passive_critical_strike), attacker.get(.item_deadlystrike) }, 0..) |pct, i| {
         if (pct > 0 and rollHit(seed, pct)) {
+            mastery_critical = i == 0;
             raw *|= 2;
             break;
         }
@@ -435,6 +438,7 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
         .chance = chance,
         .ar = ar,
         .def = def,
+        .mastery_critical = mastery_critical,
         .raw_damage = raw >> 8,
         .damage = phys_applied + elem_applied,
         .elem_damage = elem_applied,

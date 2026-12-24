@@ -126,3 +126,206 @@ func TestRangedWeapons(t *testing.T) {
 		})
 	}
 }
+
+func TestThrowingWeapons(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		skill                    uint16
+		main, off                string
+		start, wantMain, wantOff int32
+		valid                    bool
+	}{
+		{"throw", 2, "jav", "", 1, 0, 0, true},
+		{"offhand", 4, "tax", "tkf", 2, 2, 1, true},
+		{"double", 140, "tkf", "tax", 2, 1, 1, true},
+		{"missingOffhand", 140, "tax", "", 2, 2, 0, false},
+		{"empty", 20, "jav", "", 0, 0, 0, false},
+		{"wrongWeapon", 20, "tax", "", 2, 2, 0, false},
+		{"poison", 15, "jav", "", 2, 1, 0, true},
+		{"lightning", 20, "jav", "", 2, 1, 0, true},
+		{"plague", 25, "jav", "", 2, 1, 0, true},
+		{"fury", 35, "am5", "", 2, 1, 0, true},
+		{"potion", 2, "opl", "", 1, -1, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := d2rCharacter{Name: "Thrower", Level: 60, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, Strength: 120, Dexterity: 140, StarterReceived: true}
+			if tc.off != "" || tc.skill == 140 {
+				c.Class = 4
+			}
+			if tc.skill >= 6 {
+				c.Skills = map[uint16]uint8{tc.skill: 2}
+			}
+			startProgressGame(t, c)
+			items := []d2rSavedItem{{Container: 1, BodyLoc: 4, Code: tc.main, Quality: 2, Quantity: tc.start}}
+			if tc.off != "" {
+				items = append(items, d2rSavedItem{Container: 1, BodyLoc: 5, Code: tc.off, Quality: 2, Quantity: tc.start})
+			}
+			if !engineLoadState(555, 1, items, nil) {
+				t.Fatal("load")
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing enemy")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, byte(tc.skill), 0, 0, 0, 255, 255, 255, 255})
+			attack := goldRequest(0x0d, 1, target)
+			engineClientCmd(555, 1, attack)
+			engineClientCmd(555, 1, attack)
+			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || s.XP != 0 || (!tc.valid && s.Mana != 500) || (tc.valid && tc.skill >= 6 && s.Mana == 500) {
+				t.Fatalf("before flight xp %d mana %d", s.XP, s.Mana)
+			}
+			check := func(got []d2rSavedItem) {
+				t.Helper()
+				n := len(items)
+				if tc.wantMain < 0 {
+					n--
+				}
+				if len(got) != n {
+					t.Fatalf("got %d items want %d", len(got), n)
+				}
+				for _, it := range got {
+					want := tc.wantMain
+					if it.BodyLoc == 5 {
+						want = tc.wantOff
+					}
+					if it.Quantity != want {
+						t.Fatalf("slot %d quantity %d want %d", it.BodyLoc, it.Quantity, want)
+					}
+				}
+			}
+			got, _, ok := engineQueryState(555, 1)
+			if !ok {
+				t.Fatal("query")
+			}
+			check(got)
+			if tc.name == "lightning" {
+				for i := 0; i < 5; i++ {
+					engineTickAll(555)
+				}
+				after, ok := engineSnapshot(555, 1, engOpQuerySnap)
+				if !ok || after.XP == 0 {
+					t.Fatal("no credit on impact")
+				}
+			}
+			_, saved, _, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok {
+				t.Fatal("checkpoint")
+			}
+			if _, ok = engineAddClient(555, 1, c); !ok || !engineLoadState(555, 1, saved, nil) {
+				t.Fatal("restore")
+			}
+			got, _, ok = engineQueryState(555, 1)
+			if !ok {
+				t.Fatal("restore query")
+			}
+			check(got)
+		})
+	}
+}
+
+func TestThrowRepair(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Thrower", Level: 35, Gold: 1, StarterReceived: true})
+	var smith uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 154 {
+			smith = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+		}
+	}
+	if smith == 0 || !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "jav", Container: 1, BodyLoc: 4, Quality: 2, Quantity: 0},
+		{Code: "am5", Container: 1, BodyLoc: 11, Quality: 2, Quantity: 2, Ethereal: true},
+	}, nil) {
+		t.Fatal("setup")
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, smith)))
+	req := make([]byte, 16)
+	req[0] = 0x35
+	binary.LittleEndian.PutUint32(req[4:], smith)
+	binary.LittleEndian.PutUint32(req[12:], 0xffffffff)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(req))
+	got, _, ok := engineQueryState(555, 1)
+	if !ok || len(got) != 2 {
+		t.Fatal("query")
+	}
+	for _, it := range got {
+		if it.Code == "jav" && it.Quantity != 60 || it.Code == "am5" && it.Quantity != 2 {
+			t.Fatalf("%s quantity %d", it.Code, it.Quantity)
+		}
+	}
+	snapshot, ok := engineSnapshot(555, 1, engOpQuerySnap)
+	if !ok || snapshot.Gold != 0 {
+		t.Fatalf("repair gold %d", snapshot.Gold)
+	}
+}
+
+// Both maps have a quill rat with a clear line of fire to the west.
+// Compare the paired events before and after the Switch packet translator.
+func TestQuillRatAttackSounds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed uint32
+	}{{"west", 1}, {"pack", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Ranger", Level: 6, HP: 900, MaxHP: 900}, tc.seed)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var rat uint32
+			var attacks int
+			for frame := 0; frame < 85; frame++ {
+				fired, sounded := 0, 0
+				for _, packet := range collectGamePackets(t) {
+					switch packet[0] {
+					case 0xac:
+						if rat == 0 && binary.LittleEndian.Uint16(packet[5:]) == 63 {
+							rat = binary.LittleEndian.Uint32(packet[1:])
+							x, y := binary.LittleEndian.Uint16(packet[7:]), binary.LittleEndian.Uint16(packet[9:])
+							engineClientPos(555, 1, x-12, y)
+						}
+						continue
+					case 0x6c:
+						if rat == 0 || binary.LittleEndian.Uint32(packet[1:]) != rat {
+							continue
+						}
+						if packet[5] != 16 || packet[6] != 0 || binary.LittleEndian.Uint32(packet[7:]) == 0 {
+							t.Fatalf("bad secondary attack %x", packet)
+						}
+						fired++
+					case 0x2c:
+						if rat == 0 || binary.LittleEndian.Uint32(packet[2:]) != rat {
+							continue
+						}
+						if binary.LittleEndian.Uint16(packet[6:]) == 0 {
+							t.Fatal("empty sound")
+						}
+						sounded++
+					default:
+						continue
+					}
+					if !bytes.Equal(translateS2C114dToUPD(packet, 1, false), packet) {
+						t.Fatalf("gateway changed event %x", packet)
+					}
+				}
+				if fired != sounded {
+					t.Fatalf("frame %d attacks %d sounds %d", frame, fired, sounded)
+				}
+				attacks += fired
+			}
+			if attacks == 0 {
+				t.Fatal("missing ranged attack")
+			}
+			t.Logf("seed %d secondary attacks %d sounds %d", tc.seed, attacks, attacks)
+		})
+	}
+}

@@ -559,7 +559,8 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
         if (stackable) {
             w.write(1, 1);
             const book = std.mem.eql(u8, it.codeSlice(), "tbk") or std.mem.eql(u8, it.codeSlice(), "ibk");
-            w.write(if (it.quantity > 0 or book) it.quantity else 1, 9);
+            const weapon = if (types.lookup(it.codeSlice())) |base| base.cat == .weapon else false;
+            w.write(if (it.quantity > 0 or book or weapon) it.quantity else 1, 9);
         } else {
             w.write(0, 1);
         }
