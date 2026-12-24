@@ -1378,6 +1378,17 @@ directory, run `zig build test-game` from engine for the full suite or
 The v105 decoder reads the quantity flag and eight-bit personalization
 characters separately from legacy item and character save formats.
 
+### Party aura targets in v0.18.43
+
+Friendly auras check the companion's position against the caster's radius
+and look up its owner in the current party on the same level. Skills.txt
+filter 0x12003 includes living summons and mercenaries. Meditation
+(0x12001) only targets players. Prayer charges the Paladin once per
+healing pulse across all injured targets. A Desert Guard's Prayer
+does not consume player mana. TestHirelingPartyPrayer changes party
+membership across three players and checks 0xA7 and 0xA9 for Prayer
+state 34 on players and their assigned mercenaries.
+
 ### Mercenary offers and skills in v0.18.42
 
 The server uses the same seed for a candidate in 0x4E and for the hire

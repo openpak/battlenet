@@ -308,3 +308,58 @@ func TestHirelingPrayer(t *testing.T) {
 	}
 	t.Logf("Prayer after 50 frames HP %d mana %d", snap.HP, snap.Mana)
 }
+
+func TestHirelingPartyPrayer(t *testing.T) {
+	hero := d2rCharacter{Name: "Guard", Level: 45, HP: 40, MaxHP: 200, Mana: 12, MaxMana: 100, StarterReceived: true, Flags: 0x20}
+	host := startProgressMode(t, hero, 0x01403123, 0, 0)
+	owners := []uint32{host.PlayerGUID}
+	for i, name := range []string{"Ally", "Other"} {
+		hero.Name = name
+		join, ok := engineAddClient(555, uint32(i+2), hero)
+		if !ok {
+			t.Fatal("join", name)
+		}
+		owners = append(owners, join.PlayerGUID)
+	}
+	engineParty(555, 1, 1)
+	engineParty(555, 2, 1)
+	for id := uint32(1); id <= 3; id++ {
+		m := &d2rMerc{Kind: 271, NameID: 3411, HireID: 3411, Seed: 7, Profile: 2, Level: 45, Alive: true}
+		if id == 1 {
+			m.Kind, m.NameID, m.HireID, m.Profile = 338, 1019, 1019, 7
+		}
+		if !engineLoadState(555, id, nil, m) {
+			t.Fatal("load", id)
+		}
+	}
+	merc := map[uint32]uint32{}
+	states := map[uint32]bool{}
+	tick := func() {
+		for range 5 {
+			for _, b := range collectGamePackets(t) {
+				switch b[0] {
+				case 0x81:
+					merc[binary.LittleEndian.Uint32(b[4:])] = binary.LittleEndian.Uint32(b[8:])
+				case 0xa7, 0xa9:
+					if b[6] == 34 {
+						states[binary.LittleEndian.Uint32(b[2:])] = b[0] == 0xa7
+					}
+				}
+			}
+		}
+	}
+	check := func(member int) {
+		t.Helper()
+		tick()
+		for i, owner := range owners {
+			want := i == 0 || i == member
+			if merc[owner] == 0 || states[owner] != want || states[merc[owner]] != want {
+				t.Fatalf("party member %d owners %v merc %v Prayer %v", member, owners, merc, states)
+			}
+		}
+	}
+	check(1)
+	engineParty(555, 2, 0xffff)
+	engineParty(555, 3, 1)
+	check(2)
+}

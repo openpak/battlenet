@@ -6947,6 +6947,20 @@ pub const GameInstance = struct {
         }
     }
 
+    fn auraAlly(c: *const Client, ally: *const Client) bool {
+        return ally.level_id == c.level_id and (ally == c or (c.party != 0xffff and c.party == ally.party));
+    }
+
+    fn healAuraTarget(caster: *sim.Unit, target: *sim.Unit, gain: i32, cost: i32, spent: *bool) void {
+        if (gain <= 0 or target.life() >= target.get(.maxhp)) return;
+        if (!spent.* and cost > 0) {
+            if (caster.get(.mana) < cost) return;
+            caster.set(.mana, caster.get(.mana) - cost);
+            spent.* = true;
+        }
+        target.setLife(@min(target.get(.maxhp), target.life() + gain));
+    }
+
     /// Refresh ally buffs and enemy debuffs in range, then apply periodic damage or healing.
     fn tickAuras(self: *GameInstance) void {
         if (self.buff_ctx == null or self.skills == null) return;
@@ -6991,34 +7005,29 @@ pub const GameInstance = struct {
                 }
                 if (filter & AURA_TARGETS_OWN_SIDE != 0) {
                     const heals = pulse and (aura == 99 or aura == 109 or aura == 120) and book.get(99) > 0;
+                    const gain = if (heals) sk.byId(99).?.dmg.minAt(book.get(99)) else 0;
+                    const cost = if (heals and !guard and aura == 99) sk.byId(99).?.manaCostAt(lvl) else 0;
                     var spent = false;
+                    const r2 = @as(i64, radius) * radius;
+                    for (self.clients.items) |ally| {
+                        if (!auraAlly(c, ally)) continue;
+                        const u = ls.units.getPtr(ally.player_guid) orelse continue;
+                        if (!u.isAlive() or sim.select.dist2(u.x, u.y, caster.x, caster.y) > r2) continue;
+                        ally.buffs.apply(u, sk, isc, aura, lvl, 2);
+                        healAuraTarget(caster, u, gain, cost, &spent);
+                    }
+                    // Skills.txt bit 1 includes monsters. Meditation only targets players.
+                    if (filter & 2 == 0) continue;
                     var pets = ls.units.valueIterator();
                     while (pets.next()) |pet| {
-                        if (!pet.isPet() or !pet.isAlive() or sim.select.dist2(pet.x, pet.y, caster.x, caster.y) > @as(i64, radius) * radius) continue;
-                        if (pet.owner_id != c.player_guid) continue;
+                        if (!pet.isPet() or !pet.isAlive() or sim.select.dist2(pet.x, pet.y, caster.x, caster.y) > r2) continue;
+                        for (self.clients.items) |owner| {
+                            if (owner.player_guid == pet.owner_id and auraAlly(c, owner)) break;
+                        } else continue;
                         const entry = ls.aura_debuffs.getOrPut(self.gpa, pet.unit_id) catch continue;
                         if (!entry.found_existing) entry.value_ptr.* = .{};
                         entry.value_ptr.apply(pet, sk, isc, aura, lvl, 2);
-                        if (guard and heals) pet.setLife(@min(pet.get(.maxhp), pet.life() + sk.byId(99).?.dmg.minAt(lvl)));
-                    }
-                    for (self.clients.items) |ally| {
-                        if (ally.level_id != c.level_id) continue;
-                        if (ally != c and (c.party == 0xffff or c.party != ally.party)) continue;
-                        const u = ls.units.getPtr(ally.player_guid) orelse continue;
-                        const dx: i64 = u.x - caster.x;
-                        const dy: i64 = u.y - caster.y;
-                        if (!u.isAlive() or dx * dx + dy * dy > @as(i64, radius) * radius) continue;
-                        ally.buffs.apply(u, sk, isc, aura, lvl, 2);
-                        if (heals and u.life() < u.get(.maxhp)) {
-                            if (!guard and aura == 99 and !spent) {
-                                const cost = sk.byId(99).?.manaCostAt(lvl);
-                                if (caster.get(.mana) < cost) continue;
-                                caster.set(.mana, caster.get(.mana) - cost);
-                                spent = true;
-                            }
-                            const gain = sk.byId(99).?.dmg.minAt(book.get(99));
-                            u.setLife(@min(u.get(.maxhp), u.life() + gain));
-                        }
+                        healAuraTarget(caster, pet, gain, cost, &spent);
                     }
                 } else {
                     // (a) STAT penalty (Conviction resist/def, Holy Freeze slow): refresh on foes in range.
@@ -14932,4 +14941,52 @@ test "weapon combat hireling specialties affect enemies and living allies" {
     const barb = GameInstance.hireBook(online.hireStats(25, 45).?);
     for (0..4) |_| try std.testing.expect(gi.useHireSkill(&c, &ls, merc, foe, barb, 139));
     try std.testing.expect(foe.stunned_until > gi.tick_count);
+}
+
+test "party Prayer charges once for nearby pets and Meditation excludes them" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .active_aura = 99 };
+    c.learned.?.set(99, 10);
+    c.learned.?.set(120, 10);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 200));
+    for (2..5) |i| {
+        const id: u32 = @intCast(i);
+        var pet = testMonster(id, if (i == 4) 200 else 11, 10, 200);
+        pet.owner_id = 1;
+        pet.setLife(50);
+        try ls.units.put(gpa, id, pet);
+    }
+    const caster = ls.units.getPtr(1).?;
+    caster.set(.mana, 100);
+    const cost = gi.skills.?.byId(99).?.manaCostAt(10);
+    try std.testing.expect(cost > 0);
+    gi.tick_count = 50;
+    gi.tickAuras();
+    try std.testing.expectEqual(100 - cost, caster.get(.mana));
+    const healed = ls.units.getPtr(2).?.life();
+    try std.testing.expect(healed > 50);
+    try std.testing.expectEqual(healed, ls.units.getPtr(3).?.life());
+    try std.testing.expectEqual(50, ls.units.getPtr(4).?.life());
+    caster.set(.mana, 0);
+    gi.tick_count = 100;
+    gi.tickAuras();
+    try std.testing.expectEqual(healed, ls.units.getPtr(2).?.life());
+    c.active_aura = 120;
+    gi.tick_count = 150;
+    gi.tickAuras();
+    try std.testing.expect(c.buffs.isActive(120));
+    try std.testing.expect(!ls.aura_debuffs.contains(2));
+    try std.testing.expectEqual(healed, ls.units.getPtr(2).?.life());
 }
