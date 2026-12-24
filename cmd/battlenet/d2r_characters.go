@@ -40,13 +40,14 @@ const (
 // classic class starting stats via withDefaults() so existing rows remain
 // backwards-compatible.
 type d2rCharacter struct {
-	Season uint64 `json:"season,omitempty"`
-	Name   string
-	Class  uint64
-	Flags  uint64
-	Field4 uint64
-	ID     uint64
-	Level  uint64
+	WeaponSets *weaponSets `json:"weapon_sets,omitempty"`
+	Season     uint64      `json:"season,omitempty"`
+	Name       string
+	Class      uint64
+	Flags      uint64
+	Field4     uint64
+	ID         uint64
+	Level      uint64
 
 	Strength         uint16      `json:"strength,omitempty"`
 	Dexterity        uint16      `json:"dexterity,omitempty"`
@@ -78,6 +79,14 @@ type d2rCharacter struct {
 	Items            []d2rSavedItem   `json:"items,omitempty"`
 	Merc             *d2rMerc         `json:"merc,omitempty"`
 	NSAID            string           `json:"nsa_id,omitempty"`
+}
+
+// Items are always stored in active and reserve slots. Keep the UI label
+// and skill selections in the same checkpoint as those slots.
+type weaponSets struct {
+	Alternate                 bool
+	ActiveLeft, ActiveRight   uint16
+	ReserveLeft, ReserveRight uint16
 }
 
 // Socket contents are ordered. Jewels retain their affix rolls and level requirements.
@@ -567,6 +576,9 @@ func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgre
 			}
 		}
 		if items != nil {
+			if snap != nil && snap.WeaponSets != nil {
+				c.WeaponSets = snap.WeaponSets
+			}
 			if snap != nil && difficulty <= 2 {
 				dest := &c.Quests
 				if difficulty > 0 {

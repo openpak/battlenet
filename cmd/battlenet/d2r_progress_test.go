@@ -862,7 +862,7 @@ func TestStorageCursor(t *testing.T) {
 	}
 	for i, id := range ids {
 		engineClientCmd(555, 1, selectItemDrop(id))
-		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, id, 0, 0, 0)))
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, id, 0, 0, uint32(3+i))))
 		items, _, ok := engineQueryState(555, 1)
 		if !ok || len(items) != 3-i {
 			t.Fatal("lost reserved item")

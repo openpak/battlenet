@@ -449,6 +449,11 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return pkt
+	case 0x50: // Weapon sets, including the current set bit.
+		if len(pkt) != 30 || pkt[29] > 1 {
+			return nil
+		}
+		return pkt
 	case 0x27, 0x47, 0x2e, 0x37: // Hosted gold, quest service and NPC travel requests.
 		if len(pkt) != clientPacketSizes[pkt[0]] {
 			return nil
@@ -534,15 +539,15 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		if len(pkt) != 17 {
 			return nil
 		}
-		return append([]byte(nil), pkt[:5]...)
-	case 0x1e, 0x5a, 0x1d, 0x54, 0x56, 0x57, 0x58, 0x1C, 0x1A:
+		return pkt
+	case 0x1b, 0x1e, 0x5a, 0x1d, 0x54, 0x56, 0x57, 0x58, 0x1C, 0x1A:
 		// Keep both locations until the host can check current ownership.
 		if len(pkt) != clientPacketSizes[pkt[0]] || binary.LittleEndian.Uint32(pkt[1:]) == 0 {
 			return nil
 		}
 		var at int
 		switch pkt[0] {
-		case 0x1a, 0x1c:
+		case 0x1a, 0x1b, 0x1c:
 			at = 5
 		case 0x1d:
 			at = 9

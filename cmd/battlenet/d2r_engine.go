@@ -110,6 +110,7 @@ type engineEvent struct {
 }
 
 type charSnapshot struct {
+	WeaponSets   *weaponSets
 	GameID       uint32
 	ConnID       uint32
 	Level        uint64
@@ -391,7 +392,7 @@ func parseLevelRoomsFrame(body []byte) (engineLevelRooms, bool) {
 }
 
 func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
-	if len(body) != 54 && len(body) != 108 && len(body) != 112 {
+	if len(body) != 54 && len(body) != 108 && len(body) != 112 && len(body) != 121 {
 		return nil, false
 	}
 	snap := &charSnapshot{
@@ -414,7 +415,19 @@ func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
 		SkillPts:   binary.LittleEndian.Uint16(body[51:53]),
 		CurrentAct: body[53],
 	}
-	if len(body) == 112 {
+	if len(body) == 121 {
+		if body[112] > 1 {
+			return nil, false
+		}
+		snap.WeaponSets = &weaponSets{
+			Alternate:    body[112] != 0,
+			ActiveLeft:   binary.LittleEndian.Uint16(body[113:115]),
+			ActiveRight:  binary.LittleEndian.Uint16(body[115:117]),
+			ReserveLeft:  binary.LittleEndian.Uint16(body[117:119]),
+			ReserveRight: binary.LittleEndian.Uint16(body[119:121]),
+		}
+	}
+	if len(body) >= 112 {
 		snap.StashGold = binary.LittleEndian.Uint32(body[108:])
 		snap.HasStashGold = true
 	}
@@ -512,7 +525,20 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 	body[55+len(name)] |= 128 // Personal stash balance precedes skill ranks.
 	body = binary.LittleEndian.AppendUint32(body, c.StashGold)
 	for id, rank := range c.Skills {
+		if id >= 512 {
+			continue
+		}
 		body = append(body, byte(id), byte(id>>8), rank)
+	}
+	if sets := c.WeaponSets; sets != nil {
+		// Reserved skill ID terminates the rank list before the set state.
+		body = append(body, 255, 255, 0)
+		if sets.Alternate {
+			body[len(body)-1] = 1
+		}
+		for _, id := range []uint16{sets.ActiveLeft, sets.ActiveRight, sets.ReserveLeft, sets.ReserveRight} {
+			body = binary.LittleEndian.AppendUint16(body, id)
+		}
 	}
 
 	d2Engine.mu.Lock()

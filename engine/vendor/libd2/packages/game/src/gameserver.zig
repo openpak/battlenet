@@ -225,6 +225,9 @@ pub const Client = struct {
     pending_loadact: bool = false,
     left_skill: u16 = DEFAULT_SKILL,
     right_skill: u16 = DEFAULT_SKILL,
+    alternate_set: bool = false,
+    alternate_left: u16 = DEFAULT_SKILL,
+    alternate_right: u16 = DEFAULT_SKILL,
     /// The caster's cold-tree skill build (d2-game) — the effective (hard-point) levels the sim
     /// elemental damage path reads to build an Ice Bolt Cast (skill + synergies + cold mastery).
     /// Populated at spawn from the standalone's stock Hell-Mephisto cold sorc.
@@ -2003,6 +2006,7 @@ pub const GameInstance = struct {
                         }
                     }
                 }
+                if (c.learned != null) self.sendSelectedSkill(c, cmd.left);
             },
             .left_skill_on_entity, .right_skill_on_entity => {
                 const target_id = std.mem.readInt(u32, buf[5..9], .little);
@@ -5948,6 +5952,10 @@ pub const GameInstance = struct {
     /// isn't carried or a needed swap can't be placed. The InteractWithBody wire command is a follow-up;
     /// this is the mechanic + stat effect that command will drive.
     fn equipItem(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, slot: u8) bool {
+        return self.equipReplacing(c, ls, guid, slot, slot, null);
+    }
+
+    fn equipReplacing(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, slot: u8, old_slot: u8, destination: ?[2]u8) bool {
         if (slot == 0 or slot > 12) return false;
         const player = ls.units.getPtr(c.player_guid) orelse return false;
         const source = c.gridSource(ls, guid) orelse return false;
@@ -5955,11 +5963,16 @@ pub const GameInstance = struct {
         const grid = source.grid;
         const i = source.index;
         const si = grid.items[i];
-        if (!self.canWear(c, player, si, slot, false)) return false;
+        const opposite = slot != old_slot;
+        if (opposite and ((slot != 4 and slot != 5) or old_slot != 9 - slot or c.equipped.contains(slot))) return false;
+        if (!self.canWear(c, player, si, slot, opposite)) return false;
+        const old = c.equipped.get(old_slot);
+        if (opposite and self.handsCompatible(player.class_id, &si, &(old orelse return false))) return false;
+        const held = c.cursor == guid;
+        c.pending.ensureUnusedCapacity(self.gpa, 6 * 255) catch return false;
         // A selected storage item can leave its reserved cells after walking
         // away, but displaced gear must never be deposited remotely.
         c.equipped.ensureUnusedCapacity(self.gpa, 1) catch return false;
-        const old = c.equipped.get(slot);
         _ = grid.orderedRemove(i);
         var committed = false;
         defer if (!committed) grid.insertAssumeCapacity(i, si);
@@ -5967,6 +5980,17 @@ pub const GameInstance = struct {
         var displaced = old;
         if (displaced) |*prev| {
             const spot = place: {
+                if (destination) |pos| {
+                    if (!c.canAccessGrid(ls, page)) return false;
+                    if (page == 0) {
+                        if (!c.invFitsAt(pos[0], pos[1], prev.w, prev.h)) return false;
+                    } else {
+                        const found = c.storageSlot(page, prev.*, pos[0], pos[1]) orelse return false;
+                        if (!std.mem.eql(u8, &found, &pos)) return false;
+                    }
+                    dest = page;
+                    break :place pos;
+                }
                 if (page != 0 and c.canAccessGrid(ls, page)) {
                     if (c.storageSlot(page, prev.*, si.x, si.y)) |pos| {
                         dest = page;
@@ -5985,9 +6009,14 @@ pub const GameInstance = struct {
         if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, page + 1);
         if (displaced) |prev| {
             if (slot <= 10) self.applyItemMods(player, &prev, false);
-            self.emitOwnedItem(c, 8, &prev, 1, slot, 0);
+            self.emitOwnedItem(c, 8, &prev, 1, old_slot, 0);
+            if (opposite) _ = c.equipped.remove(old_slot);
             if (dest == 0) c.inventory.appendAssumeCapacity(prev) else grid.appendAssumeCapacity(prev);
             self.emitOwnedItemPage(c, 4, &prev, 0, prev.x, prev.y, dest + 1);
+            if (held) {
+                c.cursor = prev.guid;
+                self.emitOwnedItemPage(c, 5, &prev, 4, 0, 0, dest + 1);
+            }
         }
         c.equipped.putAssumeCapacity(slot, si);
         if (slot <= 10) self.applyItemMods(player, &si, true);
@@ -6419,18 +6448,110 @@ pub const GameInstance = struct {
         self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(.{}), 0);
     }
 
-    /// Belts.txt indexes the capacity by the equipped waist item.
     pub fn controllerBatch(self: *GameInstance, c: *Client, cmd: []const u8) void {
-        if (cmd.len < 2 or (c.cursor != null and cmd[0] != 0x1e)) return;
+        if (cmd.len < 2 or (c.cursor != null and cmd[0] != 0x1e and cmd[0] != 0x1b)) return;
         const ls = self.levels.get(c.level_id) orelse return;
         const player = ls.units.getPtr(c.player_guid) orelse return;
         if (!player.isAlive()) return;
         switch (cmd[0]) {
+            0x19 => {
+                if (cmd.len != 17) return;
+                const src = c.gridSource(ls, std.mem.readInt(u32, cmd[1..5], .little)) orelse return;
+                const it = src.grid.items[src.index];
+                if (std.mem.readInt(u32, cmd[5..9], .little) != it.x or
+                    std.mem.readInt(u32, cmd[9..13], .little) != it.y or
+                    std.mem.readInt(u32, cmd[13..17], .little) != src.page) return;
+                _ = self.handleCommand(c, cmd[0..5]);
+            },
+            0x1b => {
+                if (cmd.len != 13 or c.corpse_id != 0) return;
+                const id = std.mem.readInt(u32, cmd[1..5], .little);
+                const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[5..9], .little)) orelse return;
+                if (c.cursor != id or (slot != 4 and slot != 5)) return;
+                const other = c.equipped.get(9 - slot) orelse return;
+                if (other.guid != std.mem.readInt(u32, cmd[9..13], .little)) return;
+                _ = self.equipReplacing(c, ls, id, slot, 9 - slot, null);
+            },
             0x1e, 0x5a => self.exchangeHands(c, ls, player, cmd),
+            0x50 => self.switchWeapons(c, player, cmd),
             0x4e => self.arrangeGrid(c, ls, cmd),
             0x5d => self.fillBelt(c, ls, cmd),
             else => {},
         }
+    }
+
+    // The client labels the sets I and II. The simulation and saves always
+    // use 4/5 for the active pair, and 11/12 for the inactive pair.
+    fn switchWeapons(self: *GameInstance, c: *Client, player: *sim.Unit, cmd: []const u8) void {
+        if (cmd.len != 30 or cmd[29] != @intFromBool(c.alternate_set) or c.corpse_id != 0) return;
+        const slots = [_]u8{ 5, 4, 12, 11 };
+        var hands: [4]?StoredItem = undefined;
+        for (slots, 0..) |slot, i| {
+            const item = c.equipped.get(slot);
+            const expected = if (item) |it| it.guid else 0xffffffff;
+            if (std.mem.readInt(u32, cmd[1 + 4 * i ..][0..4], .little) != expected) return;
+            if (slot > 10) {
+                if (item) |it| {
+                    if (!self.canWear(c, player, it, slot, false)) return;
+                }
+            }
+            hands[i] = item;
+        }
+        // Do not grant skills from the request's client-side skill snapshot.
+        self.ensureSkillTables() catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 8 * 255 + 27) catch return;
+        for (slots, hands) |slot, item| {
+            if (item) |it| {
+                if (slot <= 10) self.applyItemMods(player, &it, false);
+                self.emitOwnedItem(c, 8, &it, 1, slot, 0);
+                _ = c.equipped.remove(slot);
+            }
+        }
+        for (slots, 0..) |slot, i| {
+            if (hands[i ^ 2]) |it| {
+                c.equipped.putAssumeCapacity(slot, it);
+                if (slot <= 10) self.applyItemMods(player, &it, true);
+                self.emitOwnedItem(c, 6, &it, 1, slot, 0);
+            }
+        }
+        player.weapon = self.attackWeapon(c, DEFAULT_SKILL);
+        c.sequence = null;
+        c.alternate_set = !c.alternate_set;
+        self.queueToClient(c, &.{0x97});
+        std.mem.swap(u16, &c.left_skill, &c.alternate_left);
+        std.mem.swap(u16, &c.right_skill, &c.alternate_right);
+        self.syncWeaponSkills(c);
+    }
+
+    pub fn restoreWeaponSets(self: *GameInstance, c: *Client, state: *const [9]u8) void {
+        const book = c.learned orelse return;
+        self.ensureSkillTables() catch return;
+        c.alternate_set = state[0] == 1;
+        for ([_]*u16{ &c.left_skill, &c.right_skill, &c.alternate_left, &c.alternate_right }, 0..) |selected, i| {
+            const id = std.mem.readInt(u16, state[1 + 2 * i ..][0..2], .little);
+            selected.* = if (id < 6 or book.get(id) > 0) id else DEFAULT_SKILL;
+        }
+        if (c.alternate_set) self.queueToClient(c, &.{0x97});
+        self.syncWeaponSkills(c);
+    }
+
+    fn syncWeaponSkills(self: *GameInstance, c: *Client) void {
+        c.active_aura = 0;
+        if (self.skills.?.byId(c.right_skill)) |sd| {
+            if (sd.is_aura) c.active_aura = c.right_skill;
+        }
+        self.sendSelectedSkill(c, true);
+        self.sendSelectedSkill(c, false);
+    }
+
+    fn sendSelectedSkill(self: *GameInstance, c: *Client, left: bool) void {
+        var pkt: [13]u8 = @splat(0xff);
+        pkt[0] = 0x23;
+        pkt[1] = 0;
+        std.mem.writeInt(u32, pkt[2..6], c.player_guid, .little);
+        pkt[6] = if (left) 0x80 else 0;
+        std.mem.writeInt(u16, pkt[7..9], if (left) c.left_skill else c.right_skill, .little);
+        self.queueToClient(c, &pkt);
     }
 
     // 0x5a returns both worn items to the source grid. 0x1e carries
@@ -6617,8 +6738,18 @@ pub const GameInstance = struct {
                 if (c.corpse_id != 0) return;
                 const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[offset + 8 ..][0..4], .little)) orelse return;
                 if (cmd[0] == 0x57) {
-                    const old = c.equipped.get(slot) orelse return;
-                    if (old.guid != std.mem.readInt(u32, cmd[5..9], .little)) return;
+                    const displaced = std.mem.readInt(u32, cmd[5..9], .little);
+                    if (c.equipped.get(slot)) |old| {
+                        if (old.guid != displaced) return;
+                    } else {
+                        if (slot != 4 and slot != 5) return;
+                        const other = c.equipped.get(9 - slot) orelse return;
+                        if (other.guid != displaced or c.cursor != null) return;
+                        const x = std.math.cast(u8, std.mem.readInt(u16, cmd[25..27], .little)) orelse return;
+                        const y = std.math.cast(u8, std.mem.readInt(u16, cmd[27..29], .little)) orelse return;
+                        _ = self.equipReplacing(c, ls, guid, slot, 9 - slot, .{ x, y });
+                        return;
+                    }
                 }
                 _ = self.equipItem(c, ls, guid, slot);
                 return;
@@ -10488,6 +10619,50 @@ test "hostile reentry shows actual life and pending events never split" {
     try std.testing.expectEqual(@as(i32, 50), player.life());
     gi.tick(&Sink.write);
     try std.testing.expectEqual(@as(i32, 51), player.life());
+}
+
+test "weapon combat switches active modifiers, aura and pending strikes together" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    var u = testPlayer(1, 1, 1, 500);
+    u.set(.level, 75);
+    u.set(.strength, 90);
+    u.set(.dexterity, 90);
+    u.class_id = 3;
+    c.learned.?.set(99, 1);
+    c.alternate_right = 99;
+    c.sequence = .{ .skill = 106, .ed = 0, .due = 5, .spacing = 5, .hands = .{ 10, 0 }, .limit = 2 };
+    const sword = StoredItem{ .guid = 10, .code = .{ 's', 's', 'd', 0 }, .x = 0, .y = 0, .w = 1, .h = 3 };
+    var axe = sword;
+    axe.guid = 11;
+    axe.code = .{ 'g', 'i', 'x', 0 };
+    axe.drop = .{ .kind = .item, .quality = .normal, .item_code = axe.code, .sockets = 1, .item_level = 50 };
+    axe.drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = .{ 'r', '1', '1', 0 } });
+    try c.equipped.put(gpa, 4, sword);
+    try c.equipped.put(gpa, 11, axe);
+    var cmd: [30]u8 = @splat(0xff);
+    cmd[0] = 0x50;
+    cmd[29] = 0;
+    std.mem.writeInt(u32, cmd[5..9], 10, .little);
+    std.mem.writeInt(u32, cmd[13..17], 11, .little);
+    gi.switchWeapons(&c, &u, &cmd);
+    try std.testing.expect(c.sequence == null);
+    try std.testing.expectEqual(99, c.active_aura);
+    try std.testing.expectEqual(22, u.weapon.min_damage);
+    try std.testing.expectEqual(7, u.get(.lifedrainmindam));
+    cmd[29] = 1;
+    std.mem.swap(u8, &cmd[5], &cmd[13]);
+    gi.switchWeapons(&c, &u, &cmd);
+    try std.testing.expectEqual(0, c.active_aura);
+    try std.testing.expectEqual(2, u.weapon.min_damage);
+    try std.testing.expectEqual(0, u.get(.lifedrainmindam));
 }
 
 test "weapon combat uses active bases and matching mastery through death and recovery" {

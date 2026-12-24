@@ -1065,6 +1065,62 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Weapon sets and hand displacement in v0.18.27
+
+The hosted engine handles the 30-byte Switch C2S 0x50 request. The
+following layout is inferred from the update client. Offsets include
+the opcode. All multi-byte fields are little-endian.
+
+| Offset | Value |
+| --- | --- |
+| 1, 5, 9, 13 | u32 item GUIDs in slots 5, 4, 12, 11 respectively. Empty slots use 0xffffffff. |
+| 17, 21, 25, 27 | Two u32 and two u16 fields associated with skill selection. The server uses its own selections. |
+| 29 | Current set bit before the change. |
+
+The sender loads the four slot pointers at 0x41dea4 (161540f9),
+0x41dd08 (151140f9), 0x41df1c (013140f9) and 0x41dee0 (182d40f9).
+It stores their GUIDs at 0x41dda8–ac (ea1300b8 eb5300b8) and
+0x41ddb8–bc (ec9300b8 edd300b8), using empty values at 0x41de28
+(0a008012) and following. See 0x41dda0 (c1038052), 0x41ddb4
+(0b0a8052), 0x41ddc4 (ea770039) and 0x41ddd8 (36c3fa97) for the
+length, ID, flag and send. The local path maps slots 5 to 12, 12 to 5,
+4 to 11 and 11 to 4 at 0x3c3a64 (e4071eb2), 0x3c3a74 (a40080d2),
+0x3c3a98 (640180d2) and 0x3c3acc (e4031eb2).
+
+The client reads its set flag at 0x36a004 (08014039) and passes the
+boolean at 0x36a00c (e0079f1a). The S2C 0x97 handler checks the opcode
+at 0x2ee530 (1f5d0271) and toggles the same setting at 0x2ee5bc
+(08010052). Both paths reference key 0xf2d7cf8e9cc08212 at 0x369fc4
+(494290d2) and 0x2ee55c (414290d2) plus the next three instructions.
+
+Check all four GUIDs, set bit, cursor, life, corpse and incoming gear
+requirements before moving either hand. Remove old placements before
+sending new ones. Follow with one 0x97 and two 0x23 skill updates.
+The active pair always occupies 4/5. A switch cancels pending strikes
+and exchanges hand skills and aura selection. Only learned or basic
+skills can be restored. The optional JSON weapon_sets record is saved
+with the item list. Engine snapshots append the set bit and four u16
+skill IDs (active left/right, reserve left/right) at offset 112.
+AddClient uses 0xffff after the rank triples to introduce those nine
+bytes. Older saves default to set I.
+
+C2S 0x19 supplies u32 GUID, x, y and page at +1/+5/+9/+13. The sender
+loads x and y at 0x3b5a20 (891140b9) and 0x3b5a40 (6b1540b9), reads
+the page at 0x3b5a54 (4a554139) and writes all three at 0x3b5ac8–d0
+(e9d300b8 eb1301b8 ea5301b8). Reject stale cursor requests.
+
+For an empty target hand and an incompatible occupied opposite hand,
+C2S 0x1B supplies cursor GUID, body slot and opposite GUID. See the
+opposite slot lookup at 0x3bb3ec (19597bf8), GUID reads at 0x3bbde4
+(880b40b9) and 0x3bbdec (290b40b9), and writes at 0x3bc2a4–ac
+(a81200b8 b75200b8 a99200b8). The displaced item goes to the cursor
+with a reserved grid cell. The quick 0x57 variant places it at the
+packed destination at +25, written at 0x3bc3f4 (ac9201b8).
+
+TestSwitchWeaponSet and TestOppositeHandExchange exercise constructed
+requests. Client rendering and the initial set flag on rejoin still
+need observation.
+
 ### Casting and monster skills in v0.18.26
 
 The hosted engine applies [Resurrected 2.4 changes](https://news.blizzard.com/en-us/article/23788293/diablo-ii-resurrected-patch-2-4-ladder-now-live)
@@ -1217,7 +1273,7 @@ Equipping checks Strength, Dexterity, level and the existing class and slot
 rules. Apply item_req_percent to the base requirement and subtract ten for
 ethereal gear. Exclude the outgoing gear from this calculation. Slots 11
 and 12 hold the alternate weapons. Their bonuses stay out of active stats
-and base attribute snapshots. This does not implement switching weapon sets.
+and base attribute snapshots. For switching weapon sets see v0.18.27.
 
 The 24-byte Switch 0x24 carries the belt index at +5. Check it against
 the GUID before dispatching the internal five-byte command. Removing,

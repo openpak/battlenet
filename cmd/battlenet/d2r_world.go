@@ -662,6 +662,9 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 	}
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
+	if snap.WeaponSets != nil {
+		p.char.WeaponSets = snap.WeaponSets
+	}
 	if snap.Level > 0 {
 		p.char.Level = snap.Level
 		p.level = uint16(snap.Level)

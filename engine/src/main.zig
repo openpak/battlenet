@@ -601,7 +601,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
-    var payload: [112]u8 = @splat(0);
+    var payload: [121]u8 = @splat(0);
     std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
     std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
     var lvl: u8 = 1;
@@ -650,6 +650,11 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
         if (hc.client.quests.isDone(@intCast(slot))) payload[102 + slot / 8] |= @as(u8, 1) << @intCast(slot % 8);
     }
     std.mem.writeInt(u32, payload[108..112], hc.client.stash_gold, .little);
+    const c = hc.client;
+    payload[112] = @intFromBool(c.alternate_set);
+    for ([_]u16{ c.left_skill, c.right_skill, c.alternate_left, c.alternate_right }, 0..) |id, i| {
+        std.mem.writeInt(u16, payload[113 + 2 * i ..][0..2], id, .little);
+    }
     writeFrame(REP_CLIENT_SNAP, &payload);
 }
 
@@ -807,7 +812,12 @@ pub fn main() !void {
                             off += 4;
                         }
                         while (off + 3 <= body.len) : (off += 3) {
-                            cl.learned.?.set(std.mem.readInt(u16, body[off..][0..2], .little), body[off + 2]);
+                            const id = std.mem.readInt(u16, body[off..][0..2], .little);
+                            if (id == 0xffff and body.len - off == 11) {
+                                hg.gi.restoreWeaponSets(cl, body[off + 2 ..][0..9]);
+                                break;
+                            }
+                            cl.learned.?.set(id, body[off + 2]);
                         }
                         u.set(.level, level);
                         u.set(.strength, str);
@@ -922,7 +932,7 @@ pub fn main() !void {
                             const id = std.mem.readInt(u32, cmd_bytes[1..5], .little);
                             if (id != 0xffffffff and worn.guid != id) continue;
                             _ = hg.gi.handleCommand(hc.client, &.{ 0x1c, @intCast(slot), 0 });
-                        } else if (cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
+                        } else if ((cmd_bytes[0] == 0x19 and cmd_bytes.len == 17) or cmd_bytes[0] == 0x1b or cmd_bytes[0] == 0x50 or cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
                             hg.gi.controllerBatch(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x54 or cmd_bytes[0] == 0x56 or cmd_bytes[0] == 0x57 or cmd_bytes[0] == 0x58) {
                             hg.gi.controllerGear(hc.client, cmd_bytes);

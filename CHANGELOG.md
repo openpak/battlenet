@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.27 — 2026-12-24
+
+- Switch weapon sets and save the active pair and skill choices together.
+- Check the original grid cell on cursor pickup and handle exchanges
+  that displace an incompatible item in the opposite hand.
+
 ## v0.18.26 — 2026-12-24
 
 - Track casting delays independently, expire Hydra heads and update
