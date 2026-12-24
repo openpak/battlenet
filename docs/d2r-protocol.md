@@ -899,7 +899,8 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-263-byte records including wear, modifiers, sockets, ethereal status and the personalization name. A successful load echoes the game and connection
+271-byte records including wear, modifiers, sockets, ethereal status,
+the personalization name and skill charge use. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -2019,6 +2020,33 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Item skill charges in v0.18.47
+
+C2S 0x3C and S2C 0x23 carry the source item GUID in the final four
+bytes. Selection and casting both require a matching active body slot
+and a positive stat 204 balance. The layer holds skill ID × 64 + rank.
+The low byte holds remaining uses and the next byte holds capacity.
+A cast uses the item's rank for the duration of dispatch and spends one
+charge at the mana payment point. Teleport waits for a valid landing.
+The owner receives a 0x9D equipment update. Select the item skill again
+after joining a new session because runtime GUIDs change.
+
+Record bytes 263–270 count uses of up to eight stat 204 entries in roll
+order, including runewords. Missing JSON charge_uses defaults to zero.
+Byte 49 bit 4 selects full capacity as the starting balance instead of the
+seeded roll. A Cube recharge or paid smith recharge sets it and clears
+the counters. Ordinary durability repairs in the Cube leave them intact.
+
+The Switch repair path requests stat 204 at 0x5747f4 (`81198052`).
+The skill row reads at 0x5748d4 (`43288479`), 0x5748d8 (`42dc42b9`)
+and 0x574874 (`52e242b9`) correspond to reqlevel, cost mult and cost add.
+Scale 10000 × (rank + 2 × (1 + floor(reqlevel / 6))) by cost mult
+using the merchant fixed-point rule, then add cost add. Multiply by missing
+charges and divide by capacity at 0x574880 (`300ed01a`). The sum joins
+the repair subtotal at 0x574918 (`3a01080b`) before reduced prices.
+TestItemCharges covers both hands, a rejoin, invalid and depleted sources,
+a failed landing and charge-only repairs on unworn gear.
+
 ### Gambling offers and prices in v0.18.46
 
 The gambling menu (0x38 action 2) now emits fourteen unidentified 0x9C
@@ -2281,7 +2309,8 @@ absolute path containing the runtime tables and blobs, run
   Equipment bonuses return within four subtiles and line of sight or on
   rejoin. The server tracks one corpse per character. Hardcore cannot revive.
 - NPC multipliers use units of 1/1024. Base cost and durability determine
-  repairs. Gambling uses six offers with magic affix rolls. Full equipment
+  durability repairs. Recharging adds a separate cost. Gambling uses 14
+  unidentified offers. Full equipment
   stock, quality odds and affix-dependent prices remain approximate.
 - Distant monsters release their AI timers. Empty levels retain player drops,
   corpses and portals. Generated gold expires after ten minutes and rolled

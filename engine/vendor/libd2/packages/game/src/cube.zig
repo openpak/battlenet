@@ -178,6 +178,7 @@ pub fn recipe(gpa: std.mem.Allocator, t: *const items.Tables, grid: []const Stor
                 it.wear = 0;
             } else if (eq(field, "rch")) {
                 it.drop.recharged = true;
+                it.drop.charge_uses = @splat(0);
             } else if (eq(field, "sock=1")) {
                 if (tbl.int(ref.row, "gemsockets") < 1) return null;
                 it.drop.sockets = 1;

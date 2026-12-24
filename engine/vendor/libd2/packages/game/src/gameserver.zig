@@ -263,6 +263,7 @@ pub const Client = struct {
     shop: [stock_limit]u32 = @splat(0),
     gambling: bool = false,
     pending_loadact: bool = false,
+    skill_sources: [4]u32 = @splat(0xffffffff),
     left_skill: u16 = DEFAULT_SKILL,
     right_skill: u16 = DEFAULT_SKILL,
     alternate_set: bool = false,
@@ -2164,7 +2165,11 @@ pub const GameInstance = struct {
             .select_skill => {
                 const cmd = cs.SelectSkill.decode(buf) catch return n;
                 if (c.learned) |book| {
-                    if (cmd.skill_id >= 6 and cmd.skill_id != 219 and cmd.skill_id != 220 and book.get(cmd.skill_id) == 0) return n;
+                    const source = if (cmd.item_guid == 0) 0xffffffff else cmd.item_guid;
+                    if (source != 0xffffffff) {
+                        if (self.itemCharge(c, source, cmd.skill_id) == null) return n;
+                    } else if (cmd.skill_id >= 6 and cmd.skill_id != 219 and cmd.skill_id != 220 and book.get(cmd.skill_id) == 0) return n;
+                    c.skill_sources[@intFromBool(!cmd.left)] = source;
                 }
                 if (cmd.left) c.left_skill = cmd.skill_id else {
                     c.right_skill = cmd.skill_id;
@@ -2181,7 +2186,7 @@ pub const GameInstance = struct {
             .left_skill_on_entity, .right_skill_on_entity => {
                 const target_id = std.mem.readInt(u32, buf[5..9], .little);
                 const skill_id = if (op == .left_skill_on_entity) c.left_skill else c.right_skill;
-                var target = CastTarget{ .guid = target_id };
+                var target = CastTarget{ .guid = target_id, .source = c.skill_sources[@intFromBool(op == .right_skill_on_entity)] };
                 if (ls.units.getPtr(target_id)) |unit| {
                     target.x = std.math.cast(u16, unit.x) orelse return n;
                     target.y = std.math.cast(u16, unit.y) orelse return n;
@@ -2216,7 +2221,7 @@ pub const GameInstance = struct {
                     }
                     if (target_guid == 0) return n;
                 }
-                self.castSkill(c, ls, skill_id, .{ .x = x, .y = y, .guid = target_guid });
+                self.castSkill(c, ls, skill_id, .{ .x = x, .y = y, .guid = target_guid, .source = c.skill_sources[@intFromBool(op == .right_skill_on_location)] });
             },
             .interact_with_entity => {
                 // A warp interaction transitions the player to the warp's destination
@@ -2956,18 +2961,7 @@ pub const GameInstance = struct {
                         ty = tu.y;
                     }
                 }
-                if (self.tryTeleport(ls, caster, c.player_guid, tx, ty) == .moved) {
-                    c.x = caster.x;
-                    c.y = caster.y;
-                    var scratch: [16]u8 = undefined;
-                    self.queueToClient(c, (sc.ReassignPlayer{
-                        .unit_type = @backingInt(caster.unit_type),
-                        .guid = c.player_guid,
-                        .x = clampU16(caster.x),
-                        .y = clampU16(caster.y),
-                        .move_flag = 1,
-                    }).encode(&scratch));
-                }
+                _ = self.teleportPlayer(c, ls, caster, tx, ty, false);
             },
             .buff_self => |b| {
                 if (self.buff_ctx) |*bx| {
@@ -3408,7 +3402,7 @@ pub const GameInstance = struct {
         } else |_| {}
     }
 
-    const CastTarget = struct { x: u16 = 0, y: u16 = 0, guid: u32 = 0 };
+    const CastTarget = struct { source: u32 = 0xffffffff, x: u16 = 0, y: u16 = 0, guid: u32 = 0 };
 
     // After Skills.txt selects a family, use the matching weights in the
     // area's Potion treasure class. Potion 6 is used by Nightmare and Hell.
@@ -4149,7 +4143,7 @@ pub const GameInstance = struct {
         defer stats.deinit(self.gpa);
         self.rolledItemStats(&stats, inactive);
         for (stats.items) |rs| {
-            if (rs.stat < 0 or rs.stat >= 512) continue;
+            if (rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue;
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
                 .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
@@ -4327,6 +4321,38 @@ pub const GameInstance = struct {
         }
     }
 
+    const ItemCharge = struct {
+        item: *StoredItem,
+        slot: u8,
+        index: usize,
+        rank: i16,
+        fn spend(charge: ItemCharge, gi: *GameInstance, client: *Client) void {
+            charge.item.drop.charge_uses[charge.index] += 1;
+            gi.emitOwnedItem(client, 6, charge.item, 1, charge.slot, 0);
+        }
+    };
+
+    fn itemCharge(self: *GameInstance, c: *Client, source: u32, skill: u16) ?ItemCharge {
+        if (skill < 6 or skill >= c.next_cast.len or c.corpse_id != 0) return null;
+        var gear = c.equipped.iterator();
+        while (gear.next()) |entry| {
+            const si = entry.value_ptr;
+            if (entry.key_ptr.* > 10 or si.guid != source) continue;
+            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+            defer stats.deinit(self.gpa);
+            self.rolledItemStats(&stats, si);
+            var i: usize = 0;
+            for (stats.items) |rs| {
+                if (rs.stat != 204) continue;
+                if (i >= si.drop.charge_uses.len) break;
+                if (rs.layer >> 6 == skill and rs.layer & 63 != 0 and rs.value & 255 > 0)
+                    return .{ .item = si, .slot = entry.key_ptr.*, .index = i, .rank = @intCast(rs.layer & 63) };
+                i += 1;
+            }
+        }
+        return null;
+    }
+
     fn castSkill(self: *GameInstance, c: *Client, ls: *LevelState, skill_id: u16, target: CastTarget) void {
         const before = if (ls.units.getPtr(target.guid)) |victim| victim.life() else 0;
         defer if (ls.units.getPtr(target.guid)) |victim| {
@@ -4338,6 +4364,14 @@ pub const GameInstance = struct {
             if (victim.conversion != null and skill_id != 54) return;
         }
         if (c.sequence != null) return;
+        const charge = if (target.source != 0xffffffff) self.itemCharge(c, target.source, skill_id) orelse return else null;
+        const old_rank = if (charge) |ch| blk: {
+            if (c.learned == null or !caster.isAlive()) return;
+            const old = c.learned.?.get(skill_id);
+            c.learned.?.set(skill_id, ch.rank);
+            break :blk old;
+        } else 0;
+        defer if (charge != null) c.learned.?.set(skill_id, @intCast(old_rank));
         c.expireCharges(self.tick_count);
         if (c.learned != null and !thrownSkill(skill_id) and self.strikeReach(c, skill_id) != null) {
             if (self.throwEmpty(c, if (skill_id == 5) 5 else 4) or (pairedStrike(skill_id) and self.throwEmpty(c, 5))) return;
@@ -4387,12 +4421,20 @@ pub const GameInstance = struct {
                 const skill = self.skills.?.byId(skill_id) orelse return;
                 if (skill.kind() == .passive) return;
                 if (self.tick_count < c.next_cast[skill_id]) return;
-                if (skill.kind() != .teleport and !skill.is_aura) {
+                if (charge) |ch| {
+                    if (skill.is_aura) return;
+                    if (skill.kind() == .teleport) {
+                        if (target.guid != 0 and !ls.units.contains(target.guid)) return;
+                        if (!self.teleportPlayer(c, ls, caster, target.x, target.y, true)) return;
+                    }
+                    ch.spend(self, c);
+                } else if (skill.kind() != .teleport and !skill.is_aura) {
                     const rank = book.get(skill_id);
                     const cost = online.castMana(skill_id, rank, skill.manaCostAt(rank));
                     if (!spendCastCost(ls, caster, cost)) return;
                 }
                 c.next_cast[skill_id] = self.tick_count + online.castDelay(skill_id, skill.delay);
+                if (charge != null and skill.kind() == .teleport) return;
             }
         }
         if (throwing) |plan| return self.fireThrow(c, ls, caster, plan);
@@ -4794,7 +4836,26 @@ pub const GameInstance = struct {
     /// the DESTINATION must be a walkable subtile. On success the mana is deducted and the unit is
     /// flagged `moved` so the next diff streams a ReassignPlayer (the client sees the jump).
     /// Returns why the cast was rejected, or `.moved`.
+    fn teleportPlayer(self: *GameInstance, c: *Client, ls: *LevelState, caster: *sim.Unit, tx: i32, ty: i32, charged: bool) bool {
+        if (self.moveTeleport(ls, caster, c.player_guid, tx, ty, charged) != .moved) return false;
+        c.x = caster.x;
+        c.y = caster.y;
+        var scratch: [16]u8 = undefined;
+        self.queueToClient(c, (sc.ReassignPlayer{
+            .unit_type = @backingInt(caster.unit_type),
+            .guid = c.player_guid,
+            .x = clampU16(caster.x),
+            .y = clampU16(caster.y),
+            .move_flag = 1,
+        }).encode(&scratch));
+        return true;
+    }
+
     fn tryTeleport(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, guid: u32, tx: i32, ty: i32) TeleportResult {
+        return self.moveTeleport(ls, caster, guid, tx, ty, false);
+    }
+
+    fn moveTeleport(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, guid: u32, tx: i32, ty: i32, charged: bool) TeleportResult {
         // Range gate: Skills.txt Teleport range=none, so the cap is the client-side on-screen reach
         // (TELEPORT_RANGE). Chebyshev/straight-line distance in subtiles from the caster.
         const dx = tx - caster.x;
@@ -4818,7 +4879,7 @@ pub const GameInstance = struct {
             }
         }
         const cost = if (self.skills) |*sk| @max(1, (sk.byId(SKILL_TELEPORT) orelse return .no_mana).manaCostAt(rank)) else return .no_mana;
-        if (!spendCastCost(ls, caster, cost)) return .no_mana;
+        if (!charged and !spendCastCost(ls, caster, cost)) return .no_mana;
 
         // Instant reposition — ignore intervening walls/monsters, snap straight to the landing.
         caster.x = landing.x;
@@ -7414,8 +7475,23 @@ pub const GameInstance = struct {
     /// Roll an item's mod stats (items.properties.rollDropStats) into `out` using its stored generation
     /// seed + Drop identity. Requires the item tables; a no-provenance item yields nothing.
     fn rolledItemStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) void {
+        const start = out.items.len;
         _ = self.rollBaseStats(out, si);
         if (si.drop.filled() != 0) self.socketStats(out, si) catch {};
+        applyChargeUses(si, out.items[start..]);
+    }
+
+    // Consume each stat independently, after all seeded rolls (including runewords).
+    fn applyChargeUses(si: *const StoredItem, stats: []items.properties.RolledStat) void {
+        var index: usize = 0;
+        for (stats) |*rs| {
+            if (rs.stat != 204) continue;
+            const max = rs.value >> 8;
+            const initial = if (si.drop.recharged) max else @min(max, rs.value & 255);
+            const used = if (index < si.drop.charge_uses.len) si.drop.charge_uses[index] else 0;
+            rs.value = max * 256 + @max(0, initial - used);
+            index += 1;
+        }
     }
     fn rollBaseStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) i32 {
         self.ensureItemTables() catch return 0;
@@ -7498,7 +7574,7 @@ pub const GameInstance = struct {
         self.rolledItemStats(&stats, si);
         const sign: i32 = if (add) 1 else -1;
         for (stats.items) |rs| {
-            if (rs.stat < 0 or rs.stat >= 512) continue; // ISC ids fit the 512-slot StatList
+            if (rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue; // ISC ids fit the 512-slot StatList
             player.stats.add(@fromBackingInt(@as(u16, @intCast(rs.stat))), rs.value * sign);
         }
     }
@@ -7840,13 +7916,14 @@ pub const GameInstance = struct {
         // children. Ground views have only the host record.
         var base = si.*;
         if (!it.on_ground) base.drop.fillers = @splat(.{});
-        self.rolledItemStats(&stats, &base);
+        if (it.on_ground) self.rolledItemStats(&stats, &base) else _ = self.rollBaseStats(&stats, &base);
         if (!it.on_ground and si.drop.runeword != 0) {
             if (self.item_tables) |*t| {
                 var seed = items.rng.Seed.fromValue(si.item_seed);
                 items.properties.rollRunewordStats(self.gpa, &stats, &seed, t, si.drop.runeword, .{ .code = si.drop.code(), .item_level = si.drop.item_level }) catch {};
             }
         }
+        if (!it.on_ground) applyChargeUses(si, stats.items);
         stat: for (stats.items) |rs| {
             if (si.drop.filled() != 0 and rs.stat != 204) {
                 for (it.stats[0..it.n_stats]) |*prev| {
@@ -8025,6 +8102,7 @@ pub const GameInstance = struct {
         level_penalty: u8,
         mods: [11]u16,
         personalized: [16]u8,
+        charge_uses: [8]u8,
         fillers: [6]Filler,
         runeword: u16,
     ) void {
@@ -8044,6 +8122,7 @@ pub const GameInstance = struct {
                 .recharged = traits & 16 != 0,
                 .craft_recipe = recipe,
                 .personalized = personalized,
+                .charge_uses = charge_uses,
                 .fillers = fillers,
                 .runeword = runeword,
                 .level_penalty = level_penalty,
@@ -8121,7 +8200,7 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(.{}), 0);
+        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(0), @splat(.{}), 0);
     }
 
     pub fn controllerBatch(self: *GameInstance, c: *Client, cmd: []const u8) void {
@@ -8194,6 +8273,7 @@ pub const GameInstance = struct {
         c.sequence = null;
         c.alternate_set = !c.alternate_set;
         self.queueToClient(c, &.{0x97});
+        for (0..2) |i| std.mem.swap(u32, &c.skill_sources[i], &c.skill_sources[i + 2]);
         std.mem.swap(u16, &c.left_skill, &c.alternate_left);
         std.mem.swap(u16, &c.right_skill, &c.alternate_right);
         self.syncWeaponSkills(c);
@@ -8203,6 +8283,7 @@ pub const GameInstance = struct {
         const book = c.learned orelse return;
         self.ensureSkillTables() catch return;
         c.alternate_set = state[0] == 1;
+        c.skill_sources = @splat(0xffffffff);
         for ([_]*u16{ &c.left_skill, &c.right_skill, &c.alternate_left, &c.alternate_right }, 0..) |selected, i| {
             const id = std.mem.readInt(u16, state[1 + 2 * i ..][0..2], .little);
             selected.* = if (id < 6 or book.get(id) > 0) id else DEFAULT_SKILL;
@@ -8227,6 +8308,7 @@ pub const GameInstance = struct {
         std.mem.writeInt(u32, pkt[2..6], c.player_guid, .little);
         pkt[6] = if (left) 0x80 else 0;
         std.mem.writeInt(u16, pkt[7..9], if (left) c.left_skill else c.right_skill, .little);
+        std.mem.writeInt(u32, pkt[9..13], c.skill_sources[@intFromBool(!left)], .little);
         self.queueToClient(c, &pkt);
     }
 
@@ -9369,6 +9451,28 @@ pub const GameInstance = struct {
         return false;
     }
 
+    // Mode 3 adds the missing fraction of each skill's full recharge
+    // cost after merchant scaling. Preserve the fixed-point rounding order.
+    fn rechargeCost(self: *GameInstance, si: *const StoredItem) ?i64 {
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        self.rolledItemStats(&stats, si);
+        const sk = &self.item_tables.?.skills;
+        var total: ?i64 = null;
+        for (stats.items) |rs| {
+            if (rs.stat != 204 or rs.layer < 0) continue;
+            const max = rs.value >> 8;
+            const missing = max - (rs.value & 255);
+            const id: usize = @intCast(rs.layer >> 6);
+            if (missing <= 0 or id >= sk.rowCount()) continue;
+            const rank: i64 = rs.layer & 63;
+            const units = rank + 2 * (1 + @divTrunc(sk.int(id, "reqlevel"), 6));
+            const full = npcScale(10000 * units, sk.int(id, "cost mult")) + sk.int(id, "cost add");
+            total = (total orelse 0) + @divTrunc(full * missing, max);
+        }
+        return total;
+    }
+
     fn repairGear(self: *GameInstance, c: *Client, ls: *LevelState, p: *sim.Unit, npc_id: u32, id: u32) bool {
         const smith = townMerchant(c, ls, npc_id) orelse return false;
         switch (smith.class_id) {
@@ -9378,7 +9482,7 @@ pub const GameInstance = struct {
         self.ensureItemTables() catch return false;
         const tables = &self.item_tables.?;
         // Collect the exact targets before spending. Repair all covers body slots only.
-        const Target = struct { item: *StoredItem, slot: ?u8, refill: i32 = 0 };
+        const Target = struct { item: *StoredItem, slot: ?u8, refill: i32 = 0, recharge: bool = false };
         var targets: std.ArrayListUnmanaged(Target) = .empty;
         defer targets.deinit(self.gpa);
         var gear = c.equipped.iterator();
@@ -9401,25 +9505,26 @@ pub const GameInstance = struct {
             if (si.drop.ethereal) continue;
             const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return false;
             const capacity = self.throwStats(si).capacity;
-            if (capacity > si.quantity and capacity > 0) {
-                total += self.merchantPrices(c, p, smith.class_id, si, ref).repair;
-                targets.items[count] = target;
-                targets.items[count].refill = capacity;
-                count += 1;
-                continue;
-            }
-            if (si.wear == 0) continue;
+            const refill = capacity > si.quantity and capacity > 0;
             const tbl = tables.itemTable(ref.table);
-            const durability = tbl.int(ref.row, "durability");
-            if (durability <= 0 or tbl.int(ref.row, "nodurability") != 0 or self.indestructible(si)) continue;
-            total += self.merchantPrices(c, p, smith.class_id, si, ref).repair;
+            const worn = si.wear > 0 and tbl.int(ref.row, "durability") > 0 and tbl.int(ref.row, "nodurability") == 0 and !self.indestructible(si);
+            const cost = self.rechargeCost(si);
+            if (!worn and !refill and cost == null) continue;
+            const prices = self.merchantPrices(c, p, smith.class_id, si, ref);
+            total += discountedPrice(p, @max(1, prices.base_repair + (cost orelse 0)));
             targets.items[count] = target;
+            targets.items[count].recharge = cost != null;
+            if (refill) targets.items[count].refill = capacity;
             count += 1;
         }
         if (count == 0 or total > std.math.maxInt(i32) or !self.spendGold(c, ls, @intCast(total))) return false;
         for (targets.items[0..count]) |target| {
             const si = target.item;
             si.wear = 0;
+            if (target.recharge) {
+                si.drop.recharged = true;
+                si.drop.charge_uses = @splat(0);
+            }
             if (target.refill > 0) {
                 si.quantity = target.refill;
                 si.drop.quantity = si.quantity;
@@ -9928,7 +10033,7 @@ pub const GameInstance = struct {
         return if (value >= 65536) @divTrunc(value, 1024) * mult else @divTrunc(value * mult, 1024);
     }
 
-    const Prices = struct { purchase: i32, resale: i32, repair: i32 };
+    const Prices = struct { purchase: i32, resale: i32, base_repair: i64 };
 
     fn merchantPrices(self: *GameInstance, c: *Client, player: *const sim.Unit, npc: u32, si: *StoredItem, ref: items.Tables.ItemRef) Prices {
         const tables = &self.item_tables.?;
@@ -9986,7 +10091,7 @@ pub const GameInstance = struct {
         return .{
             .purchase = discountedPrice(player, @max(1, purchase)),
             .resale = @intCast(std.math.clamp(resale, 1, vendor.cap[@backingInt(self.difficulty)])),
-            .repair = discountedPrice(player, @max(1, repair)),
+            .base_repair = repair,
         };
     }
 
@@ -15114,24 +15219,24 @@ test "merchant quotes use rolled defense, socket contents, stack size and staged
     const low = gi.merchantPrices(&c, &hero, 154, &si, armor);
     try std.testing.expectEqual(94, low.purchase);
     try std.testing.expectEqual(50, low.resale);
-    try std.testing.expectEqual(2, low.repair);
+    try std.testing.expectEqual(2, low.base_repair);
     si.item_seed = 1;
     const high = gi.merchantPrices(&c, &hero, 154, &si, armor);
     try std.testing.expectEqual(131, high.purchase);
     try std.testing.expectEqual(70, high.resale);
-    try std.testing.expectEqual(3, high.repair);
+    try std.testing.expectEqual(3, high.base_repair);
     si.drop.sockets = 1;
     si.drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = "r01".* ++ [_]u8{0}, .item_level = 1 });
     const filled = gi.merchantPrices(&c, &hero, 154, &si, armor);
     try std.testing.expectEqual(210, filled.resale);
-    try std.testing.expectEqual(10, filled.repair);
+    try std.testing.expectEqual(10, filled.base_repair);
     si.code = "tsp".* ++ [_]u8{0};
     si.drop = .{ .kind = .item, .quality = .normal, .item_code = si.code, .item_level = 1 };
     si.quantity = 60;
     const stack = gi.merchantPrices(&c, &hero, 154, &si, tables.itemRef("tsp").?);
     try std.testing.expectEqual(2700, stack.purchase);
     try std.testing.expectEqual(1800, stack.resale);
-    try std.testing.expectEqual(120, stack.repair);
+    try std.testing.expectEqual(120, stack.base_repair);
     hero.set(.item_reducedprices, 100);
     try std.testing.expectEqual(10, GameInstance.discountedPrice(&hero, 1000));
     try std.testing.expectEqual(32768, GameInstance.npcScale(66559, 512));

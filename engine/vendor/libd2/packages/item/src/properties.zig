@@ -25,8 +25,7 @@
 //!   21    AddStat_WithLayerFromParam7  layer = the Properties row's `val`
 //!   22,24 AddStat_LayerFromParam4*     layer = `param`
 //!   36    AddStat_LayerFromRoll_ValueFromParam7
-//! Residual: 11/19 (charged skills) apply the skill+charges stat only when the level is given
-//! explicitly — the derived-from-item-level case needs Skills.txt req/max levels. 14 (sockets) and
+//! 14 (sockets) and
 //! 23 (ethereal) set item FLAGS rather than mod stats and are handled by the drop model instead.
 
 const std = @import("std");
@@ -554,9 +553,6 @@ pub fn rollDropStats(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Rolled
     if (d.level_penalty != 0) try emit(gpa, out, 92, 0, d.level_penalty);
     // The automagic affix is independent of quality — it rides along on nearly every tier.
     try rollAffixStats(gpa, out, seed, t, &t.auto_magic, d.auto_prefix_id, ctx);
-    if (d.recharged) for (out.items) |*rs| {
-        if (rs.stat == 204) rs.value = (rs.value & 0xff00) | ((rs.value >> 8) & 255);
-    };
 }
 
 /// The superior bonus: ApplyRuneAndGemStats(1) walks the chosen QualityItems.txt row's TWO mod slots.

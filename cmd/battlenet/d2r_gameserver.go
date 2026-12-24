@@ -286,18 +286,18 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			if burstSent && len(pkt) >= 9 {
 				skillID := binary.LittleEndian.Uint16(pkt[1:3])
 				hand := pkt[4]
-				worldsMu.Lock()
-				known := skillID < 6 || player.char.Skills[skillID] != 0
-				worldsMu.Unlock()
-				if !known {
-					continue
-				}
+				// The engine validates both learned ranks and item-owned skills.
 				if engJoin != nil {
 					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 						engineClientCmd(player.world.gameID, player.connID, raw)
 					}
 				} else {
-					player.send(buildActiveSkill23(player.id, hand, skillID))
+					worldsMu.Lock()
+					known := skillID < 6 || player.char.Skills[skillID] != 0
+					worldsMu.Unlock()
+					if known {
+						player.send(buildActiveSkill23(player.id, hand, skillID))
+					}
 				}
 			}
 		case 0x3D: // emote wheel shout

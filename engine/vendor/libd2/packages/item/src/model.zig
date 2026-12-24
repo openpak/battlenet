@@ -83,6 +83,7 @@ pub const Drop = struct {
     craft_recipe: u16 = 0, // one-based CubeMain row for the fixed craft bonuses
     level_penalty: u8 = 0,
     recharged: bool = false,
+    charge_uses: [8]u8 = @splat(0),
     /// ITEMFLAG_ETHEREAL — rolled for every expansion item by ITEM_ApplyEthereal.
     ethereal: bool = false,
     quantity: i32 = 0, // gold amount / quiver count

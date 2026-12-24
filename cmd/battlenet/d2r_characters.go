@@ -102,21 +102,22 @@ type socketFiller struct {
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
 // (Container=1, BodyLoc=1..12), Belt (Container=2), Cube (Container=3), or Personal Stash (Container=4, 10x10 grid) or hireling equipment (Container=5).
 type d2rSavedItem struct {
-	Container    uint8  `json:"container"`
-	BodyLoc      uint8  `json:"body_loc,omitempty"`
-	X            uint8  `json:"x"`
-	Y            uint8  `json:"y"`
-	Code         string `json:"code"`
-	Quantity     int32  `json:"quantity,omitempty"`
-	Quality      uint8  `json:"quality,omitempty"`
-	ItemLevel    uint8  `json:"ilvl,omitempty"`
-	PrefixID     uint16 `json:"prefix_id,omitempty"`
-	SuffixID     uint16 `json:"suffix_id,omitempty"`
-	UniqueID     uint16 `json:"unique_id,omitempty"`
-	SetID        uint16 `json:"set_id,omitempty"`
-	CraftRecipe  uint16 `json:"craftRecipe,omitempty"`
-	LevelPenalty uint8  `json:"levelPenalty,omitempty"`
-	Recharged    bool   `json:"recharged,omitempty"`
+	Container    uint8    `json:"container"`
+	BodyLoc      uint8    `json:"body_loc,omitempty"`
+	X            uint8    `json:"x"`
+	Y            uint8    `json:"y"`
+	Code         string   `json:"code"`
+	Quantity     int32    `json:"quantity,omitempty"`
+	Quality      uint8    `json:"quality,omitempty"`
+	ItemLevel    uint8    `json:"ilvl,omitempty"`
+	PrefixID     uint16   `json:"prefix_id,omitempty"`
+	SuffixID     uint16   `json:"suffix_id,omitempty"`
+	UniqueID     uint16   `json:"unique_id,omitempty"`
+	SetID        uint16   `json:"set_id,omitempty"`
+	CraftRecipe  uint16   `json:"craftRecipe,omitempty"`
+	LevelPenalty uint8    `json:"levelPenalty,omitempty"`
+	ChargeUses   [8]uint8 `json:"charge_uses,omitzero"`
+	Recharged    bool     `json:"recharged,omitempty"`
 	// Three rare prefixes, three suffixes, both name IDs, automagic, superior and low-quality IDs.
 	Modifiers    [11]uint16      `json:"modifiers,omitempty"`
 	Runeword     uint16          `json:"runeword,omitempty"`

@@ -719,7 +719,8 @@ func engineClientHeal(gameID, connID uint32) {
 
 const engineFillerSize = 32
 const engineNameOffset = 55 + 6*engineFillerSize
-const engineItemSize = engineNameOffset + 16
+const engineChargeOffset = engineNameOffset + 16
+const engineItemSize = engineChargeOffset + 8
 
 func putSocketFillers(buf []byte, fillers [6]socketFiller) {
 	for i, f := range fillers {
@@ -822,7 +823,8 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 		rec[52] = it.LevelPenalty
 		binary.LittleEndian.PutUint16(rec[53:], it.Runeword)
 		putSocketFillers(rec[55:engineNameOffset], it.Fillers)
-		copy(rec[engineNameOffset:engineItemSize-1], it.Personalized)
+		copy(rec[engineNameOffset:engineChargeOffset-1], it.Personalized)
+		copy(rec[engineChargeOffset:], it.ChargeUses[:])
 		if it.Ethereal {
 			rec[49] |= 8
 		}
@@ -933,7 +935,7 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 		for j := range mods {
 			mods[j] = binary.LittleEndian.Uint16(rec[27+2*j:])
 		}
-		items = append(items, d2rSavedItem{Modifiers: mods, Runeword: binary.LittleEndian.Uint16(rec[53:]), Fillers: readSocketFillers(rec[55:engineNameOffset]), Personalized: string(bytes.TrimRight(rec[engineNameOffset:], "\x00")),
+		items = append(items, d2rSavedItem{Modifiers: mods, Runeword: binary.LittleEndian.Uint16(rec[53:]), Fillers: readSocketFillers(rec[55:engineNameOffset]), ChargeUses: [8]uint8(rec[engineChargeOffset:]), Personalized: string(bytes.TrimRight(rec[engineNameOffset:engineChargeOffset], "\x00")),
 			Container: rec[0],
 			BodyLoc:   rec[1],
 			X:         rec[2],
