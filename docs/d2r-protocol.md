@@ -1065,6 +1065,44 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Monster targeting and temporary conversion in v0.18.37
+
+Control skills use the selected unit's current position or the ground
+coordinates in the request. The game loop applies the following states.
+As in v0.18.36, visibility changes use 0xA7 and 0xA9.
+
+| Skill ID | State ID | Behavior |
+| --- | --- | --- |
+| 77 Terror | 56 | Flee away from the caster |
+| 81 [Confuse](https://www.theamazonbasin.com/wiki/index.php/Confuse) | 59 | Area curse, fight the nearest unit on either side |
+| 86 [Attract](https://www.theamazonbasin.com/wiki/index.php/Attract) | 57 | One target, protected against curse replacement |
+| 137 [Taunt](https://theamazonbasin.com/wiki/index.php/Taunt) | 27 | Approach the caster for basic melee with reduced attack rating and damage |
+| 116 [Conversion](https://www.theamazonbasin.com/wiki/index.php/Conversion) | 53 | Roll after a landed, unblocked melee strike, 400 frames |
+| 273 [Mind Blast](https://www.theamazonbasin.com/wiki/index.php/Mind_Blast) | 21 or 53 | Staged physical damage, knockback, independent conversion or stun per survivor |
+
+Confuse, Attract and Terror use the Skills.txt duration with Nightmare
+and Hell reductions. Taunt uses the caster as the forced target until
+replaced or the caster dies or leaves. MonStats.switchai, boss and
+quest-unique flags restrict these effects. A conversion leaves the unit
+on its own map, keeps current life and temporarily scales combat stats
+down when the caster is lower level. The ordinary pet roster is separate.
+Missiles retain the firing side and damage credit across effect expiry.
+Converted and confused victims yield no kill XP. Their kills credit the
+controller. An attracted victim can grant credit to the caster.
+
+Terror, Howl and Grim Ward use the same retreat movement even within
+melee range. Movement ends on expiry or after the configured number of
+steps. Howl reads the level threshold and duration from Skills.txt.
+Howl still uses a fixed 12-subtile area. Grim Ward requires a corpse
+before spending mana, consumes it and pulses from that location every
+25 frames until the table duration expires or the caster dies or leaves.
+The pulse interval is an approximation.
+
+TestMonsterControl checks the six skills in the table against populated levels.
+Simulation cases cover target changes, curse replacement, flight across
+expiry and conversion recovery. Flee paths, knockback distance, monster
+skill priorities and visual presentation still need client comparison.
+
 ### Blindness, shadow skills and monster curses in v0.18.36
 
 Dim Vision (71), Raven (221) and Hit Blinds Target share a single

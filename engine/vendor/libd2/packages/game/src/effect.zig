@@ -6,9 +6,6 @@
 const missile = @import("missile.zig");
 const shrines = @import("shrines.zig");
 
-/// A crowd-control kind an area effect applies.
-pub const CcKind = enum { stun, fear, chill };
-
 /// The placement/cap rule for a summoned unit.
 pub const SummonKind = enum {
     pet, // pet-cap enforced, next to the caster (skeletons / valkyrie / druid pets)
@@ -43,9 +40,8 @@ pub const Effect = union(enum) {
     /// Apply a curse's debuff (its aurastat) to every hostile monster within `radius` of (x,y),
     /// replacing any existing curse, for `duration` frames.
     curse_area: struct { x: i32, y: i32, radius: i32, skill_id: u16, level: i32, duration: i32 },
-    /// Crowd-control hostiles within `radius` of (x,y) for `frames`; radius==0 hits `target_guid`
-    /// only. `kind` selects stun / fear / chill.
-    cc_area: struct { x: i32, y: i32, radius: i32, frames: u32, target_guid: u32, kind: CcKind },
+    control: struct { skill: u16, rank: i32, x: i32, y: i32, guid: u32 },
+    fear_area: struct { x: i32, y: i32, radius: i32, frames: i32, distance: i32, level_bonus: ?i32 },
     /// Make `skill_id` the caster's active aura (tickAuras applies it each frame).
     set_aura: struct { skill_id: u16 },
     /// Spawn a summon of MonStats `monster` at (x,y), owned by the caster. `kind` picks the

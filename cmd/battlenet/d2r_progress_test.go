@@ -1289,3 +1289,70 @@ func TestRavenBlindness(t *testing.T) {
 	}
 	t.Fatalf("raven %d, blinds %d, attacks %d", bird, blind, attacks)
 }
+
+func TestMonsterControl(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class uint64
+		skill uint16
+		state byte
+	}{
+		{"Confuse", 2, 81, 59}, {"Attract", 2, 86, 57}, {"Terror", 2, 77, 56}, {"Taunt", 4, 137, 27}, {"MindBlast", 6, 273, 21}, {"Conversion", 3, 116, 53},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rank := uint8(1)
+			if tc.skill == 116 {
+				rank = 20
+			}
+			startProgressGame(t, d2rCharacter{Name: "Control", Class: tc.class, Level: 40, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{tc.skill: rank}})
+			engineTickAll(555)
+			// Use a target that survives Mind Blast so the state is observable.
+			if tc.skill == 273 {
+				engineClientWarp(555, 1, 7)
+			} else {
+				engineClientWarp(555, 1, 4)
+			}
+			var target uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])-1, binary.LittleEndian.Uint16(b[9:]))
+				break
+			}
+			if target == 0 {
+				t.Fatal("no enemy")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, byte(tc.skill), byte(tc.skill >> 8), 0, 0, 255, 255, 255, 255})
+			var applied int
+			for tick := 0; tick < 100; tick++ {
+				if tick == 0 || tc.skill == 116 && tick%10 == 0 {
+					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+				}
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0xa7 || b[1] != 1 {
+						continue
+					}
+					id := binary.LittleEndian.Uint32(b[2:])
+					if b[6] == 21 && tc.skill != 273 {
+						t.Fatalf("unrelated stun on %d", id)
+					}
+					if b[6] == tc.state || tc.skill == 273 && b[6] == 53 {
+						if id == target {
+							applied++
+						}
+						if (tc.skill == 86 || tc.skill == 137 || tc.skill == 116) && id != target {
+							t.Fatal("wrong target")
+						}
+					}
+				}
+				if applied == 1 {
+					t.Logf("target %d changed on frame %d", target, tick+1)
+					return
+				}
+			}
+			t.Fatalf("target %d, applications %d", target, applied)
+		})
+	}
+}

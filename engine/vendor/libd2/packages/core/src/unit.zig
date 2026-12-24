@@ -238,6 +238,15 @@ pub const Unit = struct {
     last_attacker: u32 = NO_OWNER,
     quest_unique: bool = false,
     raven_attacks: ?i32 = null,
+    // These are temporary allegiances, separate from permanent pet ownership.
+    influence: ?struct { skill: u16, caster: u32, retreat: i32 = 0, origin: ?[2]i32 = null } = null,
+    conversion: ?struct {
+        caster: u32,
+        until: u64,
+        adjustment: [4]i32 = @splat(0),
+    } = null,
+    stunned_until: u64 = 0,
+
     owner_id: u32 = NO_OWNER, // owner unit id (missiles/minions); none = NO_OWNER
     /// True while a burrowing monster (SandRaider / SandMaggot) is UNDERGROUND: it cannot be targeted
     /// or hit until it surfaces (the server-side stand-in for its invulnerable submerged phase).
@@ -258,7 +267,18 @@ pub const Unit = struct {
         return .{ .unit_type = unit_type, .collision = defaultCollision(unit_type) };
     }
 
-    /// A summoned minion (skeleton / golem / valkyrie / …): a monster carrying a summoner's owner_id.
+    pub fn attacksBothSides(self: *const Unit) bool {
+        const effect = self.influence orelse return false;
+        return self.conversion == null and (effect.skill == 81 or effect.skill == 86);
+    }
+
+    pub fn attackOwner(self: *const Unit) u32 {
+        if (self.conversion) |effect| return effect.caster;
+        if (self.attacksBothSides()) return self.influence.?.caster;
+        return self.unit_id;
+    }
+
+    /// Only permanent summons use pet ownership and follow their owner on warp.
     pub fn isPet(self: *const Unit) bool {
         return self.unit_type == .monster and self.owner_id != NO_OWNER;
     }

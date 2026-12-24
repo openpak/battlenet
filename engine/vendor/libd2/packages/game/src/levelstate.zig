@@ -118,6 +118,8 @@ pub const GroundEffect = struct {
 
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
+    pub const Ward = struct { caster: u32, x: i32, y: i32, radius: i32, distance: i32, frames: i32, next: u64, end: u64 };
+    wards: std.ArrayListUnmanaged(Ward) = .empty,
     seals: u5 = 0,
     summit_guardians: [3]u32 = @splat(0),
 
@@ -166,10 +168,6 @@ pub const LevelState = struct {
     /// never move: they just fire their skill at any hostile monster that comes into cast range.
     /// Value is the expiry frame for a Hydra head, zero for sentries.
     stationary: std.AutoHashMapUnmanaged(u32, u64) = .empty,
-    /// Monsters currently FEARED (guid -> end_frame). A feared monster flees directly away from the
-    /// nearest player instead of attacking, until its timer runs out. Applied by Grim Ward / Howl / the
-    /// Terror curse.
-    feared: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Monsters currently FROZEN (guid -> end_frame) — cannot act (no move/attack) until it thaws.
     /// Applied by e.g. Blades of Ice at charge 3 (dwFrzLength = coldLength/Param4).
     frozen: std.AutoHashMapUnmanaged(u32, u64) = .empty,
@@ -230,10 +228,10 @@ pub const LevelState = struct {
         self.poison_dots.deinit(gpa);
         self.curses.deinit(gpa);
         self.aura_debuffs.deinit(gpa);
+        self.wards.deinit(gpa);
         self.ground_effects.deinit(gpa);
         self.emitters.deinit(gpa);
         self.stationary.deinit(gpa);
-        self.feared.deinit(gpa);
         self.frozen.deinit(gpa);
         self.boss_teleport_cd.deinit(gpa);
         self.cast_rotation.deinit(gpa);

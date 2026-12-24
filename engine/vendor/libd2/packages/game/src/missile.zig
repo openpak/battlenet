@@ -144,6 +144,7 @@ pub const Missiles = struct {
             // Aim along the parent's heading; a child with vel 0 stays put (cloud/explosion).
             const m = Missile.create(md, parent.owner_id, parent.x, parent.y, parent.x + parent.vx, parent.y + parent.vy, md.min_damage, md.max_damage);
             out[n] = m;
+            out[n].allegiance = parent.allegiance;
             n += 1;
         }
         return n;
@@ -233,6 +234,12 @@ pub const Missile = struct {
     id: u16 = 0, // missile id (streamed as the unit class on the wire)
     guid: u32 = 0, // assigned by the host when added to the game
     owner_id: u32 = 0xFFFFFFFF,
+    // Preserve targeting and credit separately from the physical shooter.
+    allegiance: ?struct {
+        side: enum { monster, converted, confused },
+        credit: u32,
+        target: u32,
+    } = null,
     weapon: ?unit.Weapon = null,
     flight: ?WeaponFlight = null,
     release_group: u32 = 0,
@@ -396,8 +403,16 @@ pub const Missile = struct {
         return self.range_left <= 0;
     }
 
-    /// MISSILE_CanHitTarget @0x4ccf40 (slice): a live, non-owner unit whose centre is
-    /// within the collision radius. CollideType 0 never collides with units.
+    pub fn credit(self: *const Missile) u32 {
+        return if (self.allegiance) |fx| fx.credit else self.owner_id;
+    }
+
+    pub fn setAllegiance(self: *Missile, caster: *const Unit, target: *const Unit) void {
+        if (caster.isPet() or caster.unit_type != .monster) return;
+        self.allegiance = .{ .side = if (caster.conversion != null) .converted else if (caster.attacksBothSides()) .confused else .monster, .credit = caster.attackOwner(), .target = target.unit_id };
+    }
+
+    /// A live, non-owner unit within collision radius. CollideType 0 never hits units.
     pub fn canHit(self: *const Missile, u: *const Unit) bool {
         if (self.collide_type == 0) return false;
         if (!u.isAlive()) return false;
@@ -492,7 +507,7 @@ pub fn stepAll(missiles: []Missile, seed: *Seed, ctx: anytype) usize {
                 } else {
                     const damage = m.rollDamage(seed);
                     if (damage > 0) {
-                        victim.last_attacker = m.owner_id;
+                        victim.last_attacker = m.credit();
                         combat.applyToLife(victim, damage);
                     }
                 }

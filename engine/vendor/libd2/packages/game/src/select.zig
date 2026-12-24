@@ -46,7 +46,7 @@ pub fn isLiveMonster(u: *const Unit) bool {
 /// Predicate: a live HOSTILE monster (no owner) — a pet's/player's attack target. Excludes summoned
 /// minions and monsters currently SUBMERGED (a burrowed SandRaider can't be targeted until it surfaces).
 pub fn isHostileMonster(u: *const Unit) bool {
-    return u.unit_type == .monster and u.isAlive() and u.owner_id == unit.NO_OWNER and !u.submerged;
+    return u.unit_type == .monster and u.isAlive() and u.owner_id == unit.NO_OWNER and u.conversion == null and !u.submerged;
 }
 
 /// Predicate: a live summoned PET (a monster carrying an owner). Excluded from a player's own attacks.
@@ -57,11 +57,13 @@ pub fn isPet(u: *const Unit) bool {
 /// Predicate: anything a HOSTILE monster may attack — a live player OR a summoned pet. Lets monster
 /// AI go after skeletons/golems/valkyries standing between it and the player, not only the player.
 pub fn isMonsterEnemy(u: *const Unit) bool {
-    return isLivePlayer(u) or (isPet(u) and u.raven_attacks == null);
+    return isLivePlayer(u) or (isLiveMonster(u) and !u.submerged and (u.conversion != null or (u.isPet() and u.raven_attacks == null)));
 }
 
 pub fn isEnemyOfCaster(caster: *const Unit, target: *const Unit) bool {
-    return if (caster.isPet()) isHostileMonster(target) else isMonsterEnemy(target);
+    if (target == caster) return false;
+    if (caster.isPet() or caster.conversion != null) return isHostileMonster(target);
+    return isMonsterEnemy(target) or (isHostileMonster(target) and (caster.attacksBothSides() or target.attacksBothSides()));
 }
 
 const testing = std.testing;

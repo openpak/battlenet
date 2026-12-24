@@ -536,12 +536,21 @@ pub fn initMonsterStats(u: *Unit, sc: montable.ScaledCombat) void {
 /// resolveMonsterAttack resolves): its tohit as the attack rating, mindamage/maxdamage as the
 /// physical range, and its level as the attacker level. The inverse of `initMonsterStats`.
 pub fn monsterAttackFrom(u: *const Unit) MonsterAttack {
-    return .{
+    return adjustMonsterAttack(u, .{
         .attack_rating = u.get(.tohit),
         .min_damage = u.get(.mindamage),
         .max_damage = u.get(.maxdamage),
         .monster_level = u.level(),
-    };
+    });
+}
+
+pub fn adjustMonsterAttack(u: *const Unit, attack: MonsterAttack) MonsterAttack {
+    var result = attack;
+    const damage = @max(10, 100 + u.get(.damagepercent));
+    result.attack_rating = applyPercent(attack.attack_rating, @max(0, 100 + u.get(.item_tohit_percent)), 100);
+    result.min_damage = applyPercent(attack.min_damage, damage, 100);
+    result.max_damage = applyPercent(attack.max_damage, damage, 100);
+    return result;
 }
 
 /// Resolve a MONSTER's swing at a player through the SAME unified model (to-hit, player block,

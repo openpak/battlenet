@@ -126,6 +126,9 @@ pub const BuffList = struct {
     fn deactivate(self: *BuffList, u: *Unit, b: *Buff) void {
         _ = self;
         for (b.deltas[0..b.n]) |d| u.stats.add(@fromBackingInt(d.id), -d.value); // subtract the granted stats
+        if (u.influence) |control| {
+            if (control.skill == b.skill_id) u.influence = null;
+        }
         b.active = false;
         b.n = 0;
     }

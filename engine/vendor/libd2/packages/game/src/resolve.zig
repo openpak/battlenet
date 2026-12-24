@@ -182,9 +182,16 @@ pub fn resolve(
         const lvl = book.get(skill_id);
         var radius = skills.evalCalc(book, 0, skill_id, lvl, "aurarangecalc");
         if (radius <= 0) radius = 12; // Howl has no aurarangecalc column
-        var durc = skills.evalCalc(book, 0, skill_id, lvl, "auralencalc");
-        if (durc <= 0) durc = 25;
-        buf[0] = .{ .cc_area = .{ .x = caster_x, .y = caster_y, .radius = radius, .frames = @intCast(@max(1, durc)), .target_guid = 0, .kind = .fear } };
+        const howl = sd.doFunc() != .grim_ward;
+        const extra = @max(0, @as(i32, lvl) - 1);
+        buf[0] = .{ .fear_area = .{
+            .x = caster_x,
+            .y = caster_y,
+            .radius = radius,
+            .frames = if (howl) skills.param(skill_id, 5) + extra * skills.param(skill_id, 6) else skills.evalCalc(book, 0, skill_id, lvl, "auralencalc"),
+            .distance = if (howl) skills.param(skill_id, 3) + extra * skills.param(skill_id, 4) else skills.param(skill_id, 5),
+            .level_bonus = if (howl) lvl + skills.param(skill_id, 2) else null,
+        } };
         return buf[0..1];
     }
     if (sd.doFunc() == .cloak_of_shadows) {
@@ -200,11 +207,10 @@ pub fn resolve(
         } };
         return buf[0..2];
     }
-    // Remaining single-target controls and Mind Blast.
+    // These skills need live target, allegiance and combat checks.
     switch (sd.doFunc()) {
         .mind_blast, .attract, .confuse, .taunt, .conversion => {
-            const area = sd.doFunc() == .mind_blast;
-            buf[0] = .{ .cc_area = .{ .x = target_x, .y = target_y, .radius = if (area) 12 else 0, .frames = 25, .target_guid = target_guid, .kind = .stun } };
+            buf[0] = .{ .control = .{ .skill = skill_id, .rank = @max(1, book.get(skill_id)), .x = target_x, .y = target_y, .guid = target_guid } };
             return buf[0..1];
         },
         else => {},
@@ -238,7 +244,7 @@ test "resolve emits the right Effect for each migrated skill branch" {
     try testing.expectEqual(264, buf[1].curse_area.skill_id);
     try testing.expectEqual(100, buf[1].curse_area.x);
     try testing.expectEqual(30, buf[1].curse_area.radius);
-    try testing.expectEqual(effect_mod.Effect.cc_area, R.tag(&s, &buf, "Grim Ward").?); // fear
+    try testing.expectEqual(effect_mod.Effect.fear_area, R.tag(&s, &buf, "Grim Ward").?); // fear
     try testing.expectEqual(effect_mod.Effect.set_aura, R.tag(&s, &buf, "Might").?);
     try testing.expectEqual(effect_mod.Effect.summon, R.tag(&s, &buf, "Raise Skeleton").?);
     try testing.expectEqual(effect_mod.Effect.ground_effect, R.tag(&s, &buf, "Fire Wall").?);
@@ -254,5 +260,5 @@ test "resolve emits the right Effect for each migrated skill branch" {
         b.setByName(&s, "Grim Ward", 5);
         break :blk b;
     }, s.idByName("Grim Ward").?, 100, 100, 120, 120, 0, &buf);
-    try testing.expect(gw[0].cc_area.kind == .fear and gw[0].cc_area.x == 100);
+    try testing.expect(gw[0].fear_area.frames == 60 and gw[0].fear_area.x == 100);
 }
