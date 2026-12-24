@@ -1,7 +1,7 @@
 // Lookup tables for online games. Built once from the server's runtime data.
 const std = @import("std");
 const data = @import("d2-data");
-const Training = struct { level: u8 = 1, requires: [3]u16 = @splat(0) };
+const Training = struct { owner: u8 = 255, page: u8 = 0, fire: bool = false, level: u8 = 1, requires: [3]u16 = @splat(0) };
 var training: [512]Training = @splat(.{});
 var thresholds: [100]u32 = @splat(0xffffffff);
 var xpBase: [256][3]u32 = @splat(@splat(0));
@@ -143,9 +143,20 @@ pub fn init(gpa: std.mem.Allocator) !void {
     for (0..@min(belts.rowCount(), beltSlots.len)) |i| beltSlots[i] = @min(16, belts.getInt(u8, i, "numboxes") orelse 4);
     var skills = try data.open(gpa, "Skills");
     defer skills.deinit();
+    var descriptions = try data.open(gpa, "SkillDesc");
+    defer descriptions.deinit();
     for (0..skills.rowCount()) |row| {
         const id = skills.getInt(u16, row, "Id") orelse continue;
         if (id >= training.len) continue;
+        const class = skills.get(row, "charclass");
+        for ([_][]const u8{ "ama", "sor", "nec", "pal", "bar", "dru", "ass" }, 0..) |name, index| {
+            if (!std.ascii.eqlIgnoreCase(class, name)) continue;
+            training[id].owner = @intCast(index);
+            training[id].fire = std.ascii.eqlIgnoreCase(skills.get(row, "EType"), "fire");
+            if (descriptions.findRow("skilldesc", skills.get(row, "skilldesc"))) |desc|
+                training[id].page = descriptions.getInt(u8, desc, "SkillPage") orelse 0;
+            break;
+        }
         training[id].level = skills.getInt(u8, row, "reqlevel") orelse 1;
         for ([_][]const u8{ "reqskill1", "reqskill2", "reqskill3" }, 0..) |key, i| {
             const name = skills.get(row, key);
@@ -333,11 +344,65 @@ pub fn castMana(id: u16, rank: i32, classic: i32) i32 {
     };
 }
 
+// Class, tree and elemental bonuses increase an available skill. Only
+// a specific native skill or an oskill can grant one without training.
+pub const EquipmentSkills = struct {
+    all: i16 = 0,
+    fire: i16 = 0,
+    class: i16 = 0,
+    tabs: [3]i16 = @splat(0),
+    single: [512]i16 = @splat(0),
+    granted: [512]i16 = @splat(0),
+
+    pub fn add(self: *EquipmentSkills, class: u32, stat: i32, layer: i32, value: i32) void {
+        const v = std.math.cast(i16, value) orelse return;
+        const key = std.math.cast(usize, layer) orelse return;
+        switch (stat) {
+            83 => if (key == class) {
+                self.class +|= v;
+            },
+            97 => if (key < self.granted.len) {
+                self.granted[key] +|= v;
+            },
+            107 => if (key < self.single.len) {
+                self.single[key] +|= v;
+            },
+            126 => if (key == 1) {
+                self.fire +|= v;
+            },
+            127 => self.all +|= v,
+            188 => if (key / 8 == class and key % 8 < 3) {
+                self.tabs[key % 8] +|= v;
+            },
+            else => {},
+        }
+    }
+
+    pub fn ranks(self: *const EquipmentSkills, class: u32, base: *const [512]i16) [512]i16 {
+        var result: [512]i16 = @splat(0);
+        for (&training, 0..) |*info, i| {
+            if (info.owner == 255) continue;
+            const native = info.owner == class;
+            var bonus = if (native) @min(3, self.granted[i]) else self.granted[i];
+            if (native or bonus > 0) bonus +|= self.single[i];
+            if (base[i] == 0 and bonus <= 0) continue;
+            bonus +|= self.all;
+            if (info.fire) bonus +|= self.fire;
+            if (native) {
+                bonus +|= self.class;
+                if (info.page >= 1 and info.page <= 3) bonus +|= self.tabs[info.page - 1];
+            }
+            result[i] = bonus;
+        }
+        return result;
+    }
+};
+
 pub fn canLearn(book: anytype, id: u16, level: i32) bool {
-    if (id >= training.len or level < training[id].level + book.get(id)) return false;
+    if (id >= training.len or level < training[id].level + book.base(id)) return false;
     for (training[id].requires) |req| {
         if (id == 249 and req == 250) continue; // Armageddon no longer requires Hurricane.
-        if (req != 0 and book.get(req) == 0) return false;
+        if (req != 0 and book.base(req) == 0) return false;
     }
     return true;
 }

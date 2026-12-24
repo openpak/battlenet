@@ -2020,6 +2020,30 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Skill bonuses from active gear in v0.18.48
+
+Equipment can supply either a native skill (stat 107) or a skill usable
+by other classes (97). The latter contributes at most three ranks to its
+native class across all items. A specific native bonus can also improve
+the same skill granted to another class. Stats 83, 188, 126 and 127
+increase class, tree, fire and all skill levels respectively. These
+bonuses alone cannot unlock an untrained skill. Skills.txt supplies the
+class and element. SkillDesc.txt supplies the one-based SkillPage, mapped
+to layer class × 8 + page − 1. Named skill parameters in Runes.txt and
+UniqueItems.txt resolve through Skills.txt before rolling the stat.
+
+The engine rebuilds the skill bonuses from active slots on load, gear
+changes, socket insertion, death and recovery. C2S 0x3C uses the ordinary
+skill source for these casts. Equipment ranks affect mana, mastery,
+passives and cast level. Skill allocation, prerequisites and elemental
+damage synergies use invested points. A charged cast uses its fixed item
+rank. No additional ranks enter the stored character skill allocation.
+
+See [basic skill rules](https://classic.battle.net/diablo2exp/skills/basics.shtml)
+and [oskill stacking](https://theamazonbasin.com/wiki/index.php/Oskill).
+TestEquipmentSkills exercises Teleport from Enigma and Warpspear, class
+and tree restrictions, training and the controller unequip path.
+
 ### Item skill charges in v0.18.47
 
 C2S 0x3C and S2C 0x23 carry the source item GUID in the final four

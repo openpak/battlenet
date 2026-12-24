@@ -360,7 +360,7 @@ pub const CalcCtx = struct {
         return self.book.get(skill_id);
     }
     pub fn baseLevel(self: CalcCtx, skill_id: u16) i32 {
-        return self.book.get(skill_id);
+        return self.book.base(skill_id);
     }
     pub fn charLevel(self: CalcCtx) i32 {
         return self.char_level;
@@ -429,7 +429,7 @@ pub fn buildElementalCast(
     var n: usize = 0;
     for (info.ids[0..info.count]) |sid| {
         if (n >= syn_out.len) break;
-        syn_out[n] = .{ .permille = info.permille, .skill_level = ctx.skillLevel(skills, sid) };
+        syn_out[n] = .{ .permille = info.permille, .skill_level = if (@TypeOf(ctx) == SkillBook) ctx.base(sid) else ctx.skillLevel(skills, sid) };
         n += 1;
     }
     var result: spell.Cast = .{ .dmg = sd.dmg, .skill_level = effective_level, .synergies = syn_out[0..n] };
@@ -452,6 +452,8 @@ pub const MAX_SKILLS = 512;
 /// it from a .d2s (or a build), by NAME so no Ids are hardcoded.
 pub const SkillBook = struct {
     levels: [MAX_SKILLS]i16 = @splat(0),
+    equipment: [MAX_SKILLS]i16 = @splat(0),
+    charged: ?struct { id: u16, rank: i16 } = null,
 
     pub fn set(self: *SkillBook, id: u16, level: i16) void {
         if (id < MAX_SKILLS) self.levels[id] = level;
@@ -461,6 +463,10 @@ pub const SkillBook = struct {
         if (skills.idByName(name)) |id| self.set(id, level);
     }
     pub fn get(self: SkillBook, id: u16) i32 {
+        if (self.charged) |ch| if (ch.id == id) return ch.rank;
+        return if (id < MAX_SKILLS) @as(i32, self.levels[id]) + self.equipment[id] else 0;
+    }
+    pub fn base(self: SkillBook, id: u16) i32 {
         return if (id < MAX_SKILLS) self.levels[id] else 0;
     }
     /// ctx interface for `buildElementalCast` (the `skills` arg is unused — levels are keyed by Id).
@@ -755,7 +761,8 @@ pub fn applyPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *con
 }
 
 pub fn adjustPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *const d2data.Table, sign: i32) void {
-    for (book.levels, 0..) |lvl, id| {
+    for (0..MAX_SKILLS) |id| {
+        const lvl = book.get(@intCast(id));
         if (lvl <= 0) continue;
         const row = skills.rowById(@intCast(id)) orelse continue;
         if (id == 264) continue; // Cloak grants defense only while active.
@@ -1899,4 +1906,29 @@ test "execute: unknown skill / dead target -> none" {
     var dead = Unit.init(.monster);
     dead.setLife(0);
     try testing.expect(execute(&skills, &missiles, &caster, 0, .{ .unit = &dead }, &seed) == .none);
+}
+
+test "equipment improves mastery and casting but leaves synergy and training at base rank" {
+    var skills = try Skills.load(testing.allocator);
+    defer skills.deinit();
+    const id = skills.idByName("Fire Bolt").?;
+    const ball = skills.idByName("Fire Ball").?;
+    const mastery = skills.idByName("Fire Mastery").?;
+    var book = SkillBook{};
+    book.set(ball, 2);
+    book.set(mastery, 1);
+    book.equipment[id] = 5;
+    book.equipment[ball] = 3;
+    book.equipment[mastery] = 3;
+    var buffer: [spell.MAX_SYNERGIES]spell.Synergy = undefined;
+    const fire_bolt = castElemental(&skills, book, id, book.get(id), &buffer);
+    try testing.expectEqual(5, fire_bolt.skill_level);
+    try testing.expectEqual(0, book.base(id));
+    try testing.expectEqual(skills.masteryValue(mastery, 4), fire_bolt.mastery_percent);
+    var total: i32 = 0;
+    for (fire_bolt.synergies) |syn| total += syn.skill_level;
+    try testing.expectEqual(2, total);
+    book.charged = .{ .id = id, .rank = 1 };
+    try testing.expectEqual(1, book.get(id));
+    try testing.expectEqual(0, book.base(id));
 }

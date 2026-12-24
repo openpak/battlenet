@@ -77,6 +77,19 @@ pub fn statId(t: *const tables.Tables, name: []const u8) ?i32 {
     return @intCast(isc.int(row, "ID"));
 }
 
+// Unique items and runewords often use a Skills.txt name where affixes use an ID.
+fn propertyParam(t: *const tables.Tables, tbl: *const @import("txt.zig").Table, row: usize, column: []const u8, code: []const u8) i32 {
+    const raw = tbl.str(row, column);
+    if (raw.len == 0) return 0;
+    return std.fmt.parseInt(i32, raw, 10) catch {
+        if (std.ascii.eqlIgnoreCase(code, "skill") or std.ascii.eqlIgnoreCase(code, "oskill") or std.ascii.eqlIgnoreCase(code, "charged") or std.mem.endsWith(u8, code, "-skill") or std.ascii.eqlIgnoreCase(code, "aura")) {
+            const skill = t.skills.findByStr("skill", raw) orelse return 0;
+            return @intCast(t.skills.int(skill, "Id"));
+        }
+        return 0;
+    };
+}
+
 /// Apply a Properties.txt `code` with one property entry's (param, min, max), appending each rolled
 /// {stat, layer, value} to `out`. Walks the 7 func slots exactly like
 /// ITEMMOD_ApplyPropertyToUnitStatsExpansion 0x65fd70: a func with no handler stops the loop, and
@@ -407,7 +420,7 @@ fn rollSetPartialProps(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Roll
         for ([2]u8{ 'a', 'b' }) |half| {
             const prop = st.str(row, std.mem.print(&cbuf, "aprop{d}{c}", .{ tier, half }) catch unreachable);
             if (prop.len == 0) continue;
-            const par: i32 = @intCast(st.int(row, std.mem.print(&pbuf, "apar{d}{c}", .{ tier, half }) catch unreachable));
+            const par: i32 = propertyParam(t, st, row, std.mem.print(&pbuf, "apar{d}{c}", .{ tier, half }) catch unreachable, prop);
             const min: i32 = @intCast(st.int(row, std.mem.print(&lobuf, "amin{d}{c}", .{ tier, half }) catch unreachable));
             const max: i32 = @intCast(st.int(row, std.mem.print(&hibuf, "amax{d}{c}", .{ tier, half }) catch unreachable));
             try applyProperty(gpa, out, seed, t, prop, par, min, max, ctx);
@@ -432,7 +445,7 @@ pub fn rollRunewordStats(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Ro
     while (n <= 7) : (n += 1) {
         const code = rt.str(row, std.mem.print(&cbuf, "T1Code{d}", .{n}) catch unreachable);
         if (code.len == 0) break;
-        const par: i32 = @intCast(rt.int(row, std.mem.print(&pbuf, "T1Param{d}", .{n}) catch unreachable));
+        const par: i32 = propertyParam(t, rt, row, std.mem.print(&pbuf, "T1Param{d}", .{n}) catch unreachable, code);
         const min: i32 = @intCast(rt.int(row, std.mem.print(&lobuf, "T1Min{d}", .{n}) catch unreachable));
         const max: i32 = @intCast(rt.int(row, std.mem.print(&hibuf, "T1Max{d}", .{n}) catch unreachable));
         try applyProperty(gpa, out, seed, t, code, par, min, max, ctx);
@@ -484,7 +497,7 @@ fn rollTableProps(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(RolledSta
     while (n <= nslots) : (n += 1) {
         const prop = tbl.str(row, std.mem.print(&pbuf, "prop{d}", .{n}) catch unreachable);
         if (prop.len == 0) continue; // empty slot -> no property, no roll
-        const par: i32 = @intCast(tbl.int(row, std.mem.print(&parbuf, "par{d}", .{n}) catch unreachable));
+        const par: i32 = propertyParam(t, tbl, row, std.mem.print(&parbuf, "par{d}", .{n}) catch unreachable, prop);
         const min: i32 = @intCast(tbl.int(row, std.mem.print(&lobuf, "min{d}", .{n}) catch unreachable));
         const max: i32 = @intCast(tbl.int(row, std.mem.print(&hibuf, "max{d}", .{n}) catch unreachable));
         try applyProperty(gpa, out, seed, t, prop, par, min, max, ctx);
@@ -511,7 +524,7 @@ fn rollModSlots(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(RolledStat)
     while (n <= nslots) : (n += 1) {
         const code = tbl.str(row, std.mem.print(&cbuf, "mod{d}code", .{n}) catch unreachable);
         if (code.len == 0) break;
-        const par: i32 = @intCast(tbl.int(row, std.mem.print(&pbuf, "mod{d}param", .{n}) catch unreachable));
+        const par: i32 = propertyParam(t, tbl, row, std.mem.print(&pbuf, "mod{d}param", .{n}) catch unreachable, code);
         const min: i32 = @intCast(tbl.int(row, std.mem.print(&lobuf, "mod{d}min", .{n}) catch unreachable));
         const max: i32 = @intCast(tbl.int(row, std.mem.print(&hibuf, "mod{d}max", .{n}) catch unreachable));
         try applyProperty(gpa, out, seed, t, code, par, min, max, ctx);

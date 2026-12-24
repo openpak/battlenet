@@ -1292,6 +1292,7 @@ pub const GameInstance = struct {
                         if (eq.key_ptr.* <= 10) self.applyItemMods(player, eq.value_ptr, false);
                         self.emitOwnedItem(c, 0x08, eq.value_ptr, 1, eq.key_ptr.*, 0);
                     }
+                    self.refreshEquipmentSkills(c, player);
                     player.setLife(0);
                 }
                 continue;
@@ -1338,6 +1339,7 @@ pub const GameInstance = struct {
         c.corpse_visible = false;
         c.corpse_id = 0;
         c.corpse_level = 0;
+        self.refreshEquipmentSkills(c, player);
     }
 
     /// The client uses six lighting intervals. Synchronize on entry and transitions.
@@ -2717,7 +2719,10 @@ pub const GameInstance = struct {
             for (codes) |code| {
                 if (!std.mem.eql(u8, it.code[0..3], code)) continue;
                 _ = c.equipped.remove(slot);
-                if (c.corpse_id == 0 and slot <= 10) if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &it, false);
+                if (c.corpse_id == 0 and slot <= 10) if (ls.units.getPtr(c.player_guid)) |p| {
+                    self.applyItemMods(p, &it, false);
+                    self.refreshEquipmentSkills(c, p);
+                };
                 self.emitOwnedItem(c, 0x08, &it, 1, slot, 0);
                 break;
             }
@@ -3882,6 +3887,7 @@ pub const GameInstance = struct {
                     const old = item.*;
                     _ = c.equipped.remove(slot);
                     self.applyItemMods(player, &old, false);
+                    self.refreshEquipmentSkills(c, player);
                     self.emitOwnedItem(c, 8, &old, 1, slot, 0);
                 } else self.emitOwnedItem(c, 6, item, 1, slot, 0);
             }
@@ -3982,6 +3988,7 @@ pub const GameInstance = struct {
                 const old = ammo.*;
                 _ = c.equipped.remove(bow.ammo_slot);
                 self.applyItemMods(shooter, &old, false);
+                self.refreshEquipmentSkills(c, shooter);
                 self.emitOwnedItem(c, 8, &old, 1, bow.ammo_slot, 0);
                 if (c.sequence) |*seq| seq.hands = StrikeSequence.weapons(c);
             } else {
@@ -4365,13 +4372,13 @@ pub const GameInstance = struct {
         }
         if (c.sequence != null) return;
         const charge = if (target.source != 0xffffffff) self.itemCharge(c, target.source, skill_id) orelse return else null;
-        const old_rank = if (charge) |ch| blk: {
+        if (charge) |ch| {
             if (c.learned == null or !caster.isAlive()) return;
-            const old = c.learned.?.get(skill_id);
-            c.learned.?.set(skill_id, ch.rank);
-            break :blk old;
-        } else 0;
-        defer if (charge != null) c.learned.?.set(skill_id, @intCast(old_rank));
+            c.learned.?.charged = .{ .id = skill_id, .rank = ch.rank };
+        }
+        defer if (charge != null) {
+            c.learned.?.charged = null;
+        };
         c.expireCharges(self.tick_count);
         if (c.learned != null and !thrownSkill(skill_id) and self.strikeReach(c, skill_id) != null) {
             if (self.throwEmpty(c, if (skill_id == 5) 5 else 4) or (pairedStrike(skill_id) and self.throwEmpty(c, 5))) return;
@@ -7565,6 +7572,29 @@ pub const GameInstance = struct {
         out.append(self.gpa, .{ .stat = 72, .value = @max(1, dur - wear) }) catch {}; // current durability
     }
 
+    /// Rebuild from all active slots so caps and grants are independent of equip order.
+    pub fn refreshEquipmentSkills(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        const book = if (c.learned) |*b| b else return;
+        var bonuses = online.EquipmentSkills{};
+        if (c.corpse_id == 0) {
+            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+            defer stats.deinit(self.gpa);
+            var gear = c.equipped.iterator();
+            while (gear.next()) |entry| {
+                if (entry.key_ptr.* > 10) continue;
+                stats.clearRetainingCapacity();
+                self.rolledItemStats(&stats, entry.value_ptr);
+                for (stats.items) |rs| bonuses.add(player.class_id, rs.stat, rs.layer, rs.value);
+            }
+        }
+        const ranks = bonuses.ranks(player.class_id, &book.levels);
+        if (std.mem.eql(i16, &ranks, &book.equipment)) return;
+        self.adjustPassives(player, book.*, -1);
+        book.equipment = ranks;
+        self.adjustPassives(player, book.*, 1);
+        if (c.active_aura != 0 and book.get(c.active_aura) == 0) c.active_aura = 0;
+    }
+
     /// Add (`add`) or remove an item's rolled mod stats on a player unit — the equip/unequip stat effect.
     /// Deterministic: the same item_seed reproduces the same stats, so an unequip exactly reverses the
     /// equip. Stat ids are ItemStatCost ids applied straight into the unit's StatList (bounds-checked).
@@ -7759,6 +7789,7 @@ pub const GameInstance = struct {
         }
         c.equipped.putAssumeCapacity(slot, si);
         if (slot <= 10) self.applyItemMods(player, &si, true);
+        self.refreshEquipmentSkills(c, player);
         self.emitOwnedItem(c, 6, &si, 1, slot, 0);
         if (slot == 8) self.unloadOverflow(c, capacity);
         return true;
@@ -8037,7 +8068,10 @@ pub const GameInstance = struct {
                     if (!self.reserveOverflow(c, 4, if (container == 0) removed else null)) return false;
                 }
                 _ = c.equipped.remove(src_slot);
-                if (src_slot <= 10) if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, false);
+                if (src_slot <= 10) if (ls.units.getPtr(c.player_guid)) |p| {
+                    self.applyItemMods(p, &si, false);
+                    self.refreshEquipmentSkills(c, p);
+                };
             }
             if (c.cursor == guid) {
                 c.cursor = null;
@@ -8272,6 +8306,7 @@ pub const GameInstance = struct {
         player.weapon = self.attackWeapon(c, DEFAULT_SKILL);
         c.sequence = null;
         c.alternate_set = !c.alternate_set;
+        self.refreshEquipmentSkills(c, player);
         self.queueToClient(c, &.{0x97});
         for (0..2) |i| std.mem.swap(u32, &c.skill_sources[i], &c.skill_sources[i + 2]);
         std.mem.swap(u16, &c.left_skill, &c.alternate_left);
@@ -8370,6 +8405,7 @@ pub const GameInstance = struct {
         _ = c.equipped.remove(9 - slot);
         c.equipped.getPtr(slot).?.* = incoming;
         self.applyItemMods(player, &incoming, true);
+        self.refreshEquipmentSkills(c, player);
         self.emitOwnedItem(c, 8, &other, 1, 9 - slot, 0);
         self.emitOwnedItem(c, 8, &target, 1, slot, 0);
         self.emitOwnedItemPage(c, 4, &other, 0, other.x, other.y, src.page + 1);
@@ -8743,6 +8779,7 @@ pub const GameInstance = struct {
                 if (slot == 8) self.unloadOverflow(c, 4);
                 _ = c.equipped.remove(slot);
                 if (slot <= 10) self.applyItemMods(player, &si, false);
+                self.refreshEquipmentSkills(c, player);
                 self.emitOwnedItem(c, 8, &si, 1, slot, 0);
                 c.cursor = null;
                 return;
@@ -8865,6 +8902,7 @@ pub const GameInstance = struct {
         if (slot != 0 and slot <= 10) self.applyItemMods(player, target, false);
         target.* = updated;
         if (slot != 0 and slot <= 10) self.applyItemMods(player, target, true);
+        self.refreshEquipmentSkills(c, player);
         c.cursor = null;
         self.consumeOwned(c, false, index);
         if (slot != 0) self.emitOwnedItem(c, 0x06, &updated, 1, @intCast(slot), 0) else self.emitOwnedItemPage(c, 0x04, &updated, 0, updated.x, updated.y, @intCast(page + 1));

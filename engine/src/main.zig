@@ -1053,7 +1053,7 @@ pub fn main() !void {
                         if (stat_id >= 0x8000 and hc.skill_pts > 0) {
                             const id = stat_id & 0x7fff;
                             if (hc.client.learned) |*book| {
-                                const rank = book.get(id);
+                                const rank = book.base(id);
                                 const zone = hg.gi.levels.get(hc.client.level_id) orelse {
                                     writeFrame(REP_OK, body[0..4]);
                                     continue;
@@ -1066,6 +1066,7 @@ pub fn main() !void {
                                     hg.gi.adjustPassives(player, book.*, -1);
                                     book.set(id, @intCast(count));
                                     hg.gi.adjustPassives(player, book.*, 1);
+                                    hg.gi.refreshEquipmentSkills(hc.client, player);
                                     hc.skill_pts -= 1;
                                 }
                             }
@@ -1279,6 +1280,9 @@ pub fn main() !void {
                                 fillers,
                                 std.mem.readInt(u16, rec[53..55], .little),
                             );
+                        }
+                        if (hg.gi.levels.get(hc.client.level_id)) |zone| {
+                            if (zone.units.getPtr(hc.client.player_guid)) |player| hg.gi.refreshEquipmentSkills(hc.client, player);
                         }
                         if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
                         writeFrame(REP_OK, body[0..8]);
