@@ -274,6 +274,8 @@ pub const Client = struct {
     /// Populated at spawn from the standalone's stock Hell-Mephisto cold sorc.
     build: sim.character.SorcColdBuild = .{},
     learned: ?sim.skill.SkillBook = null,
+    set_effects: GameInstance.SetEffects = .{},
+    merc_sets: GameInstance.SetEffects = .{},
     remedies: [3]Remedy = @splat(.{}),
     life_potion: Recovery = .{},
     mana_potion: Recovery = .{},
@@ -1680,7 +1682,7 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176 };
         const guid = u.unit_id;
         var active: u32 = 0;
         if (u.conversion != null) active |= 1 << 15;
@@ -1705,6 +1707,7 @@ pub const GameInstance = struct {
             }
         }
         if (self.hireOwner(u)) |owner| {
+            if (u.isAlive()) active |= owner.merc_sets.states;
             if (owner.merc_kind == 338 and u.isAlive()) {
                 if (online.hireStats(owner.hireProfile(), owner.merc_level)) |row| {
                     if (row.skills[1].id == 114) active |= 1 << 25;
@@ -1714,6 +1717,7 @@ pub const GameInstance = struct {
         if (u.unit_type == .player) {
             for (self.clients.items) |owner| {
                 if (owner.player_guid != guid) continue;
+                if (u.isAlive()) active |= owner.set_effects.states;
                 for (aura_skills[0..7], 17..) |skill, index| {
                     if (owner.buffs.isActive(skill)) active |= @as(u32, 1) << @intCast(index);
                 }
@@ -4151,6 +4155,9 @@ pub const GameInstance = struct {
         self.rolledItemStats(&stats, inactive);
         for (stats.items) |rs| {
             if (rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue;
+            if (!listActive(c.set_effects.masks[if (left) @as(usize, 4) else 5], rs.list)) continue;
+            if (rs.stat == 218) hand.stats.add(.maxdamage, -@divTrunc(rs.value * caster.get(.level), 8));
+            if (rs.stat == 224) hand.stats.add(.tohit, -@divTrunc(rs.value * caster.get(.level), 2));
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
                 .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
@@ -7519,7 +7526,7 @@ pub const GameInstance = struct {
                     const lo: i32 = @intCast(tbl.int(ref.row, "minac"));
                     const hi: i32 = @intCast(tbl.int(ref.row, "maxac"));
                     const ac: i32 = if (hi > lo) lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo + 1)))) else lo;
-                    out.append(self.gpa, .{ .stat = 31, .value = ac }) catch {};
+                    out.append(self.gpa, .{ .stat = 31, .value = ac, .base = true }) catch {};
                     self.appendDurability(out, tbl, ref.row, si.wear);
                     return ac;
                 },
@@ -7534,7 +7541,7 @@ pub const GameInstance = struct {
     fn countPoisonSource(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(items.properties.RolledStat), start: usize) !void {
         for (out.items[start..]) |rs| {
             if (rs.stat == 59 and rs.value > 0) {
-                try out.append(gpa, .{ .stat = 326, .value = 1 });
+                try out.append(gpa, .{ .stat = 326, .value = 1, .list = rs.list });
                 return;
             }
         }
@@ -7572,21 +7579,133 @@ pub const GameInstance = struct {
         out.append(self.gpa, .{ .stat = 72, .value = @max(1, dur - wear) }) catch {}; // current durability
     }
 
-    /// Rebuild from all active slots so caps and grants are independent of equip order.
-    pub fn refreshEquipmentSkills(self: *GameInstance, c: *Client, player: *sim.Unit) void {
-        const book = if (c.learned) |*b| b else return;
-        var bonuses = online.EquipmentSkills{};
-        if (c.corpse_id == 0) {
-            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
-            defer stats.deinit(self.gpa);
-            var gear = c.equipped.iterator();
-            while (gear.next()) |entry| {
-                if (entry.key_ptr.* > 10) continue;
-                stats.clearRetainingCapacity();
-                self.rolledItemStats(&stats, entry.value_ptr);
-                for (stats.items) |rs| bonuses.add(player.class_id, rs.stat, rs.layer, rs.value);
+    const ActiveGear = [11]?*const StoredItem;
+
+    fn activeGear(c: *Client, merc: bool) ActiveGear {
+        var gear: ActiveGear = @splat(null);
+        if (merc) {
+            for (&c.merc_gear, 0..) |*entry, i| if (entry.*) |*it| {
+                gear[i] = it;
+            };
+        } else if (c.corpse_id == 0) {
+            var worn = c.equipped.iterator();
+            while (worn.next()) |entry| if (entry.key_ptr.* <= 10) {
+                gear[entry.key_ptr.*] = entry.value_ptr;
+            };
+        }
+        return gear;
+    }
+
+    // Only the derived contribution is cached. Removing it never rerolls the
+    // old equipment and the cache is never serialized into the character.
+    const SetEffects = struct {
+        values: [512]i32 = @splat(0),
+        states: u32 = 0,
+        masks: [11]u8 = @splat(0),
+
+        fn add(self: *SetEffects, rs: items.properties.RolledStat, level: i32, conditional: bool) void {
+            if (rs.stat < 0 or rs.stat >= 512 or rs.stat == 204) return;
+            if (rs.stat == 98) {
+                if (rs.layer == 175) self.states |= 1 << 26;
+                if (rs.layer == 176) self.states |= 1 << 27;
+                return;
+            }
+            if (conditional) self.values[@intCast(rs.stat)] += rs.value;
+            switch (rs.stat) {
+                214 => self.values[31] += @divTrunc(rs.value * level, 8),
+                218 => self.values[22] += @divTrunc(rs.value * level, 8),
+                224 => self.values[19] += @divTrunc(rs.value * level, 2),
+                else => {},
             }
         }
+
+        fn apply(self: *const SetEffects, player: *sim.Unit, sign: i32) void {
+            for (&self.values, 0..) |value, i| {
+                if (value != 0) player.stats.add(@fromBackingInt(@as(u16, @intCast(i))), sign * value);
+            }
+        }
+    };
+
+    // Membership is by SetItems row, not item GUID. A duplicate ring can
+    // receive its own active bonus but cannot advance the set threshold.
+    fn gearEffects(self: *GameInstance, gear: ActiveGear, player: *const sim.Unit, skills: ?*online.EquipmentSkills) SetEffects {
+        var result = SetEffects{};
+        const tables = if (self.item_tables) |*t| t else return result;
+        const st = &tables.set_items;
+        const level = player.get(.level);
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        var seen: [11]bool = @splat(false);
+        for (gear, 0..) |slot, index| {
+            const it = slot orelse continue;
+            const id = it.drop.set_id;
+            if (seen[index] or it.drop.quality != .set or id == 0 or id > st.rowCount()) continue;
+            const name = st.str(id - 1, "set");
+            if (name.len == 0) continue;
+            const set_row = tables.sets.findByStr("index", name) orelse continue;
+            var parts: [6]u16 = @splat(0);
+            var size: usize = 0;
+            var mask: u8 = 0;
+            for (0..st.rowCount()) |row| {
+                if (!std.ascii.eqlIgnoreCase(st.str(row, "set"), name)) continue;
+                if (size >= parts.len) break;
+                parts[size] = @intCast(row + 1);
+                for (gear) |candidate| {
+                    const piece = candidate orelse continue;
+                    if (piece.drop.quality == .set and piece.drop.set_id == row + 1) mask |= @as(u8, 1) << @intCast(size);
+                }
+                size += 1;
+            }
+            const count = @popCount(mask);
+            if (count < 2) continue;
+            for (gear, 0..) |candidate, i| {
+                const piece = candidate orelse continue;
+                if (piece.drop.quality != .set) continue;
+                const pos = std.mem.indexOfScalar(u16, parts[0..size], piece.drop.set_id) orelse continue;
+                seen[i] = true;
+                // add func 1 indexes specific companions, skipping the item itself.
+                if (st.int(parts[pos] - 1, "add func") == 1) {
+                    const low = (@as(u8, 1) << @intCast(pos)) - 1;
+                    result.masks[i] = (mask & low) | ((mask >> 1) & ~low);
+                } else result.masks[i] = (@as(u8, 1) << @intCast(count - 1)) - 1;
+            }
+            stats.clearRetainingCapacity();
+            items.properties.rollSetBonuses(self.gpa, &stats, tables, set_row, count, count == size) catch continue;
+            countPoisonSource(self.gpa, &stats, 0) catch continue;
+            for (stats.items) |rs| {
+                result.add(rs, level, true);
+                if (skills) |book| book.add(player.class_id, rs.stat, rs.layer, rs.value);
+            }
+        }
+        for (gear, 0..) |slot, index| {
+            const it = slot orelse continue;
+            stats.clearRetainingCapacity();
+            self.rolledItemStats(&stats, it);
+            for (stats.items) |rs| {
+                if (!listActive(result.masks[index], rs.list)) continue;
+                result.add(rs, level, rs.list != 0);
+                if (skills) |book| book.add(player.class_id, rs.stat, rs.layer, rs.value);
+            }
+        }
+        return result;
+    }
+
+    fn listActive(mask: u8, list: u8) bool {
+        return list == 0 or (list <= 5 and mask & (@as(u8, 1) << @intCast(list - 1)) != 0);
+    }
+
+    fn refreshMercSets(self: *GameInstance, c: *Client, merc: *sim.Unit) void {
+        c.merc_sets.apply(merc, -1);
+        c.merc_sets = self.gearEffects(activeGear(c, true), merc, null);
+        c.merc_sets.apply(merc, 1);
+    }
+
+    pub fn refreshEquipmentSkills(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        var bonuses = online.EquipmentSkills{};
+        c.set_effects.apply(player, -1);
+        c.set_effects = self.gearEffects(activeGear(c, false), player, &bonuses);
+        c.set_effects.apply(player, 1);
+        const book = if (c.learned) |*b| b else return;
         const ranks = bonuses.ranks(player.class_id, &book.levels);
         if (std.mem.eql(i16, &ranks, &book.equipment)) return;
         self.adjustPassives(player, book.*, -1);
@@ -7604,7 +7723,7 @@ pub const GameInstance = struct {
         self.rolledItemStats(&stats, si);
         const sign: i32 = if (add) 1 else -1;
         for (stats.items) |rs| {
-            if (rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue; // ISC ids fit the 512-slot StatList
+            if (rs.list != 0 or rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue; // ISC ids fit the 512-slot StatList
             player.stats.add(@fromBackingInt(@as(u16, @intCast(rs.stat))), rs.value * sign);
         }
     }
@@ -7621,6 +7740,7 @@ pub const GameInstance = struct {
             }
         }
         if (c.learned) |book| self.adjustPassives(&base, book, -1);
+        c.set_effects.apply(&base, -1);
         if (c.corpse_id != 0) return base;
         var gear = c.equipped.iterator();
         while (gear.next()) |entry| if (entry.key_ptr.* <= 10) self.applyItemMods(&base, entry.value_ptr, false);
@@ -7697,6 +7817,18 @@ pub const GameInstance = struct {
                 for ([_]u8{ 4, 5 }) |hand| if (c.equipped.getPtr(hand)) |weapon| self.applyItemMods(&wearer, weapon, false);
                 if (c.equipped.getPtr(if (slot == 11) 12 else 11)) |other| self.applyItemMods(&wearer, other, true);
             }
+            var remaining = activeGear(c, false);
+            if (slot <= 10) {
+                remaining[slot] = null;
+                if (both) remaining[9 - slot] = null;
+            } else {
+                remaining[4] = null;
+                remaining[5] = null;
+                if (c.equipped.getPtr(if (slot == 11) 12 else 11)) |other| remaining[if (slot == 11) @as(usize, 5) else 4] = other;
+            }
+            c.set_effects.apply(&wearer, -1);
+            const prospective = self.gearEffects(remaining, &wearer, null);
+            prospective.apply(&wearer, 1);
             if (!self.meetsAttributes(&wearer, si, tbl, ref.row)) return false;
             const row = tables.itype_by_code.get(tbl.str(ref.row, "type")) orelse return false;
             const types = &tables.item_types;
@@ -7898,6 +8030,17 @@ pub const GameInstance = struct {
         return self.serializeItemView(out, si, dest, a, b, page_raw, true);
     }
 
+    // Persisted IDs are one-based raw rows. Item packets use zero-based
+    // indexes with the Expansion separator omitted.
+    fn wireRow(table: *const items.txt.Table, id: u16) u16 {
+        if (id == 0 or id > table.rowCount()) return 0;
+        var index = id - 1;
+        if (table.findByStr("index", "Expansion")) |split| {
+            if (index > split) index -= 1;
+        }
+        return index;
+    }
+
     fn serializeItemView(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8, identified: bool) usize {
         var it = items.wire.Item{ .flags = if (identified) items.wire.flag.IDENTIFIED else 0, .version = 0x60, .dest = dest, .d2r_v105 = true };
         it.code = si.code;
@@ -7922,8 +8065,11 @@ pub const GameInstance = struct {
         it.file_index = @truncate((subtype -| 1) & 7);
         it.prefix = si.drop.prefix_id;
         it.suffix = si.drop.suffix_id;
-        it.unique_id = si.drop.unique_id;
-        it.set_id = si.drop.set_id;
+        if (si.drop.unique_id != 0 or si.drop.set_id != 0) {
+            self.ensureItemTables() catch return 0;
+            it.unique_id = wireRow(&self.item_tables.?.unique_items, si.drop.unique_id);
+            it.set_id = wireRow(&self.item_tables.?.set_items, si.drop.set_id);
+        }
         if (it.quality == .rare or it.quality == .crafted) {
             it.rare_prefixes = si.drop.rare_prefix_ids;
             it.rare_suffixes = si.drop.rare_suffix_ids;
@@ -7956,10 +8102,15 @@ pub const GameInstance = struct {
         }
         if (!it.on_ground) applyChargeUses(si, stats.items);
         stat: for (stats.items) |rs| {
+            const list: u8 = if (rs.base) 7 else rs.list;
+            const wire_value = switch (rs.stat) {
+                6...11, 216, 217 => rs.value * 256,
+                else => rs.value,
+            };
             if (si.drop.filled() != 0 and rs.stat != 204) {
                 for (it.stats[0..it.n_stats]) |*prev| {
-                    if (prev.id == rs.stat and prev.param == rs.layer) {
-                        prev.value +|= rs.value;
+                    if (prev.list == list and prev.id == rs.stat and prev.param == rs.layer) {
+                        prev.value +|= wire_value;
                         continue :stat;
                     }
                 }
@@ -7968,7 +8119,8 @@ pub const GameInstance = struct {
             it.stats[it.n_stats] = .{
                 .id = @intCast(rs.stat),
                 .param = @intCast(std.math.clamp(rs.layer, 0, 65535)),
-                .value = rs.value,
+                .value = wire_value,
+                .list = list,
             };
             it.n_stats += 1;
         }
@@ -8191,7 +8343,10 @@ pub const GameInstance = struct {
         if (container == 5 and validHireSlot(body_loc)) {
             c.merc_gear[body_loc] = si;
             if (self.levels.get(c.level_id)) |ls| {
-                if (ls.units.getPtr(c.merc_guid)) |merc| self.hireItemMods(merc, &si, true);
+                if (ls.units.getPtr(c.merc_guid)) |merc| {
+                    self.hireItemMods(merc, &si, true);
+                    self.refreshMercSets(c, merc);
+                }
             }
         } else if (container == 1 and body_loc >= 1 and body_loc <= 12) {
             c.equipped.put(self.gpa, body_loc, si) catch return;
@@ -9255,6 +9410,7 @@ pub const GameInstance = struct {
             }
             const penalty = sim.resistPenalty(@fromBackingInt(@intCast(@backingInt(self.difficulty))));
             for ([_]sim.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| mu.set(stat, mu.get(stat) + @min(75, next.resist + penalty) - @min(75, prev.resist + penalty));
+            self.refreshMercSets(c, mu);
             mu.setLife(mu.get(.maxhp));
             mu.set(.hpregen, @max(16, @divTrunc(mu.life(), 8)));
         }
@@ -9317,6 +9473,11 @@ pub const GameInstance = struct {
         }
         var wearer = merc.*;
         if (c.merc_gear[slot]) |old| self.applyItemMods(&wearer, &old, false);
+        var remaining = activeGear(c, true);
+        remaining[slot] = null;
+        c.merc_sets.apply(&wearer, -1);
+        const prospective = self.gearEffects(remaining, &wearer, null);
+        prospective.apply(&wearer, 1);
         return self.meetsAttributes(&wearer, it, tbl, ref.row);
     }
 
@@ -9386,6 +9547,7 @@ pub const GameInstance = struct {
             self.hireItemMods(merc, &it, true);
             self.emitForOwner(c, true, 6, &it, 1, slot, 0, 1);
         }
+        self.refreshMercSets(c, merc);
         merc.setLife(@min(merc.life(), merc.get(.maxhp)));
     }
 
@@ -9457,6 +9619,8 @@ pub const GameInstance = struct {
             for (&c.merc_gear) |*gear| {
                 if (gear.*) |*it| self.hireItemMods(mu, it, true);
             }
+            c.merc_sets = .{};
+            self.refreshMercSets(c, mu);
             mu.setLife(mu.get(.maxhp));
             mu.set(.hpregen, @max(16, @divTrunc(mu.life(), 8)));
             ls.settle(guid, mu);
@@ -11875,7 +12039,7 @@ test "serializeItem emits a wire item that parses back with its quality + stats"
     var r = items.WireBitReader.init(buf[0..n]);
     const got = items.wire.parseV105(&r);
     try std.testing.expectEqual(items.wire.Quality.unique, got.quality);
-    try std.testing.expectEqual(uid, got.unique_id);
+    try std.testing.expectEqual(GameInstance.wireRow(ut, uid), got.unique_id);
     try std.testing.expect(got.on_ground and got.x == 10 and got.y == 20);
     for (got.stats[0..got.n_stats]) |stat| {
         if (stat.id == probe.items[0].stat and stat.value == probe.items[0].value) break;
@@ -11954,7 +12118,7 @@ test "a rolled ground item is announced to the client as a full item bitstream (
         var r = items.WireBitReader.init(ia.body);
         const parsed = items.wire.parse(&r);
         try std.testing.expectEqual(items.wire.Quality.unique, parsed.quality);
-        try std.testing.expectEqual(uid, parsed.unique_id);
+        try std.testing.expectEqual(GameInstance.wireRow(ut, uid), parsed.unique_id);
         found = true;
         break;
     }
@@ -15327,4 +15491,117 @@ test "gambling uses level prices, a full grid of eligible bases and no overlappi
     hero.set(.item_reducedprices, 30);
     try std.testing.expectEqual(35000, GameInstance.gamblePrice(tables, &hero, tables.itemRef("rin").?));
     try std.testing.expectEqual(74135, GameInstance.gamblePrice(tables, &hero, tables.itemRef("cap").?));
+}
+
+fn testSetPiece(id: u16, code: *const [3]u8) StoredItem {
+    const item_code = code.* ++ [_]u8{0};
+    return .{ .guid = id, .code = item_code, .x = 0, .y = 0, .w = 1, .h = 1, .item_seed = 57, .drop = .{ .kind = .item, .quality = .set, .item_code = item_code, .set_id = id, .item_level = 90, .item_seed = 57 } };
+}
+
+test "Civerb companion slots and set-wide stats reverse independently" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{} };
+    defer c.equipped.deinit(gpa);
+    var player = sim.Unit.init(.player);
+    player.set(.level, 40);
+    player.set(.strength, 100);
+    try c.equipped.put(gpa, 5, testSetPiece(1, "lrg"));
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(0, player.get(.maxmana));
+    try std.testing.expectEqual(0, player.get(.poisonresist));
+    try c.equipped.put(gpa, 4, testSetPiece(3, "gsc"));
+    gi.refreshEquipmentSkills(&c, &player);
+    const poison = player.get(.poisonresist);
+    try std.testing.expect(poison >= 25 and poison <= 26);
+    try std.testing.expectEqual(0, player.get(.maxmana));
+    try std.testing.expectEqual(40, player.get(.maxdamage));
+    try std.testing.expectEqual(15, player.get(.fireresist));
+    try c.equipped.put(gpa, 2, testSetPiece(2, "amu"));
+    gi.refreshEquipmentSkills(&c, &player);
+    gi.refreshEquipmentSkills(&c, &player);
+    const mana = player.get(.maxmana);
+    try std.testing.expect(mana >= 21 and mana <= 22);
+    try std.testing.expectEqual(poison, player.get(.poisonresist));
+    try std.testing.expectEqual(115, player.get(.strength));
+    try std.testing.expectEqual(15, player.get(.fireresist));
+    try std.testing.expectEqual(25, player.get(.lightresist));
+    try std.testing.expectEqual(25, player.get(.armorclass));
+    _ = c.equipped.remove(4);
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(mana, player.get(.maxmana));
+    try std.testing.expectEqual(0, player.get(.poisonresist));
+    try std.testing.expectEqual(100, player.get(.strength));
+    try std.testing.expectEqual(0, player.get(.armorclass));
+    c.corpse_id = 100;
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(0, player.get(.maxmana));
+    try std.testing.expectEqual(0, player.get(.fireresist));
+}
+
+test "duplicate rings need another distinct active piece and merc gear is separate" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{} };
+    defer c.equipped.deinit(gpa);
+    var player = sim.Unit.init(.player);
+    var merc = sim.Unit.init(.monster);
+    try c.equipped.put(gpa, 6, testSetPiece(30, "rin"));
+    try c.equipped.put(gpa, 7, testSetPiece(30, "rin"));
+    try c.equipped.put(gpa, 11, testSetPiece(26, "bst"));
+    c.merc_gear[1] = testSetPiece(28, "msk");
+    c.merc_gear[3] = testSetPiece(27, "chn");
+    gi.refreshMercSets(&c, &merc);
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(0, player.get(.strength));
+    try std.testing.expectEqual(5, merc.stats.values[78]);
+    try c.equipped.put(gpa, 2, testSetPiece(29, "amu"));
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(20, player.get(.strength));
+    try std.testing.expectEqual(50, player.get(.tohit));
+    try std.testing.expectEqual(0, player.stats.values[80]);
+    c.merc_gear[1] = null;
+    gi.refreshMercSets(&c, &merc);
+    try std.testing.expectEqual(0, merc.stats.values[78]);
+}
+
+test "set item packets retain sparse tiers, fixed defense, mana and compact IDs" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const core = @import("d2-core");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try core.itemstatcost.install(arena.allocator());
+    defer core.itemstatcost.uninstall();
+    try core.itemtypes.install(arena.allocator());
+    defer core.itemtypes.uninstall();
+    for ([_]StoredItem{ testSetPiece(1, "lrg"), testSetPiece(88, "xul") }, [_]u16{ 0, 86 }, [_]u8{ 3, 10 }) |it, id, mask| {
+        var buf: [239]u8 = @splat(0);
+        const n = gi.serializeItem(&buf, &it, 1, 3, 0);
+        var r = items.WireBitReader.init(buf[0..n]);
+        const got = items.wire.parseV105(&r);
+        try std.testing.expectEqual(id, got.set_id);
+        var seen: u8 = 0;
+        var mana: i32 = 0;
+        var defense: i32 = 0;
+        var bonus: i32 = 0;
+        for (got.stats[0..got.n_stats]) |st| {
+            if (st.list > 0 and st.list <= 5) seen |= @as(u8, 1) << @intCast(st.list - 1);
+            if (st.id == 9 and st.list == 1) mana = st.value;
+            if (st.id == 31 and st.list == 7) defense = st.value;
+            if (st.id == 31 and st.list == 0) bonus = st.value;
+        }
+        try std.testing.expectEqual(mask, seen);
+        if (id == 0) {
+            try std.testing.expect(mana == 21 * 256 or mana == 22 * 256);
+            try std.testing.expect(defense >= 12 and defense <= 14);
+            try std.testing.expectEqual(15, bonus);
+        }
+    }
 }

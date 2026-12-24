@@ -412,6 +412,7 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             while (cur_lvl < 99 and hc.xp >= gs.online.threshold(cur_lvl)) {
                 cur_lvl += 1;
                 u.set(.level, cur_lvl);
+                hg.gi.refreshEquipmentSkills(hc.client, u);
                 hc.stat_pts +|= 5;
                 hc.skill_pts +|= 1;
                 const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));

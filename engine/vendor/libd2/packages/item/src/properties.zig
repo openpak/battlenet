@@ -34,7 +34,7 @@ const tables = @import("tables.zig");
 
 /// One rolled stat contribution: the ItemStatCost numeric stat `id`, its `layer` (the engine's
 /// per-stat sub-index — skill id, elemental type, class, …) and the rolled `value`.
-pub const RolledStat = struct { stat: i32, layer: i32 = 0, value: i32 };
+pub const RolledStat = struct { base: bool = false, list: u8 = 0, stat: i32, layer: i32 = 0, value: i32 };
 
 /// Fixed stat IDs the damage/durability handlers write directly (they ignore the row's stat column).
 const Stat = struct {
@@ -423,8 +423,39 @@ fn rollSetPartialProps(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Roll
             const par: i32 = propertyParam(t, st, row, std.mem.print(&pbuf, "apar{d}{c}", .{ tier, half }) catch unreachable, prop);
             const min: i32 = @intCast(st.int(row, std.mem.print(&lobuf, "amin{d}{c}", .{ tier, half }) catch unreachable));
             const max: i32 = @intCast(st.int(row, std.mem.print(&hibuf, "amax{d}{c}", .{ tier, half }) catch unreachable));
+            const first = out.items.len;
             try applyProperty(gpa, out, seed, t, prop, par, min, max, ctx);
+            for (out.items[first..]) |*stat| stat.list = @intCast(tier);
         }
+    }
+}
+
+// Sets.txt bonuses belong to the wearer once per distinct set.
+// Roll every populated slot in order so toggling pieces never rerolls a range.
+pub fn rollSetBonuses(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(RolledStat), t: *const tables.Tables, row: usize, count: usize, complete: bool) !void {
+    var seed = rng.Seed.fromValue(@intCast(row + 1));
+    const st = &t.sets;
+    for (0..16) |index| {
+        const full = index >= 8;
+        const tier = 2 + index / 2;
+        var suffix_buf: [4]u8 = undefined;
+        const suffix = if (full) try std.mem.print(&suffix_buf, "{d}", .{index - 7}) else try std.mem.print(&suffix_buf, "{d}{c}", .{ tier, @as(u8, if (index % 2 == 0) 'a' else 'b') });
+        const prefix: u8 = if (full) 'F' else 'P';
+        var buf: [16]u8 = undefined;
+        const code = st.str(row, try std.mem.print(&buf, "{c}Code{s}", .{ prefix, suffix }));
+        if (code.len == 0) continue;
+        const column = try std.mem.print(&buf, "{c}Param{s}", .{ prefix, suffix });
+        const par = if (std.mem.eql(u8, code, "state")) blk: {
+            const name = st.str(row, column);
+            if (std.mem.eql(u8, name, "fullsetgeneric")) break :blk @as(i32, 175);
+            if (std.mem.eql(u8, name, "monsterset")) break :blk @as(i32, 176);
+            continue;
+        } else propertyParam(t, st, row, column, code);
+        const lo: i32 = @intCast(st.int(row, try std.mem.print(&buf, "{c}Min{s}", .{ prefix, suffix })));
+        const hi: i32 = @intCast(st.int(row, try std.mem.print(&buf, "{c}Max{s}", .{ prefix, suffix })));
+        const start = out.items.len;
+        try applyProperty(gpa, out, &seed, t, code, par, lo, hi, .{});
+        if (if (full) !complete else count < tier) out.items.len = start;
     }
 }
 

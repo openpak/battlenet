@@ -2020,6 +2020,32 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Set items in v0.18.49
+
+Save records retain the original one-based SetItems.txt and UniqueItems.txt
+row numbers. The 12-bit IDs in identified item packets use zero-based rows
+with the Expansion separator omitted. Set records carry a five-bit mask
+followed by the main stat list and the populated conditional lists in bit
+order. Each list has a 9-bit 511 terminator and independent elemental
+damage groups. Base defense is separate from flat defense bonuses.
+Health, mana and stamina modifiers use eight fractional bits on the wire.
+
+Count distinct equipped SetItems rows separately for each wearer. The
+inactive hands, stored items and unrecovered gear supply no bonuses.
+Partial list N requires N + 1 distinct pieces. For add func 1 the list
+instead identifies a companion in table order, skipping the current piece.
+[Civerb’s Ward](https://classic.battle.net/diablo2exp/items/sets/sets2.shtml)
+gains mana with the Icon and poison resistance with the Cudgel.
+
+Sets.txt PCode tiers accumulate once per set and FCode entries require
+every distinct member. The server uses a stable seed from the set row
+for variable set-wide rolls. The exact client seed is unverified.
+Individual item rolls keep their saved seeds. Rebuild derived stats and
+skill levels on equipment changes and remove them before writing character
+attributes. States 175 and 176 follow completion via 0xA7 and 0xA9.
+TestSetEquipment checks Trang-Oul’s skill thresholds, state changes,
+controller removal and rejoining. Packet checks do not verify rendering.
+
 ### Skill bonuses from active gear in v0.18.48
 
 Equipment can supply either a native skill (stat 107) or a skill usable

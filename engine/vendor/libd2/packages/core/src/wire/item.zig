@@ -578,25 +578,40 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
         return;
     }
 
-    if (stream_version > 0x54 and it.quality == .set) w.write(0, 5); // set partial-list mask (no partials)
+    var mask: u8 = 0;
+    if (stream_version > 0x54 and it.quality == .set) {
+        for (it.stats[0..it.n_stats]) |st| {
+            if (st.list >= 1 and st.list <= 5) mask |= @as(u8, 1) << @intCast(st.list - 1);
+        }
+        w.write(mask, 5);
+    }
+    writeList(w, it, 0);
+    for (0..5) |tier| {
+        if (mask & (@as(u8, 1) << @intCast(tier)) != 0) writeList(w, it, @intCast(tier + 1));
+    }
+    if (extended) writeList(w, it, list_runeword);
+    if (it.d2r_v105) w.write(0, 1);
+}
 
+fn writeList(w: *BitWriter, it: *const Item, list: u8) void {
     var emitted_groups: u8 = 0;
     var s: usize = 0;
     while (s < it.n_stats) : (s += 1) {
+        if (it.stats[s].list != list) continue;
         const id = it.stats[s].id;
-        if (id == 31 or id == 72 or id == 73) continue; // base stats — already written in the base section
+        if (list == 0 and (id == 72 or id == 73)) continue;
+        // Older callers supplied the fixed defense without an explicit base list.
+        if (list == 0 and id == 31 and !hasBaseDefense(it)) continue;
         if (statGroupIndex(id)) |gi| {
             const bit = @as(u8, 1) << gi;
             if (emitted_groups & bit != 0) continue;
             emitted_groups |= bit;
-            writeStatGroup(w, it, gi);
+            writeStatGroup(w, it, gi, list);
             continue;
         }
         writeStat(w, it.stats[s]);
     }
-    w.write(isc.STAT_LIST_TERMINATOR, 9); // base list terminator
-    if (extended) w.write(isc.STAT_LIST_TERMINATOR, 9); // empty runeword extended list
-    if (it.d2r_v105) w.write(0, 1);
+    w.write(isc.STAT_LIST_TERMINATOR, 9);
 }
 
 fn statGroupIndex(id: u16) ?u3 {
@@ -616,12 +631,12 @@ fn statReady(id: u16) bool {
     return row.save_bits > 0;
 }
 
-fn writeStatGroup(w: *BitWriter, it: *const Item, gi: u3) void {
+fn writeStatGroup(w: *BitWriter, it: *const Item, gi: u3, list: u8) void {
     switch (gi) {
         0 => {
             if (!statReady(17) or !statReady(18)) return;
-            const v17 = statValueOf(it, 17);
-            const v18 = if (statValueOf(it, 18) != 0) statValueOf(it, 18) else v17;
+            const v17 = listValue(it, 17, list);
+            const v18 = if (listValue(it, 18, list) != 0) listValue(it, 18, list) else v17;
             w.write(17, 9);
             writeStatValue(w, 17, 0, v17);
             writeStatValue(w, 18, 0, v18);
@@ -629,34 +644,34 @@ fn writeStatGroup(w: *BitWriter, it: *const Item, gi: u3) void {
         1 => {
             if (!statReady(48) or !statReady(49)) return;
             w.write(48, 9);
-            writeStatValue(w, 48, 0, statValueOf(it, 48));
-            writeStatValue(w, 49, 0, statValueOf(it, 49));
+            writeStatValue(w, 48, 0, listValue(it, 48, list));
+            writeStatValue(w, 49, 0, listValue(it, 49, list));
         },
         2 => {
             if (!statReady(50) or !statReady(51)) return;
             w.write(50, 9);
-            writeStatValue(w, 50, 0, statValueOf(it, 50));
-            writeStatValue(w, 51, 0, statValueOf(it, 51));
+            writeStatValue(w, 50, 0, listValue(it, 50, list));
+            writeStatValue(w, 51, 0, listValue(it, 51, list));
         },
         3 => {
             if (!statReady(52) or !statReady(53)) return;
             w.write(52, 9);
-            writeStatValue(w, 52, 0, statValueOf(it, 52));
-            writeStatValue(w, 53, 0, statValueOf(it, 53));
+            writeStatValue(w, 52, 0, listValue(it, 52, list));
+            writeStatValue(w, 53, 0, listValue(it, 53, list));
         },
         4 => {
             if (!statReady(54) or !statReady(55) or !statReady(56)) return;
             w.write(54, 9);
-            writeStatValue(w, 54, 0, statValueOf(it, 54));
-            writeStatValue(w, 55, 0, statValueOf(it, 55));
-            writeStatValue(w, 56, 0, statValueOf(it, 56));
+            writeStatValue(w, 54, 0, listValue(it, 54, list));
+            writeStatValue(w, 55, 0, listValue(it, 55, list));
+            writeStatValue(w, 56, 0, listValue(it, 56, list));
         },
         5 => {
             if (!statReady(57) or !statReady(58) or !statReady(59)) return;
             w.write(57, 9);
-            writeStatValue(w, 57, 0, statValueOf(it, 57));
-            writeStatValue(w, 58, 0, statValueOf(it, 58));
-            writeStatValue(w, 59, 0, statValueOf(it, 59));
+            writeStatValue(w, 57, 0, listValue(it, 57, list));
+            writeStatValue(w, 58, 0, listValue(it, 58, list));
+            writeStatValue(w, 59, 0, listValue(it, 59, list));
         },
         else => {},
     }
@@ -671,11 +686,22 @@ fn writeStatValue(w: *BitWriter, id: u16, param: u32, value: i32) void {
     w.write(@intCast(raw64), @intCast(row.save_bits));
 }
 
-/// The value of stat `id` on the item, or 0 when absent.
+fn listValue(it: *const Item, id: u16, list: u8) i32 {
+    for (it.stats[0..it.n_stats]) |st| if (st.list == list and st.id == id) return st.value;
+    return 0;
+}
+
+fn hasBaseDefense(it: *const Item) bool {
+    for (it.stats[0..it.n_stats]) |st| if (st.id == 31 and st.list == list_base) return true;
+    return false;
+}
+
+/// Base defense and durability never come from conditional set lists.
 fn statValueOf(it: *const Item, id: u16) i32 {
+    if (id == 31 and hasBaseDefense(it)) return listValue(it, id, list_base);
     var i: usize = 0;
     while (i < it.n_stats) : (i += 1) {
-        if (it.stats[i].id == id) return it.stats[i].value;
+        if ((it.stats[i].list == 0 or it.stats[i].list == list_base) and it.stats[i].id == id) return it.stats[i].value;
     }
     return 0;
 }
