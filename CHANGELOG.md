@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.29 — 2026-12-24
+
+- Award mercenary experience and apply level gains without dropping gear
+  bonuses. Use the same capped revival cost for quotes and payment.
+- Keep mobile companions near the player when distant monsters are present.
+
 ## v0.18.28 — 2026-12-24
 
 - Equip mercenaries through cursor and quick transfers, save their

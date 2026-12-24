@@ -1065,6 +1065,29 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Mercenary progression and following in v0.18.29
+
+Only the killer's living mercenary receives credit, up to the owner's
+level. A hireling's weapon kill retains its GUID through the death
+callback so party and quest credit still resolve to the player. The
+host scales base experience by the level gap and Experience.ExpRatio,
+caps it at 1/64 of the level interval and applies a factor of 86/256
+for indirect kills. It uses Hireling.Exp/Lvl × L² × (L+1) as the
+cumulative floor at level L. Older saves with zero XP start at that
+floor. These rules model the classic game and still need comparison
+with the update client. Missiles attributed to the owner count as
+indirect kills.
+
+The server sends the owner 0x9e (level, stat 12) and 0xa0 (experience,
+stat 13) after assignment and on gains. A level change applies base
+stat differences in place to preserve equipment and temporary effects.
+The quoted and charged revival price is 15 × level² capped at 50,000.
+
+Mobile pets follow when no enemy is within engagement range. They
+return when more than half a view radius away in combat and regroup
+near the owner outside visibility. Stationary sentries stay in place.
+These distances are server tuning choices.
+
 ### Mercenary equipment in v0.18.28
 
 The update client checks pet subtype 7 at 0x3bedd8 (5f1d0071), compares
@@ -1097,8 +1120,8 @@ The packet order is covered by synthetic tests. The resulting equipment
 display still needs client observation.
 
 Base combat stats use the normal expansion Hireling rows for the four
-advertised descriptors (0, 6, 15, 24). Other variants and mercenary
-experience progression remain incomplete. Rogue bow attacks use range
+advertised descriptors (0, 6, 15, 24). Other variants remain incomplete.
+For experience progression see v0.18.29. Rogue bow attacks use range
 and visibility checks with immediate hit resolution.
 
 ### Weapon sets and hand displacement in v0.18.27

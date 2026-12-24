@@ -1578,6 +1578,7 @@ pub const GameInstance = struct {
             if (bytes.len > 0) _ = writeFn(c.conn, bytes);
             // The hireling must be assigned before the client sees its gear.
             if (!knew_merc and c.merc_alive and c.known.contains(c.merc_guid)) {
+                self.sendHireProgress(c);
                 for (&c.merc_gear, 0..) |*gear, slot| {
                     if (gear.*) |*it| self.emitForOwner(c, true, 6, it, 1, @intCast(slot), 0, 1);
                 }
@@ -3125,7 +3126,7 @@ pub const GameInstance = struct {
                     }
                     if (c.merc_kind != 0 and !c.merc_alive) {
                         var rb: [sc.MercReviveCost.SIZE]u8 = undefined;
-                        const cost: u32 = @max(@as(u32, 100), @as(u32, c.merc_level) * 150);
+                        const cost: u32 = online.reviveCost(c.merc_level);
                         self.queueToClient(c, (sc.MercReviveCost{
                             .name_id = c.merc_name_id,
                             .cost = cost,
@@ -3559,7 +3560,18 @@ pub const GameInstance = struct {
     fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, costs: StrikeCosts) void {
         if (!hit.hit or hit.blocked or hit.damage <= 0 or !victim.isAlive()) return;
         const physical = @min(victim.life(), @max(0, hit.damage - hit.elem_damage));
-        victim.last_attacker = if (attacker.isPet()) attacker.owner_id else attacker.unit_id;
+        // Retain the finishing hireling for experience. The host resolves
+        // the owner for party and quest credit.
+        victim.last_attacker = attacker.unit_id;
+        if (attacker.isPet()) {
+            victim.last_attacker = attacker.owner_id;
+            for (self.clients.items) |cl| {
+                if (cl.merc_guid == attacker.unit_id) {
+                    victim.last_attacker = attacker.unit_id;
+                    break;
+                }
+            }
+        }
         sim.combat.applyToLife(victim, hit.damage);
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
@@ -4955,16 +4967,27 @@ pub const GameInstance = struct {
             return;
         }
 
-        // An idle pet (no enemy in sight) trails its owner so it doesn't get left behind on the level.
-        if (is_pet and tgt == null) {
-            if (ls.units.getPtr(m.owner_id)) |owner| {
-                const dx = owner.x - m.x;
-                const dy = owner.y - m.y;
-                if (dx * dx + dy * dy > PET_FOLLOW_DIST * PET_FOLLOW_DIST) {
-                    _ = self.moveUnitToward(ls, m, guid, owner.x, owner.y, AI_CONFIG.monster_step, false);
-                }
+        // A distant enemy must not prevent a mobile pet from following.
+        if (is_pet) {
+            const owner = ls.units.getPtr(m.owner_id) orelse return;
+            if (!owner.isAlive()) return;
+            if (!inRange(owner.x, owner.y, m.x, m.y)) {
+                self.teleportMonsterNear(ls, m, guid, owner.x, owner.y);
+                return;
             }
-            return;
+            const engaged = if (tgt) |t| blk: {
+                const dx: i64 = t.x - m.x;
+                const dy: i64 = t.y - m.y;
+                break :blk dx * dx + dy * dy <= AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius;
+            } else false;
+            const dx = owner.x - m.x;
+            const dy = owner.y - m.y;
+            const leash = if (engaged) @divTrunc(VIEW_RADIUS, 2) else PET_FOLLOW_DIST;
+            if (dx * dx + dy * dy > leash * leash) {
+                _ = self.moveUnitToward(ls, m, guid, owner.x, owner.y, AI_CONFIG.monster_step, false);
+                return;
+            }
+            if (!engaged) return;
         }
 
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
@@ -5654,7 +5677,7 @@ pub const GameInstance = struct {
                     cl.merc_guid = 0;
                     was_merc = true;
                     var rb: [sc.MercReviveCost.SIZE]u8 = undefined;
-                    const cost: u32 = @max(@as(u32, 100), @as(u32, cl.merc_level) * 150);
+                    const cost: u32 = online.reviveCost(cl.merc_level);
                     self.queueToClient(cl, (sc.MercReviveCost{
                         .name_id = cl.merc_name_id,
                         .cost = cost,
@@ -7382,6 +7405,43 @@ pub const GameInstance = struct {
         if (ls.summitActive()) self.resetSummit(ls);
     }
 
+    fn sendHireProgress(self: *GameInstance, c: *Client) void {
+        var msg: [17]u8 = undefined;
+        msg[0] = 0x9e;
+        msg[1] = 12;
+        std.mem.writeInt(u32, msg[2..6], c.merc_guid, .little);
+        msg[6] = c.merc_level;
+        msg[7] = 0xa0;
+        msg[8] = 13;
+        std.mem.writeInt(u32, msg[9..13], c.merc_guid, .little);
+        std.mem.writeInt(u32, msg[13..17], c.merc_xp, .little);
+        self.queueToClient(c, &msg);
+    }
+
+    pub fn hireKillCredit(self: *GameInstance, c: *Client, ls: *LevelState, master_level: i32, attacker: u32, monster: i32, base: u64) void {
+        if (!c.merc_alive or c.merc_level >= master_level or c.merc_level >= 99) return;
+        const mu = ls.units.getPtr(c.merc_guid) orelse return;
+        if (!mu.isAlive() or mu.owner_id != c.player_guid) return;
+        const gain = online.hireGain(c.merc_kind, c.merc_level, monster, base, attacker == c.merc_guid);
+        if (gain == 0) return;
+        c.merc_xp +|= gain;
+        if (c.merc_xp >= online.hireThreshold(c.merc_kind, c.merc_level + 1)) {
+            const prev = online.hireStats(c.merc_kind, c.merc_level) orelse return;
+            const next = online.hireStats(c.merc_kind, c.merc_level + 1) orelse return;
+            c.merc_level += 1;
+            mu.set(.level, c.merc_level);
+            // Change only the base stats. Keep equipped modifiers and active effects.
+            inline for (.{ sim.Stat.strength, sim.Stat.dexterity, sim.Stat.maxhp, sim.Stat.armorclass, sim.Stat.tohit, sim.Stat.mindamage, sim.Stat.maxdamage }, .{ "strength", "dexterity", "hp", "defense", "ar", "min", "max" }) |stat, field| {
+                mu.set(stat, mu.get(stat) + @field(next, field) - @field(prev, field));
+            }
+            const penalty = sim.resistPenalty(@fromBackingInt(@intCast(@backingInt(self.difficulty))));
+            for ([_]sim.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| mu.set(stat, mu.get(stat) + @min(75, next.resist + penalty) - @min(75, prev.resist + penalty));
+            mu.setLife(mu.get(.maxhp));
+            mu.set(.hpregen, @max(16, @divTrunc(mu.life(), 8)));
+        }
+        if (c.known.contains(c.merc_guid)) self.sendHireProgress(c);
+    }
+
     fn hireItemMods(self: *GameInstance, merc: *sim.Unit, it: *const StoredItem, add: bool) void {
         self.applyItemMods(merc, it, add);
         const t = if (self.item_tables) |*tables| tables else return;
@@ -7695,7 +7755,7 @@ pub const GameInstance = struct {
         c.merc_name_id = @truncate(hire_id);
         c.merc_seed = self.seed ^ (hire_id *% 2654435761) ^ c.player_guid;
         c.merc_level = plvl;
-        c.merc_xp = 0;
+        c.merc_xp = online.hireThreshold(kind, plvl);
         c.merc_alive = true;
         self.spawnMercUnit(c, ls);
     }
@@ -8212,7 +8272,7 @@ pub const GameInstance = struct {
     /// C2S 0x62 ResurrectMerc: revive a dead mercenary at any mercenary captain.
     pub fn resurrectMerc(self: *GameInstance, c: *Client, ls: *LevelState) void {
         if (c.merc_kind == 0 or c.merc_alive) return;
-        const cost: i32 = @intCast(@max(@as(u32, 100), @as(u32, c.merc_level) * 150));
+        const cost: i32 = @intCast(online.reviveCost(c.merc_level));
         if (!self.spendGold(c, ls, cost)) return;
         c.merc_alive = true;
         self.spawnMercUnit(c, ls);
@@ -8234,8 +8294,9 @@ pub const GameInstance = struct {
         c.merc_hire_id = hire_id;
         c.merc_name_id = name_id;
         c.merc_seed = seed;
-        c.merc_level = @max(1, level);
-        c.merc_xp = xp;
+        c.merc_level = std.math.clamp(level, 1, 99);
+        const floor = online.hireThreshold(kind, c.merc_level);
+        c.merc_xp = if (floor == 0) xp else std.math.clamp(xp, floor, online.hireThreshold(kind, c.merc_level + 1) - 1);
         c.merc_alive = alive;
         if (kind != 0 and alive) {
             if (self.levels.get(c.level_id)) |ls| {
@@ -11436,4 +11497,52 @@ test "weapon combat hireling level tiers, class restrictions and socket removal"
         c.merc_kind = kind;
         try std.testing.expect(gi.hireCanWear(&c, &u, 4, it));
     }
+}
+
+test "weapon combat hireling experience credit, level ceiling and carried bonuses" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try online.init(gpa);
+    try std.testing.expectEqual(3600, online.hireThreshold(271, 3));
+    try std.testing.expectEqual(68, online.hireGain(271, 3, 3, 9999, true));
+    try std.testing.expectEqual(22, online.hireGain(271, 3, 3, 9999, false));
+    try std.testing.expectEqual(375, online.reviveCost(5));
+    try std.testing.expectEqual(50000, online.reviveCost(99));
+    var ls = testLevelState();
+    defer ls.units.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{}, .merc_kind = 271, .merc_level = 3, .merc_guid = 2, .merc_alive = true, .merc_xp = 7999 };
+    var hire = testMonster(2, 1, 2, 45);
+    hire.owner_id = 1;
+    hire.set(.strength, 45);
+    try ls.units.put(gpa, 2, hire);
+    gi.hireKillCredit(&c, &ls, 3, 2, 3, 9999);
+    try std.testing.expectEqual(7999, c.merc_xp);
+    gi.hireKillCredit(&c, &ls, 5, 2, 3, 9999);
+    try std.testing.expectEqual(8067, c.merc_xp);
+    try std.testing.expectEqual(4, c.merc_level);
+    try std.testing.expectEqual(46, ls.units.getPtr(2).?.get(.strength));
+    c.merc_alive = false;
+    gi.hireKillCredit(&c, &ls, 5, 2, 3, 9999);
+    try std.testing.expectEqual(8067, c.merc_xp);
+}
+
+test "weapon combat mobile pets follow past distant enemies and regroup outside visibility" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 40, 20, 100));
+    var pet = testMonster(2, 20, 20, 100);
+    pet.owner_id = 1;
+    try ls.units.put(gpa, 2, pet);
+    try ls.ai.put(gpa, 2, .{});
+    try ls.units.put(gpa, 3, testMonster(3, 240, 20, 100));
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(ls.units.getPtr(2).?.x > 20);
+    ls.units.getPtr(1).?.x = 180;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(inRange(180, 20, ls.units.getPtr(2).?.x, 20));
 }

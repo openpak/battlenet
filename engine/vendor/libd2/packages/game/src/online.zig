@@ -29,6 +29,31 @@ pub const HireStats = struct {
 // Match the descriptors advertised in AssignMerc. Later tiers replace
 // earlier ones starting at the level given in the row.
 const hireKinds = [_]u16{ 271, 338, 359, 561 };
+var hireRates: [4]u32 = @splat(0);
+var expRatio: [100]u32 = @splat(1024);
+
+pub fn hireThreshold(kind: u16, level: u32) u32 {
+    for (hireKinds, 0..) |k, i| {
+        if (kind == k) return hireRates[i] * level * level * (level + 1);
+    }
+    return 0;
+}
+
+pub fn hireGain(kind: u16, level: u8, monster: i32, base: u64, direct: bool) u32 {
+    if (level == 0 or level >= 99 or monster <= 0) return 0;
+    const below = [_]u32{ 256, 256, 256, 256, 256, 256, 207, 159, 110, 61, 13 };
+    const above = [_]u32{ 256, 256, 256, 256, 256, 256, 225, 174, 92, 38, 5 };
+    const gap = @min(10, @abs(@as(i32, level) - monster));
+    const scaled = if (monster <= level) base * below[gap] / 256 else if (level < 25) base * above[gap] / 256 else base * level / @as(u64, @intCast(monster));
+    const limit = (hireThreshold(kind, level + 1) - hireThreshold(kind, level)) / 64;
+    const amount = @min(limit, scaled * expRatio[level] / 1024);
+    return @intCast(if (direct) amount else amount * 86 / 256);
+}
+
+pub fn reviveCost(level: u8) u32 {
+    return @min(50000, @as(u32, level) * level * 15);
+}
+
 var hireLevels: [4][100]?HireStats = @splat(@splat(null));
 pub fn hireStats(kind: u16, level: u8) ?HireStats {
     for (hireKinds, 0..) |k, i| {
@@ -90,6 +115,7 @@ pub fn init(gpa: std.mem.Allocator) !void {
     defer exp.deinit();
     for (0..exp.rowCount()) |row| {
         const lvl = exp.getInt(u8, row, "Level") orelse continue;
+        if (lvl < expRatio.len) expRatio[lvl] = exp.getInt(u32, row, "ExpRatio") orelse 1024;
         if (lvl < 99) thresholds[lvl] = exp.getInt(u32, row, "Amazon") orelse return error.InvalidExperience;
     }
     var levels = try data.open(gpa, "MonLvl");
@@ -162,6 +188,7 @@ pub fn init(gpa: std.mem.Allocator) !void {
             const start = hire.getInt(i32, row, "Level") orelse continue;
             for ([_]u16{ 0, 6, 15, 24 }, 0..) |desc, index| {
                 if (desc != id) continue;
+                hireRates[index] = hire.getInt(u32, row, "Exp/Lvl") orelse return error.InvalidExperience;
                 for (0..100) |level| {
                     const delta = @as(i32, @intCast(level)) - start;
                     if (delta < 0 and hireLevels[index][level] != null) continue;

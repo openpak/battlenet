@@ -167,3 +167,70 @@ func TestHirelingGearReplacement(t *testing.T) {
 		})
 	}
 }
+
+func TestHirelingExperience(t *testing.T) {
+	hero := d2rCharacter{Name: "Hire", Level: 5, Class: 4, Strength: 90, Dexterity: 90, HP: 500, MaxHP: 500, StarterReceived: true}
+	startProgressGame(t, hero)
+	merc := &d2rMerc{Kind: 271, Level: 3, HireID: 3411, NameID: 3411, Seed: 123, Alive: true, XP: 7999}
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Quality: 2, Container: 1, BodyLoc: 4}, {Code: "cap", Quality: 2, Container: 5, BodyLoc: 1}}, merc) {
+		t.Fatal("load")
+	}
+	var hire, target uint32
+	read := binary.LittleEndian.Uint32
+	var xp uint32
+	var level byte
+	scan := func(field bool) {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x81:
+				hire = read(b[8:])
+			case 0x9e:
+				if b[1] == 12 && read(b[2:]) == hire {
+					level = b[6]
+				}
+			case 0xa0:
+				if b[1] == 13 && read(b[2:]) == hire {
+					xp = read(b[6:])
+				}
+			case 0xac:
+				if field && target == 0 && read(b[1:]) != hire {
+					target = read(b[1:])
+					engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				}
+			}
+		}
+	}
+	scan(false)
+	if hire == 0 || level != 3 || xp != 7999 {
+		t.Fatalf("initial hire %d level %d xp %d", hire, level, xp)
+	}
+	engineClientWarp(555, 1, 2)
+	for i := 0; i < 150 && level == 3; i++ {
+		scan(true)
+		if target != 0 {
+			engineClientCmd(555, 1, goldRequest(6, 1, target))
+		}
+	}
+	// The position jump can leave the hireling outside visibility.
+	// Re-enter town to check assignment from the authoritative state.
+	engineClientWarp(555, 1, 1)
+	scan(false)
+	if level != 4 || xp < 8000 {
+		_, m, _ := engineQueryState(555, 1)
+		s, _ := engineSnapshot(555, 1, engOpQuerySnap)
+		t.Logf("xp %d hire %d target %d m %+v", s.XP, hire, target, m)
+		t.Fatalf("after fight level %d xp %d", level, xp)
+	}
+	snap, items, saved, ok := d2Engine.checkpoint(555, 1, true)
+	if !ok || snap.XP == 0 || saved == nil || saved.XP != xp || saved.Level != level || len(items) != 2 {
+		t.Fatalf("checkpoint %+v", saved)
+	}
+	if _, ok = engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, items, saved) {
+		t.Fatal("restore")
+	}
+	xp, level = 0, 0
+	scan(false)
+	if xp != saved.XP || level != 4 {
+		t.Fatalf("restored level %d xp %d", level, xp)
+	}
+}
