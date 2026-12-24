@@ -230,6 +230,10 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				out = append(out, pkt...)
 			}
 		case 0x0A: // RemoveObject: never remove local player (crashes pLocalPlayer)
+			// No matching 0x51 for server-side missiles.
+			if pkt[1] == 3 {
+				continue
+			}
 			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
 				continue
 			}
@@ -267,7 +271,13 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				out = append(out, add...)
 			}
 			out = append(out, pkt...)
-		case 0x15: // ReassignPlayer: suppress local walk echoes (flag==0), pass Teleport/Reposition snaps (flag==1).
+		case 0x15:
+			// The generic object handler only accepts type 2.
+			// A server missile GUID has no matching client room or unit.
+			if pkt[1] == 3 {
+				continue
+			}
+			// ReassignPlayer: suppress local walk echoes (flag==0), pass Teleport/Reposition snaps (flag==1).
 			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID && pkt[10] == 0 {
 				continue
 			}

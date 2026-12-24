@@ -104,6 +104,10 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    const game_tests = b.addTest(.{ .root_module = game_mod });
+    b.step("test-game", "Run all game simulation tests").dependOn(&b.addRunArtifact(game_tests).step);
+    const skill_tests = b.addTest(.{ .root_module = game_mod, .filters = &.{ "calc.test.", "skill.test.", "skills_", "buff.test.", "resolve.test.", "missilespawn.test.", "missile.test." } });
+    b.step("test-skills", "Run skill tables, formulas, missile and buff tests").dependOn(&b.addRunArtifact(skill_tests).step);
     const combat_tests = b.addTest(.{ .root_module = game_mod, .filters = &.{ "Poison", "poison", "hostile", "pet", "Cube", "routes", "blocks the cell", "walk sets", "corpse claims", "blocked movement", "suicide rusher", "ranged kiter", "teleport lands", "merchant discounts", "Summit", "weapon combat", "thorns/", "leech", "Find Potion", "hosted casting", "srvmissilea delivery", "srvdofunc coverage" } });
     b.step("test-combat", "Run combat, loot and Cube tests").dependOn(&b.addRunArtifact(combat_tests).step);
 }

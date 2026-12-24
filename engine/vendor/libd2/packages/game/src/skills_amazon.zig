@@ -64,7 +64,7 @@ pub fn pierceChance(skills: *const Skills, level: i32) i32 {
 }
 
 /// Penetrate: +% attack rating bonus for missile attacks.
-/// passivecalc1 = ln12 (linear: Param1 + level*Param2 = 35 + level*10).
+/// passivecalc1 = ln12 (linear: Param1 + (level - 1)*Param2 = 35 + (level - 1)*10).
 pub fn penetrateBonus(skills: *const Skills, level: i32) i32 {
     const id = skills.idByName("Penetrate") orelse return 0;
     return skills.passiveValue(id, level).value;
@@ -74,7 +74,7 @@ pub fn penetrateBonus(skills: *const Skills, level: i32) i32 {
 // Missile-count / strike-count calc skills
 // ---------------------------------------------------------------------------
 
-/// Multiple Shot: number of arrows fired = min(24, ln12) = min(24, par1+lvl*par2)
+/// Multiple Shot: number of arrows fired = min(24, ln12) = min(24, par1+(lvl - 1)*par2)
 /// with Param1=2, Param2=1 => min(24, 2+level). Table column: calc1.
 pub fn multipleShotCount(skills: *const Skills, book: SkillBook, level: i32) i32 {
     const id = skills.idByName("Multiple Shot") orelse return 1;
@@ -95,7 +95,7 @@ pub fn chargedStrikeBolts(skills: *const Skills, book: SkillBook, level: i32) i3
     return @max(1, skills.evalCalc(book, 0, id, level, "calc1"));
 }
 
-/// Lightning Fury: number of chain bolts released on impact = ln12 = par1+lvl*par2
+/// Lightning Fury: number of chain bolts released on impact = ln12 = par1+(lvl - 1)*par2
 /// with Param1=2, Param2=1 => 2+level. Table column: calc1.
 pub fn lightningFuryChains(skills: *const Skills, book: SkillBook, level: i32) i32 {
     const id = skills.idByName("Lightning Fury") orelse return 1;
@@ -167,24 +167,25 @@ test "Pierce: passivecalc1 = dm12 (Param1=10, Param2=100)" {
 test "Penetrate: passivecalc1 = ln12 (Param1=35, Param2=10)" {
     var sk = try Skills.load(testing.allocator);
     defer sk.deinit();
-    // ln12 at slvl1: 35 + 1*10 = 45
-    try testing.expectEqual(@as(i32, 45), penetrateBonus(&sk, 1));
-    // ln12 at slvl5: 35 + 5*10 = 85
-    try testing.expectEqual(@as(i32, 85), penetrateBonus(&sk, 5));
-    // ln12 at slvl10: 35 + 10*10 = 135
-    try testing.expectEqual(@as(i32, 135), penetrateBonus(&sk, 10));
+
+    try testing.expectEqual(@as(i32, 35), penetrateBonus(&sk, 1));
+
+    try testing.expectEqual(@as(i32, 75), penetrateBonus(&sk, 5));
+
+    try testing.expectEqual(@as(i32, 125), penetrateBonus(&sk, 10));
 }
 
 test "Multiple Shot: calc1 = min(24,ln12) with Param1=2, Param2=1" {
     var sk = try Skills.load(testing.allocator);
     defer sk.deinit();
     const book = SkillBook{};
-    // slvl1: min(24, 2+1*1) = 3
-    try testing.expectEqual(@as(i32, 3), multipleShotCount(&sk, book, 1));
-    // slvl5: min(24, 2+5*1) = 7
-    try testing.expectEqual(@as(i32, 7), multipleShotCount(&sk, book, 5));
-    // slvl22: min(24, 2+22) = 24 (capped)
-    try testing.expectEqual(@as(i32, 24), multipleShotCount(&sk, book, 22));
+
+    try testing.expectEqual(@as(i32, 2), multipleShotCount(&sk, book, 1));
+
+    try testing.expectEqual(@as(i32, 6), multipleShotCount(&sk, book, 5));
+
+    try testing.expectEqual(@as(i32, 23), multipleShotCount(&sk, book, 22));
+    try testing.expectEqual(@as(i32, 24), multipleShotCount(&sk, book, 23));
 }
 
 test "Strafe: calc1 = min(par3+lvl-1,par4) with Param3=4, Param4=10" {
@@ -215,10 +216,10 @@ test "Lightning Fury: calc1 = ln12 with Param1=2, Param2=1" {
     var sk = try Skills.load(testing.allocator);
     defer sk.deinit();
     const book = SkillBook{};
-    // slvl1: 2 + 1*1 = 3
-    try testing.expectEqual(@as(i32, 3), lightningFuryChains(&sk, book, 1));
-    // slvl10: 2 + 10*1 = 12
-    try testing.expectEqual(@as(i32, 12), lightningFuryChains(&sk, book, 10));
+
+    try testing.expectEqual(@as(i32, 2), lightningFuryChains(&sk, book, 1));
+
+    try testing.expectEqual(@as(i32, 11), lightningFuryChains(&sk, book, 10));
 }
 
 test "Inner Sight: aurastatcalc1 = -edmn (staged EMin=40, EMinLev=[25,45,60,80,100], HitShift=8)" {

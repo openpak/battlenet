@@ -15,6 +15,7 @@ pub fn treasureClass(level: u16, id: u32, diff: usize, unique: bool) []const u8 
 }
 var xpScale: [1024][3]u32 = @splat(@splat(0));
 pub var attackSound: [1024]u16 = @splat(0);
+pub var secondarySound: [1024]u16 = @splat(0);
 pub const HireStats = struct {
     strength: i32,
     dexterity: i32,
@@ -172,12 +173,14 @@ pub fn init(gpa: std.mem.Allocator) !void {
         const name = monsters.get(row, "MonSound");
         if (name.len == 0) continue;
         const voice = voices.findRow("Id", name) orelse continue;
-        for ([_][]const u8{ "Attack1", "Weapon1" }) |key| {
-            const sound = voices.get(voice, key);
-            if (sound.len == 0) continue;
-            const index = sounds.findRow("Sound", sound) orelse continue;
-            attackSound[id] = sounds.getInt(u16, index, "Index") orelse continue;
-            break;
+        inline for (.{ "1", "2" }, .{ &attackSound, &secondarySound }) |suffix, dest| {
+            for ([_][]const u8{ "Attack" ++ suffix, "Weapon" ++ suffix }) |key| {
+                const sound = voices.get(voice, key);
+                if (sound.len == 0) continue;
+                const index = sounds.findRow("Sound", sound) orelse continue;
+                dest[id] = sounds.getInt(u16, index, "Index") orelse continue;
+                break;
+            }
         }
     }
     var hire = try data.open(gpa, "Hireling");

@@ -39,9 +39,9 @@ const SkillBook = skill.SkillBook;
 
 /// Three passive bonuses Claw Mastery grants per level.
 pub const ClawMasteryValues = struct {
-    /// +% Attack Rating (passivecalc1 = ln12: Param1 + lvl*Param2).
+    /// +% Attack Rating (passivecalc1 = ln12: Param1 + (lvl - 1)*Param2).
     ar_percent: i32,
-    /// +% Enhanced Damage (passivecalc2 = ln34: Param3 + lvl*Param4).
+    /// +% Enhanced Damage (passivecalc2 = ln34: Param3 + (lvl - 1)*Param4).
     dmg_percent: i32,
     /// % Critical Strike chance (passivecalc3 = dm56: diminishing Param5..Param6).
     crit_percent: i32,
@@ -124,7 +124,7 @@ pub fn venomDamage(skills: *const Skills, level: i32) VenomDamage {
 // Martial Arts — charge-up and kick skills
 // ---------------------------------------------------------------------------
 
-/// Tiger Strike: melee damage bonus% at `level` (calc1 = ln12: Param1 + lvl*Param2).
+/// Tiger Strike: melee damage bonus% at `level` (calc1 = ln12: Param1 + (lvl - 1)*Param2).
 /// This is the added damage percent delivered when a charge-up finisher fires.
 /// Returns 0 when not learned.
 pub fn tigerStrikeDamagePercent(skills: *const Skills, level: i32) i32 {
@@ -142,7 +142,7 @@ pub fn dragonTalonKicks(skills: *const Skills, level: i32) i32 {
 }
 
 /// Dragon Claw: dual-claw damage bonus% at `level` (calc1 = ln12 + Claw Mastery synergy).
-/// With zero Claw Mastery levels the result is Param1 + lvl*Param2 (ln12 only).
+/// With zero Claw Mastery levels the result is Param1 + (lvl - 1)*Param2 (ln12 only).
 /// Pass `book` with claw_mastery_level set to include the synergy bonus.
 pub fn dragonClawDamagePercent(skills: *const Skills, book: SkillBook, level: i32) i32 {
     if (level <= 0) return 0;
@@ -150,7 +150,7 @@ pub fn dragonClawDamagePercent(skills: *const Skills, book: SkillBook, level: i3
     return skills.evalCalc(book, 0, id, level, "calc1");
 }
 
-/// Dragon Tail: kick AoE explosion damage bonus% at `level` (calc1 = ln12: Param1 + lvl*Param2).
+/// Dragon Tail: kick AoE explosion damage bonus% at `level` (calc1 = ln12: Param1 + (lvl - 1)*Param2).
 /// Returns 0 when not learned.
 pub fn dragonTailDamagePercent(skills: *const Skills, level: i32) i32 {
     if (level <= 0) return 0;
@@ -243,25 +243,25 @@ test "Claw Mastery: AR+%, Dmg+%, Crit% at slvl 1/2/3" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // Param1=30, Param2=10: ln12 => 30+1*10=40, 30+2*10=50, 30+3*10=60
-    // Param3=35, Param4=4:  ln34 => 35+1*4=39,  35+2*4=43,  35+3*4=47
+    // Param1=30, Param2=10: ln12 => 30, 40, 50
+    // Param3=35, Param4=4:  ln34 => 35, 39, 43
     // Param5=0,  Param6=25: dm56 => diminishing(lvl, 0, 25)
     //   slvl1: (110*1/(1+6))*(25-0)/100 + 0 = 15*25/100 = 3
     //   slvl2: (110*2/(2+6))*(25)/100  = 27*25/100 = 6
     //   slvl3: (110*3/(3+6))*(25)/100  = 36*25/100 = 9  (integer div: 110*3=330, 330/9=36)
     const s1 = clawMastery(&skills, 1);
-    try testing.expectEqual(@as(i32, 40), s1.ar_percent);
-    try testing.expectEqual(@as(i32, 39), s1.dmg_percent);
+    try testing.expectEqual(@as(i32, 30), s1.ar_percent);
+    try testing.expectEqual(@as(i32, 35), s1.dmg_percent);
     try testing.expectEqual(@as(i32, 3),  s1.crit_percent);
 
     const s2 = clawMastery(&skills, 2);
-    try testing.expectEqual(@as(i32, 50), s2.ar_percent);
-    try testing.expectEqual(@as(i32, 43), s2.dmg_percent);
+    try testing.expectEqual(@as(i32, 40), s2.ar_percent);
+    try testing.expectEqual(@as(i32, 39), s2.dmg_percent);
     try testing.expectEqual(@as(i32, 6),  s2.crit_percent);
 
     const s3 = clawMastery(&skills, 3);
-    try testing.expectEqual(@as(i32, 60), s3.ar_percent);
-    try testing.expectEqual(@as(i32, 47), s3.dmg_percent);
+    try testing.expectEqual(@as(i32, 50), s3.ar_percent);
+    try testing.expectEqual(@as(i32, 43), s3.dmg_percent);
     try testing.expectEqual(@as(i32, 9),  s3.crit_percent);
 }
 
@@ -353,10 +353,9 @@ test "Tiger Strike: damage bonus% at slvl 1/2/3" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // calc1=ln12, Param1=100, Param2=20: 100+lvl*20
-    try testing.expectEqual(@as(i32, 120), tigerStrikeDamagePercent(&skills, 1));
-    try testing.expectEqual(@as(i32, 140), tigerStrikeDamagePercent(&skills, 2));
-    try testing.expectEqual(@as(i32, 160), tigerStrikeDamagePercent(&skills, 3));
+    try testing.expectEqual(@as(i32, 100), tigerStrikeDamagePercent(&skills, 1));
+    try testing.expectEqual(@as(i32, 120), tigerStrikeDamagePercent(&skills, 2));
+    try testing.expectEqual(@as(i32, 140), tigerStrikeDamagePercent(&skills, 3));
 }
 
 test "Dragon Talon: kick count at slvl 1/6/12" {
@@ -373,21 +372,19 @@ test "Dragon Claw: damage bonus% at slvl 1/2/3 without Claw Mastery" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // calc1=ln12+skill('Claw Mastery'.blvl)*par8; without claw mastery: ln12 = 50+lvl*5
     // Param1=50, Param2=5
-    try testing.expectEqual(@as(i32, 55), dragonClawDamagePercent(&skills, .{}, 1));
-    try testing.expectEqual(@as(i32, 60), dragonClawDamagePercent(&skills, .{}, 2));
-    try testing.expectEqual(@as(i32, 65), dragonClawDamagePercent(&skills, .{}, 3));
+    try testing.expectEqual(@as(i32, 50), dragonClawDamagePercent(&skills, .{}, 1));
+    try testing.expectEqual(@as(i32, 55), dragonClawDamagePercent(&skills, .{}, 2));
+    try testing.expectEqual(@as(i32, 60), dragonClawDamagePercent(&skills, .{}, 3));
 }
 
 test "Dragon Tail: AoE damage bonus% at slvl 1/2/3" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // calc1=ln12, Param1=50, Param2=10: 50+lvl*10
-    try testing.expectEqual(@as(i32, 60), dragonTailDamagePercent(&skills, 1));
-    try testing.expectEqual(@as(i32, 70), dragonTailDamagePercent(&skills, 2));
-    try testing.expectEqual(@as(i32, 80), dragonTailDamagePercent(&skills, 3));
+    try testing.expectEqual(@as(i32, 50), dragonTailDamagePercent(&skills, 1));
+    try testing.expectEqual(@as(i32, 60), dragonTailDamagePercent(&skills, 2));
+    try testing.expectEqual(@as(i32, 70), dragonTailDamagePercent(&skills, 3));
 }
 
 test "Wake of Fire Sentry: fire damage at slvl 1/2 and constant shot count" {

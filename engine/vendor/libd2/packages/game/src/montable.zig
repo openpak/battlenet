@@ -31,6 +31,14 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 /// One monster's raw MonStats.txt combat columns (per difficulty [Normal,NM,Hell]).
 pub const MonCombat = struct {
     no_ratio: bool = false,
+    // Basic ranged attacks are independent of the Skill1..8 rotation.
+    projectile: [32]u8 = @splat(0),
+    secondary: bool = false,
+    element: @import("spell.zig").Element = .none,
+    chance: [3]i32 = @splat(0),
+    elem_min: [3]i32 = @splat(0),
+    elem_max: [3]i32 = @splat(0),
+    elem_len: [3]i32 = @splat(0),
     drain: [3]i32 = @splat(0),
     /// MonStats.Level / Level(N) / Level(H) — the monster level indexing MonLvl.txt for a
     /// base (non-area-override) monster; callers with the area MonLvl pass that instead.
@@ -161,7 +169,21 @@ pub const Tables = struct {
                         ai_params[p] = triple(&mt, r, col);
                     }
                 }
+                const primary = mt.str(r, "MissA1");
+                const secondary = primary.len == 0;
+                const name = if (secondary) mt.str(r, "MissA2") else primary;
+                var projectile: [32]u8 = @splat(0);
+                if (name.len > projectile.len) return error.InvalidMissileName;
+                @memcpy(projectile[0..name.len], name);
+                const mode = if (secondary) "A2" else "A1";
                 mon[out_i] = .{
+                    .projectile = projectile,
+                    .secondary = secondary,
+                    .element = if (std.mem.eql(u8, mt.str(r, "El1Mode"), mode)) @import("spell.zig").Element.parse(mt.str(r, "El1Type")) else .none,
+                    .chance = triple(&mt, r, "El1Pct"),
+                    .elem_min = triple(&mt, r, "El1MinD"),
+                    .elem_max = triple(&mt, r, "El1MaxD"),
+                    .elem_len = triple(&mt, r, "El1Dur"),
                     .no_ratio = mt.int(r, "noRatio") != 0,
                     .ai_name = try gpa.dupe(u8, mt.str(r, "AI")),
                     .ai_delay = triple(&mt, r, "aidel"),
@@ -183,19 +205,28 @@ pub const Tables = struct {
                     .to_block = triple(&mt, r, "ToBlock"),
                     .res = .{
                         .{
-                            .phys = @intCast(mt.int(r, "ResDm")), .magic = @intCast(mt.int(r, "ResMa")),
-                            .fire = @intCast(mt.int(r, "ResFi")), .light = @intCast(mt.int(r, "ResLi")),
-                            .cold = @intCast(mt.int(r, "ResCo")), .poison = @intCast(mt.int(r, "ResPo")),
+                            .phys = @intCast(mt.int(r, "ResDm")),
+                            .magic = @intCast(mt.int(r, "ResMa")),
+                            .fire = @intCast(mt.int(r, "ResFi")),
+                            .light = @intCast(mt.int(r, "ResLi")),
+                            .cold = @intCast(mt.int(r, "ResCo")),
+                            .poison = @intCast(mt.int(r, "ResPo")),
                         },
                         .{
-                            .phys = @intCast(mt.int(r, "ResDm(N)")), .magic = @intCast(mt.int(r, "ResMa(N)")),
-                            .fire = @intCast(mt.int(r, "ResFi(N)")), .light = @intCast(mt.int(r, "ResLi(N)")),
-                            .cold = @intCast(mt.int(r, "ResCo(N)")), .poison = @intCast(mt.int(r, "ResPo(N)")),
+                            .phys = @intCast(mt.int(r, "ResDm(N)")),
+                            .magic = @intCast(mt.int(r, "ResMa(N)")),
+                            .fire = @intCast(mt.int(r, "ResFi(N)")),
+                            .light = @intCast(mt.int(r, "ResLi(N)")),
+                            .cold = @intCast(mt.int(r, "ResCo(N)")),
+                            .poison = @intCast(mt.int(r, "ResPo(N)")),
                         },
                         .{
-                            .phys = @intCast(mt.int(r, "ResDm(H)")), .magic = @intCast(mt.int(r, "ResMa(H)")),
-                            .fire = @intCast(mt.int(r, "ResFi(H)")), .light = @intCast(mt.int(r, "ResLi(H)")),
-                            .cold = @intCast(mt.int(r, "ResCo(H)")), .poison = @intCast(mt.int(r, "ResPo(H)")),
+                            .phys = @intCast(mt.int(r, "ResDm(H)")),
+                            .magic = @intCast(mt.int(r, "ResMa(H)")),
+                            .fire = @intCast(mt.int(r, "ResFi(H)")),
+                            .light = @intCast(mt.int(r, "ResLi(H)")),
+                            .cold = @intCast(mt.int(r, "ResCo(H)")),
+                            .poison = @intCast(mt.int(r, "ResPo(H)")),
                         },
                     },
                 };

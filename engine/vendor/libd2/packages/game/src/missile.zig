@@ -38,6 +38,8 @@ pub const MIN_COLLIDE: i32 = 12;
 /// One Missiles.txt row, reduced to the fields the straight-line bolt reads.
 pub const MissileData = struct {
     id: u16 = 0,
+    source_damage: i32 = 0,
+    size: i32 = 1,
     /// Vel column — per-tick travel (subtiles, slice interpretation).
     vel: i32 = 0,
     /// Range column — raw; effective reach is range*RANGE_SCALE subtiles.
@@ -101,6 +103,8 @@ pub const Missiles = struct {
         const t = &self.table;
         return .{
             .id = @intCast(t.getInt(i32, row, "Id") orelse 0),
+            .source_damage = t.getInt(i32, row, "SrcDamage") orelse 0,
+            .size = t.getInt(i32, row, "Size") orelse 1,
             .vel = t.getInt(i32, row, "Vel") orelse 0,
             .range = t.getInt(i32, row, "Range") orelse 0,
             .collide_type = t.getInt(i32, row, "CollideType") orelse 0,
@@ -172,7 +176,24 @@ pub const Missiles = struct {
     }
 };
 
-/// A live missile in flight. Positions are world subtiles; velocity is subtiles/tick.
+/// Fixed-point movement for basic ranged attacks. Keep the fractional
+/// part across ticks so slow quills and diagonal shots stay on course.
+/// Monster attacks retain their launch stats even when the shooter dies.
+pub const WeaponFlight = struct {
+    attack: ?combat.MonsterAttack = null,
+    spell_hostile: ?bool = null,
+    params: combat.DamageParams = .{},
+    skill: u16 = 0,
+    pierce_chance: i32 = 0,
+    pierced: u8 = 0,
+    victims: [4]u32 = @splat(0),
+    element: spell.Element = .none,
+    elem_damage: i32 = 0,
+    duration: i32 = 0,
+    frac_x: i32 = 0,
+    frac_y: i32 = 0,
+};
+
 /// `owner_id` is the caster's unit id (collisions never hit the owner). `dmg_min/max`
 /// are the whole-damage bounds rolled between on hit (snapshot at cast time).
 pub const Missile = struct {
@@ -180,6 +201,7 @@ pub const Missile = struct {
     guid: u32 = 0, // assigned by the host when added to the game
     owner_id: u32 = 0xFFFFFFFF,
     weapon: ?unit.Weapon = null,
+    flight: ?WeaponFlight = null,
     release_group: u32 = 0,
     chain_jumps: u8 = 0,
     chain_radius: u8 = 0,
@@ -270,6 +292,47 @@ pub const Missile = struct {
             .dmg_min = dmg_min,
             .dmg_max = dmg_max,
         };
+    }
+
+    pub fn launch(data: MissileData, shooter: *const Unit, target: *const Unit, flight: WeaponFlight) Missile {
+        var m = create(data, shooter.unit_id, shooter.x, shooter.y, target.x, target.y, 0, 0);
+        m.flight = flight;
+        m.range_left = @max(1, data.range);
+        m.collide_radius = @max(1, data.size);
+        m.pierce = false;
+        m.caster_derived = true;
+        m.weapon = shooter.weapon;
+        return m;
+    }
+
+    // Model 16 velocity units per subtile. Sample every crossed cell,
+    // stopping at the first obstruction or unit in travel order.
+    fn advanceFlight(self: *Missile, ctx: anytype) bool {
+        const f = &self.flight.?;
+        f.frac_x += self.vx;
+        f.frac_y += self.vy;
+        const dx = @divTrunc(f.frac_x, 16);
+        const dy = @divTrunc(f.frac_y, 16);
+        f.frac_x -= dx * 16;
+        f.frac_y -= dy * 16;
+        const steps: i32 = @intCast(@max(@abs(dx), @abs(dy)));
+        const sx = self.x;
+        const sy = self.y;
+        var i: i32 = 1;
+        while (i <= steps) : (i += 1) {
+            self.x = sx + @divTrunc(dx * i + @divTrunc(steps, 2) * std.math.sign(dx), steps);
+            self.y = sy + @divTrunc(dy * i + @divTrunc(steps, 2) * std.math.sign(dy), steps);
+            if (self.collidesWalls() and ctx.blockedAt(self.x, self.y)) return false;
+            if (ctx.target(self)) |victim| {
+                ctx.applyHit(self, victim);
+                if (!self.pierce or f.pierced >= 4) return false;
+                f.victims[f.pierced] = victim.unit_id;
+                f.pierced += 1;
+                self.pierce = false;
+            }
+        }
+        self.range_left -= 1;
+        return !self.expired();
     }
 
     /// Advance one tick: ramp speed (Accel toward MaxVel), translate by velocity, spend the budget.
@@ -370,6 +433,13 @@ pub fn stepAll(missiles: []Missile, seed: *Seed, ctx: anytype) usize {
     var w: usize = 0;
     for (missiles) |src| {
         var m = src;
+        if (@hasDecl(Ctx, "blockedAt") and @hasDecl(Ctx, "applyHit") and m.flight != null) {
+            if (m.advanceFlight(ctx)) {
+                missiles[w] = m;
+                w += 1;
+            }
+            continue;
+        }
         var retire = false;
         if (ctx.target(&m)) |victim| {
             // NextDelay: skip the SAME unit while its per-unit cooldown is still running (a lingering

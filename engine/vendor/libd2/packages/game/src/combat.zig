@@ -122,6 +122,7 @@ pub fn rollHit(seed: *Seed, chance: i32) bool {
 /// the unit's own stat list. `ed_percent` is param3 (SKILLS enhanced-damage %);
 /// it is added to damagepercent(25) before the str/dex bonuses.
 pub const DamageParams = struct {
+    always_hit: bool = false,
     ed_percent: i32 = 0,
     source_damage: i32 = 128,
     bonus_ar: i32 = 0,
@@ -376,7 +377,7 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     const rating = getAttackRating(attacker);
     const ar = rating + applyPercent(rating, params.bonus_ar, 100);
     const def = getDefense(defender);
-    const chance = chanceToHit(ar, def, attacker.level(), defender.level());
+    const chance = if (params.always_hit) @as(i32, 100) else chanceToHit(ar, def, attacker.level(), defender.level());
     const hit = rollHit(seed, chance);
     if (!hit) {
         return .{ .hit = false, .chance = chance, .ar = ar, .def = def, .raw_damage = 0, .damage = 0 };

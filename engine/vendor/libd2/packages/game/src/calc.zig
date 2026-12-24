@@ -14,9 +14,9 @@
 //!   func     := min | max | rand | skill | stat | miss   (the 7 gaSkillCalcMethods)
 //!   keyword  := a SkillCalc.txt `code` (lnAB / dmAB / parN / lvl / ulvl / blvl / ...)
 //!
-//! KEYWORD SEMANTICS come straight from SkillCalc.txt's *desc (the game's own documentation, which
-//! matches the recon math):
-//!   lnAB = ParamA + lvl*ParamB                                    (linear)
+//! SkillCalc.txt describes lnAB as a+lvl*b. Its growth counts increases
+//! after rank one, while the evaluator receives the one-based skill rank.
+//!   lnAB = ParamA + (lvl-1)*ParamB                                (linear)
 //!   dmAB = ((110*lvl)*(ParamB-ParamA))/(100*(lvl+6)) + ParamA     (diminishing; == CalcDiminishingReturns)
 //!   parN = ParamN                                                  lvl = skill level
 //!   ulvl = unit (char) level                                       blvl = base (hard-point) level
@@ -256,6 +256,8 @@ pub fn Evaluator(comptime Ctx: type) type {
                 const target = p.self.ctx.idByName(nm) orelse return 0;
                 // Re-evaluate `code` in the target skill's context, at the caster's level in it.
                 const tgt_level = p.self.ctx.level(target);
+                // An unlearned synergy grants no base bonus.
+                if (tgt_level <= 0 and std.mem.startsWith(u8, code, "ln")) return 0;
                 return p.self.keyword(code, target, tgt_level);
             }
         };
@@ -271,7 +273,7 @@ pub fn Evaluator(comptime Ctx: type) type {
                 if (a_idx >= 1 and a_idx <= 8 and b_idx >= 1 and b_idx <= 8) {
                     const a: i64 = self.ctx.param(skill_id, @intCast(a_idx));
                     const b: i64 = self.ctx.param(skill_id, @intCast(b_idx));
-                    if (word[0] == 'l' and word[1] == 'n') return a + lvl * b;
+                    if (word[0] == 'l' and word[1] == 'n') return a + @max(0, lvl - 1) * b;
                     if (word[0] == 'd' and word[1] == 'm') return diminishing(lvl, a, b);
                 }
             }
@@ -342,12 +344,12 @@ test "arithmetic + precedence + parens + ternary" {
     try testing.expectEqual(@as(i32, 5), try evalWith(ctx, "-5+10", 0, 1));
 }
 
-test "ln is linear (a+lvl*b); dm is diminishing (matches CalcDiminishingReturns)" {
+test "ln starts at the base at rank one, dm is diminishing (matches CalcDiminishingReturns)" {
     // Cold Mastery-like: Param1=20, Param2=5.
     const ctx = TestCtx{ .params = &.{.{ 20, 5, 0, 0, 0, 0, 0, 0 }}, .levels = &.{1}, .names = &.{"cm"} };
-    // ln12 = 20 + lvl*5.
-    try testing.expectEqual(@as(i32, 25), try evalWith(ctx, "ln12", 0, 1));
-    try testing.expectEqual(@as(i32, 45), try evalWith(ctx, "ln12", 0, 5));
+    // ln12 = 20 + (lvl-1)*5.
+    try testing.expectEqual(@as(i32, 20), try evalWith(ctx, "ln12", 0, 1));
+    try testing.expectEqual(@as(i32, 40), try evalWith(ctx, "ln12", 0, 5));
     // dm12 = ((110*lvl)*(5-20))/(100*(lvl+6)) + 20, capped at max=5.
     try testing.expectEqual(diminishing(1, 20, 5), @as(i64, try evalWith(ctx, "dm12", 0, 1)));
     // par1 = Param1.

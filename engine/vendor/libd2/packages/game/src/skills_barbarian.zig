@@ -27,9 +27,9 @@ const SkillBook = skill.SkillBook;
 // ---------------------------------------------------------------------------
 
 pub const MasteryValues = struct {
-    /// +% to Attack Rating (passivecalc1 = ln12: Param1 + lvl*Param2).
+    /// +% to Attack Rating (passivecalc1 = ln12: Param1 + (lvl - 1)*Param2).
     ar_percent: i32,
-    /// +% Enhanced Damage (passivecalc2 = ln34: Param3 + lvl*Param4).
+    /// +% Enhanced Damage (passivecalc2 = ln34: Param3 + (lvl - 1)*Param4).
     dmg_percent: i32,
     /// % Deadly Strike / Critical Hit chance (passivecalc3 = dm56: diminishing Param5..Param6).
     crit_percent: i32,
@@ -72,9 +72,9 @@ pub fn throwingMastery(skills: *const Skills, level: i32) MasteryValues {
 // ---------------------------------------------------------------------------
 
 pub const BattleCryValues = struct {
-    /// Negative % applied to enemy defense (aurastatcalc1 = ln34: Param3 + lvl*Param4).
+    /// Negative % applied to enemy defense (aurastatcalc1 = ln34: Param3 + (lvl - 1)*Param4).
     defense_percent: i32,
-    /// Negative % applied to enemy damage (aurastatcalc2 = ln56: Param5 + lvl*Param6).
+    /// Negative % applied to enemy damage (aurastatcalc2 = ln56: Param5 + (lvl - 1)*Param6).
     damage_percent: i32,
 };
 
@@ -94,9 +94,9 @@ pub fn battleCry(skills: *const Skills, level: i32) BattleCryValues {
 // ---------------------------------------------------------------------------
 
 pub const TauntValues = struct {
-    /// Negative % applied to enemy AR (aurastatcalc1 = ln12: Param1 + lvl*Param2).
+    /// Negative % applied to enemy AR (aurastatcalc1 = ln12: Param1 + (lvl - 1)*Param2).
     ar_percent: i32,
-    /// Negative % applied to enemy damage (aurastatcalc2 = ln34: Param3 + lvl*Param4).
+    /// Negative % applied to enemy damage (aurastatcalc2 = ln34: Param3 + (lvl - 1)*Param4).
     damage_percent: i32,
 };
 
@@ -112,7 +112,7 @@ pub fn taunt(skills: *const Skills, level: i32) TauntValues {
 
 // ---------------------------------------------------------------------------
 // Battle Orders: +% max-hp, max-mana, stamina to allies.
-// All three stats share aurastatcalc1 = ln34 (Param3 + lvl*Param4).
+// All three stats share aurastatcalc1 = ln34 (Param3 + (lvl - 1)*Param4).
 // ---------------------------------------------------------------------------
 
 /// +% max-hp / max-mana / stamina granted by Battle Orders at `level`.
@@ -135,18 +135,18 @@ test "Sword Mastery: AR+%, Dmg+%, Crit% at slvl 1/10/20" {
     defer skills.deinit();
 
     const s1 = swordMastery(&skills, 1);
-    try testing.expectEqual(@as(i32, 36), s1.ar_percent);  // ln12: 28+1*8=36
-    try testing.expectEqual(@as(i32, 33), s1.dmg_percent); // ln34: 28+1*5=33
+    try testing.expectEqual(@as(i32, 28), s1.ar_percent);
+    try testing.expectEqual(@as(i32, 28), s1.dmg_percent);
     try testing.expectEqual(@as(i32, 5),  s1.crit_percent); // dm56: diminishing(1,0,35)
 
     const s10 = swordMastery(&skills, 10);
-    try testing.expectEqual(@as(i32, 108), s10.ar_percent);  // 28+10*8=108
-    try testing.expectEqual(@as(i32, 78),  s10.dmg_percent); // 28+10*5=78
+    try testing.expectEqual(@as(i32, 100), s10.ar_percent);
+    try testing.expectEqual(@as(i32, 73),  s10.dmg_percent);
     try testing.expectEqual(@as(i32, 23),  s10.crit_percent); // dm56: integer-div steps give 23, not 24
 
     const s20 = swordMastery(&skills, 20);
-    try testing.expectEqual(@as(i32, 188), s20.ar_percent);  // 28+20*8=188
-    try testing.expectEqual(@as(i32, 128), s20.dmg_percent); // 28+20*5=128
+    try testing.expectEqual(@as(i32, 180), s20.ar_percent);
+    try testing.expectEqual(@as(i32, 123), s20.dmg_percent);
     try testing.expectEqual(@as(i32, 29),  s20.crit_percent);
 }
 
@@ -156,8 +156,8 @@ test "Throwing Mastery: AR+% base differs from melee masteries" {
 
     // Throwing Mastery has Param1=30 (vs 28 for melee); Param2=8 same.
     const s1 = throwingMastery(&skills, 1);
-    try testing.expectEqual(@as(i32, 38), s1.ar_percent);  // ln12: 30+1*8=38
-    try testing.expectEqual(@as(i32, 33), s1.dmg_percent); // ln34: 28+1*5=33 (same params)
+    try testing.expectEqual(@as(i32, 30), s1.ar_percent);
+    try testing.expectEqual(@as(i32, 28), s1.dmg_percent);
     try testing.expectEqual(@as(i32, 5),  s1.crit_percent);
 }
 
@@ -188,44 +188,37 @@ test "Battle Cry: defense% and damage% debuff at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // Param3=-50, Param4=-2 => ln34: -50+1*(-2)=-52 at slvl1
-    // Param5=-25, Param6=-1 => ln56: -25+1*(-1)=-26 at slvl1
     const bc1 = battleCry(&skills, 1);
-    try testing.expectEqual(@as(i32, -52), bc1.defense_percent);
-    try testing.expectEqual(@as(i32, -26), bc1.damage_percent);
+    try testing.expectEqual(@as(i32, -50), bc1.defense_percent);
+    try testing.expectEqual(@as(i32, -25), bc1.damage_percent);
 
-    // slvl10: ln34: -50+10*(-2)=-70; ln56: -25+10*(-1)=-35
     const bc10 = battleCry(&skills, 10);
-    try testing.expectEqual(@as(i32, -70), bc10.defense_percent);
-    try testing.expectEqual(@as(i32, -35), bc10.damage_percent);
+    try testing.expectEqual(@as(i32, -68), bc10.defense_percent);
+    try testing.expectEqual(@as(i32, -34), bc10.damage_percent);
 }
 
 test "Taunt: AR% and damage% debuff at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // Param1=-5, Param2=-2 => ln12: -5+1*(-2)=-7 at slvl1
-    // Param3=-5, Param4=-2 => ln34: -5+1*(-2)=-7 at slvl1
     const t1 = taunt(&skills, 1);
-    try testing.expectEqual(@as(i32, -7), t1.ar_percent);
-    try testing.expectEqual(@as(i32, -7), t1.damage_percent);
+    try testing.expectEqual(@as(i32, -5), t1.ar_percent);
+    try testing.expectEqual(@as(i32, -5), t1.damage_percent);
 
-    // slvl10: ln12: -5+10*(-2)=-25; ln34: same
     const t10 = taunt(&skills, 10);
-    try testing.expectEqual(@as(i32, -25), t10.ar_percent);
-    try testing.expectEqual(@as(i32, -25), t10.damage_percent);
+    try testing.expectEqual(@as(i32, -23), t10.ar_percent);
+    try testing.expectEqual(@as(i32, -23), t10.damage_percent);
 }
 
 test "Battle Orders: +% max-hp/mana/stamina at slvl 1/10/20" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // Param3=35, Param4=3 => ln34: 35+1*3=38 at slvl1
-    try testing.expectEqual(@as(i32, 38), battleOrders(&skills, 1));
-    // slvl10: 35+10*3=65
-    try testing.expectEqual(@as(i32, 65), battleOrders(&skills, 10));
-    // slvl20: 35+20*3=95
-    try testing.expectEqual(@as(i32, 95), battleOrders(&skills, 20));
+    try testing.expectEqual(@as(i32, 35), battleOrders(&skills, 1));
+
+    try testing.expectEqual(@as(i32, 62), battleOrders(&skills, 10));
+
+    try testing.expectEqual(@as(i32, 92), battleOrders(&skills, 20));
 }
 
 test "masteries return zeros at level 0 (not learned)" {

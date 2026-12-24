@@ -146,8 +146,8 @@ pub fn isTimedBuff(skills: *const skillmod.Skills, skill_id: u16) bool {
 }
 
 /// A timed buff's duration in FRAMES (D2 aura length is 1/25s frames) for (skill, level), from the
-/// skill's `auralencalc` — Battle Orders ln12 + synergy off Shout/Battle Command (BO slvl1 = 750 +
-/// 1*250 = 1000 frames = 40s, growing per level). `book` supplies the synergy skill levels. 0 for a
+/// skill's `auralencalc`. Battle Orders starts at 750 frames, grows by 250 per rank,
+/// and receives synergies from Shout and Battle Command. `book` supplies the synergy skill levels. 0 for a
 /// permanent aura / a non-timed skill.
 pub fn buffDuration(skills: *const skillmod.Skills, book: skillmod.SkillBook, skill_id: u16, level: i32) i32 {
     return skills.evalCalc(book, 0, skill_id, level, "auralencalc");
@@ -236,26 +236,26 @@ test "the timed-buff category works across classes via applySkill (Enchant/Froze
     try testing.expect(!isTimedBuff(&s, s.idByName("Ice Bolt").?));
 }
 
-test "buff duration is table-driven from auralencalc (Battle Orders slvl1 = 1000 frames)" {
+test "buff duration is table-driven from auralencalc (Battle Orders slvl1 = 750 frames)" {
     var s = try skillmod.Skills.load(testing.allocator);
     defer s.deinit();
     var isc = try d2data.open(testing.allocator, "ItemStatCost");
     defer isc.deinit();
     const bo = s.idByName("Battle Orders").?;
 
-    // With no synergy skills (Shout / Battle Command at 0), BO length = ln12 = 750 + 1*250 = 1000.
+    // With no synergy skills (Shout / Battle Command at 0), BO length = ln12 = 750 frames at rank one.
     var book = skillmod.SkillBook{};
     book.setByName(&s, "Battle Orders", 1);
-    try testing.expectEqual(@as(i32, 1000), buffDuration(&s, book, bo, 1));
-    try testing.expectEqual(@as(i32, 3250), buffDuration(&s, book, bo, 10)); // 750 + 10*250
+    try testing.expectEqual(@as(i32, 750), buffDuration(&s, book, bo, 1));
+    try testing.expectEqual(@as(i32, 3000), buffDuration(&s, book, bo, 10));
 
     // applySkill derives the duration itself; the buff stays active within it and drops after.
     var u = Unit.init(.player);
     var bl = BuffList{};
     bl.applySkill(&u, &s, &isc, book, bo, 1);
     try testing.expect(bl.isActive(bo));
-    bl.tick(&u, 999);
+    bl.tick(&u, 749);
     try testing.expect(bl.isActive(bo)); // 1 frame left
     bl.tick(&u, 1);
-    try testing.expect(!bl.isActive(bo)); // exactly expired at 1000
+    try testing.expect(!bl.isActive(bo)); // exactly expired at 750
 }

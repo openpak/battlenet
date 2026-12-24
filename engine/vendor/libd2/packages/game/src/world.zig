@@ -57,6 +57,7 @@ pub fn generate(
     level_id: u16,
     difficulty: Difficulty,
 ) !LevelSummary {
+    if (@import("builtin").is_test) try loadTestMapData();
     var ctx = try realdrlg.Ctx.init(gpa);
     defer ctx.deinit();
 
@@ -264,6 +265,7 @@ pub fn generatePopulated(
     level_id: u16,
     difficulty: Difficulty,
 ) !Populated {
+    if (@import("builtin").is_test) try loadTestMapData();
     var ctx = try realdrlg.Ctx.init(gpa);
     defer ctx.deinit();
     var montbl = try realdrlg.monpop.Tables.load(gpa);
@@ -495,6 +497,7 @@ pub const World = struct {
     const Run = struct { count: u16, value: u16 };
 
     pub fn init(gpa: std.mem.Allocator, seed: u32, difficulty: Difficulty) !World {
+        if (@import("builtin").is_test) try loadTestMapData();
         return .{
             .gpa = gpa,
             .ctx = try realdrlg.Ctx.init(gpa),
@@ -974,6 +977,7 @@ test "warpTargets reads the real Levels.txt warp adjacency" {
 
 test "the Act-1 outdoor chain is reachable from town via the real adjacency graph" {
     const gpa = std.testing.allocator;
+    if (@import("builtin").is_test) try loadTestMapData();
     var ctx = try realdrlg.Ctx.init(gpa);
     defer ctx.deinit();
 
@@ -1029,4 +1033,12 @@ test "generate is seed-deterministic" {
     try std.testing.expectEqual(a.room_count, b.room_count);
     try std.testing.expectEqual(a.tile_count, b.tile_count);
     try std.testing.expect(a.room_count >= 1);
+}
+
+fn loadTestMapData() !void {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const data = @import("d2-data");
+    @import("d2-drlg").ds1_data.bytes = data.blob("ds1_blob.bin");
+    @import("d2-formats").dt1_data.bytes = data.blob("dt1_blob.bin");
+    try std.testing.expect(@import("d2-drlg").ds1_data.bytes.len > 0 and @import("d2-formats").dt1_data.bytes.len > 0);
 }

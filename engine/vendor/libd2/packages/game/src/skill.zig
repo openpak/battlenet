@@ -281,7 +281,7 @@ pub const Skills = struct {
 
     /// A skill's passive/mastery value at `level`, evaluated FAITHFULLY through the calc VM from its
     /// Skills.txt `passivecalc1` column — e.g. Cold Mastery pierce / Fire Mastery +dmg are `ln12` =
-    /// Param1 + level*Param2 (Cold Mastery 20/5 => 25 at slvl1, 45 at slvl5). No formula is hardcoded;
+    /// Param1 + (level - 1)*Param2 (Cold Mastery 20/5 => 20 at slvl1, 40 at slvl5). No formula is hardcoded;
     /// whatever calc the row carries is what runs. `level <= 0` => 0 (skill not learned).
     pub fn masteryValue(self: *const Skills, skill_id: u16, level: i32) i32 {
         if (level <= 0) return 0;
@@ -290,7 +290,7 @@ pub const Skills = struct {
 
     /// The stat an aura skill grants to units in range + its value at `level`, table-driven from
     /// Skills.txt: `aurastat1` (the ItemStatCost stat NAME) valued by `aurastatcalc1` via the calc
-    /// VM. E.g. Might's damagepercent = ln34 = Param3 + lvl*Param4 => +50% at slvl1. An empty
+    /// VM. E.g. Might's damagepercent = ln34 = Param3 + (lvl - 1)*Param4 => +40% at slvl1. An empty
     /// `aurastat1` (not an aura) => `.stat == ""`, value 0.
     pub fn auraValue(self: *const Skills, skill_id: u16, level: i32) AuraStat {
         const row = self.rowById(skill_id) orelse return .{};
@@ -985,15 +985,15 @@ test "resolveElemental: Cold Mastery pierces the target's cold resist" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
     var syn: [spell.MAX_SYNERGIES]spell.Synergy = undefined;
-    // slvl 5 Cold Mastery => -45% enemy cold resist (ln12 = 20 + 5*5, read from Skills.txt).
+
     const ic = testIceBolt(&skills, 20, 5, &syn);
     var mob = Unit.init(.monster);
-    mob.set(.coldresist, 50); // 50% - 45% pierce = 5% effective resist.
+    mob.set(.coldresist, 50);
     mob.setLife(1000);
     var seed = Seed.fromValue(11);
     const hit = resolveElementalVsUnit(ic, &mob, &seed);
-    try testing.expectEqual(@as(i32, 5), hit.resist); // pierced 50 -> 5
-    try testing.expectEqual(@divTrunc(hit.raw * 95, 100), hit.applied);
+    try testing.expectEqual(@as(i32, 10), hit.resist);
+    try testing.expectEqual(@divTrunc(hit.raw * 90, 100), hit.applied);
 }
 
 test "resolveElemental: cold-immune target takes zero" {
@@ -1399,13 +1399,13 @@ test "applyPassives folds a caster's passive skills onto its unit stats (end to 
 
     var u = Unit.init(.player);
     var book = SkillBook{};
-    book.setByName(&s, "Warmth", 5); // passive: manarecoverybonus = ln12 = 30 + 5*12 = 90
+    book.setByName(&s, "Warmth", 5);
     book.setByName(&s, "Ice Bolt", 20); // active: no passive stat -> contributes nothing
 
     applyPassives(&s, &u, book, &isc);
 
     const mrb = statIdByName(&isc, "manarecoverybonus").?;
-    try testing.expectEqual(@as(i32, 90), u.stats.get(@fromBackingInt(mrb)));
+    try testing.expectEqual(@as(i32, 78), u.stats.get(@fromBackingInt(mrb)));
     // Natural Resistance grants ALL 4 resists (passivestat1..4), not just the first slot.
     var nat = Unit.init(.player);
     var nbook = SkillBook{};
@@ -1415,11 +1415,11 @@ test "applyPassives folds a caster's passive skills onto its unit stats (end to 
         try testing.expect(nat.stats.get(@fromBackingInt(statIdByName(&isc, rname).?)) > 0);
     }
     // Cold Mastery pierce also lands when the sorc has it.
-    book.setByName(&s, "Cold Mastery", 5); // passive_cold_pierce = ln12 = 20 + 5*5 = 45
+    book.setByName(&s, "Cold Mastery", 5);
     var ucm = Unit.init(.player);
     applyPassives(&s, &ucm, book, &isc);
     const pcp = statIdByName(&isc, "passive_cold_pierce").?;
-    try testing.expectEqual(@as(i32, 45), ucm.stats.get(@fromBackingInt(pcp)));
+    try testing.expectEqual(@as(i32, 40), ucm.stats.get(@fromBackingInt(pcp)));
 }
 
 test "applyAuraTo grants a Paladin aura's stat to an ally unit" {
@@ -1429,10 +1429,10 @@ test "applyAuraTo grants a Paladin aura's stat to an ally unit" {
     defer isc.deinit();
 
     var ally = Unit.init(.player);
-    // A level-5 Might aura on the ally grants damagepercent = ln34 = 40 + 5*10 = 90.
+
     applyAuraTo(&s, &ally, s.idByName("Might").?, 5, &isc);
     const dmg = statIdByName(&isc, "damagepercent").?;
-    try testing.expectEqual(@as(i32, 90), ally.stats.get(@fromBackingInt(dmg)));
+    try testing.expectEqual(@as(i32, 80), ally.stats.get(@fromBackingInt(dmg)));
 
     // A non-aura skill (Ice Bolt) grants nothing.
     var other = Unit.init(.player);
@@ -1459,7 +1459,6 @@ test "end-to-end: a Might aura flows through to a unit's physical combat damage"
     var seed = Seed.fromValue(1);
     const before = combat.rollPhysicalDamage(&u, &seed, .{}).whole();
 
-    // Might slvl5 grants +90% damagepercent, which rollPhysicalDamage already consumes.
     applyAuraTo(&s, &u, s.idByName("Might").?, 5, &isc);
     var seed2 = Seed.fromValue(1);
     const after = combat.rollPhysicalDamage(&u, &seed2, .{}).whole();
@@ -1467,8 +1466,8 @@ test "end-to-end: a Might aura flows through to a unit's physical combat damage"
     try testing.expectEqual(@as(i32, 10), before);
     // The aura's value landed on the unit's damagepercent stat exactly (auraValue -> applyAuraTo).
     const dmgpct = statIdByName(&isc, "damagepercent").?;
-    try testing.expectEqual(@as(i32, 90), u.stats.get(@fromBackingInt(dmgpct)));
-    // ...and combat consumes it: the melee damage is meaningfully higher (~+90%, plus attr rounding).
+    try testing.expectEqual(@as(i32, 80), u.stats.get(@fromBackingInt(dmgpct)));
+
     try testing.expect(after > before);
     try testing.expect(after >= before + 8);
 }
@@ -1531,10 +1530,10 @@ test "end-to-end: a Defiance aura raises a unit's defense (skill_armor_percent -
 test "passiveValue: passives grant their stat via the calc VM (ln + dm), all classes" {
     var s = try Skills.load(testing.allocator);
     defer s.deinit();
-    // Warmth: manarecoverybonus = ln12 = 30 + lvl*12 (linear).
+
     const warmth = s.passiveValue(s.idByName("Warmth").?, 1);
     try testing.expectEqualStrings("manarecoverybonus", warmth.stat);
-    try testing.expectEqual(@as(i32, 42), warmth.value); // 30 + 1*12
+    try testing.expectEqual(@as(i32, 30), warmth.value);
 
     // Critical Strike: passive_critical_strike = dm12 (diminishing, Param1=5 Param2=80).
     const cs = s.passiveValue(s.idByName("Critical Strike").?, 1);
@@ -1586,12 +1585,12 @@ test "monClassByName: engine (Expansion-removed) class ids, not raw file rows" {
 test "auraValue: aura skills grant their stat, valued by the calc VM (Might/Defiance/Blessed Aim)" {
     var s = try Skills.load(testing.allocator);
     defer s.deinit();
-    // Might: aurastat1=damagepercent, aurastatcalc1=ln34 = Param3 + lvl*Param4 = 40 + lvl*10.
+
     const might = s.idByName("Might").?;
     const a1 = s.auraValue(might, 1);
     try testing.expectEqualStrings("damagepercent", a1.stat);
-    try testing.expectEqual(@as(i32, 50), a1.value); // 40 + 1*10
-    try testing.expectEqual(@as(i32, 90), s.auraValue(might, 5).value); // 40 + 5*10
+    try testing.expectEqual(@as(i32, 40), a1.value);
+    try testing.expectEqual(@as(i32, 80), s.auraValue(might, 5).value);
 
     // Defiance grants defensive armor%; Blessed Aim grants to-hit% — both ln34, same shape.
     try testing.expectEqualStrings("skill_armor_percent", s.auraValue(s.idByName("Defiance").?, 1).stat);
@@ -1689,8 +1688,8 @@ test "TABLE-DRIVEN: Ice Bolt (Id 39) element damage read from the REAL Skills.tx
     const cm = s.idByName("Cold Mastery").?;
     try testing.expectEqual(@as(u16, 65), cm);
     try testing.expectEqual(@as(i32, 0), s.masteryValue(cm, 0)); // not learned
-    try testing.expectEqual(@as(i32, 25), s.masteryValue(cm, 1)); // ln12 = 20 + 1*5
-    try testing.expectEqual(@as(i32, 45), s.masteryValue(cm, 5)); // ln12 = 20 + 5*5
+    try testing.expectEqual(@as(i32, 20), s.masteryValue(cm, 1));
+    try testing.expectEqual(@as(i32, 40), s.masteryValue(cm, 5));
 }
 
 test "TABLE-DRIVEN generalizes: Glacial Spike (Id 55) + Fire Bolt (Id 36) base damage from the real table" {

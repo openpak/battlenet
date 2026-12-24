@@ -26,9 +26,9 @@ pub const CurseValues = struct {
     stat: []const u8 = "",
     /// The debuff magnitude at this level (negative = resistance penalty, etc.).
     value: i32 = 0,
-    /// Duration in server frames (auralencalc = ln34: Param3 + lvl*Param4).
+    /// Duration in server frames (auralencalc = ln34: Param3 + (lvl - 1)*Param4).
     duration: i32 = 0,
-    /// Cast radius in subtiles (aurarangecalc = ln12: Param1 + lvl*Param2).
+    /// Cast radius in subtiles (aurarangecalc = ln12: Param1 + (lvl - 1)*Param2).
     radius: i32 = 0,
 };
 
@@ -65,7 +65,7 @@ pub fn lowerResist(skills: *const Skills, level: i32) CurseValues {
     return curseValuesFor(skills, "Lower Resist", level);
 }
 
-/// Iron Maiden: the % returned damage at this level (calc1 = ln56: par5 + lvl*par6).
+/// Iron Maiden: the % returned damage at this level (calc1 = ln56: par5 + (lvl - 1)*par6).
 /// Duration/radius come from auralencalc/aurarangecalc as for all curses.
 /// aurastat1 is empty for Iron Maiden; the debuff comes from calc1.
 pub fn ironMaiden(skills: *const Skills, level: i32) CurseValues {
@@ -79,7 +79,7 @@ pub fn ironMaiden(skills: *const Skills, level: i32) CurseValues {
     };
 }
 
-/// Life Tap: leech percent at this level (calc1 = ln56: par5 + lvl*par6).
+/// Life Tap: leech percent at this level (calc1 = ln56: par5 + (lvl - 1)*par6).
 /// Duration/radius from ln34/ln12. aurastat1 is empty; the leech % comes from calc1.
 pub fn lifeTap(skills: *const Skills, level: i32) CurseValues {
     if (level <= 0) return .{};
@@ -212,7 +212,7 @@ pub fn poisonExplosion(skills: *const Skills, level: i32) PoisonSkillValues {
     return poisonValues(skills, "Poison Explosion", level);
 }
 
-/// Poison Explosion cast radius (aurarangecalc = ln34: Param3 + lvl*Param4).
+/// Poison Explosion cast radius (aurarangecalc = ln34: Param3 + (lvl - 1)*Param4).
 pub fn poisonExplosionRadius(skills: *const Skills, level: i32) i32 {
     if (level <= 0) return 0;
     const id = skills.idByName("Poison Explosion") orelse return 0;
@@ -227,7 +227,7 @@ pub fn poisonNova(skills: *const Skills, level: i32) PoisonSkillValues {
 // Corpse Explosion — cast radius (the damage path is in skill.corpseExplosion).
 // ---------------------------------------------------------------------------
 
-/// Corpse Explosion AoE radius at `level` (aurarangecalc = ln34: par3 + lvl*par4).
+/// Corpse Explosion AoE radius at `level` (aurarangecalc = ln34: par3 + (lvl - 1)*par4).
 pub fn corpseExplosionRadius(skills: *const Skills, level: i32) i32 {
     if (level <= 0) return 0;
     const id = skills.idByName("Corpse Explosion") orelse return 0;
@@ -247,17 +247,17 @@ test "Amplify Damage: stat, debuff value, duration, radius at slvl 1/10" {
     const ad1 = amplifyDamage(&skills, 1);
     try testing.expectEqualStrings("damageresist", ad1.stat);
     try testing.expectEqual(@as(i32, -100), ad1.value);
-    // auralencalc = ln34: 200 + 1*75 = 275
-    try testing.expectEqual(@as(i32, 275), ad1.duration);
-    // aurarangecalc = ln12: 3 + 1*1 = 4
-    try testing.expectEqual(@as(i32, 4), ad1.radius);
+
+    try testing.expectEqual(@as(i32, 200), ad1.duration);
+
+    try testing.expectEqual(@as(i32, 3), ad1.radius);
 
     const ad10 = amplifyDamage(&skills, 10);
     try testing.expectEqual(@as(i32, -100), ad10.value); // -par5 is flat
-    // ln34: 200 + 10*75 = 950
-    try testing.expectEqual(@as(i32, 950), ad10.duration);
-    // ln12: 3 + 10*1 = 13
-    try testing.expectEqual(@as(i32, 13), ad10.radius);
+
+    try testing.expectEqual(@as(i32, 875), ad10.duration);
+
+    try testing.expectEqual(@as(i32, 12), ad10.radius);
 }
 
 test "Weaken: damagepercent debuff at slvl 1/10" {
@@ -267,12 +267,11 @@ test "Weaken: damagepercent debuff at slvl 1/10" {
     const w1 = weaken(&skills, 1);
     try testing.expectEqualStrings("damagepercent", w1.stat);
     try testing.expectEqual(@as(i32, -33), w1.value);
-    // ln12: 9 + 1*1 = 10
-    try testing.expectEqual(@as(i32, 10), w1.radius);
 
-    // slvl10: radius = 9 + 10*1 = 19
+    try testing.expectEqual(@as(i32, 9), w1.radius);
+
     const w10 = weaken(&skills, 10);
-    try testing.expectEqual(@as(i32, 19), w10.radius);
+    try testing.expectEqual(@as(i32, 18), w10.radius);
 }
 
 test "Decrepify: velocitypercent debuff at slvl 1" {
@@ -283,8 +282,8 @@ test "Decrepify: velocitypercent debuff at slvl 1" {
     try testing.expectEqualStrings("velocitypercent", d1.stat);
     // par5 = -50
     try testing.expectEqual(@as(i32, -50), d1.value);
-    // duration ln34: 100 + 1*15 = 115
-    try testing.expectEqual(@as(i32, 115), d1.duration);
+
+    try testing.expectEqual(@as(i32, 100), d1.duration);
     // radius ln12: 6 + 1*0 = 6
     try testing.expectEqual(@as(i32, 6), d1.radius);
 }
@@ -304,12 +303,12 @@ test "Iron Maiden: % returned damage (calc1 = ln56) at slvl 1/5" {
     defer skills.deinit();
 
     const im1 = ironMaiden(&skills, 1);
-    // calc1 = ln56: par5 + lvl*par6 = 200 + 1*25 = 225
-    try testing.expectEqual(@as(i32, 225), im1.value);
+
+    try testing.expectEqual(@as(i32, 200), im1.value);
 
     const im5 = ironMaiden(&skills, 5);
-    // 200 + 5*25 = 325
-    try testing.expectEqual(@as(i32, 325), im5.value);
+
+    try testing.expectEqual(@as(i32, 300), im5.value);
 }
 
 test "Life Tap: leech percent (calc1 = ln56) at slvl 1/5" {
@@ -317,7 +316,7 @@ test "Life Tap: leech percent (calc1 = ln56) at slvl 1/5" {
     defer skills.deinit();
 
     const lt1 = lifeTap(&skills, 1);
-    // calc1 = ln56: par5 + lvl*par6 = 50 + 1*0 = 50
+    // calc1 = ln56: par5 + (lvl - 1)*par6 = 50 + 1*0 = 50
     try testing.expectEqual(@as(i32, 50), lt1.value);
 
     const lt5 = lifeTap(&skills, 5);
@@ -403,11 +402,9 @@ test "Bone Armor: absorb HP at slvl 1/5 (no synergies)" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // aurastatcalc1 = (ln12 + 0*par8)*256; absorb = raw/256 = ln12 = par1 + lvl*par2
-    // par1=20, par2=10: slvl1 = 20+1*10 = 30
-    try testing.expectEqual(@as(i32, 30), boneArmorAbsorb(&skills, .{}, 1));
-    // slvl5: 20+5*10 = 70
-    try testing.expectEqual(@as(i32, 70), boneArmorAbsorb(&skills, .{}, 5));
+    try testing.expectEqual(@as(i32, 20), boneArmorAbsorb(&skills, .{}, 1));
+
+    try testing.expectEqual(@as(i32, 60), boneArmorAbsorb(&skills, .{}, 5));
 }
 
 test "Bone Wall: HP at slvl 1/5 (no synergies)" {
@@ -425,10 +422,9 @@ test "Corpse Explosion: radius at slvl 1/5" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // aurarangecalc = ln34: par3 + lvl*par4 = 8 + 1*1 = 9
-    try testing.expectEqual(@as(i32, 9), corpseExplosionRadius(&skills, 1));
-    // slvl5: 8 + 5*1 = 13
-    try testing.expectEqual(@as(i32, 13), corpseExplosionRadius(&skills, 5));
+    try testing.expectEqual(@as(i32, 8), corpseExplosionRadius(&skills, 1));
+
+    try testing.expectEqual(@as(i32, 12), corpseExplosionRadius(&skills, 5));
 }
 
 test "Poison Dagger: damage min/max scale with level, length_frames=50" {

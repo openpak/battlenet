@@ -1065,6 +1065,43 @@ Inventory.txt defines a 3×4 Transmogrify Box grid. C2S 0x18 and 0x54
 target container 3, saved as container 3 and serialized as raw page 4.
 The Cube cannot contain itself or be discarded while holding items.
 
+### Ranged combat and skill ranks in v0.18.30
+
+Weapon missiles advance in fixed point using Missiles.txt velocity
+(16 units per subtile) and frame range. The server checks crossed cells
+for cover and hostile units. It keeps attacker identity for leech and
+kill credit, including Rogue kills. MonStats MissA1 and MissA2 select
+basic projectiles. Damage uses attack stats, SrcDamage and the missile
+range of damage values. El1 effects follow the corresponding attack mode.
+A monster that cannot launch must close to melee range to land a blow.
+
+Normal shots and Amazon bow attacks check the active weapon and aqv or
+cqv before charging mana. Magic Arrow needs no quiver. Multiple Shot and
+Strafe each spend one round per volley. The server sends 0x9D updates
+for changed or exhausted stacks. Guided Arrow steers toward its target.
+The linear skill expression lnAB adds ParamB for each rank after the
+first. See [skill calculations](https://www.theamazonbasin.com/wiki/index.php/User%3ATrang_Oul/Utils),
+[Multiple Shot](https://theamazonbasin.com/wiki/index.php/Multiple_Shot)
+and [missile fields](https://diablo2.org/kb/file-guides/missiles-txt).
+
+Switch main 7e0f7c70e61b, module-relative offsets and original bytes.
+The selector bound at 0x49f800 (1f770071) precedes the row lookup at
+0x49f80c (49c80090 29313191 2fcd388b). Rows 10 and 16 at 0x1da7c9c
+and 0x1da7ccc contain 0400000001000000 and 0500000001000000.
+Both halfword entries at 0x1da79b8 + 2 * selector are 8c00. Dispatch
+at 0x49f828 (4c796978 6b090c8b 60011fd6) reaches 0x49fa64 (fa1b40f9).
+We interpret these as 0x6C unit-target attacks in modes 4 and 5.
+The gateway omits type 3 movement and removal for server missiles that
+have no matching 0x51 spawn. Flight timing is approximate. Client
+animation, projectile display and playback of secondary sounds remain
+unconfirmed.
+
+With BATTLENET_D2_DATA_DIR pointing to the runtime excel and blobs
+directory, run `zig build test-game` from engine for the full suite or
+`zig build test-skills` for formula, missile and buff coverage.
+The v105 decoder reads the quantity flag and eight-bit personalization
+characters separately from legacy item and character save formats.
+
 ### Mercenary progression and following in v0.18.29
 
 Only the killer's living mercenary receives credit, up to the owner's
@@ -1121,8 +1158,7 @@ display still needs client observation.
 
 Base combat stats use the normal expansion Hireling rows for the four
 advertised descriptors (0, 6, 15, 24). Other variants remain incomplete.
-For experience progression see v0.18.29. Rogue bow attacks use range
-and visibility checks with immediate hit resolution.
+For experience progression see v0.18.29. Rogue bow attacks gained travel time in v0.18.30.
 
 ### Weapon sets and hand displacement in v0.18.27
 

@@ -132,7 +132,7 @@ pub fn concentration(skills: *const Skills, level: i32) ConcentrationValues {
 // ---------------------------------------------------------------------------
 
 pub const VigorValues = struct {
-    /// +% run speed (aurastatcalc1 = ln34: Param3+lvl*Param4).
+    /// +% run speed (aurastatcalc1 = ln34: Param3+(lvl - 1)*Param4).
     run_percent: i32,
     /// +% walk speed (aurastatcalc2 = ln34: same params).
     walk_percent: i32,
@@ -330,11 +330,9 @@ test "Might: +damage% at slvl 1/10/20" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // aurastatcalc1 = ln34: Param3=40, Param4=10
-    // slvl1: 40+1*10=50; slvl10: 40+10*10=140; slvl20: 40+20*10=240
-    try testing.expectEqual(@as(i32, 50),  might(&skills, 1));
-    try testing.expectEqual(@as(i32, 140), might(&skills, 10));
-    try testing.expectEqual(@as(i32, 240), might(&skills, 20));
+    try testing.expectEqual(@as(i32, 40),  might(&skills, 1));
+    try testing.expectEqual(@as(i32, 130), might(&skills, 10));
+    try testing.expectEqual(@as(i32, 230), might(&skills, 20));
     try testing.expectEqual(@as(i32, 0),   might(&skills, 0));
 }
 
@@ -342,20 +340,16 @@ test "Thorns: %return damage at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // aurastatcalc1 = ln34: Param3=250, Param4=40
-    // slvl1: 250+1*40=290; slvl10: 250+10*40=650
-    try testing.expectEqual(@as(i32, 290), thorns(&skills, 1));
-    try testing.expectEqual(@as(i32, 650), thorns(&skills, 10));
+    try testing.expectEqual(@as(i32, 250), thorns(&skills, 1));
+    try testing.expectEqual(@as(i32, 610), thorns(&skills, 10));
 }
 
 test "Defiance: +defense% at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // aurastatcalc1 = ln34: Param3=70, Param4=10
-    // slvl1: 70+1*10=80; slvl10: 70+10*10=170
-    try testing.expectEqual(@as(i32, 80),  defiance(&skills, 1));
-    try testing.expectEqual(@as(i32, 170), defiance(&skills, 10));
+    try testing.expectEqual(@as(i32, 70),  defiance(&skills, 1));
+    try testing.expectEqual(@as(i32, 160), defiance(&skills, 10));
 }
 
 test "Resist Fire/Cold/Lightning share params at slvl 1/10" {
@@ -375,24 +369,21 @@ test "Blessed Aim: +AR% at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // aurastatcalc1 = ln34: Param3=75, Param4=15
-    // slvl1: 75+1*15=90; slvl10: 75+10*15=225
-    try testing.expectEqual(@as(i32, 90),  blessedAim(&skills, 1));
-    try testing.expectEqual(@as(i32, 225), blessedAim(&skills, 10));
+    try testing.expectEqual(@as(i32, 75),  blessedAim(&skills, 1));
+    try testing.expectEqual(@as(i32, 210), blessedAim(&skills, 10));
 }
 
 test "Concentration: +dmg% and min-block% at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // asc1 = ln34: Param3=60, Param4=15 => slvl1: 60+1*15=75; slvl10: 60+10*15=210
     // asc2 = par5 => Param5=20 (flat constant regardless of level)
     const c1 = concentration(&skills, 1);
-    try testing.expectEqual(@as(i32, 75), c1.dmg_percent);
+    try testing.expectEqual(@as(i32, 60), c1.dmg_percent);
     try testing.expectEqual(@as(i32, 20), c1.min_block_pct);
 
     const c10 = concentration(&skills, 10);
-    try testing.expectEqual(@as(i32, 210), c10.dmg_percent);
+    try testing.expectEqual(@as(i32, 195), c10.dmg_percent);
     try testing.expectEqual(@as(i32, 20),  c10.min_block_pct);
 }
 
@@ -400,18 +391,16 @@ test "Vigor: run%/walk%/stamina% at slvl 1/10" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // asc1 = ln34: Param3=50, Param4=25 => slvl1: 50+1*25=75; slvl10: 50+10*25=300
-    // asc2 = ln34: same params => same values
     // asc3 = dm56: Param5=7, Param6=50 => diminishing
     const v1 = vigor(&skills, 1);
-    try testing.expectEqual(@as(i32, 75), v1.run_percent);
-    try testing.expectEqual(@as(i32, 75), v1.walk_percent);
+    try testing.expectEqual(@as(i32, 50), v1.run_percent);
+    try testing.expectEqual(@as(i32, 50), v1.walk_percent);
     // dm56 slvl1: P5=7, P6=50; step1=110*1/7=15; step2=15*(50-7)/100=15*43/100=6; r=6+7=13
     try testing.expectEqual(@as(i32, 13), v1.stamina_percent);
 
     const v10 = vigor(&skills, 10);
-    try testing.expectEqual(@as(i32, 300), v10.run_percent);
-    try testing.expectEqual(@as(i32, 300), v10.walk_percent);
+    try testing.expectEqual(@as(i32, 275), v10.run_percent);
+    try testing.expectEqual(@as(i32, 275), v10.walk_percent);
 }
 
 test "Holy Freeze: negative debuffs at slvl 1/10" {
@@ -433,16 +422,16 @@ test "Fanaticism: +dmg%/IAS%/AR% at slvl 1/10" {
     // asc1 = dm34: Param3=10, Param4=40
     // dm(1, 10, 40): step1=15; step2=15*(40-10)/100=15*30/100=4; r=4+10=14
     // asc2 = toht: distinct calc (to-hit), Param3/4 same
-    // asc3 = ln56/2: Param5=50, Param6=17 => ln56 slvl1: 50+1*17=67; /2=33
+
     const f1 = fanaticism(&skills, 1);
     try testing.expectEqual(@as(i32, 14), f1.dmg_percent);
-    try testing.expectEqual(@as(i32, 33), f1.ar_percent);
+    try testing.expectEqual(@as(i32, 25), f1.ar_percent);
 
     // slvl10: dm34: step1=110*10/16=68; step2=68*30/100=20; r=20+10=30
-    // ar: (50+10*17)/2 = 220/2 = 110
+
     const f10 = fanaticism(&skills, 10);
     try testing.expectEqual(@as(i32, 30),  f10.dmg_percent);
-    try testing.expectEqual(@as(i32, 110), f10.ar_percent);
+    try testing.expectEqual(@as(i32, 101), f10.ar_percent);
 }
 
 test "Conviction: negative resist/defense at slvl 1/10" {
@@ -451,16 +440,16 @@ test "Conviction: negative resist/defense at slvl 1/10" {
 
     // asc1 = -dm56: Param5=40, Param6=100
     // dm(1, 40, 100): step1=15; step2=15*(100-40)/100=15*60/100=9; r=9+40=49; negated=-49
-    // asc2 = -min(ln34,150): Param3=30, Param4=5 => ln34 slvl1: 30+1*5=35; min(35,150)=35; negated=-35
+
     const cv1 = conviction(&skills, 1);
     try testing.expectEqual(@as(i32, -49), cv1.resist_pierce);
-    try testing.expectEqual(@as(i32, -35), cv1.defense_percent);
+    try testing.expectEqual(@as(i32, -30), cv1.defense_percent);
 
     // slvl10: dm56: step1=68; step2=68*60/100=40; r=40+40=80; negated=-80
-    // ln34 slvl10: 30+10*5=80; min(80,150)=80; negated=-80
+
     const cv10 = conviction(&skills, 10);
     try testing.expectEqual(@as(i32, -80), cv10.resist_pierce);
-    try testing.expectEqual(@as(i32, -80), cv10.defense_percent);
+    try testing.expectEqual(@as(i32, -75), cv10.defense_percent);
 }
 
 test "Holy Shield: block% and def% at slvl 1/10 (no Defiance synergy)" {
@@ -469,16 +458,16 @@ test "Holy Shield: block% and def% at slvl 1/10 (no Defiance synergy)" {
 
     // asc1 = dm56: Param5=10, Param6=40
     // dm(1, 10, 40): step1=15; step2=15*30/100=4; r=4+10=14
-    // asc2 = ln34+Defiance synergy: Param3=25, Param4=15; no defiance = 0 => slvl1: 25+1*15=40
+
     const hs1 = holyShield(&skills, .{}, 1);
     try testing.expectEqual(@as(i32, 14), hs1.block_percent);
-    try testing.expectEqual(@as(i32, 40), hs1.def_percent);
+    try testing.expectEqual(@as(i32, 25), hs1.def_percent);
 
     // slvl10: dm56: step1=68; step2=68*30/100=20; r=20+10=30
-    // ln34 slvl10: 25+10*15=175
+
     const hs10 = holyShield(&skills, .{}, 10);
     try testing.expectEqual(@as(i32, 30),  hs10.block_percent);
-    try testing.expectEqual(@as(i32, 175), hs10.def_percent);
+    try testing.expectEqual(@as(i32, 160), hs10.def_percent);
 }
 
 test "Zeal: hits at slvl 1/4/5/10" {
@@ -528,11 +517,9 @@ test "Vengeance: base fire/cold bonus% at slvl 1 (no synergies)" {
     var skills = try Skills.load(testing.allocator);
     defer skills.deinit();
 
-    // calc1 = ln12 + synergies: Param1=70, Param2=6 => ln12 slvl1: 70+1*6=76
-    // calc2 = ln12 + synergies: same params for cold => 76
     const v1 = vengeance(&skills, .{}, 1);
-    try testing.expectEqual(@as(i32, 76), v1.fire_percent);
-    try testing.expectEqual(@as(i32, 76), v1.cold_percent);
+    try testing.expectEqual(@as(i32, 70), v1.fire_percent);
+    try testing.expectEqual(@as(i32, 70), v1.cold_percent);
 }
 
 test "aura skills return 0 at level 0" {

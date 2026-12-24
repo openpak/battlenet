@@ -206,7 +206,12 @@ fn decodeStatList(r: *BitReader, it: *Item) void {
 /// Parse an item from the WIRE bit-stream (isSave=0), positioned at the item flags dword
 /// (0x9C payload +8). No "JM" magic and no seed/timestamp block.
 pub fn parse(r: *BitReader) Item {
-    return parseInner(r, false);
+    return parseInner(r, false, false);
+}
+
+/// Decode a Switch v105 item, including its quantity flag and trailing bit.
+pub fn parseV105(r: *BitReader) Item {
+    return parseInner(r, false, true);
 }
 
 /// Parse an item from the SAVE (.d2s) bit-stream (isSave=1), positioned at the "JM" magic that
@@ -222,20 +227,21 @@ pub fn parse(r: *BitReader) Item {
 pub fn parseSave(r: *BitReader) Item {
     const start_bit = r.bit_pos;
     _ = r.read(16); // "JM" magic (0x4D4A); caller has already validated section, we just skip it
-    var it = parseInner(r, true);
+    var it = parseInner(r, true, false);
     it.bit_len = @intCast(r.bit_pos - start_bit);
     return it;
 }
 
-fn parseInner(r: *BitReader, is_save: bool) Item {
+fn parseInner(r: *BitReader, is_save: bool, v105: bool) Item {
     const start_bit = r.bit_pos;
-    var it = parseBody(r, is_save);
+    var it = parseBody(r, is_save, v105);
+    if (v105) _ = r.read(1);
     it.bit_len = @intCast(r.bit_pos - start_bit);
     return it;
 }
 
-fn parseBody(r: *BitReader, is_save: bool) Item {
-    var it = Item{};
+fn parseBody(r: *BitReader, is_save: bool, v105: bool) Item {
+    var it = Item{ .d2r_v105 = v105 };
     it.flags = r.read(32);
     it.compact = it.flags & flag.COMPACT != 0;
     it.version = @intCast(r.read(10));
@@ -274,6 +280,9 @@ fn parseBody(r: *BitReader, is_save: bool) Item {
 
     // The count of items socketed into this one follows the code: one bit on a compact item, three
     // on every other. Compact items (gems, runes, potions, keys) carry nothing else here.
+    if (v105 and (it.compact or it.flags & flag.CRUDE != 0) and std.mem.eql(u8, it.codeSlice(), "gld")) {
+        it.quantity = if (r.readBool()) r.read(32) else r.read(12);
+    }
     if (it.compact) {
         if (is_save) it.socketed_count = @intCast(r.read(1));
         return it;
@@ -340,15 +349,16 @@ fn parseBody(r: *BitReader, is_save: bool) Item {
         extended = true;
     }
     if (it.flags & flag.PLAYERNAME != 0) {
+        const width: u5 = if (v105) 8 else 7;
         var k: usize = 0;
         while (true) {
-            const ch: u8 = @intCast(r.read(7));
+            const ch: u8 = @intCast(r.read(width));
             if (ch == 0) break;
             if (k < it.owner.len - 1) {
                 it.owner[k] = ch;
                 k += 1;
             }
-            if (r.bitsLeft() < 7) break;
+            if (r.bitsLeft() < width) break;
         }
     }
 
@@ -380,8 +390,9 @@ fn parseBody(r: *BitReader, is_save: bool) Item {
             },
             .misc => {},
         }
-        if (t.stackable) it.quantity = @intCast(r.read(9)); // quantity (version >= 0x51)
+        if (!v105 and t.stackable) it.quantity = @intCast(r.read(9));
     }
+    if (v105 and r.readBool()) it.quantity = @intCast(r.read(9));
 
     if (it.flags & flag.SOCKETED != 0) {
         const sb = (isc.get(194) orelse return it).save_bits; // item_numsockets, no bias

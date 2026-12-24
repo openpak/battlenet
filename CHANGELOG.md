@@ -3,6 +3,15 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.18.30 — 2026-12-24
+
+- Resolve bow and crossbow shots, Rogue attacks and monster projectiles
+  on impact. Check cover, ammunition, piercing and attack ownership.
+- Apply linear skill growth starting at the second rank. Correct volley
+  counts, mastery bonuses and buff durations across classes.
+- Prevent scarabs from summoning copies of their own pack. Load runtime
+  map and monster data for simulation tests and decode v105 item stats.
+
 ## v0.18.29 — 2026-12-24
 
 - Award mercenary experience and apply level gains without dropping gear

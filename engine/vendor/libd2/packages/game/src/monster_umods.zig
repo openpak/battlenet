@@ -1,4 +1,4 @@
-//! Monster unique/champion modifier definitions — faithful comptime port of D2 1.14d
+//! Monster unique/champion modifier definitions — runtime data of D2 1.14d
 //! MonUMod.txt. Every numeric field comes from the real table (via ctsv) or from the
 //! 1.14d reconstructed C (D2Common/Monsters.cpp) with a citation.
 //!
@@ -7,8 +7,8 @@
 //! The table exposes:
 //!   - Row: the full per-modifier record with id/enabled/version/xfer/champion/fPick/
 //!           exclude1/exclude2/cpick/cpickN/cpickH/upick/upickN/upickH/constants.
-//!   - rows[]: comptime array of all 43 MonUMod.txt entries, indexed by id.
-//!   - byName(name): look up a row by uniquemod string, comptime or runtime.
+//!   - rows(): loaded array of all 43 MonUMod.txt entries, indexed by id.
+//!   - byName(name): look up a row by uniquemod string, at runtime.
 //!   - IDX_ELEM_*_DMG_PCT: row indices the engine uses as flat constant array
 //!     in MONSTER_SetElementalDamageFromLevel (D2Common/Monsters.cpp:1046-1191).
 
@@ -66,54 +66,51 @@ pub const Row = struct {
 // ---------------------------------------------------------------------------
 
 const ROW_NAMES = [_][]const u8{
-    "none",           "rndname",    "hpmultiply",           "light",
-    "leveladd",       "strong",     "fast",                 "curse",
-    "resist",         "fire",       "poisondead",           "durieldead",
-    "bloodraven",     "rage",       "spcdamage",            "partydead",
-    "champion",       "lightning",  "cold",                 "hireable",
-    "scarab",         "killself",   "questcomplete",        "poisonhit",
-    "thief",          "manahit",    "teleport",             "spectralhit",
-    "stoneskin",      "multishot",  "aura",                 "goboom",
+    "none",              "rndname",               "hpmultiply",     "light",
+    "leveladd",          "strong",                "fast",           "curse",
+    "resist",            "fire",                  "poisondead",     "durieldead",
+    "bloodraven",        "rage",                  "spcdamage",      "partydead",
+    "champion",          "lightning",             "cold",           "hireable",
+    "scarab",            "killself",              "questcomplete",  "poisonhit",
+    "thief",             "manahit",               "teleport",       "spectralhit",
+    "stoneskin",         "multishot",             "aura",           "goboom",
     "firespike_explode", "suicideminion_explode", "ai_after_death", "shatter_on_death",
-    "ghostly",        "fanatic",    "possessed",            "berserk",
-    "worms_on_death", "always_run_ai", "lightningdeath",
+    "ghostly",           "fanatic",               "possessed",      "berserk",
+    "worms_on_death",    "always_run_ai",         "lightningdeath",
 };
 
 // ---------------------------------------------------------------------------
-// Comptime table builder — branch quota set here to cover the per-row lookups.
+// Runtime table builder.
 // ---------------------------------------------------------------------------
 
-fn buildRows() [ROW_NAMES.len]Row {
-    // 43 rows × ~15 named-column scans, each scanning ~19 header fields with std.mem.trim.
-    @setEvalBranchQuota(4_000_000);
-
+fn buildRows() ?[ROW_NAMES.len]Row {
     const txt = d2data.file("MonUMod");
     const h = ctsv.header(txt);
 
     var out: [ROW_NAMES.len]Row = undefined;
     for (ROW_NAMES, 0..) |name, i| {
-        const row = ctsv.findRow(txt, name) orelse @compileError("MonUMod.txt: row not found: " ++ name);
+        const row = ctsv.findRow(txt, name) orelse return null;
 
         // exclude1/exclude2 are MonType name strings (not integers); extract raw cell.
         const excl1 = cellStrOf(h, row, "exclude1");
         const excl2 = cellStrOf(h, row, "exclude2");
 
         out[i] = .{
-            .name      = name,
-            .id        = @intCast(ctsv.cellInt(h, row, "id")),
-            .enabled   = ctsv.cellInt(h, row, "enabled") != 0,
-            .version   = @intCast(ctsv.cellInt(h, row, "version")),
-            .xfer      = ctsv.cellInt(h, row, "xfer") != 0,
-            .champion  = ctsv.cellInt(h, row, "champion") != 0,
-            .f_pick    = @intCast(ctsv.cellInt(h, row, "fPick")),
-            .exclude1  = excl1,
-            .exclude2  = excl2,
-            .cpick     = @intCast(ctsv.cellInt(h, row, "cpick")),
-            .cpick_n   = @intCast(ctsv.cellInt(h, row, "cpick (N)")),
-            .cpick_h   = @intCast(ctsv.cellInt(h, row, "cpick (H)")),
-            .upick     = @intCast(ctsv.cellInt(h, row, "upick")),
-            .upick_n   = @intCast(ctsv.cellInt(h, row, "upick (N)")),
-            .upick_h   = @intCast(ctsv.cellInt(h, row, "upick (H)")),
+            .name = name,
+            .id = @intCast(ctsv.cellInt(h, row, "id")),
+            .enabled = ctsv.cellInt(h, row, "enabled") != 0,
+            .version = @intCast(ctsv.cellInt(h, row, "version")),
+            .xfer = ctsv.cellInt(h, row, "xfer") != 0,
+            .champion = ctsv.cellInt(h, row, "champion") != 0,
+            .f_pick = @intCast(ctsv.cellInt(h, row, "fPick")),
+            .exclude1 = excl1,
+            .exclude2 = excl2,
+            .cpick = @intCast(ctsv.cellInt(h, row, "cpick")),
+            .cpick_n = @intCast(ctsv.cellInt(h, row, "cpick (N)")),
+            .cpick_h = @intCast(ctsv.cellInt(h, row, "cpick (H)")),
+            .upick = @intCast(ctsv.cellInt(h, row, "upick")),
+            .upick_n = @intCast(ctsv.cellInt(h, row, "upick (N)")),
+            .upick_h = @intCast(ctsv.cellInt(h, row, "upick (H)")),
             .constants = ctsv.cellInt(h, row, "constants"),
         };
     }
@@ -121,8 +118,8 @@ fn buildRows() [ROW_NAMES.len]Row {
 }
 
 /// Raw string value of column `col` in a tab-separated row. Empty cell => "".
-fn cellStrOf(comptime h: []const u8, comptime row: []const u8, comptime col: []const u8) []const u8 {
-    const idx = ctsv.columnIndex(h, col) orelse @compileError("MonUMod.txt: no column " ++ col);
+fn cellStrOf(h: []const u8, row: []const u8, comptime col: []const u8) []const u8 {
+    const idx = ctsv.columnIndex(h, col) orelse return "";
     var fields = std.mem.splitScalar(u8, row, '\t');
     var i: usize = 0;
     while (fields.next()) |f| : (i += 1) {
@@ -135,7 +132,12 @@ fn cellStrOf(comptime h: []const u8, comptime row: []const u8, comptime col: []c
 // Public table — indexed by id (0-based, same as MonUMod.txt `id` column).
 // ---------------------------------------------------------------------------
 
-pub const rows: [ROW_NAMES.len]Row = buildRows();
+threadlocal var cached: ?[ROW_NAMES.len]Row = null;
+pub fn rows() []const Row {
+    if (cached == null) cached = buildRows();
+    if (cached) |*table| return table;
+    return &.{};
+}
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -143,7 +145,7 @@ pub const rows: [ROW_NAMES.len]Row = buildRows();
 
 /// Look up a modifier row by uniquemod name. Returns null if not found.
 pub fn byName(name: []const u8) ?*const Row {
-    for (&rows) |*r| {
+    for (rows()) |*r| {
         if (std.mem.eql(u8, r.name, name)) return r;
     }
     return null;
@@ -152,8 +154,8 @@ pub fn byName(name: []const u8) ?*const Row {
 /// Return the row for a given id byte (0-based, as stored in MonUModList).
 /// Returns null for out-of-range ids.
 pub fn byId(id: u8) ?*const Row {
-    if (id >= rows.len) return null;
-    return &rows[id];
+    if (id >= rows().len) return null;
+    return &rows()[id];
 }
 
 // ---------------------------------------------------------------------------
@@ -174,11 +176,11 @@ pub const IDX_ELEM_MAX_DMG_PCT: usize = 0x1f;
 // ---------------------------------------------------------------------------
 
 test "row count matches table" {
-    try std.testing.expectEqual(@as(usize, 43), rows.len);
+    try std.testing.expectEqual(@as(usize, 43), rows().len);
 }
 
 test "row ids are sequential" {
-    for (rows, 0..) |r, i| {
+    for (rows(), 0..) |r, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), r.id);
     }
 }
@@ -241,13 +243,13 @@ test "thief: disabled (enabled=0)" {
 test "stoneskin: elem min dmg constant=66" {
     // awk 'NR==30' MonUMod.txt: stoneskin, id=28, constants=66 (unique +elem min dmg%)
     try std.testing.expectEqual(@as(usize, 28), IDX_ELEM_MIN_DMG_PCT);
-    try std.testing.expectEqual(@as(i32, 66), rows[IDX_ELEM_MIN_DMG_PCT].constants);
+    try std.testing.expectEqual(@as(i32, 66), rows()[IDX_ELEM_MIN_DMG_PCT].constants);
 }
 
 test "goboom: elem max dmg constant=100" {
     // awk 'NR==33' MonUMod.txt: goboom, id=31, constants=100 (unique +elem max dmg%)
     try std.testing.expectEqual(@as(usize, 31), IDX_ELEM_MAX_DMG_PCT);
-    try std.testing.expectEqual(@as(i32, 100), rows[IDX_ELEM_MAX_DMG_PCT].constants);
+    try std.testing.expectEqual(@as(i32, 100), rows()[IDX_ELEM_MAX_DMG_PCT].constants);
 }
 
 test "byId round-trip" {
