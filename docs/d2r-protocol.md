@@ -949,7 +949,7 @@ Normalize to the hosted 0x17 command with the source fields preserved.
 The short 5-byte 0x17 command still releases inventory items by GUID. A repeated
 request cannot create a second copy. Vendor actions use 0x38 with buy, sell
 and repair on 0x32, 0x33 and 0x35. Prices and repair costs are approximate.
-Gambling has a limited selection. Health and mana potions use the recovery amount and frame count from Misc.txt. Rejuvenation applies immediately.
+Gambling offers fourteen items. Health and mana potions use the recovery amount and frame count from Misc.txt. Rejuvenation applies immediately.
 
 Party XP requires a living nearby member and a credited kill. Some indirect
 damage sources still lack attribution. Quest handling includes the Den clear
@@ -2018,6 +2018,46 @@ repair costs remain unverified. Gambling keeps its separate six offers.
 Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
+
+### Gambling offers and prices in v0.18.46
+
+The gambling menu (0x38 action 2) now emits fourteen unidentified 0x9C
+offers. The first two are a ring and an amulet. The remaining twelve
+draw from Gamble.txt, subject to item level, edition and available
+space. This follows the [D2R gambling window description](https://www.wowhead.com/diablo-2/guide/diablo-2-gambling-gold-finding-explained)
+and [Arreat Summit item level range](https://classic.battle.net/Diablo2exp/basics/gambling.shtml).
+The server assigns item level at offer creation, clamps it to 5–99
+and keeps it through the purchase. The replacement uses the same base
+and cell with a fresh GUID and eligible level. The owned 0x9D item
+reveals the quality and affixes. Ordinary shop items remain identified.
+
+The following interpretation of the Switch update uses the nonzero
+item version branch (0x573000 `08814079`, 0x573008 `e80d0034`).
+The jewelry comparisons at 0x573368 (`2cac8d52`) and 0x573374
+(`4c2e8d52`) lead to the fixed gamble cost at 0x57338c (`1bdd40b9`).
+For equipment the client loads the tier codes, stack bounds, cost and
+base level at 0x5733d0 (`4c2d5129`), 0x5733dc (`0da95d29`),
+0x5733ec (`09e940b9`) and 0x5733f0 (`08354439`).
+
+- Weight exceptional and elite costs in ten-thousandths using
+  max(0, 1 + (character level − tier level) × rate). The price rates
+  are 50 and 25 (0x573ccc `4f068052`, 0x573c60 `2f038052`).
+  Use the base cost times the average stack size, at least one, for
+  the remaining weight. Truncate the weighted average (0x573ce8
+  `497d091b`, 0x573d08 `292d0a1b`, 0x573d24 `29318a0b`).
+- With L = max(5, character level) and Q = base level, add
+  ((L − Q/2 + max(45, Q)) × 250 − 11250) / 3. See 0x573d2c
+  (`0ac38a1a`), 0x573d38 (`4805484b`), 0x573d44 (`08310b1b`)
+  and 0x573d60 (`2801080b`).
+- Multiply by 20 + (2L + 1) / 3 and divide by 15, with integer
+  truncation at each division (0x573d68 `49791f33`, 0x573d7c
+  `29510011`, 0x573d80 `087d091b`, 0x573d9c `3b7d480b`).
+  Apply the player discount last (0x573dd4 `7b03084b`).
+
+TestGambleOffers checks the translated offers, purchase and renewal for
+hard leather armor at levels 1 and 90. Tier selection still uses the
+separate DifficultyLevels.txt odds. Exact random selection order and
+the in-game price display have not been compared on the update client.
 
 ### Merchant prices in v0.18.45
 

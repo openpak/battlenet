@@ -7788,7 +7788,11 @@ pub const GameInstance = struct {
     /// mod stats, so the client renders it with its real affixes. `dest` is eItemLoc (3 ground / 1
     /// equipped / 0 stored); `a`,`b` are x,y for a ground/stored item or (body_loc, 0) equipped.
     fn serializeItemPage(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) usize {
-        var it = items.wire.Item{ .flags = items.wire.flag.IDENTIFIED, .version = 0x60, .dest = dest, .d2r_v105 = true };
+        return self.serializeItemView(out, si, dest, a, b, page_raw, true);
+    }
+
+    fn serializeItemView(self: *GameInstance, out: []u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8, identified: bool) usize {
+        var it = items.wire.Item{ .flags = if (identified) items.wire.flag.IDENTIFIED else 0, .version = 0x60, .dest = dest, .d2r_v105 = true };
         it.code = si.code;
         var cl: u8 = 0;
         while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
@@ -9545,7 +9549,66 @@ pub const GameInstance = struct {
         return @as(usize, @intCast(lo)) + self.drop_seed.pick(@intCast(hi - lo + 1));
     }
 
-    const gambles = [_][4]u8{ .{ 'r', 'i', 'n', 0 }, .{ 'a', 'm', 'u', 0 }, .{ 'c', 'a', 'p', 0 }, .{ 'b', 'u', 'c', 0 }, .{ 'b', 'o', 'o', 0 }, .{ 'g', 'l', 'v', 0 } };
+    // Current item versions use a level-dependent quote except for jewelry.
+    // The price weights are independent of the actual tier roll on purchase.
+    fn gamblePrice(tables: *const items.Tables, player: *const sim.Unit, ref: items.Tables.ItemRef) i32 {
+        const tbl = tables.itemTable(ref.table);
+        if (ref.table == .misc) return discountedPrice(player, tbl.int(ref.row, "gamble cost"));
+        const level: i64 = std.math.clamp(player.get(.level), 1, 99);
+        const qlvl = tbl.int(ref.row, "level");
+        const stack = @max(1, @divTrunc(tbl.int(ref.row, "minstack") + tbl.int(ref.row, "maxstack"), 2));
+        const base = tbl.int(ref.row, "cost") * stack;
+        var weighted = base * 10000;
+        for ([_][]const u8{ "ubercode", "ultracode" }, [_]i64{ 50, 25 }) |column, rate| {
+            const code = tbl.str(ref.row, column);
+            if (code.len != 3) continue;
+            const tier = tables.itemRef(code) orelse continue;
+            if (tier.table != ref.table) continue;
+            const weight = @max(0, 1 + (level - tbl.int(tier.row, "level")) * rate);
+            weighted += weight * (tbl.int(tier.row, "cost") - base);
+        }
+        const clvl = @max(5, level);
+        const premium = @divTrunc((clvl - @divTrunc(qlvl, 2) + @max(45, qlvl)) * 250 - 11250, 3);
+        const factor = 20 + @divTrunc(2 * clvl + 1, 3);
+        return discountedPrice(player, @divTrunc((@divTrunc(weighted, 10000) + premium) * factor, 15));
+    }
+
+    fn gambleLevel(self: *GameInstance, level: i32, minimum: i32) i32 {
+        const roll: i32 = @intCast(self.drop_seed.pick(10));
+        return std.math.clamp(level + roll - 5, @max(5, minimum), 99);
+    }
+
+    fn gambleStock(self: *GameInstance, c: *Client, level: i32) void {
+        const tables = &self.item_tables.?;
+        var grid = ShopGrid{};
+        const jewelry = [_][4]u8{ "rin".* ++ [_]u8{0}, "amu".* ++ [_]u8{0} };
+        for (0..14) |i| {
+            const ilvl = self.gambleLevel(level, 1);
+            // Each eligible data row has the same chance. Check placement on a
+            // copy so a large weapon cannot overlap an earlier offer.
+            var eligible: [online.gambleCodes.len][4]u8 = undefined;
+            var count: usize = 0;
+            const pool: []const [4]u8 = if (i < jewelry.len) jewelry[i .. i + 1] else online.gambleCodes[0..online.gambleCount];
+            for (pool) |code| {
+                const name = std.mem.sliceTo(&code, 0);
+                const ref = tables.itemRef(name) orelse continue;
+                const tbl = tables.itemTable(ref.table);
+                if (tbl.int(ref.row, "level") > ilvl or tbl.int(ref.row, "spawnable") == 0) continue;
+                if (!c.expansion and tbl.int(ref.row, "version") >= 100) continue;
+                const dims = tables.itemDims(name) orelse continue;
+                var trial = grid;
+                if (trial.place(dims[0], dims[1]) == null) continue;
+                eligible[count] = code;
+                count += 1;
+            }
+            if (count == 0) continue;
+            const code = eligible[if (count == 1) 0 else self.drop_seed.pick(@intCast(count))];
+            const name = std.mem.sliceTo(&code, 0);
+            const dims = tables.itemDims(name) orelse continue;
+            var si = StoredItem{ .guid = 0, .code = code, .w = dims[0], .h = dims[1], .x = 0, .y = 0, .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = ilvl } };
+            self.stockEntry(c, &grid, &si);
+        }
+    }
 
     fn openShop(self: *GameInstance, c: *Client, ls: *LevelState, gamble: bool) void {
         const npc = ls.units.getPtr(c.active_npc) orelse return;
@@ -9560,30 +9623,7 @@ pub const GameInstance = struct {
         c.gambling = gamble;
         c.shop = @splat(0);
         const p = ls.units.getPtr(c.player_guid) orelse return;
-        if (gamble) {
-            var codes = gambles;
-            for (&codes, 0..) |*entry, i| {
-                if (i >= 2 and online.gambleCount > 0) {
-                    for (0..128) |_| {
-                        const candidate = online.gambleCodes[self.drop_seed.pick(@intCast(online.gambleCount))];
-                        const key = std.mem.sliceTo(&candidate, 0);
-                        const ref = tables.itemRef(key) orelse continue;
-                        if (tables.itemTable(ref.table).int(ref.row, "level") > p.get(.level) + 4 or tables.itemDims(key) == null) continue;
-                        entry.* = candidate;
-                        break;
-                    }
-                }
-                const code = entry.*;
-                const name = std.mem.sliceTo(&code, 0);
-                const dims = tables.itemDims(name) orelse continue;
-
-                const si = StoredItem{ .guid = self.allocGuid(), .code = code, .w = dims[0], .h = dims[1], .x = @intCast(i % 3 * 3), .y = @intCast(i / 3 * 4), .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
-                self.shopEntry(c, &si, 0x0b);
-                c.shop[i] = si.guid;
-                c.stock[i] = si;
-            }
-            return;
-        }
+        if (gamble) return self.gambleStock(c, p.get(.level));
         const column: []const u8 = switch (npc.class_id) {
             147 => "Gheed",
             148 => "Akara",
@@ -9671,7 +9711,7 @@ pub const GameInstance = struct {
 
     fn shopEntry(self: *GameInstance, c: *Client, si: *const StoredItem, action: u8) void {
         var body: [239]u8 = @splat(0);
-        const n = self.serializeItemPage(&body, si, 0, si.x, si.y, 1);
+        const n = self.serializeItemView(&body, si, 0, si.x, si.y, 1, !c.gambling);
         var buf: [255]u8 = undefined;
         self.queueToClient(c, (sc.ItemAction{ .action = action, .guid = si.guid, .body = body[0..n] }).encode(&buf));
     }
@@ -10010,7 +10050,7 @@ pub const GameInstance = struct {
             const name = std.mem.sliceTo(&code, 0);
             const ref = tables.itemRef(name) orelse return 0x0c;
             const tbl = tables.itemTable(ref.table);
-            const price = if (c.gambling) discountedPrice(p, tbl.int(ref.row, "gamble cost")) else self.merchantPrices(c, p, npc.class_id, &c.stock[index], ref).purchase;
+            const price = if (c.gambling) gamblePrice(tables, p, ref) else self.merchantPrices(c, p, npc.class_id, &c.stock[index], ref).purchase;
             if (!canPay(c, p, price)) return 0x0c;
             if (!c.gambling and self.refillBook(c, name, null)) {
                 self.pay(c, p, price);
@@ -10033,9 +10073,11 @@ pub const GameInstance = struct {
             if (c.gambling) {
                 const odds = online.gambleOdds[@backingInt(self.difficulty)];
                 const roll = self.drop_seed.pick(100000);
-                si.drop.item_level = std.math.clamp(ilvl + @as(i32, @intCast(self.drop_seed.pick(10))) - 5, 1, 99);
                 if (c.expansion and ref.table != .misc) gambleTier(tables, &si, online.gambleTierRates[@backingInt(self.difficulty)], self.drop_seed.pick(10000));
                 si.drop.quality = if (roll < odds[0]) .unique else if (roll < odds[0] + odds[1]) .set else if (roll < odds[0] + odds[1] + odds[2]) .rare else .magic;
+                const final = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return 0x0c;
+                const base = tables.itemTable(final.table);
+                if (base.int(final.row, "stackable") != 0) si.quantity = @intCast(std.math.clamp(base.int(final.row, "spawnstack"), 1, 511));
                 if (!self.rollMerchandise(&si.drop)) return 0x0c;
                 si.item_seed = si.drop.item_seed;
             }
@@ -10051,6 +10093,7 @@ pub const GameInstance = struct {
                 if (c.gambling) {
                     // A fresh offer at the same cell can be bought again.
                     // Never let a delayed purchase spend gold a second time.
+                    c.stock[index].drop.item_level = self.gambleLevel(ilvl, @intCast(tbl.int(ref.row, "level")));
                     c.stock[index].guid = self.allocGuid();
                     c.shop[index] = c.stock[index].guid;
                     self.shopEntry(c, &c.stock[index], 0x0b);
@@ -15092,4 +15135,53 @@ test "merchant quotes use rolled defense, socket contents, stack size and staged
     hero.set(.item_reducedprices, 100);
     try std.testing.expectEqual(10, GameInstance.discountedPrice(&hero, 1000));
     try std.testing.expectEqual(32768, GameInstance.npcScale(66559, 512));
+}
+
+test "gambling uses level prices, a full grid of eligible bases and no overlapping offers" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const tables = &gi.item_tables.?;
+    var hero = testPlayer(1, 0, 0, 100);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{}, .learned = .{}, .gambling = true };
+    defer c.pending.deinit(gpa);
+    for ([_]i32{ 1, 5, 34, 58, 75, 90, 99 }, [_]i32{ 736, 736, 8307, 25657, 53559, 84528, 105906 }, [_]i32{ 982, 982, 8757, 19835, 30100, 41024, 48372 }) |lvl, cap, jav| {
+        hero.set(.level, lvl);
+        try std.testing.expectEqual(cap, GameInstance.gamblePrice(tables, &hero, tables.itemRef("cap").?));
+        try std.testing.expectEqual(jav, GameInstance.gamblePrice(tables, &hero, tables.itemRef("jav").?));
+        try std.testing.expectEqual(50000, GameInstance.gamblePrice(tables, &hero, tables.itemRef("rin").?));
+        try std.testing.expectEqual(63000, GameInstance.gamblePrice(tables, &hero, tables.itemRef("amu").?));
+        for ([_]bool{ false, true }) |expansion| {
+            c.expansion = expansion;
+            c.shop = @splat(0);
+            gi.gambleStock(&c, lvl);
+            var cells: [10][10]bool = @splat(@splat(false));
+            for (c.shop, 0..) |guid, i| {
+                if (i >= 14) {
+                    try std.testing.expectEqual(0, guid);
+                    continue;
+                }
+                const si = c.stock[i];
+                try std.testing.expect(guid != 0 and si.guid == guid);
+                const code = si.drop.code();
+                if (i == 0) try std.testing.expectEqualStrings("rin", code);
+                if (i == 1) try std.testing.expectEqualStrings("amu", code);
+                const ref = tables.itemRef(code).?;
+                const tbl = tables.itemTable(ref.table);
+                try std.testing.expect(expansion or tbl.int(ref.row, "version") < 100);
+                const ilvl = si.drop.item_level;
+                try std.testing.expect(ilvl >= @max(5, lvl - 5) and ilvl <= @min(99, lvl + 4) and ilvl >= tbl.int(ref.row, "level"));
+                for (cells[si.y .. si.y + si.h]) |*row| for (row[si.x .. si.x + si.w]) |*cell| {
+                    try std.testing.expect(!cell.*);
+                    cell.* = true;
+                };
+            }
+        }
+    }
+    hero.set(.item_reducedprices, 30);
+    try std.testing.expectEqual(35000, GameInstance.gamblePrice(tables, &hero, tables.itemRef("rin").?));
+    try std.testing.expectEqual(74135, GameInstance.gamblePrice(tables, &hero, tables.itemRef("cap").?));
 }

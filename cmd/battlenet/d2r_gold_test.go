@@ -514,3 +514,79 @@ func TestVendorRepairTotal(t *testing.T) {
 		})
 	}
 }
+
+func TestGambleOffers(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		level, price uint32
+	}{
+		{"early", 1, 2008}, {"late", 90, 166565},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Gambler", Level: uint64(tc.level), Field4: 2, StashGold: tc.price, StarterReceived: true})
+			var npc uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 147 {
+					npc = binary.LittleEndian.Uint32(b[1:])
+					engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				}
+			}
+			if npc == 0 {
+				t.Fatal("no gambler")
+			}
+			send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+			send(goldRequest(0x2f, npc))
+			send(goldRequest(0x38, 2, npc))
+			var offer, ilvl uint32
+			seen := map[uint32]bool{}
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0x9c || b[1] != 11 {
+					continue
+				}
+				upd := translateS2C114dToUPD(b, 0, false)
+				if len(upd) != len(b) || readBitsLE(upd[8:], 4, 1) != 0 {
+					t.Fatal("missing or identified offer")
+				}
+				id := binary.LittleEndian.Uint32(upd[4:])
+				if id == 0 || seen[id] {
+					t.Fatal("invalid offer ID")
+				}
+				seen[id] = true
+				level := readBitsLE(upd[8:], 95, 7)
+				if level < 5 || level+5 < tc.level || level > tc.level+4 {
+					t.Fatalf("offer level %d", level)
+				}
+				// The fixed game seed offers hard leather armor at both levels.
+				if readBitsLE(upd[8:], 60, 24) == 0x616c68 {
+					offer, ilvl = id, level
+				}
+			}
+			if len(seen) != 14 || offer == 0 {
+				t.Fatalf("got %d offers, armor %d", len(seen), offer)
+			}
+			buy := make([]byte, 24)
+			buy[0] = 0x32
+			binary.LittleEndian.PutUint32(buy[5:], offer)
+			binary.LittleEndian.PutUint32(buy[9:], npc)
+			send(buy)
+			var refreshed, identified bool
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9c && b[1] == 11 {
+					refreshed = !seen[binary.LittleEndian.Uint32(b[4:])] && readBitsLE(b[8:], 4, 1) == 0
+				}
+				if b[0] == 0x9d && b[1] == 4 {
+					identified = readBitsLE(b[13:], 4, 1) == 1
+				}
+			}
+			items, _, ok := engineQueryState(555, 1)
+			if !ok || !refreshed || !identified || len(items) != 1 || uint32(items[0].ItemLevel) != ilvl || items[0].Quality < 4 {
+				t.Fatalf("offer %d refreshed %v identified %v items %+v", ilvl, refreshed, identified, items)
+			}
+			snap, ok := engineRemoveClient(555, 1)
+			if !ok || snap.Gold != 0 || snap.StashGold != 0 {
+				t.Fatalf("incorrect price, expected %d", tc.price)
+			}
+			t.Logf("level %d, armor price %d, item level %d", tc.level, tc.price, ilvl)
+		})
+	}
+}
