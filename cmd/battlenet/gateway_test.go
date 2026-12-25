@@ -162,7 +162,7 @@ func TestAccountState(t *testing.T) {
 	binary.LittleEndian.PutUint32(idLow[:], uint32(4152366661))
 	for name, want := range map[string][]byte{
 		"country":              pbBytes(5, []byte("US")),
-		"battle tag":           pbBytes(8, []byte("OpenPak#0001")),
+		"battle tag":           pbBytes(8, []byte("OpenPak#6661")),
 		"game program":         append([]byte{byte(9<<3 | 5)}, prog[:]...),
 		"handle program":       append([]byte{byte(2<<3 | 5)}, prog[:]...),
 		"handle account id lo": append([]byte{byte(1<<3 | 5)}, idLow[:]...),

@@ -428,7 +428,7 @@ func TestLadderSeasonIsolation(t *testing.T) {
 	if rows := rankedLadderEntries("d2r~seasonid-2"); len(rows) != 1 || rows[0].Char.Name != "After" {
 		t.Fatalf("cross-season entries %+v", rows)
 	}
-	if data := handleBGSLeaderboardRPC(16, pbBytes(1, []byte("d2r~seasonid-2"))); len(data) > 0 {
+	if data := handleBGSLeaderboardRPC("11", 16, pbBytes(1, []byte("d2r~seasonid-2"))); len(data) > 0 {
 		t.Fatal("unknown club got global ranks")
 	}
 }
@@ -653,14 +653,14 @@ func TestClubMembershipAndContinuation(t *testing.T) {
 		addCharacter(s, d2rCharacter{Flags: 64, Name: "Hero" + s})
 	}
 	req := append(pbBytes(1, []byte("d2r")), pbVarint(2, 42)...)
-	data := handleBGSLeaderboardRPC(16, req)
+	data := handleBGSLeaderboardRPC("11", 16, req)
 	if !bytes.Contains(data, []byte("Hero11")) || bytes.Contains(data, []byte("Hero12")) {
 		t.Fatal("membership filter")
 	}
-	if len(handleBGSLeaderboardRPC(16, append(req, pbVarint(3, 1)...))) != 0 {
+	if len(handleBGSLeaderboardRPC("11", 16, append(req, pbVarint(3, 1)...))) != 0 {
 		t.Fatal("continuation")
 	}
-	if len(handleBGSLeaderboardRPC(16, pbVarint(2, 43))) != 0 {
+	if len(handleBGSLeaderboardRPC("11", 16, pbVarint(2, 43))) != 0 {
 		t.Fatal("unknown club")
 	}
 }

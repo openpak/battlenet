@@ -147,7 +147,7 @@ func TestLadderServicesAndBGSLeaderboard(t *testing.T) {
 	req := pbBytes(1, []byte(lbID))
 	req = append(req, pbVarint(2, 0)...)
 	req = append(req, pbVarint(3, 50)...)
-	resp := handleBGSLeaderboardRPC(11, req)
+	resp := handleBGSLeaderboardRPC("1001", 11, req)
 
 	var totalCount uint64
 	var rankBlobs [][]byte

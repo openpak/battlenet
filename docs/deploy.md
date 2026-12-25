@@ -58,11 +58,33 @@ working configuration and its history are kept in the maintainers' private notes
 | `BATTLENET_GAME_UPDATE_PUSH` | Probe: after SetGameVersion, push GameVersion.GameUpdateRequired to a player whose login was outdated (off by default; what the title shows is untested, see `d2r-protocol.md`) |
 | `BATTLENET_CHECK_TOKEN_TEMPLATE` | Full check_token JSON template with `${UID}`, overriding the built-in shape |
 | `BATTLENET_D2_DATA_DIR`, `BATTLENET_D2_ENGINE_BIN` | Optional runtime data pack directory (`excel/*.txt`, `strings/*.tbl`, `blobs/{ds1_blob.bin,dt1_blob.bin,PresetObjectTable.bin}`) and engine binary path (defaults to `/d2engine`). When set, every D2R game runs the five-act clean-room engine (DRLG room generation, monsters, combat, skills, warps, item drops, XP and progression) translated to D2R Switch v1.0.34.0 wire packets; when unset, the service runs its built-in social Act I town world. With a configured pack, startup failure rejects game creation and the next game creation retries the engine. A process exit or 15-second I/O timeout closes its game connections. A new game uses the last successful character save. Zero proprietary game files are committed to this repository or baked into the container image |
-| `BATTLENET_D2_SEASON` | Positive ladder season number (default 1). Existing unversioned ladder characters belong to season 1. Use the same value across instances. Changing the number selects a new leaderboard and preserves older character records. |
+| `BATTLENET_D2_SEASON` | Positive ladder season number (default 1). Existing unversioned ladder characters belong to season 1. Use the same value across instances. Drain active games before changing the number. The new season controls rankings, game admission and Ladder recipes. Older heroes retain their original season and play as non-Ladder. Reusing an earlier season number reactivates that cohort. |
 | `BATTLENET_D2_CLUBS_URL`, `BATTLENET_D2_CLUBS_TOKEN` | Optional operator-managed HTTPS membership endpoint. GET returns the same JSON as the file below. The URL takes precedence. Set the optional bearer token via a secret. Requests time out after three seconds. Redirects, invalid responses and payloads over 4 MiB return empty rankings. |
 | `BATTLENET_D2_CLUBS_FILE` | Optional mounted JSON object mapping decimal club IDs to arrays of Battle.net account subjects as strings, e.g. `{"42":["1001","1002"]}`. Replace atomically. The server reads it on each club query. Missing, invalid or unknown clubs return no entries. |
 | `BATTLENET_DATABASE_URL` | Postgres (pool of 3) holding D2R characters (including persisted stats, level, XP, gold, progression, quests and waypoints), the Battle.net-subject to BAAS-user-id map and the rewards session clock. Unset only for local runs (`BATTLENET_ALLOW_FILE_STORE=1`). The service waits up to a minute for Postgres at boot and exits if it is unreachable |
 | `REWARDS_EVENTS_URL`, `REWARDS_EVENTS_KEY` | Rewards events (unset = off). Emits `game_sessions.diablo-ii-resurrected` (3 unbroken minutes seated with another player), `d2r_party_sessions` (forming an active in-game party), `d2r_bosses_slain` (Act bosses defeated online), `d2r_levels_gained` (online character level-ups), and `d2r_acts_cleared` (Acts completed online). Identity is the Switch BAAS user id proven at check_token |
+
+## Club rankings
+
+The server checks the authenticated viewer on every request. With neither
+override configured, PostgreSQL supplies memberships from `d2r_club_members`.
+Startup creates the table and leaves it empty until an operator provisions
+members. Use confirmed Battle.net account subjects and the unsigned decimal
+club ID. For example, to grant and later revoke one membership, run the
+appropriate statement separately.
+
+```sql
+INSERT INTO d2r_club_members (club_id, subject) VALUES (42, '1001')
+ON CONFLICT DO NOTHING;
+
+DELETE FROM d2r_club_members WHERE club_id = 42 AND subject = '1001';
+```
+
+The next request sees committed changes. Account erasure removes all local
+memberships for the linked subjects. Maintain external lists separately.
+HTTPS overrides the file, which overrides PostgreSQL. A failed lookup at
+the selected source returns an empty page. File-only deployments need a
+membership file or HTTPS source to show club rankings.
 
 ## Character persistence
 

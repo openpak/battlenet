@@ -515,7 +515,7 @@ func engineAddClient(gameID, connID uint32, c d2rCharacter) (*engineJoinResult, 
 		body[len(body)-1] |= 2
 	}
 	body[len(body)-1] |= 4 | c.anyaRewards<<3
-	if c.Flags&0x40 != 0 {
+	if c.runtimeFlags()&0x40 != 0 {
 		body[len(body)-1] |= 32
 	}
 	if c.Flags&0x20 != 0 || c.Field4 == 2 {

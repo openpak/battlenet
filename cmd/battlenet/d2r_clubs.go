@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -45,4 +47,46 @@ func loadClubs() map[string][]string {
 		return nil
 	}
 	return clubs
+}
+
+// Explicit feeds are authoritative, including when a fetch fails. Without
+// a feed, read just this club from the service's own store on each request.
+func clubMembers(id uint64, viewer string) map[string]bool {
+	if id == 0 || viewer == "" {
+		return nil
+	}
+	key := strconv.FormatUint(id, 10)
+	members := make(map[string]bool)
+	if os.Getenv("BATTLENET_D2_CLUBS_URL") != "" || os.Getenv("BATTLENET_D2_CLUBS_FILE") != "" {
+		for _, subject := range loadClubs()[key] {
+			if subject != "" {
+				members[subject] = true
+			}
+		}
+	} else if rewardsDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		rows, err := rewardsDB.pool.Query(ctx, `SELECT subject FROM d2r_club_members
+            WHERE club_id=$1::text::numeric AND EXISTS (
+                SELECT 1 FROM d2r_club_members WHERE club_id=$1::text::numeric AND subject=$2
+            )`, key, viewer)
+		if err != nil {
+			return nil
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var subject string
+			if rows.Scan(&subject) != nil {
+				return nil
+			}
+			members[subject] = true
+		}
+		if rows.Err() != nil {
+			return nil
+		}
+	}
+	if !members[viewer] {
+		return nil
+	}
+	return members
 }

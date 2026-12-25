@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS d2r_characters (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS d2r_characters_subject ON d2r_characters (subject);
+CREATE TABLE IF NOT EXISTS d2r_club_members (
+  club_id numeric(20,0) NOT NULL CHECK (club_id BETWEEN 1 AND 18446744073709551615),
+  subject text NOT NULL CHECK (subject <> ''),
+  PRIMARY KEY (club_id, subject)
+);
+CREATE INDEX IF NOT EXISTS d2r_club_members_subject ON d2r_club_members (subject);
 CREATE TABLE IF NOT EXISTS d2r_char_state (
   key   text PRIMARY KEY,
   value text NOT NULL

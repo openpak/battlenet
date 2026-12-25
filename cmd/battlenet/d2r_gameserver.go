@@ -452,7 +452,7 @@ func newPendingJoin(subject string, characterID uint64, gameID uint32, difficult
 		if c.Field4 == 2 || c.Flags&0x20 != 0 {
 			j.edition = 2
 		}
-		if c.Flags&0x40 != 0 {
+		if c.runtimeFlags()&0x40 != 0 {
 			j.ladder = 1
 		}
 	}

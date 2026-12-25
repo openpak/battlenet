@@ -69,12 +69,17 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 	// and only then memory, under the roster lock.
 	charMu.Lock()
 	if rewardsDB != nil && len(bn) > 0 {
-		tag, err := rewardsDB.pool.Exec(ctx, `DELETE FROM d2r_characters WHERE subject = ANY($1)`, bn)
+		var deleted int
+		err := rewardsDB.pool.QueryRow(ctx, `WITH memberships AS (
+            DELETE FROM d2r_club_members WHERE subject = ANY($1) RETURNING 1
+        ), characters AS (
+            DELETE FROM d2r_characters WHERE subject = ANY($1) RETURNING 1
+        ) SELECT (SELECT count(*) FROM memberships)+(SELECT count(*) FROM characters)`, bn).Scan(&deleted)
 		if err != nil {
 			charMu.Unlock()
 			return rows, err
 		}
-		rows += int(tag.RowsAffected())
+		rows += deleted
 		for _, s := range bn {
 			delete(charRosters, s)
 		}
@@ -88,6 +93,9 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 		if removed > 0 {
 			saveCharactersLocked() // file mode: rewrite characters.json without them
 		}
+	}
+	for _, s := range bn {
+		delete(subjectNSAIDs, s)
 	}
 	charMu.Unlock()
 

@@ -2020,6 +2020,25 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Ladder rollover and club rankings in v0.18.56
+
+Only characters in the configured season retain runtime flag 0x40. Legacy
+unversioned characters belong to season 1. Roster data, game reservations,
+joins and the engine recipe check share the same rule. Saved flags and
+season numbers survive rollover.
+
+GetLeaderboardIds retains Expansion IDs 1–8 and adds Hardcore Expansion,
+Classic and Hardcore Classic. Each mode has an overall board and a board
+for each eligible class. BGS methods 14 and 15 prefer decimal character IDs
+and accept unique names for legacy clients. Rank field 5 stores creation
+time in milliseconds when known. Payload field 5 requires a known NSA ID.
+Older characters missing XP use their level threshold from Experience.txt
+when the table is available.
+
+Method 16 checks the gateway subject against the selected membership
+source before returning any club ranks. See [club rankings](deploy.md#club-rankings)
+for provisioning and source priority.
+
 ### Pickup and checkpoint ordering in v0.18.55
 
 The gateway assigns positive 31-bit engine connection IDs across

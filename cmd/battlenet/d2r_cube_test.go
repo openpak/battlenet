@@ -60,6 +60,7 @@ func TestTransmute(t *testing.T) {
 		{"gem", []string{"gcv", "gcv", "gcv"}, "gfv", false},
 		{"rune", []string{"r01", "r01", "r01"}, "r02", false},
 		{"ladder", []string{"r17", "gfv", "r17", "r17"}, "r18", true},
+		{"pastSeason", []string{"r17", "gfv", "r17", "r17"}, "", true},
 		{"locked", []string{"r17", "gfv", "r17", "r17"}, "", false},
 		{"invalid", []string{"r01", "r02", "r01"}, "", false},
 		{"ring", []string{"rin", "rin", "rin"}, "amu", false},
@@ -83,6 +84,11 @@ func TestTransmute(t *testing.T) {
 			hero := d2rCharacter{Name: "Recipe", Level: 50, HP: 100, MaxHP: 100, StarterReceived: true}
 			if tc.ladder {
 				hero.Flags |= 64
+				hero.Season = currentLadderSeason()
+				if tc.name == "pastSeason" {
+					t.Setenv("BATTLENET_D2_SEASON", "2")
+					hero.Season = 1
+				}
 			}
 			var act, diff byte
 			if tc.name == "cow" {

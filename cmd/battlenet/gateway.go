@@ -249,9 +249,9 @@ func buildAccountState(subject string) ([]byte, error) {
 		return nil, fmt.Errorf("battlenet subject %q is not numeric: %w", subject, err)
 	}
 
-	level := pbBytes(5, []byte("US"))                            // country
-	level = append(level, pbVarint(6, 1)...)                     // preferred_region: US
-	level = append(level, pbBytes(8, []byte("OpenPak#0001"))...) // battle_tag
+	level := pbBytes(5, []byte("US"))                                         // country
+	level = append(level, pbVarint(6, 1)...)                                  // preferred_region: US
+	level = append(level, pbBytes(8, []byte(accountBattleTag(accountID)))...) // battle_tag
 
 	gameLevel := pbBytes(8, []byte("OSI"))
 	gameLevel = append(gameLevel, pbFixed32U32(9, d2rProgram)...)
@@ -302,7 +302,7 @@ func buildSuccessfulLogonResult(subject string) ([]byte, error) {
 	result = append(result, pbBytes(3, entityID(d2rGameAccountHigh, accountID))...)
 	result = append(result, pbVarint(5, 1)...) // available_region: US
 	result = append(result, pbVarint(6, 1)...) // connected_region: US
-	result = append(result, pbBytes(7, []byte("OpenPak#0001"))...)
+	result = append(result, pbBytes(7, []byte(accountBattleTag(accountID)))...)
 	result = append(result, pbBytes(8, []byte("US"))...)
 	result = append(result, pbBytes(9, sessionKey)...)
 	return result, nil
@@ -702,7 +702,7 @@ func (s *gatewaySession) answerLoggedOn(h rpcHeader) bool {
 		bgsKey{bgsLeaderboardHash, 14},
 		bgsKey{bgsLeaderboardHash, 15},
 		bgsKey{bgsLeaderboardHash, 16}:
-		resp = handleBGSLeaderboardRPC(h.methodID, h.body)
+		resp = handleBGSLeaderboardRPC(s.subject, h.methodID, h.body)
 	}
 	s.send(buildRPCResponse(h.requestID, resp))
 	log.Printf("GATEWAY %s: %s answered (req%d, %d-byte body)", s.remote, name, h.requestID, len(resp))

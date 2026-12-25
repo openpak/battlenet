@@ -51,8 +51,8 @@ go run ./cmd/battlenet
 | `BATTLENET_HTTP_ADDR` / `BATTLENET_GATEWAY_ADDR` / `BATTLENET_GAME_ADDR` | Listener addresses (`:21500` / `:21501` / `:21503`) |
 | `ACCOUNT_GRPC_ADDR`, `ACCOUNT_INTERNAL_KEY` | Account-core connection for identity |
 | `BATTLENET_D2_DATA_DIR`, `BATTLENET_D2_ENGINE_BIN` | Optional runtime directory holding operator-supplied D2 tables/blobs for `/d2engine` (Acts I–V DRLG, monsters, combat, skills, loot, warps); zero proprietary assets live in this repository or container image |
-| `BATTLENET_D2_SEASON` | Positive ladder season number, default 1. See [gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for limitations. |
-| `BATTLENET_D2_CLUBS_FILE`, `BATTLENET_D2_CLUBS_URL`, `BATTLENET_D2_CLUBS_TOKEN` | Optional local or HTTPS membership source for club rankings. See [deployment](docs/deploy.md). |
+| `BATTLENET_D2_SEASON` | Positive Ladder season number, default 1. Characters from other seasons play as non-Ladder. See [gameplay coverage](docs/d2r-protocol.md#gameplay-coverage) for limitations. |
+| `BATTLENET_D2_CLUBS_FILE`, `BATTLENET_D2_CLUBS_URL`, `BATTLENET_D2_CLUBS_TOKEN` | Optional file or HTTPS override for PostgreSQL club memberships. Only members can view their club rankings. See [deployment](docs/deploy.md). |
 
 The full list of variables is in [docs/deploy.md](docs/deploy.md).
 

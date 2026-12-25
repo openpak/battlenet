@@ -40,6 +40,7 @@ const (
 // classic class starting stats via withDefaults() so existing rows remain
 // backwards-compatible.
 type d2rCharacter struct {
+	CreatedMS  uint64      `json:"created_ms,omitempty"`
 	WeaponSets *weaponSets `json:"weapon_sets,omitempty"`
 	Season     uint64      `json:"season,omitempty"`
 	Name       string
@@ -394,6 +395,7 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 	charMu.Lock()
 	defer charMu.Unlock()
 	c.ID = charNext
+	c.CreatedMS = uint64(now().UnixMilli())
 	if c.Flags&0x40 != 0 {
 		c.Season = currentLadderSeason()
 	}
@@ -495,6 +497,11 @@ func (c d2rCharacter) forDifficulty(d byte) d2rCharacter {
 // these (field 4), so lobby filters compare them.
 func (c d2rCharacter) runtimeFlags() uint64 {
 	flags := c.Flags
+	// Preserve the saved season and flags. Only active-season heroes
+	// advertise Ladder mode, join Ladder games or unlock its recipes.
+	if flags&0x40 != 0 && max(c.Season, 1) != currentLadderSeason() {
+		flags &^= 0x40
+	}
 	if c.Field4 == 2 {
 		flags |= 0x20
 	}
