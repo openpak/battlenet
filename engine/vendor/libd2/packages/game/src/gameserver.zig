@@ -274,6 +274,7 @@ pub const Client = struct {
     /// Populated at spawn from the standalone's stock Hell-Mephisto cold sorc.
     build: sim.character.SorcColdBuild = .{},
     learned: ?sim.skill.SkillBook = null,
+    charm_effects: GameInstance.SetEffects = .{},
     set_effects: GameInstance.SetEffects = .{},
     merc_sets: GameInstance.SetEffects = .{},
     remedies: [3]Remedy = @splat(.{}),
@@ -2282,6 +2283,7 @@ pub const GameInstance = struct {
                     for (grid) |si| {
                         if (si.guid != guid) continue;
                         c.cursor = guid;
+                        if (si.drop.isCharm()) self.refreshEquipmentSkills(c, actor);
                         self.emitOwnedItemPage(c, 0x05, &si, 4, 0, 0, page);
                         return n;
                     }
@@ -2580,6 +2582,7 @@ pub const GameInstance = struct {
             // Store it in the server-side inventory. Resolve the grid footprint from the item tables
             // (default 1x1 when unknown); a FULL inventory rejects the pickup, leaving it on the ground.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
+            if (duplicateCharm(c, &gi.drop)) return;
             if (self.refillBook(c, code_slice, null)) {
                 _ = ls.ground_items.swapRemove(idx);
                 return;
@@ -2598,6 +2601,7 @@ pub const GameInstance = struct {
                 .drop = gi.drop, // carry the rolled identity so the item is equippable with its stats
                 .item_seed = gi.drop.item_seed,
             }) catch return;
+            if (gi.drop.isCharm()) self.refreshEquipmentSkills(c, player);
 
             var body: [239]u8 = @splat(0);
             var n: usize = 0;
@@ -3509,7 +3513,7 @@ pub const GameInstance = struct {
                 const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
                 const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
                 if (self.combat_seed.pick(100) < chance) {
-                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*) else self.spawnItem(ls, corpse.x, corpse.y, self.potionDrop(ls.level_id, self.combat_seed.pick(100)));
+                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*, c.player_guid) else self.spawnItem(ls, corpse.x, corpse.y, self.potionDrop(ls.level_id, self.combat_seed.pick(100)));
                 }
                 _ = ls.corpses.remove(guid);
                 _ = ls.units.remove(guid);
@@ -4342,7 +4346,7 @@ pub const GameInstance = struct {
         rank: i16,
         fn spend(charge: ItemCharge, gi: *GameInstance, client: *Client) void {
             charge.item.drop.charge_uses[charge.index] += 1;
-            gi.emitOwnedItem(client, 6, charge.item, 1, charge.slot, 0);
+            if (charge.slot == 0) gi.emitOwnedItemPage(client, 4, charge.item, 0, charge.item.x, charge.item.y, 1) else gi.emitOwnedItem(client, 6, charge.item, 1, charge.slot, 0);
         }
     };
 
@@ -4352,17 +4356,25 @@ pub const GameInstance = struct {
         while (gear.next()) |entry| {
             const si = entry.value_ptr;
             if (entry.key_ptr.* > 10 or si.guid != source) continue;
-            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
-            defer stats.deinit(self.gpa);
-            self.rolledItemStats(&stats, si);
-            var i: usize = 0;
-            for (stats.items) |rs| {
-                if (rs.stat != 204) continue;
-                if (i >= si.drop.charge_uses.len) break;
-                if (rs.layer >> 6 == skill and rs.layer & 63 != 0 and rs.value & 255 > 0)
-                    return .{ .item = si, .slot = entry.key_ptr.*, .index = i, .rank = @intCast(rs.layer & 63) };
-                i += 1;
-            }
+            return self.resolveCharge(si, entry.key_ptr.*, skill);
+        }
+        const ls = self.levels.get(c.level_id) orelse return null;
+        const player = ls.units.getPtr(c.player_guid) orelse return null;
+        for (c.inventory.items, 0..) |*it, i| if (it.guid == source and self.activeCharm(c, i, player.get(.level))) return self.resolveCharge(it, 0, skill);
+        return null;
+    }
+
+    fn resolveCharge(self: *GameInstance, si: *StoredItem, slot: u8, skill: u16) ?ItemCharge {
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        self.rolledItemStats(&stats, si);
+        var i: usize = 0;
+        for (stats.items) |rs| {
+            if (rs.stat != 204) continue;
+            if (i >= si.drop.charge_uses.len) break;
+            if (rs.layer >> 6 == skill and rs.layer & 63 != 0 and rs.value & 255 > 0)
+                return .{ .item = si, .slot = slot, .index = i, .rank = @intCast(rs.layer & 63) };
+            i += 1;
         }
         return null;
     }
@@ -7362,7 +7374,8 @@ pub const GameInstance = struct {
                         continue;
                     }
                     if (ls.level_id == 8) ls.den_started = true;
-                    self.rollMonsterDrops(ls, u.*);
+                    const credit = if (attracted(u) and !liveCaster(ls, u.last_attacker)) u.influence.?.caster else u.last_attacker;
+                    self.rollMonsterDrops(ls, u.*, credit);
                     if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
                         var bosses = ls.units.valueIterator();
                         while (bosses.next()) |boss| {
@@ -7377,7 +7390,6 @@ pub const GameInstance = struct {
                     const confused = if (u.influence) |fx| fx.skill == 81 else false;
                     if (u.conversion == null and !confused) {
                         if (self.on_monster_death) |cb| {
-                            const credit = if (attracted(u) and !liveCaster(ls, u.last_attacker)) u.influence.?.caster else u.last_attacker;
                             cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, u.quest_unique);
                         }
                     }
@@ -7430,17 +7442,30 @@ pub const GameInstance = struct {
         return best;
     }
 
-    fn rollMonsterDrops(self: *GameInstance, ls: *LevelState, m: sim.Unit) void {
+    fn rollMonsterDrops(self: *GameInstance, ls: *LevelState, m: sim.Unit, credit: u32) void {
+        var mf: i32 = 0;
+        var gf: i32 = 0;
+        if (ls.units.getPtr(credit)) |killer| {
+            const owner = if (killer.isPet()) ls.units.getPtr(killer.owner_id) else killer;
+            if (owner) |unit| {
+                mf = unit.get(.item_magicbonus);
+                gf = unit.get(.item_goldbonus);
+            }
+            if (self.hireOwner(killer) != null) {
+                mf +|= killer.get(.item_magicbonus);
+                gf +|= killer.get(.item_goldbonus);
+            }
+        }
         self.ensureItemTables() catch return;
         const mlvl = @max(1, m.get(.level));
         const tc = online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), m.quest_unique);
         if (tc.len == 0) return;
         if (self.item_tables != null and self.tc_set != null) {
-            if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{})) |drops| {
+            if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{ .magic_find = mf })) |drops| {
                 defer self.gpa.free(drops);
                 for (drops) |d| {
                     switch (d.kind) {
-                        .gold => self.spawnGold(ls, m.x, m.y, d.quantity),
+                        .gold => self.spawnGold(ls, m.x, m.y, @intCast(@min(0x7fffffff, online.scaleReward(@intCast(@max(1, d.quantity)), gf)))),
                         .item, .quiver => self.spawnItemDrop(ls, m.x, m.y, d),
                         else => continue,
                     }
@@ -7700,11 +7725,46 @@ pub const GameInstance = struct {
         c.merc_sets.apply(merc, 1);
     }
 
+    fn duplicateCharm(c: *Client, drop: *const items.Drop) bool {
+        if (!drop.isCharm() or drop.unique_id == 0) return false;
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+            for (grid) |it| if (it.drop.unique_id == drop.unique_id) return true;
+        }
+        return false;
+    }
+
+    fn activeCharm(self: *GameInstance, c: *Client, index: usize, level: i32) bool {
+        const it = &c.inventory.items[index];
+        const d = &it.drop;
+        if (!d.isCharm() or it.guid == c.cursor) return false;
+        const t = if (self.item_tables) |*tables| tables else return false;
+        if (d.quality == .unique) {
+            if (d.unique_id == 0 or d.unique_id > t.unique_items.rowCount() or !std.mem.eql(u8, t.unique_items.str(d.unique_id - 1, "code"), d.code())) return false;
+            // Keep legacy duplicates in the save, but count only one.
+            for (c.inventory.items[0..index]) |prev| if (prev.guid != c.cursor and prev.drop.unique_id == d.unique_id) return false;
+        } else if (d.quality != .magic) return false;
+        return level >= requiredItemLevel(t, d);
+    }
+
     pub fn refreshEquipmentSkills(self: *GameInstance, c: *Client, player: *sim.Unit) void {
         var bonuses = online.EquipmentSkills{};
         c.set_effects.apply(player, -1);
         c.set_effects = self.gearEffects(activeGear(c, false), player, &bonuses);
         c.set_effects.apply(player, 1);
+        c.charm_effects.apply(player, -1);
+        c.charm_effects = .{};
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        for (c.inventory.items, 0..) |*it, i| {
+            if (!self.activeCharm(c, i, player.get(.level))) continue;
+            stats.clearRetainingCapacity();
+            self.rolledItemStats(&stats, it);
+            for (stats.items) |rs| {
+                c.charm_effects.add(rs, player.get(.level), true);
+                bonuses.add(player.class_id, rs.stat, rs.layer, rs.value);
+            }
+        }
+        c.charm_effects.apply(player, 1);
         const book = if (c.learned) |*b| b else return;
         const ranks = bonuses.ranks(player.class_id, &book.levels);
         if (std.mem.eql(i16, &ranks, &book.equipment)) return;
@@ -7741,6 +7801,7 @@ pub const GameInstance = struct {
         }
         if (c.learned) |book| self.adjustPassives(&base, book, -1);
         c.set_effects.apply(&base, -1);
+        c.charm_effects.apply(&base, -1);
         if (c.corpse_id != 0) return base;
         var gear = c.equipped.iterator();
         while (gear.next()) |entry| if (entry.key_ptr.* <= 10) self.applyItemMods(&base, entry.value_ptr, false);
@@ -8248,6 +8309,9 @@ pub const GameInstance = struct {
                 self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
             }
             if (src_slot == 8) self.unloadOverflow(c, 4);
+            if (si.drop.isCharm()) {
+                if (ls.units.getPtr(c.player_guid)) |unit| self.refreshEquipmentSkills(c, unit);
+            }
             return true;
         }
 
@@ -8948,6 +9012,7 @@ pub const GameInstance = struct {
             if (!self.publishDrop(c, ls, player, si)) return;
             _ = grid.orderedRemove(i);
             if (c.cursor == id) c.cursor = null else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, @intCast(page + 1));
+            if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
             return;
         }
     }
@@ -10202,7 +10267,9 @@ pub const GameInstance = struct {
             return ls.ground_items.items.len > before;
         };
         const si = StoredItem{ .guid = self.allocGuid(), .code = drop.item_code, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1], .item_seed = drop.item_seed, .drop = drop };
+        if (duplicateCharm(c, &si.drop)) return false;
         c.inventory.append(self.gpa, si) catch return false;
+        if (si.drop.isCharm()) self.refreshEquipmentSkills(c, p);
         self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
         return true;
     }
@@ -10343,6 +10410,7 @@ pub const GameInstance = struct {
                 const price = self.merchantPrices(c, p, npc.class_id, si, ref).resale;
                 if (@as(i64, p.get(.gold)) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
+                if (sold.drop.isCharm()) self.refreshEquipmentSkills(c, p);
                 if (c.cursor == guid) c.cursor = null;
                 self.emitOwnedItemPage(c, 0x05, &sold, 0, sold.x, sold.y, 1);
                 self.setGold(c, p, p.get(.gold) + price);
@@ -10393,7 +10461,9 @@ pub const GameInstance = struct {
             si.guid = self.allocGuid();
             si.x = slot[0];
             si.y = slot[1];
+            if (duplicateCharm(c, &si.drop)) return 0x0c;
             c.inventory.append(self.gpa, si) catch return 0x0c;
+            if (si.drop.isCharm()) self.refreshEquipmentSkills(c, p);
             if (c.gambling or tbl.int(ref.row, "PermStoreItem") == 0) {
                 c.shop[index] = 0;
                 self.shopEntry(c, &offer_item, 0x0c);
@@ -13102,7 +13172,7 @@ test "Cube portal bosses drop keys, organs and one torch" {
         const attempts: usize = if (level >= 133) 1 else 512;
         for (0..attempts) |_| {
             ls.ground_items.clearRetainingCapacity();
-            gi.rollMonsterDrops(ls, mob.*);
+            gi.rollMonsterDrops(ls, mob.*, mob.last_attacker);
             for (ls.ground_items.items) |drop| {
                 if (std.mem.eql(u8, drop.code[0..3], code)) break;
             } else continue;
@@ -15602,6 +15672,53 @@ test "set item packets retain sparse tiers, fixed defense, mana and compact IDs"
             try std.testing.expect(mana == 21 * 256 or mana == 22 * 256);
             try std.testing.expect(defense >= 12 and defense <= 14);
             try std.testing.expectEqual(15, bonus);
+        }
+    }
+}
+
+test "charm pickup, level threshold, base attributes and duplicate protection" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+    gi.setLevel(8);
+    defer gi.deinit();
+    _ = try gi.generateLevel();
+    try gi.ensureItemTables();
+    const c = try gi.addClient(-1, "", "");
+    const ls = gi.levels.get(gi.level_id).?;
+    const player = ls.units.getPtr(c.player_guid).?;
+    const base = player.get(.strength);
+    player.set(.level, 69);
+    const d = items.Drop{ .kind = .item, .quality = .unique, .unique_id = 383, .item_level = 99, .item_seed = 77, .item_code = .{ 'c', 'm', '1', 0 } };
+    var buf: [16]u8 = undefined;
+    for (0..2) |i| {
+        gi.spawnItemDrop(ls, player.x, player.y + 1, d);
+        const id = ls.ground_items.items[ls.ground_items.items.len - 1].guid;
+        _ = gi.handleCommand(c, (cs.PickUpItem{ .unit_type = 4, .guid = id }).encode(&buf));
+        try std.testing.expectEqual(1, c.inventory.items.len);
+        if (i == 0) {
+            try std.testing.expectEqual(base, player.get(.strength));
+            player.set(.level, 70);
+            gi.refreshEquipmentSkills(c, player);
+            gi.refreshEquipmentSkills(c, player);
+            const bonus = player.get(.strength) - base;
+            try std.testing.expect(bonus >= 10 and bonus <= 20);
+            const saved = gi.withoutEquipment(c, player);
+            try std.testing.expectEqual(base, saved.get(.strength));
+            const xp = online.scaleReward(100, player.get(.item_addexperience));
+            try std.testing.expect(xp >= 105 and xp <= 110);
+        }
+    }
+    try std.testing.expectEqual(1, ls.ground_items.items.len);
+    const charm = c.inventory.orderedRemove(0);
+    try c.stash.append(gpa, charm);
+    try std.testing.expect(GameInstance.duplicateCharm(c, &d));
+    gi.refreshEquipmentSkills(c, player);
+    try std.testing.expectEqual(base, player.get(.strength));
+    for ("123") |size| {
+        for (0..12) |_| {
+            var drop = items.Drop{ .kind = .item, .quality = .magic, .item_level = 80, .item_code = .{ 'c', 'm', size, 0 } };
+            try std.testing.expect(gi.rollMerchandise(&drop));
+            try std.testing.expect(drop.quality == .magic and (drop.prefix_id != 0 or drop.suffix_id != 0));
         }
     }
 }

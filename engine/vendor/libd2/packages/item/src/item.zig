@@ -214,7 +214,9 @@ pub fn applyQualityAndAffixes(
     };
 
     // The fallback chains, verbatim from the switch in 0x557450.
-    const chain: []const Quality = switch (d.quality) {
+    const chain: []const Quality = if (d.isCharm())
+        (if (d.quality == .unique) &.{ .unique, .magic } else &.{.magic})
+    else switch (d.quality) {
         .unique => &.{ .unique, .rare, .magic, .superior, .normal },
         .set => &.{ .set, .magic, .superior, .normal },
         .rare => &.{ .rare, .magic, .superior, .normal },
@@ -308,7 +310,11 @@ fn rollTier(
             const m = try affix.rollMagicPrefixSuffix(gpa, &seeds.item, t, ctx);
             d.prefix_id = m.prefix.id;
             d.suffix_id = m.suffix.id;
-            return m.prefix.id != 0 or m.suffix.id != 0;
+            if (d.isCharm() and d.prefix_id == 0 and d.suffix_id == 0) {
+                d.prefix_id = (try affix.rollMagicAffix(gpa, &seeds.item, &t.magic_prefix, ctx, -1, 0, true)).id;
+                if (d.prefix_id == 0) d.suffix_id = (try affix.rollMagicAffix(gpa, &seeds.item, &t.magic_suffix, ctx, -1, 0, true)).id;
+            }
+            return d.prefix_id != 0 or d.suffix_id != 0;
         },
         .superior => {
             d.quality_id = try affix.rollQualityItem(gpa, &seeds.item, t, d.code());

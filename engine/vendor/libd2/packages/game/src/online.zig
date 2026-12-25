@@ -429,3 +429,8 @@ pub fn experience(id: u32, level: i32, difficulty: usize) u32 {
     const base: u64 = xpBase[@intCast(std.math.clamp(level, 0, 255))][difficulty];
     return @intCast(base * xpScale[id][difficulty] / 100);
 }
+
+pub fn scaleReward(base: u64, percent: i32) u32 {
+    const factor: u64 = @intCast(@max(0, 100 +| percent));
+    return @intCast(@min(0xffffffff, @as(u128, base) * factor / 100));
+}

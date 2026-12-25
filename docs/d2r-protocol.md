@@ -2020,6 +2020,23 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Carried charms in v0.18.50
+
+Apply [charm bonuses](https://classic.battle.net/diablo2exp/items/charms.shtml)
+only to eligible cm1, cm2 and cm3 items on the backpack grid. The cursor
+reserves cells but suspends the effect. Recalculate on ownership changes,
+moves, level changes and load. Subtract the cached contribution before
+saving base attributes. Keep legacy duplicates in saves and count one.
+Check the backpack, Cube and personal stash before accepting another
+copy of a [unique charm](https://classic.battle.net/diablo2exp/items/normal/ucharms.shtml).
+
+Resolve charged skills by source GUID at both selection and cast. A
+backpack charge update uses 0x9d action 4 on page 1. For monster drops,
+pass stat 80 to the quality roll and scale gold by stat 79. Pets use the
+owner’s bonuses and mercenaries add their own. Find Item uses the caster.
+Apply stat 85 to each player’s share of kill experience after the party
+split. The Summit quest award remains fixed.
+
 ### Set items in v0.18.49
 
 Save records retain the original one-based SetItems.txt and UniqueItems.txt

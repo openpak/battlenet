@@ -369,7 +369,7 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             completeQuest(hg, hc, 39);
         } else {
             if (hc == source) hg.gi.hireKillCredit(hc.client, ls, player.get(.level), attacker, mlvl, base);
-            const xp_gain: u32 = @intCast(base * weight / weights);
+            const xp_gain = gs.online.scaleReward(base * weight / weights, player.get(.item_addexperience));
             hc.xp +|= xp_gain;
         }
         emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);

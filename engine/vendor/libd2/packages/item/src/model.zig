@@ -96,6 +96,10 @@ pub const Drop = struct {
         for (self.fillers, 0..) |f, i| if (f.bytes[0] == 0) return i;
         return self.fillers.len;
     }
+    pub fn isCharm(self: *const Drop) bool {
+        const c = self.item_code;
+        return c[0] == 'c' and c[1] == 'm' and c[2] >= '1' and c[2] <= '3' and c[3] == 0;
+    }
     pub fn code(self: *const Drop) []const u8 {
         var n: usize = 0;
         while (n < 4 and self.item_code[n] != 0) : (n += 1) {}
