@@ -718,6 +718,7 @@ pub const PoisonDot = struct {
         if (dealt > 0 and target.life() > floor) {
             target.setLife(@max(floor, target.life() - dealt));
             target.last_attacker = if (first) |hit| hit.owner else self.owner;
+            if (!target.isAlive()) target.killing_hand = 4;
         }
     }
 };

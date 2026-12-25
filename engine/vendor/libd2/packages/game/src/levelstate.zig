@@ -89,6 +89,7 @@ pub const GroundEffect = struct {
     cloud: ?spell.Cast = null,
     // Per-frame fire from a release missile is measured in 1/256 HP.
     fire256: i32 = 0,
+    physical256: i32 = 0,
     owner: u32 = 0,
     book: skill.SkillBook = .{},
     skill_id: u16,
@@ -453,7 +454,7 @@ pub const LevelState = struct {
                 const dx: i64 = u.x - ge.x;
                 const dy: i64 = u.y - ge.y;
                 if (dx * dx + dy * dy > ge.radius * ge.radius or !self.hasLineOfSight(ge.x, ge.y, u.x, u.y)) continue;
-                const damage = spell.applyResist(ge.fire256, u.get(.fireresist)) + u.fire_fraction;
+                const damage = spell.applyResist(ge.fire256, u.get(.fireresist)) + spell.applyResist(ge.physical256, u.get(.damageresist)) + u.fire_fraction;
                 u.fire_fraction = @intCast(damage & 255);
                 if (damage >= 256) {
                     u.last_attacker = ge.owner;

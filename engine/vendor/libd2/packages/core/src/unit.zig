@@ -236,6 +236,8 @@ pub const Unit = struct {
     x: i32 = 0,
     y: i32 = 0,
     last_attacker: u32 = NO_OWNER,
+    // A nonzero slot distinguishes weapon and poison kills from direct spell damage.
+    killing_hand: u8 = 0,
     quest_unique: bool = false,
     raven_attacks: ?i32 = null,
     // These are temporary allegiances, separate from permanent pet ownership.
@@ -302,6 +304,7 @@ pub const Unit = struct {
     }
 
     pub fn setLife(self: *Unit, v: i32) void {
+        if (v > 0) self.killing_hand = 0;
         self.stats.set(.hitpoints, v);
     }
 

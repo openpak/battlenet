@@ -289,6 +289,8 @@ pub const Client = struct {
     /// Active timed buffs on this player (Battle Orders / Frozen Armor / Enchant / ...): granted on
     /// cast, ticked down each frame, removed on expiry. Modifies the player unit's StatList.
     buffs: sim.buff.BuffList = .{},
+    merc_buffs: sim.buff.BuffList = .{},
+    death_triggered: bool = false,
     /// The paladin's currently-active aura skill id (0 = none). Only one aura is active at a time;
     /// casting another replaces it. tickAuras re-applies its stats to units in range each frame.
     active_aura: u16 = 0,
@@ -658,6 +660,8 @@ pub const GameInstance = struct {
     monster_casters: std.AutoHashMapUnmanaged(u16, sim.skill.MonsterCaster) = .empty,
     /// Owns the ItemStatCost table for driving timed buffs (loaded with the skill tables).
     buff_ctx: ?sim.buff.BuffContext = null,
+    triggered: std.ArrayListUnmanaged(TriggeredCast) = .empty,
+    resolving_trigger: bool = false,
     item_tables: ?items.Tables = null,
     /// Shrines.txt view — the shrine function pool + effects. Loaded lazily at level-gen time
     /// so shrine objects can be assigned their rolled effect.
@@ -715,6 +719,7 @@ pub const GameInstance = struct {
         self.levels.deinit(self.gpa);
         self.pather.deinit();
         self.path_buf.deinit(self.gpa);
+        self.triggered.deinit(self.gpa);
         if (self.world) |*w| w.deinit();
         if (self.skills) |*s| s.deinit();
         if (self.missile_data) |*m| m.deinit();
@@ -1278,6 +1283,10 @@ pub const GameInstance = struct {
             const zone = self.levels.get(c.level_id) orelse continue;
             const player = zone.units.getPtr(c.player_guid) orelse continue;
             if (!player.isAlive()) {
+                if (!c.death_triggered) {
+                    c.death_triggered = true;
+                    self.trigger(zone, player, zone.units.getPtr(player.last_attacker) orelse player, .death, 0);
+                }
                 zone.cure(c.player_guid);
                 c.tickRemedies(player);
                 c.life_potion = .{};
@@ -1300,6 +1309,7 @@ pub const GameInstance = struct {
                 }
                 continue;
             }
+            c.death_triggered = false;
             // Player units have no monster timer registration. Apply gear
             // regeneration once per living player, including after warps.
             self.statRegen(zone, player);
@@ -1317,6 +1327,7 @@ pub const GameInstance = struct {
             }
             if (c.corpse_id != 0 and c.corpse_level == c.level_id and @abs(player.x - c.corpse_x) <= 4 and @abs(player.y - c.corpse_y) <= 4 and zone.hasLineOfSight(player.x, player.y, c.corpse_x, c.corpse_y)) self.recoverGear(c, player);
         }
+        self.drainTriggers();
         self.updateClients(writeFn); //     UpdateClients            @0x52d440
 
         lit = self.levels.valueIterator();
@@ -3141,7 +3152,7 @@ pub const GameInstance = struct {
                     };
                     if (!inside) continue;
                     const r = sim.combat.resolveAttack(caster, u, &self.combat_seed, .{ .ed_percent = wa.ed_percent, .defender_block_factor = 0 });
-                    self.applyWeaponHit(ls, caster, u, r, .{});
+                    self.applyWeaponHit(ls, caster, u, r, .{ .trigger_strike = !wa.sweep });
                 }
             },
             .weapon_strike => |ws| {
@@ -3846,7 +3857,7 @@ pub const GameInstance = struct {
                 hand = self.pairedHand(c, player, id, slot == 5);
             } else hand.weapon = self.handWeapon(c, id, slot == 5);
             const mastery = if (potion) 0 else book.get(135);
-            var f = sim.missile.WeaponFlight{ .skill = id, .throw_item = si.guid, .potion = potion };
+            var f = sim.missile.WeaponFlight{ .skill = id, .throw_item = si.guid, .attack_hand = slot, .potion = potion };
             f.params.always_hit = !md.to_hit;
             f.params.source_damage = sk.table.getInt(i32, skill_row, "SrcDam") orelse 128;
             f.params.bonus_ar = (sk.table.getInt(i32, skill_row, "ToHit") orelse 0) + @max(0, rank - 1) * (sk.table.getInt(i32, skill_row, "LevToHit") orelse 0);
@@ -3955,7 +3966,7 @@ pub const GameInstance = struct {
         const md = self.missile_data.?.byName(name) orelse return;
         const sk = &self.skills.?;
         const rank = book.get(id);
-        var flight = sim.missile.WeaponFlight{ .skill = id, .params = params };
+        var flight = sim.missile.WeaponFlight{ .skill = id, .params = params, .attack_hand = 9 - bow.ammo_slot };
         if (md.pierce and book.get(33) > 0) flight.pierce_chance = sim.skills_amazon.pierceChance(sk, book.get(33));
         if (id != 0) {
             const row = sk.rowById(id) orelse return;
@@ -4013,6 +4024,7 @@ pub const GameInstance = struct {
                 const dx: i32 = target.x - shooter.x;
                 const dy: i32 = target.y - shooter.y;
                 const offset = @as(i32, @intCast(i * 2 + 1)) - @as(i32, @intCast(count));
+                arrow.flight.?.trigger_strike = i == count / 2 or i + 1 == count / 2;
                 arrow.reaim(shooter.x + dx * 16 - dy * offset, shooter.y + dy * 16 + dx * offset);
             }
             ls.missiles.appendAssumeCapacity(arrow);
@@ -4063,6 +4075,145 @@ pub const GameInstance = struct {
         return dx * dx + dy * dy <= reach * reach and ls.hasLineOfSight(caster.x, caster.y, victim.x, victim.y);
     }
 
+    const Trigger = enum(u16) { attack = 195, kill = 196, death = 197, strike = 198, level = 199, struck = 201 };
+    const Chance = struct {
+        event: Trigger,
+        skill: u16,
+        rank: u8,
+        percent: u8,
+        hand: u8,
+    };
+    const Chances = struct {
+        entries: [64]Chance = undefined,
+        count: usize = 0,
+
+        fn include(self: *Chances, rs: items.properties.RolledStat, hand: u8) void {
+            const event: Trigger = switch (rs.stat) {
+                195 => .attack,
+                196 => .kill,
+                197 => .death,
+                198 => .strike,
+                199 => .level,
+                201 => .struck,
+                else => return,
+            };
+            if (rs.value <= 0 or rs.layer < 64 or rs.layer >> 6 >= 512 or rs.layer & 63 == 0) return;
+            self.merge(.{ .event = event, .skill = @intCast(rs.layer >> 6), .rank = @intCast(rs.layer & 63), .percent = @intCast(@min(100, rs.value)), .hand = if (event == .attack or event == .strike or event == .kill) hand else 0 });
+        }
+
+        fn merge(self: *Chances, chance: Chance) void {
+            for (self.entries[0..self.count]) |*old| {
+                if (old.event == chance.event and old.skill == chance.skill and old.rank == chance.rank and old.hand == chance.hand) {
+                    old.percent = @min(100, old.percent + chance.percent);
+                    return;
+                }
+            }
+            if (self.count == self.entries.len) return;
+            self.entries[self.count] = chance;
+            self.count += 1;
+        }
+    };
+    const TriggeredCast = struct {
+        caster: u32,
+        level: u16,
+        target: CastTarget,
+        chance: Chance,
+    };
+
+    // Resolve the roll with the equipment present at impact. Delay spell
+    // execution until missile and unit iterators no longer hold pointers.
+    fn trigger(self: *GameInstance, ls: *LevelState, wearer: *const sim.Unit, target: *const sim.Unit, event: Trigger, hand: u8) void {
+        if (self.resolving_trigger or (wearer.unit_type != .player and !wearer.isPet())) return;
+        for (self.clients.items) |c| {
+            if (c.level_id != ls.level_id) continue;
+            const merc = wearer.isPet();
+            if (if (merc) c.merc_guid != wearer.unit_id else c.player_guid != wearer.unit_id) continue;
+            var combined = Chances{};
+            for ([_]*const Chances{ if (merc) &c.merc_sets.chances else &c.set_effects.chances, &c.charm_effects.chances }, 0..) |list, i| {
+                if (merc and i == 1) break;
+                for (list.entries[0..list.count]) |entry| {
+                    if (entry.event != event or (entry.hand != 0 and entry.hand != hand)) continue;
+                    var match = entry;
+                    match.hand = 0;
+                    combined.merge(match);
+                }
+            }
+            for (combined.entries[0..combined.count]) |chance| {
+                if (chance.percent < 100 and self.combat_seed.pick(100) >= chance.percent) continue;
+                self.triggered.append(self.gpa, .{ .caster = wearer.unit_id, .level = ls.level_id, .target = .{ .guid = target.unit_id, .x = @intCast(std.math.clamp(target.x, 0, 65535)), .y = @intCast(std.math.clamp(target.y, 0, 65535)) }, .chance = chance }) catch return;
+            }
+            return;
+        }
+    }
+
+    pub fn levelTrigger(self: *GameInstance, ls: *LevelState, player: *const sim.Unit) void {
+        self.trigger(ls, player, player, .level, 0);
+    }
+
+    fn drainTriggers(self: *GameInstance) void {
+        if (self.triggered.items.len == 0) return;
+        self.resolving_trigger = true;
+        defer {
+            self.resolving_trigger = false;
+            self.triggered.clearRetainingCapacity();
+        }
+        self.ensureSkillTables() catch return;
+        const sk = &self.skills.?;
+        for (self.triggered.items) |cast| {
+            const ls = self.levels.get(cast.level) orelse continue;
+            const caster = ls.units.getPtr(cast.caster) orelse continue;
+            const id = cast.chance.skill;
+            const rank = cast.chance.rank;
+            const sd = sk.byId(id) orelse continue;
+            if (sd.is_aura or sd.kind() == .passive) continue;
+            if (!caster.isAlive() and cast.chance.event != .death) continue;
+            for (self.clients.items) |c| {
+                if (c.level_id != cast.level) continue;
+                if (caster.isPet()) {
+                    if (c.merc_guid != cast.caster and !(cast.chance.event == .death and caster.owner_id == c.player_guid)) continue;
+                    var book = sim.skill.SkillBook{};
+                    book.charged = .{ .id = id, .rank = rank };
+                    if (sim.buff.isTimedBuff(sk, id)) {
+                        if (self.buff_ctx) |*bx| bx.cast(&c.merc_buffs, caster, sk, book, id, rank);
+                    } else if (sd.doFunc() == .cast_curse_aoe) {
+                        var ebuf: [4]sim.effect.Effect = undefined;
+                        for (sim.skill.resolve(sk, book, id, caster.x, caster.y, cast.target.x, cast.target.y, cast.target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
+                    } else if (ls.units.getPtr(cast.target.guid)) |victim| {
+                        _ = self.castMonsterSkill(ls, caster, victim, id, rank, book);
+                    }
+                    break;
+                }
+                if (c.player_guid != cast.caster or c.learned == null) continue;
+                const prev = c.learned.?.charged;
+                c.learned.?.charged = .{ .id = id, .rank = rank };
+                defer c.learned.?.charged = prev;
+                if (sd.kind() == .teleport) {
+                    _ = self.teleportPlayer(c, ls, caster, cast.target.x, cast.target.y, true);
+                } else if (id == 197) {
+                    self.fireTrail(ls, caster, cast.target, rank);
+                } else self.castSkill(c, ls, id, cast.target);
+                break;
+            }
+        }
+    }
+
+    fn fireTrail(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, target: CastTarget, rank: i32) void {
+        const missiles = &self.missile_data.?;
+        const md = missiles.byName("diabwallmaker") orelse return;
+        const wall = missiles.byName("diabwall") orelse return;
+        const fire = missiles.elementalDamage("diabwall") orelse return;
+        const phys = missiles.physicalDamage("diabwall") orelse return;
+        var bolt = sim.Missile.create(md, caster.unit_id, caster.x, caster.y, target.x, target.y, 0, 0);
+        bolt.guid = self.allocGuid();
+        bolt.flight = .{ .skill = 197, .spell_hostile = false };
+        bolt.range_left = md.range;
+        bolt.caster_derived = true;
+        bolt.elem_cast = .{ .dmg = fire, .skill_level = rank, .e_len = wall.range };
+        bolt.dmg_min = @intCast(phys.min256(rank));
+        bolt.dmg_max = @intCast(phys.max256(rank));
+        ls.missiles.append(self.gpa, bolt) catch {};
+    }
+
     const StrikeCosts = struct {
         life: i32 = 0,
         mana: i32 = 0,
@@ -4070,12 +4221,16 @@ pub const GameInstance = struct {
         ranged: bool = false,
         slot: u8 = 4,
         impale: bool = false,
+        trigger_strike: bool = true,
         credit: ?u32 = null,
     };
 
     // Account for each landed hit before a follow-up can overkill the target.
     fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, costs: StrikeCosts) void {
+        if (costs.trigger_strike and !costs.ranged and victim.isAlive()) self.trigger(ls, attacker, victim, .attack, costs.slot);
         if (!hit.hit or hit.blocked or !victim.isAlive()) return;
+        if (costs.trigger_strike) self.trigger(ls, attacker, victim, .strike, costs.slot);
+        self.trigger(ls, victim, attacker, .struck, 0);
         if (hit.blind_chance > 0 and self.canBlind(victim)) {
             const chance = if (costs.ranged) @divTrunc(hit.blind_chance, 3) else hit.blind_chance;
             const roll: i32 = @intCast(self.combat_seed.pick(100));
@@ -4107,6 +4262,7 @@ pub const GameInstance = struct {
         if (hit.damage <= 0) return;
         victim.last_attacker = credit;
         sim.combat.applyToLife(victim, hit.damage);
+        if (!victim.isAlive() and costs.trigger_strike) victim.killing_hand = costs.slot;
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
         var heal: i32 = 0;
@@ -4389,7 +4545,7 @@ pub const GameInstance = struct {
         if (ls.units.getPtr(target.guid)) |victim| {
             if (victim.conversion != null and skill_id != 54) return;
         }
-        if (c.sequence != null) return;
+        if (!self.resolving_trigger and c.sequence != null) return;
         const charge = if (target.source != 0xffffffff) self.itemCharge(c, target.source, skill_id) orelse return else null;
         if (charge) |ch| {
             if (c.learned == null or !caster.isAlive()) return;
@@ -4446,7 +4602,7 @@ pub const GameInstance = struct {
             if (skill_id >= 6) {
                 const skill = self.skills.?.byId(skill_id) orelse return;
                 if (skill.kind() == .passive) return;
-                if (self.tick_count < c.next_cast[skill_id]) return;
+                if (!self.resolving_trigger and self.tick_count < c.next_cast[skill_id]) return;
                 if (charge) |ch| {
                     if (skill.is_aura) return;
                     if (skill.kind() == .teleport) {
@@ -4454,12 +4610,12 @@ pub const GameInstance = struct {
                         if (!self.teleportPlayer(c, ls, caster, target.x, target.y, true)) return;
                     }
                     ch.spend(self, c);
-                } else if (skill.kind() != .teleport and !skill.is_aura) {
+                } else if (!self.resolving_trigger and skill.kind() != .teleport and !skill.is_aura) {
                     const rank = book.get(skill_id);
                     const cost = online.castMana(skill_id, rank, skill.manaCostAt(rank));
                     if (!spendCastCost(ls, caster, cost)) return;
                 }
-                c.next_cast[skill_id] = self.tick_count + online.castDelay(skill_id, skill.delay);
+                if (!self.resolving_trigger) c.next_cast[skill_id] = self.tick_count + online.castDelay(skill_id, skill.delay);
                 if (charge != null and skill.kind() == .teleport) return;
             }
         }
@@ -4970,6 +5126,7 @@ pub const GameInstance = struct {
         }
 
         pub fn target(self: HitCtx, m: *const sim.Missile) ?*sim.Unit {
+            if (m.flight != null and m.flight.?.skill == 197) return null;
             const wave = if (m.wave_id != 0) self.ls.wave(m.wave_id) orelse return null else null;
             var it = self.ls.units.valueIterator();
             while (it.next()) |u| {
@@ -5017,6 +5174,15 @@ pub const GameInstance = struct {
         pub fn travel(self: HitCtx, m: *const sim.Missile) void {
             const f = m.flight.?;
             if (f.skill == 15 and @mod(m.range_left, 2) == 1) self.cloud(m, 2, 60);
+            if (f.skill == 197) {
+                const cast = m.elem_cast orelse return;
+                const rank = cast.skill_level;
+                const lo: i32 = @intCast(cast.dmg.min256(rank));
+                const hi: i32 = @intCast(cast.dmg.max256(rank));
+                const fire = self.gi.combat_seed.rollBetween(lo, @max(lo, hi));
+                const physical = self.gi.combat_seed.rollBetween(m.dmg_min, @max(m.dmg_min, m.dmg_max));
+                self.ls.ground_effects.append(self.gi.gpa, .{ .skill_id = 197, .level = rank, .fire256 = fire, .physical256 = physical, .owner = m.owner_id, .x = m.x, .y = m.y, .radius = 1, .end_frame = self.gi.tick_count + @as(u64, @intCast(cast.e_len)) }) catch {};
+            }
         }
 
         fn child(self: HitCtx, parent: *const sim.Missile, id: u16, x: i32, y: i32, direction: ?usize) ?*sim.Missile {
@@ -5183,6 +5349,8 @@ pub const GameInstance = struct {
             if (landed and f.pierce_chance > 0) m.pierce = sim.combat.rollHit(&self.gi.combat_seed, f.pierce_chance);
             self.gi.applyWeaponHit(self.ls, owner, victim, hit, .{
                 .ranged = true,
+                .slot = f.attack_hand,
+                .trigger_strike = f.trigger_strike,
                 .life = hand.get(.lifedrainmindam) - owner.get(.lifedrainmindam),
                 .mana = hand.get(.manadrainmindam) - owner.get(.manadrainmindam),
             });
@@ -5265,6 +5433,7 @@ pub const GameInstance = struct {
                         const roll = attack.min_damage + @as(i32, @intCast(self.gi.combat_seed.pick(@intCast(@max(0, attack.max_damage - attack.min_damage) + 1))));
                         damage = sim.combat.applyDamageComponent(roll, .none, victim).applied;
                     }
+                    if (self.ls.units.getPtr(m.owner_id)) |source| self.gi.trigger(self.ls, victim, source, .struck, 0);
                     if (flight.elem_damage > 0) {
                         const extra = sim.combat.applyDamageComponent(flight.elem_damage, flight.element, victim).applied;
                         if (flight.element == .poison and flight.duration > 1) {
@@ -6214,6 +6383,7 @@ pub const GameInstance = struct {
 
     fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32) bool {
         if (self.evades(ls, t, false)) return false;
+        self.trigger(ls, t, m, .struck, 0);
         const crush = m.get(.item_crushingblow);
         var extra: i32 = 0;
         if (crush > 0 and self.combat_seed.pick(100) < crush) {
@@ -7190,6 +7360,7 @@ pub const GameInstance = struct {
             const ls = self.levels.get(c.level_id) orelse continue;
             const u = ls.units.getPtr(c.player_guid) orelse continue;
             c.buffs.tick(u, 1);
+            if (c.merc_guid != 0) if (ls.units.getPtr(c.merc_guid)) |merc| c.merc_buffs.tick(merc, 1);
         }
     }
 
@@ -7349,6 +7520,7 @@ pub const GameInstance = struct {
             var was_merc = false;
             for (self.clients.items) |cl| {
                 if (cl.merc_guid == guid) {
+                    if (ls.units.getPtr(guid)) |merc| self.trigger(ls, merc, ls.units.getPtr(merc.last_attacker) orelse merc, .death, 0);
                     cl.merc_alive = false;
                     cl.merc_guid = 0;
                     was_merc = true;
@@ -7363,6 +7535,7 @@ pub const GameInstance = struct {
             }
             if (ls.units.getPtr(guid)) |u| {
                 if (!was_merc and !u.isPet()) {
+                    if (u.killing_hand != 0) if (ls.units.getPtr(u.last_attacker)) |killer| self.trigger(ls, killer, u, .kill, u.killing_hand);
                     if (ls.level_id == 120 and u.class_id >= 540 and u.class_id <= 542 and ls.summit_guardians[u.class_id - 540] == guid) {
                         ls.summit_guardians[u.class_id - 540] = 0;
                         if (!ls.summitActive()) {
@@ -7624,6 +7797,7 @@ pub const GameInstance = struct {
     // Only the derived contribution is cached. Removing it never rerolls the
     // old equipment and the cache is never serialized into the character.
     const SetEffects = struct {
+        chances: Chances = .{},
         values: [512]i32 = @splat(0),
         states: u32 = 0,
         masks: [11]u8 = @splat(0),
@@ -7699,16 +7873,19 @@ pub const GameInstance = struct {
             countPoisonSource(self.gpa, &stats, 0) catch continue;
             for (stats.items) |rs| {
                 result.add(rs, level, true);
+                result.chances.include(rs, 0);
                 if (skills) |book| book.add(player.class_id, rs.stat, rs.layer, rs.value);
             }
         }
         for (gear, 0..) |slot, index| {
             const it = slot orelse continue;
+            const hand: u8 = if ((index == 4 or index == 5) and (if (tables.itemRef(it.drop.code())) |ref| ref.table == .weapons else false)) @intCast(index) else 0;
             stats.clearRetainingCapacity();
             self.rolledItemStats(&stats, it);
             for (stats.items) |rs| {
                 if (!listActive(result.masks[index], rs.list)) continue;
                 result.add(rs, level, rs.list != 0);
+                result.chances.include(rs, hand);
                 if (skills) |book| book.add(player.class_id, rs.stat, rs.layer, rs.value);
             }
         }
@@ -7761,6 +7938,7 @@ pub const GameInstance = struct {
             self.rolledItemStats(&stats, it);
             for (stats.items) |rs| {
                 c.charm_effects.add(rs, player.get(.level), true);
+                c.charm_effects.chances.include(rs, 0);
                 bonuses.add(player.class_id, rs.stat, rs.layer, rs.value);
             }
         }
@@ -9667,6 +9845,7 @@ pub const GameInstance = struct {
             my = player.y;
         }
         const guid = self.spawnPet(ls, ls.level_id, @intCast(c.merc_kind), mx, my, c.player_guid) catch return;
+        c.merc_buffs = .{};
         if (ls.units.getPtr(guid)) |mu| {
             const mlvl: i32 = @max(1, @as(i32, c.merc_level));
             mu.set(.level, mlvl);
@@ -15721,4 +15900,84 @@ test "charm pickup, level threshold, base attributes and duplicate protection" {
             try std.testing.expect(drop.quality == .magic and (drop.prefix_id != 0 or drop.suffix_id != 0));
         }
     }
+}
+
+test "equipment trigger events combine matching levels and respect hands, mana and cooldowns" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .merc_guid = 3, .merc_alive = true };
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 12, 10, 5000));
+    try ls.units.put(gpa, 3, testMonster(3, 10, 11, 400));
+    const player = ls.units.getPtr(1).?;
+    const victim = ls.units.getPtr(2).?;
+    const merc = ls.units.getPtr(3).?;
+    merc.owner_id = 1;
+    player.set(.mana, 1);
+    c.learned.?.set(48, 1);
+    c.next_cast[48] = 999;
+    const chances = &c.set_effects.chances;
+    chances.merge(.{ .event = .strike, .skill = 48, .rank = 8, .percent = 60, .hand = 5 });
+    chances.merge(.{ .event = .strike, .skill = 48, .rank = 8, .percent = 40, .hand = 0 });
+    chances.merge(.{ .event = .attack, .skill = 66, .rank = 3, .percent = 100, .hand = 5 });
+    var hit = sim.combat.AttackResult{ .hit = false, .chance = 0, .ar = 0, .def = 0, .raw_damage = 0, .damage = 0 };
+    gi.applyWeaponHit(&ls, player, victim, hit, .{ .slot = 4 });
+    gi.applyWeaponHit(&ls, player, victim, hit, .{ .slot = 5, .ranged = true });
+    try std.testing.expectEqual(0, gi.triggered.items.len);
+    gi.applyWeaponHit(&ls, player, victim, hit, .{ .slot = 5 });
+    try std.testing.expectEqual(1, gi.triggered.items.len);
+    hit.hit = true;
+    hit.blocked = true;
+    gi.applyWeaponHit(&ls, player, victim, hit, .{ .slot = 5, .ranged = true });
+    try std.testing.expectEqual(1, gi.triggered.items.len);
+    hit.blocked = false;
+    gi.applyWeaponHit(&ls, player, victim, hit, .{ .slot = 5, .ranged = true });
+    try std.testing.expectEqual(2, gi.triggered.items.len);
+    gi.drainTriggers();
+    try std.testing.expectEqual(64, ls.missiles.items.len);
+    try std.testing.expectEqual(8, ls.missiles.items[0].elem_cast.?.skill_level);
+    try std.testing.expectEqual(1, player.get(.mana));
+    try std.testing.expectEqual(999, c.next_cast[48]);
+    try std.testing.expectEqual(1, c.learned.?.get(48));
+    try std.testing.expectEqual(3, ls.curses.getPtr(2).?.activeLevel(66));
+    chances.count = 0;
+    chances.merge(.{ .event = .struck, .skill = 267, .rank = 4, .percent = 100, .hand = 0 });
+    try std.testing.expect(gi.monsterMelee(&ls, victim, player, 1));
+    gi.drainTriggers();
+    try std.testing.expectEqual(4, c.buffs.activeLevel(267));
+    c.merc_sets.chances.merge(.{ .event = .strike, .skill = 87, .rank = 2, .percent = 100, .hand = 0 });
+    gi.applyWeaponHit(&ls, merc, victim, hit, .{});
+    gi.drainTriggers();
+    try std.testing.expectEqual(2, ls.curses.getPtr(2).?.activeLevel(87));
+    chances.merge(.{ .event = .level, .skill = 48, .rank = 41, .percent = 100, .hand = 0 });
+    gi.levelTrigger(&ls, player);
+    gi.drainTriggers();
+    try std.testing.expectEqual(128, ls.missiles.items.len);
+    try std.testing.expectEqual(41, ls.missiles.items[64].elem_cast.?.skill_level);
+    chances.merge(.{ .event = .kill, .skill = 197, .rank = 10, .percent = 100, .hand = 0 });
+    hit.damage = victim.life();
+    gi.applyWeaponHit(&ls, player, victim, hit, .{});
+    gi.sweepDeaths(&ls);
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(1, gi.triggered.items.len);
+    gi.drainTriggers();
+    gi.stepMissiles(&ls);
+    try std.testing.expect(ls.ground_effects.items.len > 0);
+    try std.testing.expect(ls.ground_effects.items[0].physical256 > 0 and ls.ground_effects.items[0].fire256 > 0);
 }

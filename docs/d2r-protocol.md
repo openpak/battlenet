@@ -2020,6 +2020,33 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Triggered item skills in v0.18.51
+
+Read Properties.txt function 11 as a percentage with the skill ID in the
+upper layer bits and rank in the low six bits. Build the trigger list from
+active equipment, unlocked set lists, socket contents and eligible charms.
+Keep hireling triggers separate. Combine chances with identical event,
+skill and rank after filtering by attacking hand, capped at 100 percent.
+See [Chance to Cast](https://www.theamazonbasin.com/wiki/index.php/Chance_to_Cast).
+
+| Stat | Event | Server condition |
+| --- | --- | --- |
+| 195 | [On Attack](https://www.theamazonbasin.com/wiki/index.php/On_Attack) | Melee attempt before hit and block checks |
+| 196 | [Kill](https://www.theamazonbasin.com/wiki/index.php/When_You_Kill_an_Enemy) | First corpse pass following lethal weapon or poison damage |
+| 197 | Death | First dead frame before removing equipment |
+| 198 | Strike | Unblocked weapon hit, including projectile impact |
+| 199 | Level | Each awarded player level |
+| 201 | Struck | Incoming unblocked weapon or monster attack |
+
+[Multiple Shot and Whirlwind](https://diablo2.diablowiki.net/Item_Skill_Bonuses)
+filter offensive triggers. Roll against the active gear at impact and
+retain the projectile’s launching hand. Dispatch after missile and unit
+iteration, with the rolled rank and no mana, charge or manual cooldown
+changes. [Torch Firestorm](https://theamazonbasin.com/wiki/index.php/Firestorm_%28Diablo%29)
+uses skill 197 and the diabwallmaker and diabwall missile rows for a
+moving trail of physical and fire damage. Exact trail spread, simultaneous
+cast ordering and client visuals remain unverified.
+
 ### Carried charms in v0.18.50
 
 Apply [charm bonuses](https://classic.battle.net/diablo2exp/items/charms.shtml)
