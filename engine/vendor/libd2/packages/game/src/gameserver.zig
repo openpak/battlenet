@@ -7688,7 +7688,7 @@ pub const GameInstance = struct {
     /// seed + Drop identity. Requires the item tables; a no-provenance item yields nothing.
     fn rolledItemStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) void {
         const start = out.items.len;
-        _ = self.rollBaseStats(out, si);
+        _ = self.rollBaseStats(out, si, .full);
         if (si.drop.filled() != 0) self.socketStats(out, si) catch {};
         applyChargeUses(si, out.items[start..]);
     }
@@ -7705,7 +7705,7 @@ pub const GameInstance = struct {
             index += 1;
         }
     }
-    fn rollBaseStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem) i32 {
+    fn rollBaseStats(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), si: *const StoredItem, mode: enum { full, modifiers }) i32 {
         self.ensureItemTables() catch return 0;
         const t = if (self.item_tables) |*tt| tt else return 0;
         var seed = items.rng.Seed.fromValue(si.item_seed);
@@ -7724,11 +7724,12 @@ pub const GameInstance = struct {
                     const lo: i32 = @intCast(tbl.int(ref.row, "minac"));
                     const hi: i32 = @intCast(tbl.int(ref.row, "maxac"));
                     const ac: i32 = if (hi > lo) lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo + 1)))) else lo;
+                    if (mode == .modifiers) return ac;
                     out.append(self.gpa, .{ .stat = 31, .value = ac, .base = true }) catch {};
                     self.appendDurability(out, tbl, ref.row, si.wear);
                     return ac;
                 },
-                .weapons => self.appendDurability(out, tbl, ref.row, si.wear),
+                .weapons => if (mode == .full) self.appendDurability(out, tbl, ref.row, si.wear),
                 .misc => {},
             }
         }
@@ -8332,7 +8333,7 @@ pub const GameInstance = struct {
         // children. Ground views have only the host record.
         var base = si.*;
         if (!it.on_ground) base.drop.fillers = @splat(.{});
-        if (it.on_ground) self.rolledItemStats(&stats, &base) else _ = self.rollBaseStats(&stats, &base);
+        if (it.on_ground) self.rolledItemStats(&stats, &base) else _ = self.rollBaseStats(&stats, &base, .full);
         if (!it.on_ground and si.drop.runeword != 0) {
             if (self.item_tables) |*t| {
                 var seed = items.rng.Seed.fromValue(si.item_seed);
@@ -10244,20 +10245,110 @@ pub const GameInstance = struct {
         }
     }
 
-    fn merchandiseValue(tables: *const items.Tables, base: i64, d: items.Drop) i64 {
-        var value = base;
+    const ItemValue = struct {
+        purchase: i64,
+        resale: i64,
+
+        fn increase(self: *ItemValue, amount: i64) void {
+            self.purchase += amount;
+            self.resale += amount;
+        }
+    };
+
+    // Keep the shift on the same side of the multiply as the price routine.
+    // The threshold is based on the purchase subtotal even for resale.
+    fn modScale(amount: i64, factor: i64, divisor: i64, large: bool) i64 {
+        return if (large) @divTrunc(amount, divisor) * factor else @divTrunc(amount * factor, divisor);
+    }
+
+    fn merchandiseValue(tables: *const items.Tables, base: i64, d: items.Drop, quantity: i64, stats: []const items.properties.RolledStat) ItemValue {
+        var fixed: i64 = if (d.quality == .low) -@divTrunc(base, 2) else 0;
         for ([_]*const items.txt.Table{ &tables.magic_prefix, &tables.magic_suffix, &tables.auto_magic }, [_][4]u16{ d.rare_prefix_ids ++ [_]u16{d.prefix_id}, d.rare_suffix_ids ++ [_]u16{d.suffix_id}, .{ d.auto_prefix_id, 0, 0, 0 } }) |tbl, ids| {
             for (ids) |id| {
                 if (id == 0 or id > tbl.rowCount()) continue;
                 const row = id - 1;
-                value += @divTrunc(base * tbl.int(row, "multiply"), 1024) + tbl.int(row, "add");
+                fixed += npcScale(base, tbl.int(row, "multiply")) + tbl.int(row, "add");
             }
         }
         for ([_]*const items.txt.Table{ &tables.unique_items, &tables.set_items }, [_]u16{ d.unique_id, d.set_id }) |tbl, id| {
             if (id == 0 or id > tbl.rowCount()) continue;
-            value = value * @max(1, tbl.int(id - 1, "cost mult")) + tbl.int(id - 1, "cost add");
+            fixed += npcScale(base, tbl.int(id - 1, "cost mult")) + tbl.int(id - 1, "cost add");
         }
-        return std.math.clamp(value, 0, 100000000);
+        var result = ItemValue{ .purchase = base, .resale = base };
+        var extra = ItemValue{ .purchase = 0, .resale = 0 };
+        const isc = &tables.item_stat_cost;
+        const sk = &tables.skills;
+        // A stat list contains one entry per (stat, layer). Combine duplicate
+        // rolls before rounding and charging the flat component once.
+        if (switch (d.quality) {
+            .superior, .magic, .rare, .crafted, .tempered => true,
+            else => false,
+        }) {
+            entries: for (stats, 0..) |rs, i| {
+                if (rs.list != 0 or rs.stat < 0 or rs.stat >= isc.rowCount()) continue;
+                const row: usize = @intCast(rs.stat);
+                const encoding = isc.int(row, "Encode");
+                var units: i64 = rs.value;
+                if (encoding != 3) {
+                    for (stats[0..i]) |earlier| {
+                        if (earlier.list == 0 and earlier.stat == rs.stat and earlier.layer == rs.layer) continue :entries;
+                    }
+                    for (stats[i + 1 ..]) |other| {
+                        if (other.list == 0 and other.stat == rs.stat and other.layer == rs.layer) units += other.value;
+                    }
+                    if (units == 0) continue;
+                }
+                const cost = statValue(sk, isc, row, rs.layer, units, encoding, base);
+                extra.purchase += cost.purchase;
+                extra.resale += cost.resale;
+            }
+        }
+        result.increase(@divTrunc(fixed, quantity));
+        result.purchase += @divTrunc(extra.purchase, quantity);
+        result.resale += @divTrunc(extra.resale, quantity);
+        if (tables.itemRef(d.code())) |ref| {
+            const kind = tables.itemTable(ref.table).str(ref.row, "type");
+            if (tables.itypeRow(kind)) |row| {
+                if (tables.item_types.str(row, "StaffMods").len != 0) {
+                    var bonus = ItemValue{ .purchase = 0, .resale = 0 };
+                    for (stats) |rs| {
+                        if (rs.stat != 107 or rs.list != 0 or rs.layer < 0 or rs.layer >= sk.rowCount() or rs.value <= 0) continue;
+                        const skill: usize = @intCast(rs.layer);
+                        const mult = sk.int(skill, "cost mult");
+                        const add = sk.int(skill, "cost add");
+                        const weight = 2 * @as(i64, rs.value) - 1;
+                        const large = result.purchase >= 65536;
+                        bonus.purchase += weight * (add + if (large) result.purchase * @divTrunc(mult, 1024) else @divTrunc(result.purchase * mult, 1024));
+                        bonus.resale += weight * (add + if (large) result.resale * @divTrunc(mult, 4096) else @divTrunc(result.resale * mult, 4096));
+                    }
+                    result.purchase += @divTrunc(bonus.purchase, quantity);
+                    result.resale += @divTrunc(bonus.resale, quantity);
+                }
+            }
+        }
+        result.purchase = std.math.clamp(result.purchase, 0, 100000000);
+        result.resale = std.math.clamp(result.resale, 0, 100000000);
+        return result;
+    }
+
+    fn statValue(sk: *const items.txt.Table, isc: *const items.txt.Table, row: usize, layer: i32, units: i64, encoding: i64, base: i64) ItemValue {
+        // RolledStat already holds whole units, including life and mana.
+        var amount = units;
+        var mult = isc.int(row, "Multiply");
+        var add = isc.int(row, "Add");
+        const skill = encoding >= 1 and encoding <= 3;
+        if (skill) {
+            const id = if (encoding == 1) layer else layer >> 6;
+            if (id < 0 or id >= sk.rowCount()) return .{ .purchase = 0, .resale = 0 };
+            mult = sk.int(@intCast(id), "cost mult");
+            add = sk.int(@intCast(id), "cost add");
+            if (encoding != 1) amount = layer & 63;
+        } else if (encoding == 4) {
+            amount = @divTrunc(((units >> 2) & 1023) + ((units >> 12) & 1023) - 512, 2);
+        }
+        const subtotal = base * amount;
+        const large = subtotal >= 65536;
+        return .{ .purchase = modScale(subtotal, mult, 1024, large) + add, .resale = modScale(subtotal, mult, if (skill) 4096 else 1024, large) + add };
     }
 
     fn shopEntry(self: *GameInstance, c: *Client, si: *const StoredItem, action: u8) void {
@@ -10493,34 +10584,33 @@ pub const GameInstance = struct {
         const book = std.mem.eql(u8, kind, "book");
         const quantity: i64 = std.math.clamp(si.quantity, 1, 511);
         var base = tbl.int(ref.row, "cost");
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        const defense = self.rollBaseStats(&stats, si, .modifiers);
         if (book) {
             base += quantity * online.bookCharge(std.mem.sliceTo(&si.code, 0));
         } else if (quiver) {
             base = @divTrunc(base * quantity, 1024);
-        } else if (ref.table == .armor and tbl.int(ref.row, "maxac") > 0) {
-            var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
-            defer stats.deinit(self.gpa);
-            // Base defense follows the affix rolls and precedes socket bonuses.
-            const defense = self.rollBaseStats(&stats, si);
-            if (defense > 0) base = @divTrunc(base * defense, tbl.int(ref.row, "maxac"));
+        } else if (ref.table == .armor and tbl.int(ref.row, "maxac") > 0 and defense > 0) {
+            base = @divTrunc(base * defense, tbl.int(ref.row, "maxac"));
         }
-        var value = merchandiseValue(tables, base, si.drop);
+        var value = merchandiseValue(tables, base, si.drop, quantity, stats.items);
         for (si.drop.fillers[0..si.drop.filled()]) |*part| {
             const filler = tables.itemRef(part.bytes[0..3]) orelse continue;
-            value += @divTrunc(tables.itemTable(filler.table).int(filler.row, "cost"), 2);
+            value.increase(@divTrunc(tables.itemTable(filler.table).int(filler.row, "cost"), 2));
         }
-        var resale = value;
+        var resale = value.resale;
         if (si.drop.ethereal) resale = @divTrunc(resale, 4);
         if (type_row) |row| {
             if (tables.item_types.str(row, "Class").len != 0) resale = @divTrunc(resale, 4);
         }
         const stack = if (ref.table == .weapons) self.throwStats(si) else ThrowStats{};
-        var repair = value;
+        var repair = value.purchase;
         if (stack.capacity == 0) {
             const dur = tbl.int(ref.row, "durability");
-            repair = if (dur > 0) @divTrunc(value * @min(dur, si.wear), dur) else 0;
+            repair = if (dur > 0) @divTrunc(value.purchase * @min(dur, si.wear), dur) else 0;
         }
-        var purchase = npcScale(value, vendor.sell);
+        var purchase = npcScale(value.purchase, vendor.sell);
         resale = npcScale(resale, vendor.buy);
         repair = npcScale(repair, vendor.repair);
         for (vendor.quests, 0..) |q, i| {
@@ -13907,7 +13997,7 @@ test "merchant discounts use AutoMagic and preserve rolled item identity on the 
     try std.testing.expectEqual(304, tables.auto_magic.int(auto - 1, "group"));
     var plain = si.drop;
     plain.auto_prefix_id = 0;
-    try std.testing.expectEqual(GameInstance.merchandiseValue(tables, 1024, plain) + tables.auto_magic.int(auto - 1, "multiply") + tables.auto_magic.int(auto - 1, "add"), GameInstance.merchandiseValue(tables, 1024, si.drop));
+    try std.testing.expectEqual(GameInstance.merchandiseValue(tables, 1024, plain, 1, &.{}).purchase + tables.auto_magic.int(auto - 1, "multiply") + tables.auto_magic.int(auto - 1, "add"), GameInstance.merchandiseValue(tables, 1024, si.drop, 1, &.{}).purchase);
     si.drop.rare_prefix_ids = .{ 1, 0, 15 };
     si.drop.rare_suffix_ids = .{ 0, 2, 0 };
     for ([_]items.Quality{ .rare, .crafted, .low, .superior }) |q| {
@@ -15980,4 +16070,35 @@ test "equipment trigger events combine matching levels and respect hands, mana a
     gi.stepMissiles(&ls);
     try std.testing.expect(ls.ground_effects.items.len > 0);
     try std.testing.expect(ls.ground_effects.items[0].physical256 > 0 and ls.ground_effects.items[0].fire256 > 0);
+}
+
+test "vendor modifiers use rank instead of trigger chance, remaining charges or packed layers" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const tables = &gi.item_tables.?;
+    const staff = items.Drop{ .quality = .magic, .item_code = .{ 's', 's', 't', 0 } };
+    const stat = items.properties.RolledStat;
+    for ([_]stat{
+        .{ .stat = 204, .layer = 54 * 64 + 1, .value = 33 * 256 + 33 },
+        .{ .stat = 204, .layer = 54 * 64 + 1, .value = 33 * 256 },
+        .{ .stat = 201, .layer = 54 * 64 + 1, .value = 5 },
+        .{ .stat = 97, .layer = 54, .value = 1 },
+    }) |rs| {
+        const v = GameInstance.merchandiseValue(tables, 168, staff, 1, &.{rs});
+        try std.testing.expectEqual(16273, v.purchase);
+        try std.testing.expectEqual(16194, v.resale);
+    }
+    const ring = items.Drop{ .quality = .rare, .item_code = .{ 'r', 'i', 'n', 0 } };
+    const twice = GameInstance.merchandiseValue(tables, 1800, ring, 1, &.{ .{ .stat = 34, .value = 1 }, .{ .stat = 34, .value = 1 }, .{ .stat = 34, .value = 20, .list = 1 } });
+    try std.testing.expectEqual(2691, twice.purchase);
+    const stack = GameInstance.merchandiseValue(tables, 1800, ring, 10, &.{.{ .stat = 34, .value = 2 }});
+    try std.testing.expectEqual(1889, stack.resale);
+    const large = GameInstance.merchandiseValue(tables, 33000, ring, 1, &.{.{ .stat = 34, .value = 2 }});
+    try std.testing.expectEqual(45988, large.purchase);
+    const staffmod = GameInstance.merchandiseValue(tables, 168, staff, 1, &.{.{ .stat = 107, .layer = 54, .value = 1 }});
+    try std.testing.expectEqual(16273 + 16000 + 10170, staffmod.purchase);
+    try std.testing.expectEqual(16194 + 16000 + 2530, staffmod.resale);
 }

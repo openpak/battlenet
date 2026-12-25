@@ -422,41 +422,64 @@ func TestVendorResale(t *testing.T) {
 		{"am5", 80, false, 480}, {"7ts", 80, false, 5000},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			startProgressGame(t, d2rCharacter{Name: "Seller", Level: 70, StarterReceived: true})
-			if !engineLoadState(555, 1, []d2rSavedItem{{Code: tc.code, Quantity: tc.quantity, Quality: 2, Ethereal: tc.ethereal}}, nil) {
-				t.Fatal("load")
-			}
-			var npc, item uint32
-			for _, b := range collectGamePackets(t) {
-				if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
-					npc = binary.LittleEndian.Uint32(b[1:])
-					engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
-				}
-				if b[0] == 0x9d && b[1] == 4 {
-					item = binary.LittleEndian.Uint32(b[4:])
-				}
-			}
-			if npc == 0 || item == 0 {
-				t.Fatal("missing seller or item")
-			}
-			send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
-			send(goldRequest(0x2f, npc))
-			send(goldRequest(0x38, 1, npc))
-			req := make([]byte, 24)
-			req[0] = 0x33
-			binary.LittleEndian.PutUint32(req[5:], item)
-			binary.LittleEndian.PutUint32(req[9:], npc)
-			send(req)
-			send(req)
-			gear, _, ok := engineQueryState(555, 1)
-			if !ok || len(gear) != 0 {
-				t.Fatal("sale failed")
-			}
-			snap, ok := engineRemoveClient(555, 1)
-			if !ok || snap.Gold != tc.gold {
-				t.Fatalf("resale got %d want %d", snap.Gold, tc.gold)
-			}
+			checkResale(t, d2rSavedItem{Code: tc.code, Quantity: tc.quantity, Quality: 2, Ethereal: tc.ethereal}, tc.gold)
 		})
+	}
+}
+
+func TestVendorModifiers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		item d2rSavedItem
+		gold uint32
+	}{
+		// Akara pays 512/1024. The normal axe costs 403.
+		{"low", d2rSavedItem{Code: "axe", Quality: 1, Modifiers: [11]uint16{10: 1}}, 101},
+		{"unique", d2rSavedItem{Code: "axe", Quality: 7, UniqueID: 2, ItemLevel: 50}, 2702},
+		// Rings cost 1800. Damage reduction adds 188 plus 200/1024 per point.
+		{"health", d2rSavedItem{Code: "rin", Quality: 4, SuffixID: 1, ItemLevel: 20}, 1169},
+		{"protection", d2rSavedItem{Code: "rin", Quality: 4, SuffixID: 2, ItemLevel: 20}, 1345},
+		{"rare", d2rSavedItem{Code: "rin", Quality: 6, Modifiers: [11]uint16{3: 2, 6: 1, 7: 1}, ItemLevel: 20}, 1345},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkResale(t, tc.item, tc.gold) })
+	}
+}
+
+func checkResale(t *testing.T, gearItem d2rSavedItem, want uint32) {
+	t.Helper()
+	startProgressGame(t, d2rCharacter{Name: "Seller", Level: 70, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{gearItem}, nil) {
+		t.Fatal("load")
+	}
+	var npc, item uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 148 {
+			npc = binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+		}
+		if b[0] == 0x9d && b[1] == 4 {
+			item = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if npc == 0 || item == 0 {
+		t.Fatal("missing seller or item")
+	}
+	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
+	send(goldRequest(0x2f, npc))
+	send(goldRequest(0x38, 1, npc))
+	req := make([]byte, 24)
+	req[0] = 0x33
+	binary.LittleEndian.PutUint32(req[5:], item)
+	binary.LittleEndian.PutUint32(req[9:], npc)
+	send(req)
+	send(req)
+	gear, _, ok := engineQueryState(555, 1)
+	if !ok || len(gear) != 0 {
+		t.Fatal("sale failed")
+	}
+	snap, ok := engineRemoveClient(555, 1)
+	if !ok || snap.Gold != want {
+		t.Fatalf("resale got %d want %d", snap.Gold, want)
 	}
 }
 

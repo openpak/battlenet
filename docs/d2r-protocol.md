@@ -2020,6 +2020,41 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Item valuation in v0.18.52
+
+The following interpretation uses the Switch update’s merchant routine
+and the current item tables. Quotes are calculated server-side. The sale
+request cannot supply a price. The item save and packet layouts are unchanged.
+
+- The quality dispatch at 0x57373c (`a0011fd6`) uses the halfword table at
+  0x1dabe7a (`940005020000c700f2000700a10007000000`). Low quality subtracts
+  half the base (0x57399c `f807884b`). Unique and set branches load factors
+  at 0x573a08 (`088140b9`) and 0x573b4c (`083d40b9`). Treat them as fixed
+  point. The unique path adds the flat amount to the scaled component
+  (0x574a94 `8929890b`) and accumulates it (0x574ab8 `3801180b`).
+  Divide the accumulated premium by quantity before adding it to the base
+  (0x573f54 `080fdb1a`, 0x573f5c `2801080b`).
+- Superior, magic, rare, crafted and tempered items use the stat helper
+  at 0x5727e0 (call at 0x573f4c `25faff97`). It subtracts base values
+  and shifts to whole units (0x5728d0 `e802006b`, 0x572924 `0829cc1a`).
+  Roll intrinsic modifiers once from the item seed, excluding base defense,
+  durability and conditional set tiers. For ordinary stats add the flat
+  ItemStatCost amount once per stat and layer plus the scaled product of
+  base cost, units and multiplier (0x572bb0 `4a0d40b9`, 0x572be0 `291140b9`,
+  0x572bf0 `8a298a0b`). At a subtotal of 65536 shift before multiplying
+  (0x572cb4 `6b7d0a53`, 0x572cbc `6b350a1b`).
+- Encode 1 uses the skill ID directly. Encode 2 and 3 split the layer
+  into rank and skill ID (0x572958 `0801090a`, 0x57295c `2925cb1a`).
+  Skills.txt supplies the factors. Divide by 4096 for resale and 1024
+  for purchase and repair (0x572ac0 `6a318a0b`, 0x572ad8 `6829880b`).
+  Recharging remains separate. StaffMods use an additional rank weight
+  of 2 × rank − 1 (0x574f9c `107a1f53`, 0x574fa0 `10060051`).
+  The precise class gate and client display agreement need comparison.
+
+TestVendorModifiers submits each sale twice and checks the final balance.
+For the same 1800-gold ring, damage reduction of one or two gives Akara
+payouts of 1169 or 1345 respectively.
+
 ### Triggered item skills in v0.18.51
 
 Read Properties.txt function 11 as a percentage with the skill ID in the
