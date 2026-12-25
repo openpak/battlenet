@@ -1159,6 +1159,9 @@ pub const GameInstance = struct {
                 if (u.conversion) |fx| {
                     if (fx.caster == c.player_guid) restoreAllegiance(u);
                 }
+                if (u.wound) |w| {
+                    if (w.owner == c.player_guid or (c.merc_guid != 0 and w.owner == c.merc_guid)) u.wound = null;
+                }
                 if (u.isPet() and u.owner_id == c.player_guid) removePet(ls, u.unit_id);
             }
             removeUnit(ls, c.player_guid);
@@ -1269,6 +1272,7 @@ pub const GameInstance = struct {
         // tick by settling each unit as it moves.
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
+            self.tickWounds(lp.*);
             self.expireSummons(lp.*);
             lp.*.syncOccupancy(self.gpa);
         }
@@ -1354,6 +1358,7 @@ pub const GameInstance = struct {
 
         lit = self.levels.valueIterator();
         while (lit.next()) |lp| self.processUnitUpdateFlags(lp.*); // ProcessUnitUpdateFlags @0x53b000
+        self.drainTriggers();
         // Level ownership is released in freeDungeons after iteration finishes.
 
         if (self.tick_count % 20 == 0) self.processQuestTimers(); // QUEST_ProcessQuestTimers  (0x14)
@@ -1668,11 +1673,30 @@ pub const GameInstance = struct {
         return false;
     }
 
-    /// Life regeneration uses 1/256 HP per frame. Poison is tracked by tickPoison.
+    /// Carry fractional wound damage separately from poison and regeneration.
     /// broadcastHpChanges sends the health delta to existing viewers.
+    fn tickWounds(self: *GameInstance, ls: *LevelState) void {
+        var units = ls.units.valueIterator();
+        while (units.next()) |u| {
+            const w = if (u.wound) |*active| active else continue;
+            if (self.tick_count >= w.expires or !u.isAlive()) {
+                u.wound = null;
+                continue;
+            }
+            w.fraction += w.rate;
+            const whole = w.fraction >> 8;
+            w.fraction &= 255;
+            if (whole == 0) continue;
+            const hand = w.hand;
+            u.last_attacker = w.owner;
+            sim.combat.applyToLife(u, whole);
+            if (!u.isAlive()) u.killing_hand = hand;
+        }
+    }
+
     fn statRegen(self: *GameInstance, ls: *LevelState, u: *sim.Unit) void {
         const delta = u.get(.hpregen); // <<8 per-frame life delta
-        if (delta <= 0 or ls.poison_dots.contains(u.unit_id)) return;
+        if (delta <= 0 or u.wound != null or self.tick_count < u.heal_blocked_until or ls.poison_dots.contains(u.unit_id)) return;
         const maxhp = u.get(.maxhp);
         if (u.life() >= maxhp) return;
         const acc = (ls.regen_acc.get(u.unit_id) orelse 0) + delta;
@@ -4320,6 +4344,7 @@ pub const GameInstance = struct {
     }
 
     const StrikeCosts = struct {
+        launch: ?*const sim.Unit = null,
         life: i32 = 0,
         mana: i32 = 0,
         sacrifice: i32 = 0,
@@ -4331,7 +4356,18 @@ pub const GameInstance = struct {
     };
 
     // Account for each landed hit before a follow-up can overkill the target.
-    fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, costs: StrikeCosts) void {
+    fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, input: StrikeCosts) void {
+        var costs = input;
+        const source = input.launch orelse attacker;
+        var wound_chance = source.get(.item_openwounds);
+        var prevent = source.get(.item_preventheal);
+        if (input.launch == null and (input.slot == 4 or input.slot == 5)) for (self.clients.items) |c| {
+            const gear = if (c.player_guid == attacker.unit_id) &c.set_effects else if (c.merc_guid == attacker.unit_id) &c.merc_sets else continue;
+            if (!gear.weapons[0] and gear.weapons[1]) costs.slot = 5;
+            wound_chance -= gear.wound[5 - costs.slot];
+            prevent -= gear.prevent[5 - costs.slot];
+            break;
+        };
         if (costs.trigger_strike and !costs.ranged and victim.isAlive()) self.trigger(ls, attacker, victim, .attack, costs.slot);
         if (!hit.hit or hit.blocked or !victim.isAlive()) return;
         if (costs.trigger_strike) self.trigger(ls, attacker, victim, .strike, costs.slot);
@@ -4341,8 +4377,9 @@ pub const GameInstance = struct {
             const roll: i32 = @intCast(self.combat_seed.pick(100));
             if (roll < chance) self.dimVision(ls, victim, @min(20, 1 + @divTrunc(chance - roll, 5)));
         }
-        if (hit.damage <= 0 and hit.poison_total <= 0) return;
-        if (!costs.ranged and attacker.unit_type == .player) {
+        const damaging = hit.damage > 0 or hit.poison_total > 0;
+        if (!damaging and (wound_chance <= 0 or victim.life() >= victim.get(.maxhp) or victim.get(.hpregen) <= 0 or victim.wound != null or self.tick_count < victim.heal_blocked_until or ls.poison_dots.contains(victim.unit_id))) return;
+        if (damaging and !costs.ranged and attacker.unit_type == .player) {
             for (self.clients.items) |cl| {
                 if (cl.player_guid == attacker.unit_id) {
                     self.wearThrow(cl, costs.slot, costs.impale);
@@ -4363,7 +4400,27 @@ pub const GameInstance = struct {
                 }
             }
         }
-        if (hit.poison_total > 0) ls.poisonSink(self.gpa).apply(victim, credit, hit.poison_total, hit.poison_frames, false);
+        const hand: u8 = if (costs.trigger_strike) costs.slot else 0;
+        if ((attacker.unit_type == .player or attacker.isPet()) and sim.select.isHostileMonster(victim) and (!costs.ranged or costs.trigger_strike) and hit.damage < victim.life()) {
+            if (damaging and prevent > 0 and attacker.unit_type == .player and (victim.class_id < 704 or victim.class_id > 709)) victim.heal_blocked_until = self.tick_count + 120000;
+            if (wound_chance >= 100 or (wound_chance > 0 and sim.combat.rollHit(&self.combat_seed, wound_chance))) {
+                const expires = self.tick_count + 200;
+                if (victim.wound) |*w| {
+                    w.expires = expires;
+                } else {
+                    const level = std.math.clamp(source.get(.level), 1, 99);
+                    const rate = switch (level) {
+                        1...15 => 9 * level + 31,
+                        16...30 => 18 * level - 104,
+                        31...45 => 27 * level - 374,
+                        46...60 => 36 * level - 779,
+                        else => 45 * level - 1319,
+                    };
+                    victim.wound = .{ .owner = credit, .hand = hand, .expires = expires, .rate = if (victim.quest_unique or self.isBoss(victim)) @divTrunc(rate, 2) else rate };
+                }
+            }
+        }
+        if (hit.poison_total > 0) ls.poisonSink(self.gpa).applyFromHand(victim, credit, hit.poison_total, hit.poison_frames, false, hand);
         if (hit.damage <= 0) return;
         victim.last_attacker = credit;
         sim.combat.applyToLife(victim, hit.damage);
@@ -4422,10 +4479,11 @@ pub const GameInstance = struct {
             if (rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue;
             if (!listActive(c.set_effects.masks[if (left) @as(usize, 4) else 5], rs.list)) continue;
             if (rs.stat == 218) hand.stats.add(.maxdamage, -@divTrunc(rs.value * caster.get(.level), 8));
+            if (rs.stat == 248) hand.stats.add(.item_openwounds, -@divTrunc(rs.value * caster.get(.level), 8));
             if (rs.stat == 224) hand.stats.add(.tohit, -@divTrunc(rs.value * caster.get(.level), 2));
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
-                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
+                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .item_openwounds, .item_preventheal, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
                 else => {},
             }
         }
@@ -5457,6 +5515,7 @@ pub const GameInstance = struct {
             self.gi.applyWeaponHit(self.ls, owner, victim, hit, .{
                 .ranged = true,
                 .slot = f.attack_hand,
+                .launch = &hand,
                 .trigger_strike = f.trigger_strike,
                 .life = hand.get(.lifedrainmindam) - owner.get(.lifedrainmindam),
                 .mana = hand.get(.manadrainmindam) - owner.get(.manadrainmindam),
@@ -8038,6 +8097,9 @@ pub const GameInstance = struct {
     // Only the derived contribution is cached. Removing it never rerolls the
     // old equipment and the cache is never serialized into the character.
     const SetEffects = struct {
+        weapons: [2]bool = @splat(false),
+        wound: [2]i32 = @splat(0),
+        prevent: [2]i32 = @splat(0),
         chances: Chances = .{},
         values: [512]i32 = @splat(0),
         states: u32 = 0,
@@ -8054,6 +8116,7 @@ pub const GameInstance = struct {
             switch (rs.stat) {
                 214 => self.values[31] += @divTrunc(rs.value * level, 8),
                 218 => self.values[22] += @divTrunc(rs.value * level, 8),
+                248 => self.values[135] += @divTrunc(rs.value * level, 8),
                 224 => self.values[19] += @divTrunc(rs.value * level, 2),
                 else => {},
             }
@@ -8121,12 +8184,19 @@ pub const GameInstance = struct {
         for (gear, 0..) |slot, index| {
             const it = slot orelse continue;
             const hand: u8 = if ((index == 4 or index == 5) and (if (tables.itemRef(it.drop.code())) |ref| ref.table == .weapons else false)) @intCast(index) else 0;
+            if (hand != 0) result.weapons[hand - 4] = true;
             stats.clearRetainingCapacity();
             self.rolledItemStats(&stats, it);
             for (stats.items) |rs| {
                 if (!listActive(result.masks[index], rs.list)) continue;
                 result.add(rs, level, rs.list != 0);
                 result.chances.include(rs, hand);
+                if (hand != 0) switch (rs.stat) {
+                    117 => result.prevent[hand - 4] += rs.value,
+                    135 => result.wound[hand - 4] += rs.value,
+                    248 => result.wound[hand - 4] += @divTrunc(rs.value * level, 8),
+                    else => {},
+                };
                 if (skills) |book| book.add(player.class_id, rs.stat, rs.layer, rs.value);
             }
         }
@@ -16599,4 +16669,109 @@ test "Armageddon leaves delayed rocks behind and physical damage bypasses fire i
     const after = other.life();
     gi.stepMissiles(&ls);
     try std.testing.expectEqual(after, other.life());
+}
+
+test "weapon wounds keep launch stats, rate and credit across refresh and block regeneration" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 2, testMonster(2, 12, 10, 5000));
+    const victim = ls.units.getPtr(2).?;
+    victim.set(.hpregen, 256);
+    var player = testPlayer(1, 10, 10, 500);
+    player.set(.level, 99);
+    player.set(.item_openwounds, 100);
+    player.set(.item_preventheal, 1);
+    const launch = sim.missile.LaunchStats.capture(&player);
+    player.set(.item_openwounds, 0);
+    player.set(.item_preventheal, 0);
+    var hand = player;
+    launch.restore(&hand);
+    var hit = sim.combat.AttackResult{ .hit = true, .blocked = true, .chance = 100, .ar = 0, .def = 0, .raw_damage = 1, .damage = 1 };
+    const costs = GameInstance.StrikeCosts{ .ranged = true, .slot = 5, .launch = &hand };
+    gi.applyWeaponHit(&ls, &player, victim, hit, costs);
+    try std.testing.expect(victim.wound == null and victim.heal_blocked_until == 0);
+    hit.blocked = false;
+    gi.applyWeaponHit(&ls, &player, victim, hit, costs);
+    try std.testing.expectEqual(3136, victim.wound.?.rate);
+    gi.tick_count = 1;
+    gi.tickWounds(&ls);
+    player.set(.level, 1);
+    player.set(.item_openwounds, 100);
+    gi.applyWeaponHit(&ls, &player, victim, hit, .{});
+    try std.testing.expectEqual(5, victim.wound.?.hand);
+    while (gi.tick_count < 201) {
+        gi.tick_count += 1;
+        gi.tickWounds(&ls);
+        gi.statRegen(&ls, victim);
+    }
+    try std.testing.expect(victim.wound == null);
+    try std.testing.expectEqual(4998 - @divTrunc(3136 * 200, 256), victim.life());
+    gi.tick_count = 120000;
+    gi.statRegen(&ls, victim);
+    try std.testing.expectEqual(4999 - @divTrunc(3136 * 200, 256), victim.life());
+    victim.class_id = 704;
+    victim.quest_unique = true;
+    victim.setLife(3);
+    gi.applyWeaponHit(&ls, &player, victim, hit, costs);
+    try std.testing.expectEqual(1568, victim.wound.?.rate);
+    try std.testing.expectEqual(120000, victim.heal_blocked_until);
+    gi.tick_count += 1;
+    gi.tickWounds(&ls);
+    try std.testing.expect(!victim.isAlive() and victim.wound == null);
+    try std.testing.expectEqual(1, victim.last_attacker);
+    try std.testing.expectEqual(5, victim.killing_hand);
+}
+
+test "poison keeps the killing weapon even for a weaker first frame" {
+    const gpa = std.testing.allocator;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var victim = testMonster(2, 12, 10, 6);
+    const sink = ls.poisonSink(gpa);
+    sink.applyFromHand(&victim, 1, 50, 10, false, 4);
+    const dot = ls.poison_dots.getPtr(2).?;
+    dot.tick(&victim);
+    sink.applyFromHand(&victim, 3, 10, 10, false, 5);
+    ls.poison_dots.getPtr(2).?.tick(&victim);
+    try std.testing.expectEqual(3, victim.last_attacker);
+    try std.testing.expectEqual(5, victim.killing_hand);
+    victim.setLife(5);
+    ls.poison_dots.getPtr(2).?.tick(&victim);
+    try std.testing.expectEqual(1, victim.last_attacker);
+    try std.testing.expectEqual(4, victim.killing_hand);
+}
+
+test "inactive weapons cannot wound and hirelings cannot prevent healing" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .merc_guid = 3, .merc_alive = true };
+    c.set_effects.weapons = .{ true, true };
+    c.set_effects.wound[1] = 100;
+    c.set_effects.prevent[1] = 1;
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    var player = testPlayer(1, 10, 10, 500);
+    player.set(.item_openwounds, 100);
+    player.set(.item_preventheal, 1);
+    var victim = testMonster(2, 12, 10, 500);
+    var merc = testMonster(3, 10, 11, 400);
+    merc.owner_id = 1;
+    merc.set(.item_openwounds, 100);
+    merc.set(.item_preventheal, 1);
+    const hit = sim.combat.AttackResult{ .hit = true, .chance = 100, .ar = 0, .def = 0, .raw_damage = 1, .damage = 1, .poison_total = 20, .poison_frames = 10 };
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{});
+    try std.testing.expect(victim.wound == null and victim.heal_blocked_until == 0);
+    gi.applyWeaponHit(&ls, &merc, &victim, hit, .{});
+    try std.testing.expectEqual(3, victim.wound.?.owner);
+    try std.testing.expectEqual(0, victim.heal_blocked_until);
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .slot = 5 });
+    try std.testing.expectEqual(3, victim.wound.?.owner);
+    try std.testing.expectEqual(120000, victim.heal_blocked_until);
+    try std.testing.expect(ls.poison_dots.contains(2));
 }

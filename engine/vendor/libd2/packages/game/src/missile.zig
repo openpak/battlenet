@@ -207,7 +207,7 @@ pub const LaunchStats = struct {
         .item_stupidity,    .level,                  .strength,               .dexterity,         .tohit,                   .item_tohit_percent, .mindamage,       .maxdamage,
         .item_normaldamage, .item_mindamage_percent, .item_maxdamage_percent, .firemindam,        .firemaxdam,              .lightmindam,        .lightmaxdam,     .magicmindam,
         .magicmaxdam,       .coldmindam,             .coldmaxdam,             .item_deadlystrike, .passive_critical_strike, .lifedrainmindam,    .manadrainmindam, .damagepercent,
-        .poisonmindam,      .poisonmaxdam,           .poisonlength,           .poison_count,
+        .poisonmindam,      .poisonmaxdam,           .poisonlength,           .poison_count,      .item_openwounds,         .item_preventheal,
     };
     values: [keys.len]i32 = @splat(0),
 

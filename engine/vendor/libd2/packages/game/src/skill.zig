@@ -689,6 +689,7 @@ pub fn applyElementalHit(hit: ElementalHit, target: *Unit) void {
 /// (poison-resist-reduced) damage over the skill's ELen. Re-poisoning refreshes rather than stacks
 /// (the host tracks the active poison per unit, like a buff).
 pub const PoisonDot = struct {
+    hand: u8 = 4,
     owner: u32 = 0,
     total: i32 = 0,
     frames: i32 = 0,
@@ -699,7 +700,7 @@ pub const PoisonDot = struct {
     length: i32 = 0,
     progress: i64 = 0,
     fresh: bool = false,
-    first: ?struct { owner: u32, damage: i32 } = null,
+    first: ?struct { owner: u32, damage: i32, hand: u8 = 4 } = null,
 
     pub fn tick(self: *PoisonDot, target: *Unit) void {
         const first = self.first;
@@ -718,7 +719,7 @@ pub const PoisonDot = struct {
         if (dealt > 0 and target.life() > floor) {
             target.setLife(@max(floor, target.life() - dealt));
             target.last_attacker = if (first) |hit| hit.owner else self.owner;
-            if (!target.isAlive()) target.killing_hand = 4;
+            if (!target.isAlive()) target.killing_hand = if (first) |hit| hit.hand else self.hand;
         }
     }
 };
@@ -828,8 +829,12 @@ pub const PoisonSink = struct {
     dots: *std.AutoHashMapUnmanaged(u32, PoisonDot),
 
     pub fn apply(self: PoisonSink, target: *const Unit, owner: u32, total: i32, frames: i32, cloud: bool) void {
+        self.applyFromHand(target, owner, total, frames, cloud, 4);
+    }
+
+    pub fn applyFromHand(self: PoisonSink, target: *const Unit, owner: u32, total: i32, frames: i32, cloud: bool, hand: u8) void {
         if (!target.isAlive() or total <= 0 or frames <= 0) return;
-        var dot = PoisonDot{ .owner = owner, .total = total, .frames = frames, .per_frame = @divTrunc(total, frames), .amount = total, .length = frames, .fresh = !cloud };
+        var dot = PoisonDot{ .owner = owner, .hand = hand, .total = total, .frames = frames, .per_frame = @divTrunc(total, frames), .amount = total, .length = frames, .fresh = !cloud };
         if (self.dots.getPtr(target.unit_id)) |old| {
             if (old.frames > 0) {
                 const len = if (old.length > 0) old.length else old.frames;
@@ -841,7 +846,7 @@ pub const PoisonSink = struct {
                 if (cloud and incoming <= current) return;
                 if (incoming < current) {
                     if (!old.fresh and old.first == null)
-                        old.first = .{ .owner = owner, .damage = dot.per_frame };
+                        old.first = .{ .owner = owner, .hand = hand, .damage = dot.per_frame };
                     return;
                 }
                 dot.progress = @divTrunc(old.progress * frames, len);

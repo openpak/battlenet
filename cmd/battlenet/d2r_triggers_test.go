@@ -60,3 +60,52 @@ func TestTriggeredSkills(t *testing.T) {
 		})
 	}
 }
+
+// Use a single unarmed hit. Boneflesh, Dracul's Grasp and Swordback Hold
+// together guarantee bleeding. The control attacks with no equipment.
+func TestOpenWounds(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		startProgressGame(t, d2rCharacter{Name: "Wounds", Level: 30, Class: 4, Strength: 60, Dexterity: 120, HP: 500, MaxHP: 500, StarterReceived: true})
+		var gear []d2rSavedItem
+		if full {
+			gear = []d2rSavedItem{{Code: "spk", Quality: 7, UniqueID: 99, Container: 1, BodyLoc: 5, ItemLevel: 90, ItemSeed: 55}}
+			gear = append(gear, d2rSavedItem{Code: "plt", Quality: 7, UniqueID: 89, Container: 1, BodyLoc: 3, ItemLevel: 90, ItemSeed: 55}, d2rSavedItem{Code: "uvg", Quality: 7, UniqueID: 366, Container: 1, BodyLoc: 10, ItemLevel: 90, ItemSeed: 55})
+		}
+		if !engineLoadState(555, 1, gear, nil) {
+			t.Fatal("load")
+		}
+		engineTickAll(555)
+		engineClientWarp(555, 1, 2)
+		var target uint32
+		for i := 0; i < 20 && target == 0; i++ {
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, uint16(readBitsLE(b, 56, 16))+1, uint16(readBitsLE(b, 72, 16)))
+				break
+			}
+		}
+		if target == 0 {
+			t.Fatal("missing target")
+		}
+		engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{6, 1, 0, 0, 0}, target))
+		kill := 0
+		for i := 1; i <= 12; i++ {
+			engineTickAll(555)
+			snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok {
+				t.Fatal("snapshot")
+			}
+			if snap.XP > 0 {
+				kill = i
+				break
+			}
+		}
+		t.Logf("full=%v kill=%d", full, kill)
+		if full && kill < 2 || !full && kill != 0 {
+			t.Errorf("unexpected kill frame %d", kill)
+		}
+	}
+}

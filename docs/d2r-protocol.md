@@ -2020,6 +2020,25 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Weapon damage over time in v0.18.59
+
+[Open Wounds](https://d2runewizard.com/articles/mechanics/open-wounds)
+uses stat 135 plus stat 248 scaled by attacker level in eighths. Exclude
+the inactive weapon and snapshot projectile stats on launch. A successful
+roll starts a 200-frame window. Accumulate damage in 1/256 HP units on
+the following 199 frames. Halve the rate for flagged unique monsters and
+bosses. Refreshing extends expiry while retaining the original rate,
+fraction, owner and weapon hand. Poison runs independently. Both damage
+sources retain the killing hand for stat 196, including the first frame
+of a weaker poison hit.
+
+[Prevent Monster Heal](https://www.theamazonbasin.com/wiki/index.php/Prevent_Monster_Heal)
+uses stat 117 on damaging player weapon hits. Suppress natural regeneration
+for 120,000 frames except on monster classes 704 through 709. Hirelings
+can inflict wounds. Death clears both effects. The effects apply to
+hostile monsters only. The server drains queued kill and level casts
+after the corpse pass before releasing levels.
+
 ### Caster storms and combat rolls in v0.18.58
 
 Thunder Storm, Armageddon and Hurricane run on separate per-character
@@ -2212,7 +2231,7 @@ See [Chance to Cast](https://www.theamazonbasin.com/wiki/index.php/Chance_to_Cas
 | Stat | Event | Server condition |
 | --- | --- | --- |
 | 195 | [On Attack](https://www.theamazonbasin.com/wiki/index.php/On_Attack) | Melee attempt before hit and block checks |
-| 196 | [Kill](https://www.theamazonbasin.com/wiki/index.php/When_You_Kill_an_Enemy) | First corpse pass following lethal weapon or poison damage |
+| 196 | [Kill](https://www.theamazonbasin.com/wiki/index.php/When_You_Kill_an_Enemy) | First corpse pass following lethal weapon, wound or poison damage |
 | 197 | Death | First dead frame before removing equipment |
 | 198 | Strike | Unblocked weapon hit, including projectile impact |
 | 199 | Level | Each awarded player level |

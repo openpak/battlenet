@@ -238,6 +238,8 @@ pub const Unit = struct {
     last_attacker: u32 = NO_OWNER,
     // A nonzero slot distinguishes weapon and poison kills from direct spell damage.
     killing_hand: u8 = 0,
+    heal_blocked_until: u64 = 0,
+    wound: ?struct { owner: u32, hand: u8, rate: i32, expires: u64, fraction: i32 = 0 } = null,
     quest_unique: bool = false,
     raven_attacks: ?i32 = null,
     // These are temporary allegiances, separate from permanent pet ownership.
@@ -304,7 +306,12 @@ pub const Unit = struct {
     }
 
     pub fn setLife(self: *Unit, v: i32) void {
-        if (v > 0) self.killing_hand = 0;
+        if (v > 0) {
+            self.killing_hand = 0;
+        } else {
+            self.wound = null;
+            self.heal_blocked_until = 0;
+        }
         self.stats.set(.hitpoints, v);
     }
 
