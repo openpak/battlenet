@@ -2020,6 +2020,35 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### First multiplayer frame in v0.18.60
+
+The 25 Hz engine records visibility as it emits each delta. A tick between
+adding a client and registering its connection could therefore consume the
+only copy of an inventory or unit update. Hold the engine tick gate from
+AddClient through LoadState, initial room selection, character packet
+construction and publication in both world maps. The gate excludes ticks
+during this interval. Socket writes and client load confirmation happen
+outside it. Flush queued deltas after the initial UPD burst.
+
+Check the game ID on GameCreated and both game and connection IDs on
+ClientJoined. Require a nonzero player GUID, a complete seven-byte record
+per room and an exact trailing burst length. Remove the requested client
+if the engine reports a malformed successful join.
+
+A host warp may emit LevelRooms before a guest’s LoadState reply. Queue
+these transitions alongside those collected during other synchronous
+requests. The tick delivers the full sequence once, in arrival order,
+before unit updates. This avoids applying an older transition after the
+player has already returned to town. These checks cover engine replies
+after admission. The opening heartbeat still lacks a verified account ID.
+
+When a player crosses a seamless outdoor border, remove the old area's
+peer units on both sides and send AssignPlayer with alignment to both
+sides of the new area. Skip players still loading. Room changes, peer
+positions and the associated outbound packets share the world lock so
+movement cannot overtake the room it needs. Socket writers drain the
+queues independently.
+
 ### Weapon damage over time in v0.18.59
 
 [Open Wounds](https://d2runewizard.com/articles/mechanics/open-wounds)

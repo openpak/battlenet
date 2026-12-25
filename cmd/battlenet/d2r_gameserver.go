@@ -135,19 +135,6 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	}
 	defer player.leave()
 
-	flags := make([]byte, 8)
-	flags[0] = 0x01
-	flags[1] = join.difficulty
-	gameFlags := uint32(d2gsFlagBase)
-	if join.edition >= 2 {
-		gameFlags |= d2gsFlagExpansion
-	}
-	if join.difficulty > 0 {
-		gameFlags |= uint32(join.difficulty) << 11
-	}
-	binary.LittleEndian.PutUint32(flags[2:6], gameFlags)
-	flags[6] = join.edition
-	flags[7] = join.ladder
 	burstSent := false
 	waitingForActivity := true
 
@@ -203,12 +190,13 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			if !burstSent {
 				burstSent = true
 				if engJoin != nil {
-					join.load.sendBurst(player, engineJoinBurst(player, engJoin, flags))
+					join.load.sendBurst(player, engJoin.initialUPD)
+					engJoin.initialUPD = nil
 					player.enterTown()
 					log.Printf("D2GS %s: engine join burst sent (player %d, class %d, edition %d, game %d, seed %#x, act %d, area %d, rooms %d)",
 						remote, player.id, join.class, join.edition, join.gameID, engJoin.Seed, engJoin.Act, engJoin.LevelID, len(engJoin.Rooms))
 				} else {
-					join.load.sendBurst(player, append(joinBurst(player.id, join.class, player.name, player.char, flags), assignNPCs()...))
+					join.load.sendBurst(player, append(joinBurst(player.id, join.class, player.name, player.char, join.flags()), assignNPCs()...))
 					player.enterTown()
 					log.Printf("D2GS %s: join burst sent (player %d, class %d, edition %d, game %d, seed %#x, area %d)",
 						remote, player.id, join.class, join.edition, join.gameID, townSeed, townArea)
@@ -495,6 +483,23 @@ func (l *joinLoad) abort() {
 	if len(pendingJoins) > 0 {
 		wakeJoinLocked(pendingJoins[0])
 	}
+}
+
+func (join pendingJoin) flags() []byte {
+	flags := make([]byte, 8)
+	flags[0] = 0x01
+	flags[1] = join.difficulty
+	gameFlags := uint32(d2gsFlagBase)
+	if join.edition >= 2 {
+		gameFlags |= d2gsFlagExpansion
+	}
+	if join.difficulty > 0 {
+		gameFlags |= uint32(join.difficulty) << 11
+	}
+	binary.LittleEndian.PutUint32(flags[2:6], gameFlags)
+	flags[6] = join.edition
+	flags[7] = join.ladder
+	return flags
 }
 
 func newPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) pendingJoin {

@@ -789,3 +789,135 @@ func TestEngineStalledHandshake(t *testing.T) {
 		t.Fatalf("unexpected timeout: %s", elapsed)
 	}
 }
+
+// A fire-and-forget warp can leave a room event in the pipe while a
+// different character restores equipment. Preserve wire order across both
+// synchronous replies and deliver each transition on just one tick.
+func TestJoinRoomOrdering(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Host", Level: 10, StarterReceived: true})
+	if _, ok := engineAddClient(555, 2, d2rCharacter{Name: "Guest", Level: 10, StarterReceived: true}); !ok {
+		t.Fatal("guest")
+	}
+	engineClientWarp(555, 1, 2)
+	if _, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok {
+		t.Fatal("host snapshot")
+	}
+	engineClientWarp(555, 1, 1)
+	if !engineLoadState(555, 2, nil, nil) {
+		t.Fatal("guest state")
+	}
+	_, rooms, _ := engineTickAll(0)
+	if len(rooms) != 2 || rooms[0].ConnID != 1 || rooms[1].ConnID != 1 || rooms[0].LevelID != 2 || rooms[1].LevelID != 1 {
+		for _, r := range rooms {
+			t.Logf("conn=%d level=%d", r.ConnID, r.LevelID)
+		}
+		t.Fatalf("got %d transitions, want host levels 2 then 1", len(rooms))
+	}
+	if _, extra, _ := engineTickAll(0); len(extra) != 0 {
+		t.Fatal("replayed transition")
+	}
+}
+
+func TestJoinEnvelope(t *testing.T) {
+	rep := make([]byte, 38)
+	rep[0], rep[4], rep[8], rep[23], rep[32] = 11, 12, 13, 1, 2
+	if r, ok := parseEngineJoin(11, 12, rep, nil); !ok || r.PlayerGUID != 13 || len(r.Rooms) != 1 || len(r.Burst114d) != 2 {
+		t.Fatal("valid join")
+	}
+	for _, offset := range []int{0, 4, 8, 23, 32} {
+		bad := bytes.Clone(rep)
+		if offset == 8 {
+			bad[offset] = 0
+		} else {
+			bad[offset]++
+		}
+		if _, ok := parseEngineJoin(11, 12, bad, nil); ok {
+			t.Errorf("accepted corrupt field %d", offset)
+		}
+	}
+	for i := range rep {
+		if _, ok := parseEngineJoin(11, 12, rep[:i], nil); ok {
+			t.Fatalf("accepted %d bytes", i)
+		}
+	}
+	if _, ok := parseEngineJoin(11, 12, append(rep, 0), nil); ok {
+		t.Fatal("trailing bytes")
+	}
+}
+
+func TestJoinInitialVisibility(t *testing.T) {
+	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
+	if dir == "" {
+		t.Skip("requires engine tables")
+	}
+	t.Setenv("BATTLENET_CHARACTER_STORE", filepath.Join(t.TempDir(), "chars.json"))
+	resetCharacters()
+	defer resetCharacters()
+	proc := &d2EngineProc{binPath: resolveEngineBin(), dataDir: dir}
+	prev := d2Engine
+	d2Engine = proc
+	defer func() { proc.close(); d2Engine = prev }()
+	const game = 4423
+	connect := func(name string) (*gsPlayer, *engineJoinResult, bool) {
+		hero, _ := addCharacter(name, d2rCharacter{Name: name, Level: 12, StarterReceived: true, Items: []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 4}}})
+		server, client := net.Pipe()
+		t.Cleanup(func() { server.Close(); client.Close() })
+		return joinWorld(newPendingJoin(name, hero.ID, game, 0), server)
+	}
+	host, _, ok := connect("Host")
+	if !ok {
+		t.Fatal("host")
+	}
+	defer host.leave()
+	// Keep ticking the existing world while a second player loads. The
+	// first inventory update is a delta that the engine won't repeat.
+	stop, done := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	missing := false
+	items := map[uint32]int{}
+	tick := func() {
+		packets, _, _ := engineTickAll(game)
+		for _, pkt := range packets {
+			if lookupWorldPlayer(game, pkt.ConnID) == nil {
+				missing = true
+				continue
+			}
+			for raw := pkt.Raw114d; len(raw) > 0; {
+				size := s2cPacketLen114d(raw)
+				if size <= 0 || size > len(raw) {
+					break
+				}
+				if raw[0] == 0x9d {
+					items[pkt.ConnID]++
+				}
+				raw = raw[size:]
+			}
+			dispatchEngineS2C(pkt)
+		}
+	}
+	go func() {
+		defer close(done)
+		tick()
+		close(started)
+		for range 100 {
+			select {
+			case <-stop:
+				return
+			default:
+				tick()
+			}
+		}
+	}()
+	<-started
+	guest, res, ok := connect("Guest")
+	close(stop)
+	<-done
+	if !ok {
+		t.Fatal("guest")
+	}
+	defer guest.leave()
+	tick()
+	if missing || len(res.initialUPD) == 0 || len(guest.activeRooms) == 0 || len(guest.pendingEngine) == 0 || items[guest.connID] == 0 {
+		t.Fatalf("unregistered=%t burst=%d rooms=%d pending=%d items=%d", missing, len(res.initialUPD), len(guest.activeRooms), len(guest.pendingEngine), items[guest.connID])
+	}
+}

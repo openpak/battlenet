@@ -244,3 +244,45 @@ func TestRebuiltWorldRejectsLateEvents(t *testing.T) {
 		t.Fatal("current session event lost")
 	}
 }
+
+func TestOutdoorPeerTransition(t *testing.T) {
+	w := &gsWorld{gameID: 9902, players: map[uint32]*gsPlayer{}, byConn: map[uint32]*gsPlayer{}}
+	room := engineRoom{TileX: 100, TileY: 100, Area: 2, TileW: 8, TileH: 8}
+	add := func(id uint32, level uint16) *gsPlayer {
+		p := &gsPlayer{id: id, connID: id, world: w, out: make(chan []byte, 4), levelID: level, x: 501, y: 502, ready: true, knownRooms: map[engineRoom]bool{room: true}, activeRooms: map[engineRoom]bool{room: true}}
+		w.players[id], w.byConn[id] = p, p
+		return p
+	}
+	mover, old, next, loading := add(1, 1), add(2, 1), add(3, 2), add(4, 2)
+	loading.ready = false
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	dest := engineLevelRooms{GameID: w.gameID, ConnID: mover.connID, LevelID: 2, X: 503, Y: 502, Rooms: []engineRoom{room}}
+	dispatchEngineLevelRooms(dest)
+	if len(old.out) != 1 || len(next.out) != 1 || len(mover.out) != 1 || len(loading.out) != 0 {
+		t.Fatal("incorrect peer set")
+	}
+	if b := <-old.out; len(b) != 6 || b[0] != 10 || binary.LittleEndian.Uint32(b[2:]) != mover.id {
+		t.Fatalf("departure %x", b)
+	}
+	if b := <-next.out; len(b) != 83 || b[0] != 0x59 || b[71] != 0xa8 || binary.LittleEndian.Uint32(b[1:]) != mover.id || binary.LittleEndian.Uint16(b[67:]) != dest.X {
+		t.Fatalf("arrival %x", b)
+	}
+	b := <-mover.out
+	if len(b) != 89 {
+		t.Fatalf("peer changes %x", b)
+	}
+	remove, assign := b[:6], b[6:]
+	if b[0] == 0x59 {
+		assign, remove = b[:83], b[83:]
+	}
+	if remove[0] != 10 || binary.LittleEndian.Uint32(remove[2:]) != old.id || assign[0] != 0x59 || binary.LittleEndian.Uint32(assign[1:]) != next.id || assign[71] != 0xa8 {
+		t.Fatalf("local units %x", b)
+	}
+	dispatchEngineLevelRooms(dest)
+	if len(old.out)+len(next.out)+len(mover.out)+len(loading.out) != 0 {
+		t.Fatal("duplicate peer changes")
+	}
+}

@@ -216,6 +216,8 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		useEng := w.engineBacked
 		worldsMu.Unlock()
 		if useEng {
+			d2Engine.tickGate.RLock()
+			defer d2Engine.tickGate.RUnlock()
 			res, ok := engineAddClient(w.gameID, connID, c)
 			if !ok || !engineLoadState(w.gameID, connID, c.Items, c.Merc) {
 				if ok {
@@ -263,9 +265,9 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		p.levelID = engJoin.LevelID
 		p.x = engJoin.X
 		p.y = engJoin.Y
-		for _, rm := range engJoin.Rooms {
-			p.knownRooms[rm] = true
-		}
+		// Build the initial room window and character snapshot before
+		// publishing byConn. Later movement must not reset that window.
+		engJoin.initialUPD = engineJoinBurst(p, engJoin, join.flags())
 	}
 
 	worldsMu.Lock()
@@ -893,9 +895,8 @@ func (p *gsPlayer) ensureRoomForSubtileLocked(x, y uint16) ([]byte, bool) {
 
 // selectInitialRooms returns the rooms within roomAddRadiusTiles of (px, py)
 // for engineJoinBurst and records them in p.activeRooms.
+// Only called before this player is visible to the ticker.
 func (p *gsPlayer) selectInitialRooms(rooms []engineRoom, px, py uint16) []engineRoom {
-	worldsMu.Lock()
-	defer worldsMu.Unlock()
 	clear(p.activeRooms)
 	var picked []engineRoom
 	for _, rm := range rooms {
@@ -948,6 +949,7 @@ func (p *gsPlayer) syncRoomWindowLocked(px, py uint16) []byte {
 func (p *gsPlayer) syncRoomWindow(px, py uint16) {
 	worldsMu.Lock()
 	diff := p.syncRoomWindowLocked(px, py)
+	p.sendOrQueueEngineLocked(diff)
 	active := len(p.activeRooms)
 	worldsMu.Unlock()
 	if len(diff) > 0 {
@@ -960,7 +962,6 @@ func (p *gsPlayer) syncRoomWindow(px, py uint16) {
 			}
 		}
 		log.Printf("D2GS: room window player=%d pos=(%d,%d) +%d -%d active=%d", p.id, px, py, adds, rems, active)
-		p.sendOrQueueEngine(diff)
 	}
 }
 
@@ -999,11 +1000,13 @@ func isOutdoorLevel(levelID uint16) bool {
 // dispatchEngineLevelRooms streams LoadAct + windowed 0x08/0x07 room diffs +
 // ReassignPlayer when a player transitions to a new area or act in d2engine.
 func dispatchEngineLevelRooms(lr engineLevelRooms) {
-	p := lookupWorldPlayer(lr.GameID, lr.ConnID)
-	if p == nil {
+	worldsMu.Lock()
+	w := worlds[lr.GameID]
+	if w == nil || w.byConn[lr.ConnID] == nil {
+		worldsMu.Unlock()
 		return
 	}
-	worldsMu.Lock()
+	p := w.byConn[lr.ConnID]
 	prevAct := p.act
 	prevLevelID := p.levelID
 	prevX, prevY := p.x, p.y
@@ -1100,24 +1103,6 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	activeCount := len(p.activeRooms)
 	c := p.char
-	var peersOnLevel, peersOnPrevLevel []*gsPlayer
-	if (fullReload || sameActWarp) && p.world != nil {
-		for _, o := range p.world.players {
-			if o == p || !o.ready {
-				continue
-			}
-			if o.levelID == lr.LevelID {
-				peersOnLevel = append(peersOnLevel, o)
-			} else if o.levelID == prevLevelID && prevLevelID != lr.LevelID {
-				peersOnPrevLevel = append(peersOnPrevLevel, o)
-			}
-		}
-	}
-	worldsMu.Unlock()
-
-	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d->%d reload=%v warp=%v active=%d add=%d rem=%d pos=(%d,%d)",
-		p.id, prevAct, lr.Act, prevLevelID, lr.LevelID, fullReload, sameActWarp, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
-
 	var out []byte
 	if fullReload {
 		actPkt := make([]byte, 12)
@@ -1145,10 +1130,6 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		out = append(out, buildQuestAvailability5E()...)
 		out = append(out, 0x04) // LoadDone
 		out = append(out, pong(nil)...)
-		for _, o := range peersOnLevel {
-			out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
-			out = append(out, buildPlayerAlignmentA8(o.id)...)
-		}
 	} else if sameActWarp {
 		// Add destination rooms first so pRoom1 exists for S2C 0x15, then
 		// reassign local player (flag=1), then unload previous level's rooms.
@@ -1160,40 +1141,44 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		out = append(out, playerReassign(p.id, lr.X, lr.Y)...)
 		out = append(out, remBuf...)
 		out = append(out, buildCharacterStats(c)...)
-		for _, o := range peersOnLevel {
-			out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
-			out = append(out, buildPlayerAlignmentA8(o.id)...)
-		}
 	} else {
 		out = append(out, addBuf...)
 		out = append(out, remBuf...)
 	}
-	p.sendOrQueueEngine(out)
-	if fullReload || sameActWarp {
-		for _, o := range peersOnLevel {
-			o.send(append(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y), buildPlayerAlignmentA8(p.id)...))
-		}
-		if len(peersOnPrevLevel) > 0 {
-			rem := []byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)}
-			for _, o := range peersOnPrevLevel {
-				o.send(rem)
+	// A seamless border changes the recipients of movement just like a
+	// portal. Publish both sides while positions and membership are stable.
+	if p.ready && (fullReload || sameActWarp || prevLevelID != lr.LevelID) {
+		for _, o := range w.players {
+			if o == p || !o.ready {
+				continue
+			}
+			if o.levelID == lr.LevelID {
+				out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
+				out = append(out, buildPlayerAlignmentA8(o.id)...)
+				o.send(append(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y), buildPlayerAlignmentA8(p.id)...))
+			} else if o.levelID == prevLevelID {
+				o.send(binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, p.id))
+				if !fullReload {
+					out = append(out, binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, o.id)...)
+				}
 			}
 		}
 	}
+	p.sendOrQueueEngineLocked(out)
+	worldsMu.Unlock()
+	log.Printf("D2GS: level rooms player=%d act=%d->%d area=%d->%d reload=%v warp=%v active=%d add=%d rem=%d pos=(%d,%d)",
+		p.id, prevAct, lr.Act, prevLevelID, lr.LevelID, fullReload, sameActWarp, activeCount, len(addBuf)/6, len(remBuf)/6, lr.X, lr.Y)
 }
 
-func (p *gsPlayer) sendOrQueueEngine(b []byte) {
+// Call with worldsMu held. send only enqueues and never waits on the writer.
+func (p *gsPlayer) sendOrQueueEngineLocked(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	worldsMu.Lock()
-	ready := p.ready
-	if !ready {
-		p.pendingEngine = append(p.pendingEngine, b)
-	}
-	worldsMu.Unlock()
-	if ready {
+	if p.ready {
 		p.send(b)
+	} else {
+		p.pendingEngine = append(p.pendingEngine, b)
 	}
 }
 
@@ -1333,6 +1318,7 @@ func dispatchEngineS2C(msg engineS2C) {
 		}
 		off += n
 	}
+	p.sendOrQueueEngineLocked(upd)
 	worldsMu.Unlock()
 	if fallen {
 		// Confirm zero life against the full engine stat, independent of wire packing.
@@ -1348,9 +1334,6 @@ func dispatchEngineS2C(msg engineS2C) {
 	}
 	if addedRooms > 0 || droppedUnits > 0 {
 		log.Printf("D2GS: room guard player=%d auto_added=%d dropped_oob=%d", p.id, addedRooms, droppedUnits)
-	}
-	if len(upd) > 0 {
-		p.sendOrQueueEngine(upd)
 	}
 }
 
