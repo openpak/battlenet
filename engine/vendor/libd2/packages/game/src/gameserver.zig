@@ -251,6 +251,7 @@ pub const Client = struct {
     light_phase: u8 = 255,
     pickup_target: u32 = 0,
     pickup_until: u64 = 0,
+    pickup_completed: bool = false,
     stages: [48]u8 = @splat(0),
     pending_quests: u64 = 0,
     completed_turnins: u64 = 0,
@@ -1329,7 +1330,7 @@ pub const GameInstance = struct {
             if (c.pickup_target != 0) {
                 const target = c.pickup_target;
                 c.pickup_target = 0;
-                if (self.tick_count < c.pickup_until) self.pickUpItem(c, zone, .{ .guid = target, .unit_type = 4 });
+                if (self.tick_count < c.pickup_until) self.pickUpAndNotify(c, zone, target, PICKUP_RANGE);
                 if (c.pickup_target == 0) _ = zone.targets.remove(c.player_guid);
             }
             if (c.corpse_id != 0 and c.corpse_level == c.level_id and @abs(player.x - c.corpse_x) <= 4 and @abs(player.y - c.corpse_y) <= 4 and zone.hasLineOfSight(player.x, player.y, c.corpse_x, c.corpse_y)) self.recoverGear(c, player);
@@ -2581,6 +2582,14 @@ pub const GameInstance = struct {
     fn pickUpItem(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem) void {
         self.pickUpWithin(c, ls, cmd, PICKUP_RANGE);
     }
+    // A walk or Telekinesis can complete outside the direct pickup command.
+    // Only successful transfers remove a pile, including gold and tome refills.
+    fn pickUpAndNotify(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, reach: i32) void {
+        const before = ls.ground_items.items.len;
+        self.pickUpWithin(c, ls, .{ .guid = guid, .unit_type = 4 }, reach);
+        if (ls.ground_items.items.len < before) c.pickup_completed = true;
+    }
+
     fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const idx = for (ls.ground_items.items, 0..) |*gi, i| {
@@ -2589,7 +2598,7 @@ pub const GameInstance = struct {
         const gi = ls.ground_items.items[idx];
         if (std.mem.eql(u8, gi.code[0..3], "box") and c.hasCube()) return;
 
-        // Adjacency: engine requires distance < 5 (reject at >= 5).
+        // Beyond the controller reach, ordinary pickup queues a walk.
         const dx = player.x - gi.x;
         const dy = player.y - gi.y;
         const dist = @as(i64, dx) * dx + @as(i64, dy) * dy;
@@ -3571,7 +3580,7 @@ pub const GameInstance = struct {
                         if (it.guid != target.guid) continue;
                         const code = std.mem.sliceTo(&it.code, 0);
                         if (it.is_gold or self.telekinesisPickup(code))
-                            self.pickUpWithin(c, ls, .{ .guid = target.guid, .unit_type = 4 }, 25);
+                            self.pickUpAndNotify(c, ls, target.guid, 25);
                         break;
                     }
                 }

@@ -56,14 +56,13 @@ func loadCharactersDB(path string) error {
 			if charNext == 0 {
 				charNext = 1
 			}
-			if err := saveCharactersDB(ctx); err != nil {
+			if err := importCharactersDB(ctx); err != nil {
 				return err
 			}
 			log.Printf("CHARACTERS: imported %d owned and %d unowned character(s) from %s into Postgres", countCharactersLocked(), len(charUnowned), path)
 		} else if !errors.Is(rerr, os.ErrNotExist) {
 			return rerr
-		}
-		if _, err := p.Exec(ctx, `INSERT INTO d2r_char_state (key, value) VALUES ('json_imported', 'yes') ON CONFLICT DO NOTHING`); err != nil {
+		} else if _, err := p.Exec(ctx, `INSERT INTO d2r_char_state (key, value) VALUES ('json_imported', 'yes') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 	}
@@ -99,6 +98,12 @@ func loadCharactersDB(path string) error {
 			charNext = n
 		}
 	}
+	// Unassigned legacy rows also occupy IDs.
+	for _, c := range charUnowned {
+		if c.ID >= charNext {
+			charNext = c.ID + 1
+		}
+	}
 	// next_id never falls below the highest stored id.
 	for _, r := range charRosters {
 		for _, c := range r {
@@ -110,17 +115,13 @@ func loadCharactersDB(path string) error {
 	return nil
 }
 
-// saveCharactersDB replaces the stored rosters with the in-memory ones in one transaction.
-// Call with charMu held.
-func saveCharactersDB(ctx context.Context) error {
+// Only the one-time file import writes an entire roster. Never clear live rows.
+func importCharactersDB(ctx context.Context) error {
 	tx, err := rewardsDB.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `DELETE FROM d2r_characters`); err != nil {
-		return err
-	}
 	ins := func(subj string, c d2rCharacter) error {
 		raw, err := json.Marshal(c)
 		if err != nil {
@@ -141,9 +142,57 @@ func saveCharactersDB(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := tx.Exec(ctx, `INSERT INTO d2r_char_state (key,value) VALUES ('json_imported','yes') ON CONFLICT DO NOTHING`); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO d2r_char_state (key, value) VALUES ('next_id', $1)
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, strconv.FormatUint(charNext, 10)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// Character creation and the durable ID counter must advance together.
+func insertCharacterDB(subject string, c d2rCharacter) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	tx, err := rewardsDB.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `INSERT INTO d2r_characters (id, subject, data) VALUES ($1,$2,$3)`, int64(c.ID), subject, string(raw)); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO d2r_char_state (key,value) VALUES ('next_id',$1)
+	ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, strconv.FormatUint(c.ID+1, 10)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// Checkpoints cannot create characters or transfer ownership. Call with charMu held.
+func saveCharacterLocked(subject string, c d2rCharacter) bool {
+	if rewardsDB == nil {
+		return saveCharactersLocked()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := json.Marshal(c)
+	if err == nil {
+		tag, execErr := rewardsDB.pool.Exec(ctx, `UPDATE d2r_characters SET data=$3, updated_at=now() WHERE id=$1 AND subject=$2`, int64(c.ID), subject, string(raw))
+		if execErr == nil && tag.RowsAffected() == 1 {
+			return true
+		}
+		err = execErr
+		if err == nil {
+			err = pgx.ErrNoRows
+		}
+	}
+	log.Printf("CHARACTERS: checkpoint id=%d failed: %v", c.ID, err)
+	return false
 }

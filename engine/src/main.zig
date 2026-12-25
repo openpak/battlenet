@@ -102,6 +102,7 @@ const EVENT_MONSTER_KILL: u8 = 1;
 const EVENT_BOSS_KILL: u8 = 2;
 const EVENT_LEVEL_UP: u8 = 3;
 const EVENT_ACT_CLEAR: u8 = 4;
+const EVENT_PICKUP: u8 = 7;
 
 fn logErr(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
@@ -307,6 +308,10 @@ fn tickHosted(hg: *HostedGame) void {
     var clients = hg.clients.valueIterator();
     while (clients.next()) |hc| {
         const c = hc.client;
+        if (c.pickup_completed) {
+            c.pickup_completed = false;
+            emitEvent(hg.game_id, hc.conn_id, EVENT_PICKUP, 0, 0);
+        }
         while (c.dirty_stages != 0) {
             const slot: u6 = @intCast(@ctz(c.dirty_stages));
             c.dirty_stages &= c.dirty_stages - 1;

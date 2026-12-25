@@ -211,3 +211,36 @@ func TestDispatchEngineLevelRoomsSameActWarp(t *testing.T) {
 		t.Fatalf("expected 0x08 RemoveRoom(area=35) after 0x15, got %x", r08)
 	}
 }
+
+func TestRebuiltWorldRejectsLateEvents(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	defer resetCharacters()
+	before := d2Engine
+	d2Engine = nil
+	defer func() { d2Engine = before }()
+	connect := func(subject string) *gsPlayer {
+		t.Helper()
+		hero, _ := addCharacter(subject, d2rCharacter{Name: subject})
+		server, client := net.Pipe()
+		t.Cleanup(func() { server.Close(); client.Close() })
+		p, _, ok := joinWorld(newPendingJoin(subject, hero.ID, 4422, 0), server)
+		if !ok {
+			t.Fatal("join failed")
+		}
+		return p
+	}
+	previous := connect("Previous")
+	previous.leave()
+	current := connect("Current")
+	defer current.leave()
+	dispatchEngineEvent(engineEvent{GameID: 4422, ConnID: previous.connID, Kind: engEventActClear, Arg1: 1})
+	c, ok := findCharacter(current.subject, current.charID)
+	if !ok || c.Progression != 0 || c.Quests[12] != 0 || lookupWorldPlayer(4422, previous.connID) != nil {
+		t.Fatal("old session event reached a new player")
+	}
+	dispatchEngineEvent(engineEvent{GameID: 4422, ConnID: current.connID, Kind: engEventActClear, Arg1: 1})
+	if c, ok := findCharacter(current.subject, current.charID); !ok || c.Progression != 1 || c.Quests[12] != 1 {
+		t.Fatal("current session event lost")
+	}
+}

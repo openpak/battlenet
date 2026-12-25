@@ -246,9 +246,8 @@ func actForLevel(levelID uint16) byte {
 // Character IDs stay unique across the box (one counter) because GameJoin
 // names a character by ID alone.
 //
-// ponytail: one JSON file, rewritten whole on each change. A roster is a
-// handful of entries written once per character creation; reach for a real
-// store when something writes it per-frame.
+// PostgreSQL updates are scoped to one owner and character. The local
+// file store replaces one JSON document containing all rosters.
 var (
 	charMu      sync.Mutex
 	charRosters        = map[string][]d2rCharacter{} // battlenet subject -> roster
@@ -327,10 +326,20 @@ func charRosterLegacyOwnerLocked() {
 		return
 	}
 	if owner := strings.TrimSpace(os.Getenv("BATTLENET_CHARACTER_LEGACY_OWNER")); owner != "" {
+		if rewardsDB != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := rewardsDB.pool.Exec(ctx, `UPDATE d2r_characters SET subject=$1, updated_at=now() WHERE subject=''`, owner); err != nil {
+				log.Printf("CHARACTERS: assigning legacy characters: %v", err)
+				return
+			}
+		}
 		charRosters[owner] = append(charRosters[owner], charUnowned...)
 		log.Printf("CHARACTERS: assigned %d legacy character(s) to BATTLENET_CHARACTER_LEGACY_OWNER", len(charUnowned))
 		charUnowned = nil
-		saveCharactersLocked()
+		if rewardsDB == nil {
+			saveCharactersLocked()
+		}
 	} else {
 		log.Printf("CHARACTERS: %d legacy character(s) from the shared roster have no owner and are served to nobody; set BATTLENET_CHARACTER_LEGACY_OWNER to the owner's battlenet subject to restore them", len(charUnowned))
 	}
@@ -348,35 +357,28 @@ func countCharactersLocked() int {
 // saveCharactersLocked writes the rosters. Call with charMu held. Writes to a
 // temporary file and renames, so a crash mid-write cannot leave a half-written
 // store in place of a good one.
-func saveCharactersLocked() {
-	if rewardsDB != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := saveCharactersDB(ctx); err != nil {
-			log.Printf("CHARACTERS: saving to Postgres: %v", err)
-		}
-		return
-	}
+func saveCharactersLocked() bool {
 	path := charStorePath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		log.Printf("CHARACTERS: creating %s: %v", filepath.Dir(path), err)
-		return
+		return false
 	}
 	blob, err := json.Marshal(charStore{Next: charNext, Characters: charUnowned, Accounts: charRosters})
 	if err != nil {
 		log.Printf("CHARACTERS: encoding rosters: %v", err)
-		return
+		return false
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
 		log.Printf("CHARACTERS: writing %s: %v", tmp, err)
-		return
+		return false
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		log.Printf("CHARACTERS: renaming onto %s: %v", path, err)
-		return
+		return false
 	}
 	log.Printf("CHARACTERS: saved %d character(s) in %d account roster(s) to %s", countCharactersLocked(), len(charRosters), path)
+	return true
 }
 
 // accountCharacters returns a copy of one account's roster.
@@ -400,9 +402,20 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 		c.NSAID = subjectNSAIDs[subject]
 	}
 	c = c.withDefaults()
+	if rewardsDB != nil {
+		if err := insertCharacterDB(subject, c); err != nil {
+			log.Printf("CHARACTERS: create id=%d failed: %v", c.ID, err)
+			return d2rCharacter{}, len(charRosters[subject])
+		}
+	}
 	charNext++
-	charRosters[subject] = append(charRosters[subject], c)
-	saveCharactersLocked()
+	old := charRosters[subject]
+	charRosters[subject] = append(old, c)
+	if rewardsDB == nil && !saveCharactersLocked() {
+		charNext--
+		charRosters[subject] = old
+		return d2rCharacter{}, len(old)
+	}
 	return c, len(charRosters[subject])
 }
 
@@ -427,12 +440,16 @@ func recordSubjectNSAID(subject, idToken string) {
 	changed := false
 	for i := range roster {
 		if roster[i].NSAID != nsaID {
+			old := roster[i].NSAID
 			roster[i].NSAID = nsaID
+			if rewardsDB != nil && !saveCharacterLocked(subject, roster[i]) {
+				roster[i].NSAID = old
+				continue
+			}
 			changed = true
 		}
 	}
-	if changed {
-		charRosters[subject] = roster
+	if changed && rewardsDB == nil {
 		saveCharactersLocked()
 	}
 }
@@ -604,8 +621,7 @@ func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgre
 		}
 		roster[i] = c
 		charRosters[subject] = roster
-		saveCharactersLocked()
-		return true
+		return saveCharacterLocked(subject, roster[i])
 	}
 	return false
 }
@@ -658,8 +674,7 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 		c.SkillPts = skillPts
 		roster[i] = c
 		charRosters[subject] = roster
-		saveCharactersLocked()
-		return true
+		return saveCharacterLocked(subject, roster[i])
 	}
 	return false
 }
@@ -705,8 +720,7 @@ func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgre
 		}
 		roster[i] = c
 		charRosters[subject] = roster
-		saveCharactersLocked()
-		return true
+		return saveCharacterLocked(subject, roster[i])
 	}
 	return false
 }
@@ -729,13 +743,16 @@ func convertCharacterToExpansion(subject string, id uint64) bool {
 		}
 		// Preserve the act within each difficulty as the stride grows
 		// from four acts to five. An existing expansion save is unchanged.
+		original := roster[i]
 		if roster[i].actsPerDifficulty() == 4 {
 			roster[i].Progression += roster[i].Progression / 4
 		}
 		roster[i].Field4 = 2
 		roster[i].Flags |= 0x20
-		charRosters[subject] = roster
-		saveCharactersLocked()
+		if !saveCharacterLocked(subject, roster[i]) {
+			roster[i] = original
+			return false
+		}
 		return true
 	}
 	return false
@@ -760,12 +777,25 @@ func removeCharacter(subject string, id uint64) (removed bool, left int) {
 	if !removed {
 		return false, len(charRosters[subject])
 	}
+	if rewardsDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tag, err := rewardsDB.pool.Exec(ctx, `DELETE FROM d2r_characters WHERE id=$1 AND subject=$2`, int64(id), subject)
+		if err != nil || tag.RowsAffected() != 1 {
+			log.Printf("CHARACTERS: could not delete id=%d", id)
+			return false, len(charRosters[subject])
+		}
+	}
+	previous := charRosters[subject]
 	if len(kept) == 0 {
 		delete(charRosters, subject)
 	} else {
 		charRosters[subject] = kept
 	}
-	saveCharactersLocked()
+	if rewardsDB == nil && !saveCharactersLocked() {
+		charRosters[subject] = previous
+		return false, len(previous)
+	}
 	return true, len(kept)
 }
 
@@ -1030,6 +1060,9 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			return []byte{}, true
 		}
 		c, count := addCharacter(s.subject, c)
+		if c.ID == 0 {
+			return []byte{}, true
+		}
 		log.Printf("D2RSVC %s: CreateCharacter class=%d flags=%d field4=%d id=%d (%d on this account's roster)",
 			s.remote, c.Class, c.Flags, c.Field4, c.ID, count)
 		return createCharacterBody(c), true

@@ -35,7 +35,7 @@ func markFallen(subject string, id uint64) {
 		if c.ID == id && c.Flags&4 != 0 {
 			c.Flags |= 8
 			c.HP = 0
-			saveCharactersLocked()
+			saveCharacterLocked(subject, *c)
 			return
 		}
 	}
@@ -60,7 +60,7 @@ func saveWaypoints(subject string, id uint64, mask [12]byte, difficulty byte) {
 			for j, v := range mask {
 				dst[j] |= v
 			}
-			saveCharactersLocked()
+			saveCharacterLocked(subject, *c)
 			return
 		}
 	}
@@ -81,6 +81,11 @@ func (p *gsPlayer) takeWaypoint(level uint16) bool {
 }
 
 func (p *gsPlayer) learnSkill(id uint16, engine bool) {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	if p.retired {
+		return
+	}
 	worldsMu.Lock()
 	rank, points := p.char.Skills[id], p.char.SkillPts
 	level, class := p.char.Level, p.class

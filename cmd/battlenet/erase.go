@@ -65,7 +65,7 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 		isSW[s] = true
 	}
 
-	// Rosters. The database is rewritten from memory on every save, so delete the rows first
+	// Rosters. Delete the rows first
 	// and only then memory, under the roster lock.
 	charMu.Lock()
 	if rewardsDB != nil && len(bn) > 0 {

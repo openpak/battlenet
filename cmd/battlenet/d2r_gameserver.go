@@ -243,15 +243,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 					engineClientCmd(player.world.gameID, player.connID, raw)
 					switch raw[0] {
 					case 0x1b, 0x1e, 0x5a, 0x4e, 0x50, 0x51, 0x5b, 0x5d, 0x1d, 0x54, 0x56, 0x57, 0x58, 0x16, 0x17, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x32, 0x33, 0x35, 0x36, 0x62:
-						if snap, items, merc, ok := d2Engine.checkpoint(player.world.gameID, player.connID, false); ok {
-							worldsMu.Lock()
-							player.char.Items = items
-							player.char.Merc = merc
-							worldsMu.Unlock()
-
-							player.applySnapshot(snap)
-							saveCharacterSnapshot(player.subject, player.charID, snap, 0, &items, merc, player.world.difficulty)
-						}
+						player.checkpointInventory()
 					}
 				}
 			}

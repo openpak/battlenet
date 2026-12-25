@@ -362,6 +362,24 @@ func TestCharactersPostgresRestart(t *testing.T) {
 	if r := accountCharacters("100"); len(r) != 1 || r[0].Name != "Old" {
 		t.Fatalf("import: %+v", r)
 	}
+	// Snapshot, creation and deletion on another account must not touch
+	// this row, including its MVCC version and update timestamp.
+	version := func() string {
+		t.Helper()
+		var v string
+		if err := st.pool.QueryRow(ctx, `SELECT xmin::text FROM d2r_characters WHERE id=2 AND subject='100'`).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	first := version()
+	// A conflicting durable ID must not replace the original row or
+	// publish a phantom character to the new account.
+	charNext = 2
+	if rejected, n := addCharacter("200", d2rCharacter{Name: "Collision"}); rejected.ID != 0 || n != 0 || charNext != 2 || version() != first {
+		t.Fatal("failed creation leaked into roster")
+	}
+	charNext = 3
 	c, _ := addCharacter("200", d2rCharacter{Name: "New"})
 	if c.ID != 3 {
 		t.Fatalf("id %d", c.ID)
@@ -387,4 +405,20 @@ func TestCharactersPostgresRestart(t *testing.T) {
 	if len(accountCharacters("200")) != 0 || charNext != 4 {
 		t.Fatalf("after delete: %v next=%d", charRosters, charNext)
 	}
+	if version() != first {
+		t.Fatal("unrelated character was rewritten")
+	}
+	charMu.Lock()
+	stale := saveCharacterLocked("200", c)
+	wrong := saveCharacterLocked("200", d2rCharacter{ID: 2, Name: "Wrong"})
+	charMu.Unlock()
+	if stale || wrong || version() != first {
+		t.Fatal("checkpoint recreated or took over a character")
+	}
+	resetCharacters()
+	loadCharacters()
+	if len(accountCharacters("200")) != 0 {
+		t.Fatal("deleted character returned")
+	}
+
 }

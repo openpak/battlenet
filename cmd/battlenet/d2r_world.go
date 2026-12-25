@@ -49,6 +49,11 @@ type characterKey struct {
 var playingCharacters sync.Map
 
 type gsPlayer struct {
+	// Keep an engine read and its durable write in the same order, even
+	// when the tick and socket readers both save this character.
+	saveMu  sync.Mutex
+	retired bool // guarded by saveMu
+
 	stopEngineClose func() bool
 
 	sendMu        sync.Mutex
@@ -89,7 +94,6 @@ type gsWorld struct {
 	createdAt    time.Time
 	engineBacked bool
 	nextPartyID  uint16
-	nextConnID   uint32
 	players      map[uint32]*gsPlayer
 	byConn       map[uint32]*gsPlayer
 }
@@ -97,6 +101,10 @@ type gsWorld struct {
 var (
 	worldsMu sync.Mutex
 	worlds   = map[uint32]*gsWorld{}
+	// A seat can be claimed before the old world's last teardown completes.
+	// Engine replies in flight must not match the first player in a rebuilt world.
+	nextEngineConn uint32 // guarded by worldsMu, passed to a signed engine handle
+
 )
 
 func randomSeed() uint32 {
@@ -175,8 +183,13 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		worldsMu.Unlock()
 		return nil, nil, false
 	}
-	w.nextConnID++
-	connID := w.nextConnID
+	for {
+		nextEngineConn = nextEngineConn%0x7fffffff + 1
+		if w.byConn[nextEngineConn] == nil {
+			break
+		}
+	}
+	connID := nextEngineConn
 	fallbackID := uint32(1)
 	for w.players[fallbackID] != nil {
 		fallbackID++
@@ -325,10 +338,33 @@ func (p *gsPlayer) enterTown() {
 	}
 }
 
+func (p *gsPlayer) checkpointInventory() {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	if p.retired {
+		return
+	}
+	snap, items, merc, ok := d2Engine.checkpoint(p.world.gameID, p.connID, false)
+	if !ok {
+		return
+	}
+	worldsMu.Lock()
+	p.char.Items, p.char.Merc = items, merc
+	worldsMu.Unlock()
+	p.applySnapshot(snap)
+	saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
+}
+
 // leave removes the player, persists its character snapshot to Postgres, tells
 // other players to drop its unit (0A) and roster entry (5C), and tears down
 // empty engine worlds.
 func (p *gsPlayer) leave() {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	if p.retired {
+		return
+	}
+	p.retired = true
 	if p.stopEngineClose != nil {
 		p.stopEngineClose()
 	}
@@ -616,6 +652,11 @@ func (p *gsPlayer) handleStatAlloc(pkt []byte) {
 	worldsMu.Unlock()
 
 	if eng {
+		p.saveMu.Lock()
+		defer p.saveMu.Unlock()
+		if p.retired {
+			return
+		}
 		if snap, ok := engineClientStat(p.world.gameID, p.connID, statID, count); ok {
 			p.applySnapshot(snap)
 			saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
@@ -1314,6 +1355,17 @@ func dispatchEngineEvent(ev engineEvent) {
 	if p == nil {
 		return
 	}
+	if ev.Kind == engEventPickup {
+		p.checkpointInventory()
+		return
+	}
+	if ev.Kind == engEventLevelUp || ev.Kind == engEventStage || ev.Kind == engEventQuest || ev.Kind == engEventActClear {
+		p.saveMu.Lock()
+		defer p.saveMu.Unlock()
+		if p.retired {
+			return
+		}
+	}
 	switch ev.Kind {
 	case engEventMonsterKill:
 		worldsMu.Lock()
@@ -1366,7 +1418,7 @@ func dispatchEngineEvent(ev engineEvent) {
 		p.applySnapshot(snap)
 		worldsMu.Lock()
 		p.char.Quests[ev.Arg1*2] |= 1
-		p.char.SkillPts = uint16(ev.Arg2)
+		p.char.SkillPts = snap.SkillPts
 		p.char.Items, p.char.Merc = items, merc
 		c := p.char
 		worldsMu.Unlock()

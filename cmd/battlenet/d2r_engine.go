@@ -62,6 +62,7 @@ const (
 	engEventActClear    = 4
 	engEventQuest       = 5
 	engEventStage       = 6
+	engEventPickup      = 7
 )
 
 type engineRoom struct {

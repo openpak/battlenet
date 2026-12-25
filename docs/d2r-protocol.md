@@ -2020,6 +2020,32 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Pickup and checkpoint ordering in v0.18.55
+
+The gateway assigns positive 31-bit engine connection IDs across
+world lifetimes. If the last player leaves while another seat is being
+claimed, rebuilding the world with the same game ID no longer reuses
+connection 1. TestRebuiltWorldRejectsLateEvents checks that an old Act
+clear cannot reach the replacement player. This only identifies sessions
+after admission. The opening heartbeat still lacks a verified account ID.
+
+Controller pickup (0x43 or 0x13 targeting type 4) and 0x16 normalize to
+PickUpItem. A request outside the pickup radius can start a walk. Its
+initial checkpoint still describes the inventory before arrival. A successful
+walk pickup or Telekinesis pickup now sets a per-client completion flag when
+the engine removes the ground pile. The next hosted tick emits internal
+event 7 once for that client, including gold and scrolls merged into a tome.
+The gateway checkpoints inventory, hireling and stats together. Failed,
+cancelled and repeated attempts do not emit completion.
+
+A per-player mutex covers the engine read through the roster write for
+checkpoints, stat and skill changes, progression events and disconnect.
+The final checkpoint retires the session so an event already holding the
+old player reference cannot overwrite the save. TestWalkPickupCheckpoint
+reloads the roster before logout and checks a stale event after retirement.
+TestCharactersPostgresRestart checks the row version on another account
+and rejects checkpoints with a deleted ID or mismatched owner.
+
 ### Movement and crowded updates in v0.18.54
 
 Dispatch by unit type in the order missile (3), player (0), monster (1),

@@ -64,6 +64,17 @@ working configuration and its history are kept in the maintainers' private notes
 | `BATTLENET_DATABASE_URL` | Postgres (pool of 3) holding D2R characters (including persisted stats, level, XP, gold, progression, quests and waypoints), the Battle.net-subject to BAAS-user-id map and the rewards session clock. Unset only for local runs (`BATTLENET_ALLOW_FILE_STORE=1`). The service waits up to a minute for Postgres at boot and exits if it is unreachable |
 | `REWARDS_EVENTS_URL`, `REWARDS_EVENTS_KEY` | Rewards events (unset = off). Emits `game_sessions.diablo-ii-resurrected` (3 unbroken minutes seated with another player), `d2r_party_sessions` (forming an active in-game party), `d2r_bosses_slain` (Act bosses defeated online), `d2r_levels_gained` (online character level-ups), and `d2r_acts_cleared` (Acts completed online). Identity is the Switch BAAS user id proven at check_token |
 
+## Character persistence
+
+In v0.18.55, PostgreSQL checkpoints update a single `d2r_characters` row
+by ID and subject. A missing row fails the checkpoint. Character creation
+inserts the row and advances `d2r_char_state.next_id` in one transaction.
+Deletion also matches both ID and subject. Initial JSON import records
+its completion in the import transaction and preserves existing rows.
+A conflicting ID fails the import. Resolve conflicting data before retrying.
+The local file store still replaces the complete JSON document.
+No schema or environment changes are required.
+
 ## Account erasure
 
 `DELETE /internal/accounts/{account_id}/data` on `BATTLENET_ERASE_ADDR` (default `:21502`, reach it as

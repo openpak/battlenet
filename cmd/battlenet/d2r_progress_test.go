@@ -1532,3 +1532,82 @@ func TestStickReplacesPath(t *testing.T) {
 	}
 	t.Fatal("no walkable control destination")
 }
+
+func TestWalkPickupCheckpoint(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	defer resetCharacters()
+	hero, _ := addCharacter("walker", d2rCharacter{Name: "Gather", StarterReceived: true})
+	j := startProgressMode(t, hero, 0x01403123, 0, 0)
+	w := &gsWorld{gameID: 555, engineBacked: true}
+	p := &gsPlayer{world: w, connID: 1, subject: "walker", charID: hero.ID, char: hero}
+	w.byConn = map[uint32]*gsPlayer{1: p}
+	worldsMu.Lock()
+	old := worlds[555]
+	worlds[555] = w
+	worldsMu.Unlock()
+	defer func() {
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		delete(worlds, 555)
+		if old != nil {
+			worlds[555] = old
+		}
+	}()
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing cap")
+	}
+	engineClientCmd(555, 1, selectItemDrop(id))
+	engineTickAll(555)
+	pickup := translateC2SUPDTo114d(binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, id))
+	completions := 0
+	// The west approach on this seed has line of sight and begins
+	// one cell outside the hosted controller pickup radius.
+	engineClientPos(555, 1, j.X-13, j.Y)
+	engineClientCmd(555, 1, pickup)
+	engineClientPos(555, 1, j.X-13, j.Y)
+	if _, _, events := engineTickAll(555); len(events) != 0 {
+		t.Fatalf("cancelled pickup events %v", events)
+	}
+	engineClientCmd(555, 1, pickup)
+	p.checkpointInventory()
+	if saved, ok := findCharacter("walker", hero.ID); !ok || len(saved.Items) != 0 {
+		t.Fatal("premature pickup")
+	}
+	for i := 0; i < 6; i++ {
+		_, _, events := engineTickAll(555)
+		for _, ev := range events {
+			if ev.Kind == engEventPickup {
+				completions++
+				dispatchEngineEvent(ev)
+			}
+		}
+		if i == 3 {
+			engineClientCmd(555, 1, pickup)
+		}
+	}
+	if completions != 1 {
+		t.Fatalf("pickup completions %d", completions)
+	}
+	resetCharacters()
+	loadCharacters()
+	if saved, ok := findCharacter("walker", hero.ID); !ok || len(saved.Items) != 1 || saved.Items[0].Code != "cap" {
+		t.Fatal("walk pickup missing from durable save")
+	}
+	// An event held by the ticker must never overwrite a later disconnect.
+	p.retired = true
+	engineClientCmd(555, 1, selectItemDrop(id))
+	dispatchEngineEvent(engineEvent{Kind: engEventPickup, GameID: 555, ConnID: 1})
+	if saved, _ := findCharacter("walker", hero.ID); len(saved.Items) != 1 {
+		t.Fatal("stale pickup overwrote save")
+	}
+}
