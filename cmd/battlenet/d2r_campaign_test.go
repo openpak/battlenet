@@ -102,7 +102,10 @@ func TestHellforgePlacement(t *testing.T) {
 
 func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	t.Helper()
-	startProgressGameSeed(t, d2rCharacter{Name: "Journey", Level: 70, MaxHP: 9999, HP: 9999}, seed)
+	hero := d2rCharacter{Name: "Journey", Level: 70, MaxHP: 9999, HP: 9999, StarterReceived: true}
+	hero.QuestStages[0][27] = 3 // Both kills on a save predating quest items.
+	hero.QuestStages[0][18] = 15
+	startProgressGameSeed(t, hero, seed)
 	engineTickAll(555)
 	type unit struct {
 		guid uint32
@@ -159,11 +162,48 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 		return found
 	}
 	var travel []engineLevelRooms
+	var issued []uint32
+	record := func(b []byte) {
+		if b[0] == 0x9d && b[1] == 5 {
+			id := binary.LittleEndian.Uint32(b[4:])
+			for i, guid := range issued {
+				if guid == id {
+					issued[i] = 0
+				}
+			}
+		}
+		if b[0] == 0x9d && b[1] == 4 {
+			issued = append(issued, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	newest := func() uint32 {
+		t.Helper()
+		if len(issued) == 0 {
+			t.Fatal("missing item packet")
+		}
+		var guid uint32
+		for _, id := range issued {
+			guid = max(guid, id)
+		}
+		return guid
+	}
+
 	interact := func(u unit, kind byte, want byte, slot, bits uint32) {
 		t.Helper()
 		engineClientPos(555, 1, u.x, u.y)
 		engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{0x13, kind, 0, 0, 0}, u.guid))
-		_, next, events := engineTickAll(555)
+		pkts, next, events := engineTickAll(555)
+		issued = nil
+		for _, p := range pkts {
+			for b := p.Raw114d; len(b) > 0; {
+				n := s2cPacketLen114d(b)
+				if n <= 0 || n > len(b) {
+					t.Fatalf("invalid packet %x", b[0])
+				}
+				record(b[:n])
+				b = b[n:]
+			}
+		}
 		travel = next
 		for _, ev := range events {
 			if ev.Kind == want && ev.Arg1 == slot && (want == engEventQuest || ev.Arg2 == bits) {
@@ -207,6 +247,7 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	interact(locate(1, 1154)[1154], 1, engEventQuest, 3, 0)
 	chest := locate(60, 354)[354]
 	interact(chest, 2, engEventStage, 10, 1)
+	box := newest()
 	engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{0x13, 2, 0, 0, 0}, chest.guid))
 	engineTickAll(555)
 	owned, _, ok := engineQueryState(555, 1)
@@ -220,7 +261,9 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 		t.Fatalf("expected one Cube, got %d", boxes)
 	}
 	interact(locate(64, 356)[356], 2, engEventStage, 10, 3)
+	shaft := newest()
 	interact(locate(61, 149)[149], 2, engEventStage, 10, 7)
+	amulet := newest()
 	checkStaff := func(want int) {
 		t.Helper()
 		snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
@@ -229,7 +272,7 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 		}
 		n := 0
 		for _, it := range items {
-			if it.Code == "msf" || it.Code == "vip" {
+			if it.Code == "msf" || it.Code == "vip" || it.Code == "hst" {
 				n++
 			}
 		}
@@ -238,12 +281,98 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 		}
 	}
 	checkStaff(2)
-	interact(locate(tomb, 152)[152], 2, engEventQuest, 10, 0)
+	deny := func(u unit) {
+		t.Helper()
+		engineClientPos(555, 1, u.x, u.y)
+		engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{0x13, 2, 0, 0, 0}, u.guid))
+		_, next, ev := engineTickAll(555)
+		if len(next) != 0 {
+			t.Fatal("unexpected travel")
+		}
+		for _, e := range ev {
+			if e.Kind == engEventQuest {
+				t.Fatalf("unexpected completion %+v", e)
+			}
+		}
+	}
+	pos := func(code string) uint32 {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		for _, it := range items {
+			if ok && it.Code == code && it.Container == 0 {
+				return uint32(it.X) | uint32(it.Y)<<16
+			}
+		}
+		t.Fatalf("missing %s", code)
+		return 0
+	}
+	send := func(b []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(b)) }
+	holder := locate(tomb, 152)[152]
+	deny(holder)
+	checkStaff(2)
+	send(goldRequest(0x54, shaft, 0, pos("msf"), 3, 0))
+	send(goldRequest(0x54, amulet, 0, pos("vip"), 3, 1))
+	collectGamePackets(t)
+	xy := pos("box")
+	recipe := binary.LittleEndian.AppendUint32([]byte{0x20}, box)
+	recipe = append(recipe, 0, byte(xy)|byte(xy>>16)<<4, 1)
+	recipe = binary.LittleEndian.AppendUint32(recipe, shaft)
+	recipe = append(recipe, 0)
+	recipe = binary.LittleEndian.AppendUint32(recipe, amulet)
+	send(append(recipe, 1))
+	issued = nil
+	for _, b := range collectGamePackets(t) {
+		record(b)
+	}
+	checkStaff(1)
+	send(goldRequest(0x54, newest(), 3, 0, 0, 9))
+	pos("hst")
+	interact(holder, 2, engEventQuest, 10, 0)
 	checkStaff(0)
 	if len(travel) == 0 || travel[0].LevelID != 73 {
 		t.Fatal("missing Duriel chamber")
 	}
-	locate(107, 376, 1409)
+	orb := locate(83, 404)[404]
+	deny(orb)
+	pos("qf1")
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "qf2", Container: 1, BodyLoc: 4, Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load Will")
+	}
+	interact(orb, 2, engEventQuest, 18, 0)
+	deny(orb)
+	forge := locate(107, 376, 1409)[376]
+	interact(forge, 2, engEventStage, 27, 7)
+	hammer := newest()
+	deny(forge)
+	snap, before, _, ok := d2Engine.checkpoint(555, 1, false)
+	if !ok || snap.Stages[27] != 7 || snap.Completed[3]&8 != 0 {
+		t.Fatal("stone placement")
+	}
+	for _, it := range before {
+		switch it.Code {
+		case "mss", "qf1", "qf2":
+			t.Fatalf("retained %s", it.Code)
+		}
+	}
+	send(goldRequest(0x56, hammer, 0, 0, pos("hfh"), 4))
+	if items, _, _ := engineQueryState(555, 1); len(items) > 0 {
+		for _, it := range items {
+			if it.Code == "hfh" && it.Container != 1 {
+				t.Fatalf("hammer equip failed %d from %v", hammer, issued)
+			}
+		}
+	}
+	interact(forge, 2, engEventQuest, 27, 0)
+	deny(forge)
+	snap, after, _, ok := d2Engine.checkpoint(555, 1, false)
+	if !ok || snap.Completed[3]&8 == 0 || len(after) != len(before)+4 {
+		t.Fatalf("forge rewards %d -> %d", len(before), len(after))
+	}
+	for _, it := range after {
+		if it.Code == "hfh" {
+			t.Fatal("retained hammer")
+		}
+	}
 	seals := locate(108, 392, 393, 394, 395, 396)
 	if seals[1243].guid != 0 {
 		t.Fatal("early Diablo")

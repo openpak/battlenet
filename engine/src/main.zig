@@ -312,6 +312,11 @@ fn tickHosted(hg: *HostedGame) void {
             c.dirty_stages &= c.dirty_stages - 1;
             emitEvent(hg.game_id, hc.conn_id, 6, slot, c.stages[slot]);
         }
+        while (c.completed_turnins != 0) {
+            const slot: u6 = @intCast(@ctz(c.completed_turnins));
+            c.completed_turnins &= c.completed_turnins - 1;
+            emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.skill_pts);
+        }
         while (c.pending_quests != 0) {
             const slot: u6 = @intCast(@ctz(c.pending_quests));
             c.pending_quests &= c.pending_quests - 1;
@@ -374,8 +379,14 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
         }
         emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);
         const client = hc.client;
-        if (level_id == 107 and class_id == 409) client.advance(27, 1);
-        if (level_id == 102 and class_id == 242) client.advance(27, 2);
+        if (level_id == 107 and class_id == 409) {
+            client.advance(27, 1);
+            _ = hg.gi.questIngredient(client, 27, "hfh");
+        }
+        if (level_id == 102 and class_id == 242 and client.stages[27] & 4 == 0) {
+            client.advance(27, 2);
+            _ = hg.gi.questIngredient(client, 27, "mss");
+        }
         if (level_id >= 76 and level_id <= 102 and unique) client.advance(20, 1);
         if (level_id == 78 and class_id == 143 and client.stages[19] & 1 != 0 and unique) client.advance(19, 2);
         if (level_id == 83 and class_id >= 345 and class_id <= 347 and unique) {

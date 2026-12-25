@@ -2020,6 +2020,33 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Quest items and travel in v0.18.53
+
+The engine handles these objectives per character and difficulty. It applies
+inventory changes and the completion bit together during the command, then
+reports completion once through event 5 on the next hosted tick. Object
+creation reconstructs the player's state when the area streams back in.
+
+- [Act II](https://classic.battle.net/diablo2exp/quests/act2.shtml) object
+  152 in the seeded boss tomb consumes the assembled staff (hst) from the
+  backpack or active hands. Travel to 73 requires quest 10 or a previous
+  Duriel clear (14).
+- [Act III](https://classic.battle.net/diablo2exp/quests/act3.shtml) object
+  404 in 83 consumes equipped qf2 for quest 18. Council credit (stage mask
+  8) lets the Orb replace a missing qf1. Travel to 100–102 requires quest
+  18 or an existing Mephisto clear (22).
+- [Act IV](https://classic.battle.net/diablo2exp/quests/act4.shtml) quest
+  27 records Hephasto (mask 1, hfh) and Mephisto (mask 2, mss). Object 376
+  in 107 retries missed grants, consumes the carried stone and persists
+  placement (mask 4). A subsequent interaction consumes the equipped hammer
+  for one rune and [four gems](https://d2runewizard.com/quests/hell%27s-forge),
+  including possible skulls. Cain in Act IV can replace an unplaced stone.
+  Recovery checks the backpack, Cube, stash and equipped slots.
+
+The Orb and forge accept both interact and entity attacks targeting object
+type 2. Weapon checks use active hand slots 4 and 5. Campaign tests exercise
+three map seeds, including failed attempts and repeated interactions.
+
 ### Item valuation in v0.18.52
 
 The following interpretation uses the Switch update’s merchant routine

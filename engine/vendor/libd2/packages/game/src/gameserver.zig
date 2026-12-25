@@ -253,6 +253,7 @@ pub const Client = struct {
     pickup_until: u64 = 0,
     stages: [48]u8 = @splat(0),
     pending_quests: u64 = 0,
+    completed_turnins: u64 = 0,
     dirty_stages: u64 = 0,
 
     stash_gold: u32 = 0,
@@ -389,9 +390,6 @@ pub const Client = struct {
                 self.advance(10, 4);
                 self.finish(11, 0);
             },
-            152 => if (self.level_id >= 66 and self.level_id <= 72) {
-                self.finish(10, 7);
-            },
             193 => if (self.level_id == 94) {
                 self.advance(17, 1);
             },
@@ -404,18 +402,26 @@ pub const Client = struct {
                 93 => self.advance(18, 4),
                 else => {},
             },
-            404 => if (self.level_id == 83) {
-                self.finish(18, 15);
-            },
-            376 => if (self.level_id == 107) {
-                self.finish(27, 3);
-            },
             558 => if (self.level_id == 114) {
                 if (self.stages[37] & 2 != 0) self.advance(37, 4) else self.advance(37, 1);
             },
             else => {},
         }
     }
+    fn hasQuestWeapon(c: *const Client, code: *const [3]u8) bool {
+        if (c.corpse_id != 0) return false;
+        for ([_]u8{ 4, 5 }) |slot| {
+            const it = c.equipped.get(slot) orelse continue;
+            if (std.mem.eql(u8, it.code[0..3], code)) return true;
+        }
+        return false;
+    }
+
+    fn carriesQuestItem(c: *const Client, code: *const [3]u8) bool {
+        for (c.inventory.items) |it| if (std.mem.eql(u8, it.code[0..3], code)) return true;
+        return false;
+    }
+
     fn canEnterKeep(self: *const Client) bool {
         // Older characters may already have defeated Baal before the Summit gate.
         return self.quests.isDone(39) or self.quests.isDone(40);
@@ -1977,7 +1983,13 @@ pub const GameInstance = struct {
                     .class_id = @truncate(@as(u32, @bitCast(o.class_id))),
                     .x = clampU16(o.x),
                     .y = clampU16(o.y),
-                    .state = if (o.class_id == 547) (if (c.canEnterKeep()) @as(u8, 2) else 0) else if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
+                    .state = switch (o.class_id) {
+                        152 => if (c.quests.isDone(10) or c.quests.isDone(14)) 2 else 0,
+                        376 => if (c.quests.isDone(27)) 2 else if (c.stages[27] & 4 != 0) 1 else 0,
+                        404 => if (c.quests.isDone(18)) 2 else 0,
+                        547 => if (c.canEnterKeep()) 2 else 0,
+                        else => if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
+                    },
                     .interaction = @truncate(o.portal_dest_level),
                 });
             }
@@ -2203,6 +2215,12 @@ pub const GameInstance = struct {
             },
             .left_skill_on_entity, .right_skill_on_entity => {
                 const target_id = std.mem.readInt(u32, buf[5..9], .little);
+                if (std.mem.readInt(u32, buf[1..5], .little) == 2) {
+                    if (objectByGuid(ls, target_id)) |obj| {
+                        if (obj.class_id == 404 or obj.class_id == 376) self.operateObject(c, ls, obj);
+                    }
+                    return n;
+                }
                 const skill_id = if (op == .left_skill_on_entity) c.left_skill else c.right_skill;
                 var target = CastTarget{ .guid = target_id, .source = c.skill_sources[@intFromBool(op == .right_skill_on_entity)] };
                 if (ls.units.getPtr(target_id)) |unit| {
@@ -2426,6 +2444,9 @@ pub const GameInstance = struct {
     }
 
     pub fn warpClientTo(self: *GameInstance, c: *Client, dest_level: u16, target_x: ?i32, target_y: ?i32) void {
+        // Preserve access for characters who cleared the act before item checks.
+        if (dest_level == 73 and !c.quests.isDone(10) and !c.quests.isDone(14)) return;
+        if (dest_level >= 100 and dest_level <= 102 and !c.quests.isDone(18) and !c.quests.isDone(22)) return;
         if (dest_level >= 128 and dest_level <= 132 and !c.canEnterKeep()) return;
         const src = self.levels.get(c.level_id) orelse return;
         const dst = self.ensureLevel(dest_level) catch return;
@@ -2703,7 +2724,11 @@ pub const GameInstance = struct {
     /// routes that through UNITFLAG_DOUPDATE -> PacketUpdateForClient @0x581ad0.
     pub fn questIngredient(self: *GameInstance, c: *Client, slot: u16, code: *const [3]u8) bool {
         if (slot != 0 and c.quests.isDone(slot)) return true;
-        const final: *const [3]u8 = if (slot == 0) code else if (slot == 10) "hst" else "qf2";
+        const final: *const [3]u8 = switch (slot) {
+            10 => "hst",
+            18 => "qf2",
+            else => code,
+        };
         for ([_][]const StoredItem{ c.inventory.items, c.stash.items, c.cube.items }) |grid| {
             for (grid) |it| if (std.mem.eql(u8, it.code[0..3], code) or std.mem.eql(u8, it.code[0..3], final)) return true;
         }
@@ -2746,6 +2771,22 @@ pub const GameInstance = struct {
                 break;
             }
         }
+    }
+
+    // These objectives are personal. Complete the inventory mutation and
+    // quest bit in one command, even when the next operation is a save.
+    fn turnIn(self: *GameInstance, c: *Client, ls: *LevelState, o: *const WorldObject, slot: u6) bool {
+        if (c.quests.isDone(slot) or c.level_id != ls.level_id) return false;
+        if (!self.questReward(c, slot)) return false;
+        c.quests.setDone(slot, true);
+        c.completed_turnins |= @as(u64, 1) << slot;
+        self.sendObjectiveState(c, o, 2);
+        return true;
+    }
+
+    fn sendObjectiveState(self: *GameInstance, c: *Client, o: *const WorldObject, mode: u8) void {
+        var scratch: [sc.ObjectState.SIZE]u8 = undefined;
+        self.queueToClient(c, (sc.ObjectState{ .guid = o.guid, .active = 1, .anim_mode = mode }).encode(&scratch));
     }
 
     fn operateObject(self: *GameInstance, c: *Client, ls: *LevelState, o: *WorldObject) void {
@@ -2793,7 +2834,40 @@ pub const GameInstance = struct {
             self.warpClient(c, 46);
             return;
         }
-        if (o.class_id == 152 and ls.level_id != drlg.bossTomb(self.seed)) return;
+        if (o.class_id == 152) {
+            if (ls.level_id != drlg.bossTomb(self.seed)) return;
+            if (!c.quests.isDone(10) and !c.quests.isDone(14)) {
+                if (!c.carriesQuestItem("hst") and !c.hasQuestWeapon("hst")) return;
+                if (!self.turnIn(c, ls, o, 10)) return;
+            }
+            self.warpClient(c, 73);
+            return;
+        }
+        if (ls.level_id == 83 and o.class_id == 404) {
+            if (c.quests.isDone(18)) return;
+            if (!c.hasQuestWeapon("qf2")) {
+                // A full backpack at the Council kill must not strand the player.
+                if (c.stages[18] & 8 != 0) _ = self.questIngredient(c, 18, "qf1");
+                return;
+            }
+            _ = self.turnIn(c, ls, o, 18);
+            return;
+        }
+        if (ls.level_id == 107 and o.class_id == 376) {
+            if (c.quests.isDone(27)) return;
+            // Older saves recorded the two kills without issuing either item.
+            if (c.stages[27] & 1 != 0) _ = self.questIngredient(c, 27, "hfh");
+            if (c.stages[27] & 4 == 0) {
+                if (c.stages[27] & 2 != 0 or c.quests.isDone(22)) _ = self.questIngredient(c, 27, "mss");
+                if (!c.carriesQuestItem("mss")) return;
+                self.consumeQuestItems(c, ls, &.{"mss"});
+                c.advance(27, 4);
+                self.sendObjectiveState(c, o, 1);
+                return;
+            }
+            if (c.hasQuestWeapon("hfh")) _ = self.turnIn(c, ls, o, 27);
+            return;
+        }
         if (ls.level_id == 108 and o.class_id >= 392 and o.class_id <= 396) {
             const bit = @as(u5, 1) << @intCast(o.class_id - 392);
             if (ls.seals & bit != 0) return;
@@ -2825,10 +2899,6 @@ pub const GameInstance = struct {
             if (!self.questIngredient(c, 18, code)) return;
         }
         c.questObject(o.class_id);
-        if (o.class_id == 152 and (c.quests.isDone(10) or c.stages[10] & 7 == 7)) {
-            self.warpClient(c, 73);
-            return;
-        }
         if (ls.level_id == 4 and o.class_id >= 17 and o.class_id <= 21 and (c.quests.isDone(4) or c.stages[4] & 127 == 127)) {
             self.warpClient(c, 38);
             return;
@@ -10453,6 +10523,10 @@ pub const GameInstance = struct {
     }
 
     fn townReward(self: *GameInstance, c: *Client, ls: *LevelState, npc: u32, p: *sim.Unit) void {
+        if (ls.level_id == 103 and (npc == 246 or npc == 265) and c.stages[27] & 4 == 0 and (c.stages[27] & 2 != 0 or c.quests.isDone(22))) {
+            _ = self.questIngredient(c, 27, "mss");
+            return;
+        }
         if (npc == 150 and ls.level_id == 1 and c.quests.isDone(2) and c.stages[2] & 128 == 0) {
             // A dead hireling is still owned and can be revived.
             if (c.merc_kind == 0) {
@@ -10511,13 +10585,15 @@ pub const GameInstance = struct {
                 return self.giveReward(c, ls, p, ring);
             },
             27 => {
+                self.consumeQuestItems(c, ls, &.{ "hfh", "mss" });
                 const first = [_]u32{ 1, 12, 15 };
                 const rune = first[diff] + self.drop_seed.pick(11);
                 _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', @intCast('0' + rune / 10), @intCast('0' + rune % 10), 0 }, .quality = .normal, .item_level = 1 });
-                const gems = [_]u8{ 'y', 'b', 'g', 'r', 'w', 'v' };
-                for ("plls") |grade| {
-                    const color = gems[self.drop_seed.pick(gems.len)];
-                    _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'g', if (grade == 'l' and color == 'v') 'z' else grade, color, 0 }, .quality = .normal, .item_level = 1 });
+                for ("plls", "zllu") |grade, skull| {
+                    const colors = "ybgrwv";
+                    const pick = self.drop_seed.pick(colors.len + 1);
+                    const code: [4]u8 = if (pick == colors.len) .{ 's', 'k', skull, 0 } else .{ 'g', if (grade == 'l' and colors[pick] == 'v') 'z' else grade, colors[pick], 0 };
+                    _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = code, .quality = .normal, .item_level = 1 });
                 }
             },
             36 => for ("798") |digit| {
