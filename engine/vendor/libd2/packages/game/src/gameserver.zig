@@ -161,6 +161,19 @@ const Charge = struct {
 };
 const charge_ids = [_]u16{ 254, 259, 265, 269, 274, 280 };
 
+const Storm = struct {
+    id: u16,
+    cast: sim.spell.Cast,
+    radius: i32,
+    next: u64,
+    end: u64,
+    interval: u64,
+    previous: u32 = 0,
+    physical_bonus: i32,
+    fire_bonus: i32,
+    requires_gear: bool,
+};
+
 /// A connected client. Carries its current level id, its player unit GUID, cached position,
 /// per-hand active skills, the visibility sets it currently knows (units/items/missiles/
 /// warps, each a separate diff space), its persisted identity + quest state, and an owned
@@ -290,6 +303,7 @@ pub const Client = struct {
 
     /// Active timed buffs on this player (Battle Orders / Frozen Armor / Enchant / ...): granted on
     /// cast, ticked down each frame, removed on expiry. Modifies the player unit's StatList.
+    storms: [3]?Storm = @splat(null),
     buffs: sim.buff.BuffList = .{},
     merc_buffs: sim.buff.BuffList = .{},
     death_triggered: bool = false,
@@ -3361,6 +3375,7 @@ pub const GameInstance = struct {
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
                 _ = self.fallingSpell(ls, caster, null, fx.x, fx.y, fx.skill, fx.rank, c.skillBook(&self.skills.?));
             },
+            .storm => |id| self.startStorm(c, id),
             .ground_effect => |g| {
                 ls.ground_effects.append(self.gpa, .{
                     .owner = c.player_guid,
@@ -3751,7 +3766,7 @@ pub const GameInstance = struct {
         const rank = cast.skill_level;
         const lo: i32 = @intCast(cast.dmg.min256(rank));
         const hi: i32 = @intCast(cast.dmg.max256(rank));
-        const fire = sim.combat.applyPercent(self.combat_seed.rollBetween(lo, @max(lo, hi)), 100 + cast.mastery_percent, 100);
+        const fire = sim.combat.applyPercent(sim.combat.rollInclusive(&self.combat_seed, lo, hi), 100 + cast.mastery_percent, 100);
         const duration = md.range;
         if (fire <= 0 or duration <= 0) return;
         ls.ground_effects.append(self.gpa, .{ .skill_id = id, .level = rank, .fire256 = fire, .owner = c.player_guid, .x = center.x, .y = center.y, .radius = radius, .end_frame = self.tick_count + @as(u64, @intCast(duration)) }) catch {};
@@ -4831,12 +4846,12 @@ pub const GameInstance = struct {
             }
         }
 
-        // Ground casts keep the location selected at cast time, including
-        // unit-targeted inputs that supply a GUID without coordinates.
+        // Resolve caster-following storms separately from fixed ground casts.
+        // Unit-targeted inputs can supply a GUID without coordinates.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 switch (sdd.doFunc()) {
-                    .blaze_energy_shield, .fire_wall, .meteor_blizzard, .volcano, .armageddon => {
+                    .blaze_energy_shield, .fire_wall, .meteor_blizzard, .volcano, .armageddon, .thunder_storm => {
                         var ebuf: [4]sim.effect.Effect = undefined;
                         const aim = ls.units.getPtr(target.guid);
                         const effs = sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, if (aim) |u| u.x else target.x, if (aim) |u| u.y else target.y, target.guid, &ebuf);
@@ -5271,8 +5286,8 @@ pub const GameInstance = struct {
                 const rank = cast.skill_level;
                 const lo: i32 = @intCast(cast.dmg.min256(rank));
                 const hi: i32 = @intCast(cast.dmg.max256(rank));
-                const fire = self.gi.combat_seed.rollBetween(lo, @max(lo, hi));
-                const physical = self.gi.combat_seed.rollBetween(m.dmg_min, @max(m.dmg_min, m.dmg_max));
+                const fire = sim.combat.rollInclusive(&self.gi.combat_seed, lo, hi);
+                const physical = sim.combat.rollInclusive(&self.gi.combat_seed, m.dmg_min, m.dmg_max);
                 self.ls.ground_effects.append(self.gi.gpa, .{ .skill_id = 197, .level = rank, .fire256 = fire, .physical256 = physical, .owner = m.owner_id, .x = m.x, .y = m.y, .radius = 1, .end_frame = self.gi.tick_count + @as(u64, @intCast(cast.e_len)) }) catch {};
             }
         }
@@ -5365,7 +5380,7 @@ pub const GameInstance = struct {
                     const flames = self.child(m, meteor.child, m.x, m.y, null) orelse return;
                     flames.range_left = meteor.frames;
                     flames.flight.?.pattern = .{ .flames = meteor.fire256 };
-                    flames.flight.?.splash = f.splash;
+                    flames.flight.?.splash = if (f.skill == 249) flames.collide_radius else f.splash;
                     return;
                 },
                 .shard => return self.impact(m, null),
@@ -5500,7 +5515,7 @@ pub const GameInstance = struct {
         fn hitOne(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) void {
             if (self.gi.evades(self.ls, victim, true)) return;
             if (m.flight) |*f| {
-                if (f.pattern == .shard and m.dmg_max > 0) {
+                if ((f.pattern == .shard or (f.skill == 249 and f.pattern == .meteor)) and m.dmg_max > 0) {
                     const damage = sim.combat.applyDamageComponent(m.rollDamage(&self.gi.combat_seed), .none, victim).applied;
                     if (damage > 0) {
                         victim.last_attacker = m.credit();
@@ -5650,7 +5665,7 @@ pub const GameInstance = struct {
             const fire = self.releaseCast(book, id, name) orelse return false;
             const lo: i32 = @intCast(fire.dmg.min256(rank));
             const hi: i32 = @intCast(fire.dmg.max256(rank));
-            const rate = sim.combat.applyPercent(self.combat_seed.rollBetween(lo, @max(lo, hi)), 100 + fire.mastery_percent, 100);
+            const rate = sim.combat.applyPercent(sim.combat.rollInclusive(&self.combat_seed, lo, hi), 100 + fire.mastery_percent, 100);
             f.splash = if (md.hit_param1 > 0) md.hit_param1 else sk.evalCalc(book, 0, id, rank, "aurarangecalc");
             f.pattern = .{ .meteor = .{
                 .child = flame.id,
@@ -6428,7 +6443,7 @@ pub const GameInstance = struct {
             const dx: i64 = u.x - m.x;
             const dy: i64 = u.y - m.y;
             if (dx * dx + dy * dy > r2) continue;
-            const dmg = self.combat_seed.rollBetween(min, @max(1, max));
+            const dmg = sim.combat.rollInclusive(&self.combat_seed, min, max);
             if (dmg > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, dmg);
         }
@@ -7448,12 +7463,142 @@ pub const GameInstance = struct {
         while (lit.next()) |lp| lp.*.tickCurses();
     }
 
+    // These timed skills stay with the caster. Already falling rocks and
+    // their fires remain on the level where the rock was launched.
+    fn startStorm(self: *GameInstance, c: *Client, id: u16) void {
+        const sk = &self.skills.?;
+        const book = c.skillBook(sk);
+        const rank = if (c.learned == null) @max(1, book.get(id)) else book.get(id);
+        if (rank <= 0) return;
+        var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+        var cast = sim.skill.castElemental(sk, book, id, rank, &syn).seal();
+        const duration = if (id == 57) 3600 + (rank - 1) * 600 else sim.buff.buffDuration(sk, book, id, rank);
+        const interval = switch (id) {
+            57 => sk.evalCalc(book, 0, id, rank, "perdelay"),
+            249 => 6,
+            else => sk.param(id, 4),
+        };
+        if (duration <= 0 or interval <= 0) return;
+        const radius = sk.param(id, if (id == 57) 7 else 3);
+        // Resurrected adds Static Field and moves Volcano to physical.
+        const fire_levels = book.base(225) + book.base(229);
+        if (id == 57 or id == 249) {
+            cast.syn_count = 1;
+            cast.syn_store[0] = if (id == 57)
+                .{ .permille = 70, .skill_level = book.base(42) }
+            else
+                .{ .permille = 140, .skill_level = fire_levels };
+        }
+        const slot: usize = if (id == 57) 0 else id - 248;
+        c.storms[slot] = .{
+            .id = id,
+            .cast = cast,
+            .radius = radius,
+            .end = self.tick_count + @as(u64, @intCast(duration)),
+            .next = self.tick_count + @as(u64, @intCast(interval)),
+            .interval = @intCast(interval),
+            .physical_bonus = 18 * book.base(244),
+            .fire_bonus = 7 * fire_levels,
+            .requires_gear = id == 57 and book.base(id) == 0 and book.equipment[id] > 0,
+        };
+    }
+
+    fn tickStorms(self: *GameInstance, c: *Client, ls: *LevelState, caster: *const sim.Unit) void {
+        if (!caster.isAlive()) {
+            c.storms = @splat(null);
+            return;
+        }
+        const ctx = HitCtx{ .gi = self, .ls = ls };
+        for (&c.storms) |*slot| {
+            const storm = if (slot.*) |*s| s else continue;
+            if (self.tick_count >= storm.end) {
+                slot.* = null;
+                continue;
+            }
+            if (self.tick_count < storm.next) continue;
+            storm.next += storm.interval;
+            if (isTownLevelId(ls.level_id)) continue;
+            var pulse = sim.Missile{
+                .owner_id = caster.unit_id,
+                .x = caster.x,
+                .y = caster.y,
+                .elem_cast = storm.cast,
+                .caster_derived = true,
+                .flight = .{ .skill = storm.id, .spell_hostile = false, .splash = storm.radius },
+            };
+            switch (storm.id) {
+                250 => ctx.impact(&pulse, null),
+                249 => self.dropRock(ls, storm, &pulse),
+                57 => {
+                    // Cycle deterministically regardless of hash table order.
+                    var first: ?*sim.Unit = null;
+                    var next: ?*sim.Unit = null;
+                    var units = ls.units.valueIterator();
+                    while (units.next()) |u| {
+                        if (!sim.select.isHostileMonster(u) or sim.select.dist2(caster.x, caster.y, u.x, u.y) > storm.radius * storm.radius or !ls.hasLineOfSight(caster.x, caster.y, u.x, u.y)) continue;
+                        if (first == null or u.unit_id < first.?.unit_id) first = u;
+                        if (u.unit_id > storm.previous and (next == null or u.unit_id < next.?.unit_id)) next = u;
+                    }
+                    const victim = next orelse first orelse continue;
+                    storm.previous = victim.unit_id;
+                    ctx.hitOne(&pulse, victim);
+                    // The strike resolves once at the victim. The stationary
+                    // lightning marker lives for the missile row's range.
+                    if (self.missile_data) |*tables| {
+                        const sd = self.skills.?.byId(57) orelse continue;
+                        const bolt = tables.byName(sd.serverMissile()) orelse continue;
+                        pulse.id = bolt.id;
+                        pulse.guid = self.allocGuid();
+                        pulse.x = victim.x;
+                        pulse.y = victim.y;
+                        pulse.range_left = bolt.range;
+                        ls.missiles.append(self.gpa, pulse) catch {};
+                    }
+                },
+                else => unreachable,
+            }
+        }
+    }
+
+    fn dropRock(self: *GameInstance, ls: *LevelState, storm: *const Storm, rock: *sim.Missile) void {
+        const tables = if (self.missile_data) |*t| t else return;
+        const control = tables.byName("armageddoncontrol") orelse return;
+        const fire = tables.byName(control.hit_sub[0]) orelse return;
+        const burn = tables.elementalDamage(control.hit_sub[0]) orelse return;
+        rock.x += sim.combat.rollInclusive(&self.combat_seed, -storm.radius, storm.radius);
+        rock.y += sim.combat.rollInclusive(&self.combat_seed, -storm.radius, storm.radius);
+        const ctx = HitCtx{ .gi = self, .ls = ls };
+        if (ctx.blockedAt(rock.x, rock.y)) return;
+        const rank = storm.cast.skill_level;
+        const physical = sim.spell.ElementalDamage{
+            .hit_shift = 8,
+            .e_min = 18,
+            .e_max = 26,
+            .e_min_lev = .{ 10, 12, 15, 18, 22 },
+            .e_max_lev = .{ 11, 13, 16, 19, 23 },
+        };
+        rock.dmg_min = sim.combat.applyPercent(physical.minAt(rank), 100 + storm.physical_bonus, 100);
+        rock.dmg_max = sim.combat.applyPercent(physical.maxAt(rank), 100 + storm.physical_bonus, 100);
+        rock.id = control.id;
+        rock.guid = self.allocGuid();
+        rock.range_left = control.range;
+        rock.flight.?.splash = 4;
+        const rate = sim.combat.rollInclusive(&self.combat_seed, @intCast(burn.min256(rank)), @intCast(burn.max256(rank)));
+        rock.flight.?.pattern = .{ .meteor = .{
+            .child = fire.id,
+            .frames = fire.range,
+            .fire256 = sim.combat.applyPercent(rate, 100 + storm.fire_bonus, 100),
+        } };
+        ls.missiles.append(self.gpa, rock.*) catch {};
+    }
+
     /// Tick every player's timed buffs one frame: count each down and, at 0, remove its stat
     /// contributions so the buff disappears. Buffs live on the Client and modify its player unit.
     fn tickBuffs(self: *GameInstance) void {
         for (self.clients.items) |c| {
             const ls = self.levels.get(c.level_id) orelse continue;
             const u = ls.units.getPtr(c.player_guid) orelse continue;
+            self.tickStorms(c, ls, u);
             c.buffs.tick(u, 1);
             if (c.merc_guid != 0) if (ls.units.getPtr(c.merc_guid)) |merc| c.merc_buffs.tick(merc, 1);
         }
@@ -8045,6 +8190,9 @@ pub const GameInstance = struct {
         self.adjustPassives(player, book.*, -1);
         book.equipment = ranks;
         self.adjustPassives(player, book.*, 1);
+        if (c.storms[0]) |storm| {
+            if (storm.requires_gear and book.get(57) == 0) c.storms[0] = null;
+        }
         if (c.active_aura != 0 and book.get(c.active_aura) == 0) c.active_aura = 0;
     }
 
@@ -12842,6 +12990,7 @@ fn worldActivity(ls: *LevelState, c: *Client) u64 {
     a += ls.wards.items.len;
     a += ls.stationary.count();
     a += ls.poison_dots.count(); // poison DoTs (Poison Dagger / Poison Explosion) tick over time
+    for (c.storms) |storm| a += @intFromBool(storm != null);
     a += c.active_aura;
     a += c.form_skill;
     a += c.revives.items.len; // Necromancer Revive consumes a corpse + spawns a pet (nets 0 on unit count)
@@ -12908,6 +13057,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         ls.stationary.clearRetainingCapacity();
         ls.poison_dots.clearRetainingCapacity();
         ls.corpses.clearRetainingCapacity();
+        c.storms = @splat(null);
         c.buffs = .{}; // drop the slot list without reversing stat deltas (the reversal path is fragile)
         c.active_aura = 0;
         c.form_skill = 0;
@@ -12979,6 +13129,15 @@ test "srvmissilea delivery: Inferno/Chain Lightning/Thunder Storm/Firestorm spaw
         const id = skills.idByName(name) orelse continue;
         ls.missiles.clearRetainingCapacity();
         gi.castSkill(c, ls, id, .{ .x = mx, .y = my });
+        if (id == 57) {
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+            try ls.units.put(gpa, 9001, testMonster(9001, mx - 4, my, 500));
+            gi.tick_count = c.storms[0].?.next;
+            gi.tickStorms(c, ls, ls.units.getPtr(c.player_guid).?);
+            try std.testing.expectEqual(1, ls.missiles.items.len);
+            try std.testing.expectEqual(166, ls.missiles.items[0].id);
+            _ = ls.units.remove(9001);
+        }
         try std.testing.expect(ls.missiles.items.len >= 1);
     }
 
@@ -16284,4 +16443,160 @@ test "crowded visibility sends each monster walk exactly once in whole packets" 
     for (Sink.seen) |seen| try std.testing.expect(seen);
     gi.updateClients(Sink.write);
     try std.testing.expectEqual(@as(usize, 2), Sink.writes);
+}
+
+test "Hurricane follows its caster, chills in range, refreshes and expires" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 11, 10, 1000));
+    try ls.units.put(gpa, 3, testMonster(3, 49, 10, 1000));
+    try ls.units.put(gpa, 4, testMonster(4, 50, 10, 1000));
+    const caster = ls.units.getPtr(1).?;
+    const victim = ls.units.getPtr(3).?;
+    caster.set(.mana, 500);
+    c.learned.?.set(250, 1);
+    c.learned.?.set(235, 2);
+    c.learned.?.equipment[235] = 3;
+    gi.tick_count = 7;
+    gi.castSkill(&c, &ls, 250, .{ .x = 10, .y = 10 });
+    try std.testing.expectEqual(470, caster.get(.mana));
+    try std.testing.expectEqual(357, c.storms[2].?.end);
+    try std.testing.expectEqual(0, ls.ground_effects.items.len);
+    caster.x = 40;
+    gi.tick_count = 26;
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expectEqual(1000, victim.life());
+    gi.tick_count = 27;
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expect(victim.life() >= 950 and victim.life() <= 975);
+    try std.testing.expectEqual(77, ls.chilled.get(3).?);
+    try std.testing.expectEqual(1, victim.last_attacker);
+    try std.testing.expectEqual(1000, ls.units.getPtr(2).?.life());
+    try std.testing.expectEqual(1000, ls.units.getPtr(4).?.life());
+    gi.tick_count = 42;
+    gi.castSkill(&c, &ls, 250, .{});
+    try std.testing.expectEqual(62, c.storms[2].?.next);
+    const hp = victim.life();
+    gi.tick_count = 47;
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expectEqual(hp, victim.life());
+    gi.tick_count = 392;
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expect(c.storms[2] == null);
+}
+
+test "Thunder Storm cycles eligible enemies on the cast clock and stops on death" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    for (2..6) |i| try ls.units.put(gpa, @intCast(i), testMonster(@intCast(i), 27, 10, 5000));
+    ls.units.getPtr(2).?.owner_id = 1;
+    ls.units.getPtr(4).?.x = 28;
+    const caster = ls.units.getPtr(1).?;
+    caster.set(.mana, 500);
+    c.learned.?.set(57, 20);
+    c.learned.?.set(42, 10);
+    c.learned.?.equipment[42] = 2;
+    gi.tick_count = 17;
+    gi.castSkill(&c, &ls, 57, .{});
+    try std.testing.expectEqual(481, caster.get(.mana));
+    const storm = c.storms[0].?;
+    try std.testing.expectEqual(41, storm.interval);
+    try std.testing.expectEqual(15017, storm.end);
+    try std.testing.expectEqual(10, storm.cast.syn_store[0].skill_level);
+    for ([_]u32{ 3, 5, 3 }) |id| {
+        const victim = ls.units.getPtr(id).?;
+        const hp = victim.life();
+        gi.tick_count += 40;
+        gi.tickStorms(&c, &ls, caster);
+        try std.testing.expectEqual(hp, victim.life());
+        gi.tick_count += 1;
+        gi.tickStorms(&c, &ls, caster);
+        try std.testing.expect(victim.life() < hp);
+        try std.testing.expectEqual(1, victim.last_attacker);
+    }
+    try std.testing.expectEqual(5000, ls.units.getPtr(2).?.life());
+    try std.testing.expectEqual(5000, ls.units.getPtr(4).?.life());
+    caster.setLife(0);
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expect(c.storms[0] == null);
+}
+
+test "Armageddon leaves delayed rocks behind and physical damage bypasses fire immunity" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 40, 40, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 10, 10, 5000));
+    try ls.units.put(gpa, 3, testMonster(3, 10, 10, 5000));
+    const caster = ls.units.getPtr(1).?;
+    const victim = ls.units.getPtr(2).?;
+    const other = ls.units.getPtr(3).?;
+    caster.set(.mana, 500);
+    c.learned.?.set(249, 20);
+    c.learned.?.set(244, 20);
+    c.learned.?.set(234, 1);
+    c.learned.?.set(250, 1);
+    gi.castSkill(&c, &ls, 249, .{});
+    gi.castSkill(&c, &ls, 250, .{});
+    try std.testing.expectEqual(435, caster.get(.mana));
+    try std.testing.expectEqual(300, c.storms[1].?.end);
+    try std.testing.expect(c.storms[2] != null);
+    gi.tick_count = 5;
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    gi.tick_count = 6;
+    gi.tickStorms(&c, &ls, caster);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    const rock = ls.missiles.items[0];
+    try std.testing.expectEqual(25, rock.range_left);
+    try std.testing.expectEqual(1122, rock.dmg_min);
+    try std.testing.expectEqual(1246, rock.dmg_max);
+    try std.testing.expectEqual(390, rock.elem_cast.?.damage().min);
+    try std.testing.expect(@abs(rock.x - 40) <= 8 and @abs(rock.y - 40) <= 8);
+    victim.x = rock.x + 4;
+    victim.y = rock.y;
+    victim.set(.fireresist, 100);
+    other.x = rock.x;
+    other.y = rock.y;
+    caster.x = 100;
+    for (0..24) |i| {
+        gi.tick_count += 1;
+        gi.stepMissiles(&ls);
+        gi.tickStorms(&c, &ls, caster);
+        if (i == 5) try std.testing.expect(ls.missiles.items[1].x >= 92);
+    }
+    try std.testing.expectEqual(5000, victim.life());
+    gi.tick_count += 1;
+    gi.stepMissiles(&ls);
+    try std.testing.expect(victim.life() >= 3754 and victim.life() <= 3878);
+    try std.testing.expect(other.life() < 3754);
+    try std.testing.expectEqual(1, victim.last_attacker);
+    const hp = other.life();
+    for (0..37) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(other.life() < hp);
+    const after = other.life();
+    gi.stepMissiles(&ls);
+    try std.testing.expectEqual(after, other.life());
 }

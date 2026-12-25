@@ -2020,6 +2020,35 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Caster storms and combat rolls in v0.18.58
+
+Thunder Storm, Armageddon and Hurricane run on separate per-character
+timers at 25 frames per second. Casts snapshot rank and hard-point
+synergies. Recasting replaces that skill’s timer. The effects follow
+the caster across levels and expire on death or disconnect. Timers
+continue in town without attacking.
+
+| Skill | Timing and targeting |
+| --- | --- |
+| Thunder Storm (57) | Use perdelay for the first strike and each repeat. Cycle by unit ID among visible hostile monsters within 17 subtiles. Resolve each strike once and emit missile 166. Static Field adds 7% per hard point. Duration is 144 seconds plus 24 per additional rank. |
+| Armageddon (249) | Every six frames, select a spot within eight subtiles on each axis. Skip blocked cells. Missile 577 lands there 25 frames later. Resolve physical and fire separately within four subtiles. Missile 623 burns for 37 frames. Volcano scales physical damage. Firestorm and Molten Boulder scale the fire components. |
+| Hurricane (250) | Pulse every 20 frames. Apply cold damage and resisted chill to visible hostile monsters within nine subtiles of the current position. |
+
+The Druid timers last ten seconds plus two per hard point in Fissure
+or Cyclone Armor respectively. Values follow the installed skill and
+missile tables with [Resurrected balance changes](https://news.blizzard.com/en-us/article/23788293/diablo-ii-resurrected-patch-2-4-ladder-now-live).
+See the [Armageddon damage bands](https://d2armory.com/db/skills/armageddon)
+and [Thunder Storm targeting notes](https://www.theamazonbasin.com/wiki/index.php/Thunder_Storm).
+The precise retail order of equally eligible targets and rock locations
+has not been verified. Type 3 missile creation remains server-side.
+Client visuals and audio need separate comparison.
+
+Physical missiles, ground fire, fire trails and exploding monsters now
+sample the inclusive damage interval. The low-word random selector takes
+a count, so using the maximum directly could exceed the table ceiling.
+This change leaves the item generator untouched. No new settings or save
+format changes are required.
+
 ### Duplicate dials during loading in v0.18.57
 
 After a complete opening heartbeat claims a seat, the gateway holds the

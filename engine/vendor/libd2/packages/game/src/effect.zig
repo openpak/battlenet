@@ -48,8 +48,10 @@ pub const Effect = union(enum) {
     /// Spawn a summon of MonStats `monster` at (x,y), owned by the caster. `kind` picks the
     /// placement/cap rules; `count` is the pet cap (pet/trap kinds).
     summon: struct { monster: []const u8, x: i32, y: i32, count: i32, kind: SummonKind },
+    /// Timed storm following the caster, identified by skill ID.
+    storm: u16,
     /// Drop a lingering AoE at (x,y) that pulses `skill_id`'s elemental damage each frame for
-    /// `duration` frames (Fire Wall / Blaze / Volcano / Armageddon).
+    /// `duration` frames (Fire Wall / Blaze / Volcano).
     ground_effect: struct { skill_id: u16, level: i32, x: i32, y: i32, duration: i32 },
     /// One-shot elemental burst on every hostile within `radius` of (x,y). `static` selects Static
     /// Field's %-of-current-life drain; otherwise the skill's staged element (Fist of the Heavens).

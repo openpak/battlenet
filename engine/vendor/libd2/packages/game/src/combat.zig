@@ -36,6 +36,28 @@ pub fn applyPercent(v: i32, p: i32, d: i32) i32 {
     return @intCast(@divTrunc(prod, @as(i64, d)));
 }
 
+/// Combat tables specify both endpoints. Seed.rollBetween instead
+/// takes an offset and a count, so passing a maximum there overshoots.
+pub fn rollInclusive(seed: *Seed, low: i32, high: i32) i32 {
+    if (high <= low) return low;
+    const width: u32 = @intCast(@as(i64, high) - low + 1);
+    return low + @as(i32, @intCast(seed.pick(width)));
+}
+
+test "combat rolls respect both endpoints and leave fixed damage deterministic" {
+    var seed = Seed.fromValue(19);
+    const before = seed;
+    try std.testing.expectEqual(41, rollInclusive(&seed, 41, 41));
+    try std.testing.expectEqualDeep(before, seed);
+    var values: [3]bool = @splat(false);
+    for (0..100) |_| {
+        const n = rollInclusive(&seed, 40, 42);
+        try std.testing.expect(n >= 40 and n <= 42);
+        values[@intCast(n - 40)] = true;
+    }
+    try std.testing.expectEqual([3]bool{ true, true, true }, values);
+}
+
 // ---------------------------------------------------------------------------
 // Attack rating & defense (inputs to the to-hit roll)
 // ---------------------------------------------------------------------------

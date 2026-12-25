@@ -486,8 +486,7 @@ pub const Missile = struct {
 
     /// On-hit damage roll (Missiles_SrvHitFunc_* pattern): uniform in [min,max].
     pub fn rollDamage(self: *const Missile, seed: *Seed) i32 {
-        if (self.dmg_max <= self.dmg_min) return self.dmg_min;
-        return seed.rollBetween(self.dmg_min, self.dmg_max);
+        return combat.rollInclusive(seed, self.dmg_min, self.dmg_max);
     }
 };
 

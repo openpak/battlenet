@@ -1611,3 +1611,76 @@ func TestWalkPickupCheckpoint(t *testing.T) {
 		t.Fatal("stale pickup overwrote save")
 	}
 }
+
+// Exercise the controller cast and host tick loop. A selected enemy
+// supplies the starting position, but each storm follows its caster.
+func TestCasterStorms(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class uint64
+		skill byte
+		first int
+	}{{"Hurricane", 5, 250, 20}, {"ThunderStorm", 1, 57, 41}, {"Armageddon", 5, 249, 31}} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Gale", Class: tc.class, Field4: 2, Level: 60, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{uint16(tc.skill): 20}}, 1)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 63 {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing quill rat")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+			rocks, flames, bolts, credit := 0, 0, 0, 0
+			for frame := 1; frame <= 100; frame++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0x51 || b[1] != 3 {
+						continue
+					}
+					switch binary.LittleEndian.Uint16(b[6:]) {
+					case 577:
+						if frame%6 != 0 {
+							t.Fatalf("rock at frame %d", frame)
+						}
+						rocks++
+					case 623:
+						if frame < 31 || (frame-25)%6 != 0 {
+							t.Fatalf("fire at frame %d", frame)
+						}
+						flames++
+					case 166:
+						if frame%41 != 0 {
+							t.Fatalf("bolt at frame %d", frame)
+						}
+						bolts++
+					}
+				}
+				if credit == 0 {
+					s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+					if !ok || s.Mana >= 500 {
+						t.Fatal("cast missing")
+					}
+					if s.XP > 0 {
+						credit = frame
+					}
+				}
+			}
+			t.Logf("first XP %d rocks %d fires %d bolts %d", credit, rocks, flames, bolts)
+			if tc.skill == 249 {
+				if rocks == 0 || flames == 0 || credit < tc.first {
+					t.Fatal("missing or early rock impact")
+				}
+			} else if credit != tc.first || (tc.skill == 57 && bolts == 0) {
+				t.Fatal("wrong strike time")
+			}
+		})
+	}
+}

@@ -52,24 +52,25 @@ pub fn resolve(
         buf[0] = .{ .falling = .{ .skill = skill_id, .rank = book.get(skill_id), .x = target_x, .y = target_y } };
         return buf[0..1];
     }
-    // Persistent ground effects (24 Fire Wall, 23 Blaze, 123 Volcano, 124
-    // Armageddon) and remaining area effects without a dedicated timer.
+    if (skill_id == 57 or skill_id == 249 or skill_id == 250) {
+        buf[0] = .{ .storm = skill_id };
+        return buf[0..1];
+    }
+    // Persistent ground effects and area effects without a dedicated timer.
     {
         const no_radius = if (skills.rowById(skill_id)) |row| skills.table.get(row, "aurarangecalc").len == 0 else true;
-        const is_armageddon = sd.doFunc() == .armageddon;
         const is_ground = sd.doFunc() == .fire_wall or
             (sd.doFunc() == .blaze_energy_shield and sd.dmg.etype != .none) or
             (sd.doFunc() == .meteor_blizzard and no_radius and sd.dmg.etype != .none) or
-            (sd.doFunc() == .volcano and sd.dmg.etype != .none) or
-            is_armageddon;
+            (sd.doFunc() == .volcano and sd.dmg.etype != .none);
         if (is_ground) {
             const lvl = book.get(skill_id);
-            const dur: i32 = if (is_armageddon) @max(1, skills.evalCalc(book, 0, skill_id, lvl, "auralencalc")) else if (sd.doFunc() == .meteor_blizzard) 100 else 90;
+            const dur: i32 = if (sd.doFunc() == .meteor_blizzard) 100 else 90;
             buf[0] = .{ .ground_effect = .{
                 .skill_id = skill_id,
                 .level = lvl,
-                .x = if (is_armageddon) caster_x else target_x,
-                .y = if (is_armageddon) caster_y else target_y,
+                .x = target_x,
+                .y = target_y,
                 .duration = dur,
             } };
             return buf[0..1];
