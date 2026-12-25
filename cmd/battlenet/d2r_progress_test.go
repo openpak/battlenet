@@ -1505,3 +1505,30 @@ func TestTimedSpells(t *testing.T) {
 		})
 	}
 }
+
+func TestStickReplacesPath(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Stride", Level: 5}, 0x01403123, 0, 0)
+	collectGamePackets(t)
+	movement := func() bool {
+		for _, pkt := range collectGamePackets(t) {
+			if pkt[0] == 0x15 && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:]) == j.PlayerGUID {
+				return true
+			}
+		}
+		return false
+	}
+	for _, dx := range []int{8, -8, 4, -4} {
+		walk := binary.LittleEndian.AppendUint16([]byte{0x03}, uint16(int(j.X)+dx))
+		walk = binary.LittleEndian.AppendUint16(walk, j.Y)
+		engineClientCmd(555, 1, walk)
+		engineClientPos(555, 1, j.X, j.Y)
+		if movement() || movement() {
+			t.Fatal("walk continued after stick update")
+		}
+		engineClientCmd(555, 1, walk)
+		if movement() {
+			return
+		}
+	}
+	t.Fatal("no walkable control destination")
+}

@@ -1329,7 +1329,8 @@ pub const GameInstance = struct {
             if (c.pickup_target != 0) {
                 const target = c.pickup_target;
                 c.pickup_target = 0;
-                if (self.tick_count < c.pickup_until) self.pickUpItem(c, zone, .{ .guid = target, .unit_type = 4 }) else _ = zone.targets.remove(c.player_guid);
+                if (self.tick_count < c.pickup_until) self.pickUpItem(c, zone, .{ .guid = target, .unit_type = 4 });
+                if (c.pickup_target == 0) _ = zone.targets.remove(c.player_guid);
             }
             if (c.corpse_id != 0 and c.corpse_level == c.level_id and @abs(player.x - c.corpse_x) <= 4 and @abs(player.y - c.corpse_y) <= 4 and zone.hasLineOfSight(player.x, player.y, c.corpse_x, c.corpse_y)) self.recoverGear(c, player);
         }
@@ -1597,6 +1598,8 @@ pub const GameInstance = struct {
             // Object timers key into ls.objects, not the unit map (OBJECTEVENT callbacks).
             if (@as(sim.UnitType, @fromBackingInt(t.unit_type)) == .object)
                 return self.gi.fireObjectTimer(self.ls, t);
+            if (t.unit_type == @backingInt(sim.UnitType.player) and t.timer_type == .modechange)
+                return self.gi.playerPathStep(self.ls, t.unit_guid);
             const u = self.ls.units.getPtr(t.unit_guid) orelse return false;
             if (!u.isAlive()) return false;
             switch (@as(sim.UnitType, @fromBackingInt(t.unit_type))) {
@@ -1613,35 +1616,41 @@ pub const GameInstance = struct {
         }
     };
 
-    /// EVENT_DispatchAllTimers @0x5414d0 — the per-unit-type update dispatch. Missiles and
-    /// player path-steps are not yet per-unit timers, so they run inline first, in the
-    /// engine's missile-then-player order; then the real timer ring fires every unit's due
-    /// scheduled callbacks (monster AITHINK/STATREGEN armed at spawn) in the engine's type
-    /// order. `ls.moved` (this frame's position deltas) is reset at the top of the updates.
     fn dispatchAllTimers(self: *GameInstance, ls: *LevelState) void {
         ls.moved.clearRetainingCapacity();
-        self.stepMissiles(ls); //  EVENT_DispatchMissileTimers @0x541240 (inline; TODO per-missile timer)
-        self.playerPathStep(ls); // EVENT_DispatchPlayerTimers  @0x540f60 (path portion; TODO per-player path timer)
-        for (self.clients.items) |c| {
-            if (c.level_id == ls.level_id and c.sequence != null) self.nextStrike(c, ls);
-        }
         var ctx = FireCtx{ .gi = self, .ls = ls };
-        ls.timers.dispatchAll(self.gpa, @intCast(self.tick_count), &ctx);
+        for (events.DISPATCH_ORDER) |kind| {
+            if (kind == @backingInt(sim.UnitType.missile)) self.stepMissiles(ls);
+            ls.timers.dispatchType(self.gpa, kind, @intCast(self.tick_count), &ctx);
+            if (kind == @backingInt(sim.UnitType.player)) {
+                for (self.clients.items) |c| {
+                    if (c.level_id == ls.level_id and c.sequence != null) self.nextStrike(c, ls);
+                }
+            }
+        }
     }
 
-    /// The path-step portion of EVENT_DispatchPlayerTimers @0x540f60: advance each player
-    /// with a pending walk/run target one step toward it, retiring the target on arrival.
-    fn playerPathStep(self: *GameInstance, ls: *LevelState) void {
-        var reached: std.ArrayListUnmanaged(u32) = .empty;
-        defer reached.deinit(self.gpa);
-        var tit = ls.targets.iterator();
-        while (tit.next()) |e| {
-            const guid = e.key_ptr.*;
-            const tgt = e.value_ptr.*;
-            const u = ls.units.getPtr(guid);
-            if (u == null or !u.?.isAlive() or self.moveUnitToward(ls, u.?, guid, tgt.x, tgt.y, MOVE_STEP, true)) reached.append(self.gpa, guid) catch {};
+    fn setPath(self: *GameInstance, ls: *LevelState, guid: u32, x: i32, y: i32) !void {
+        const kind = @backingInt(sim.UnitType.player);
+        // A cancellation followed by another command in the same frame
+        // can reuse its still-armed timer. Never grant a second step.
+        const entry = try ls.targets.getOrPut(self.gpa, guid);
+        entry.value_ptr.* = .{ .x = x, .y = y };
+        if (entry.found_existing) return;
+        for (ls.timers.immediate[kind].items) |timer| {
+            if (timer.unit_guid == guid and timer.timer_type == .modechange) return;
         }
-        for (reached.items) |guid| _ = ls.targets.remove(guid);
+        errdefer _ = ls.targets.remove(guid);
+        try ls.timers.trigger(self.gpa, guid, kind, .modechange);
+    }
+
+    fn playerPathStep(self: *GameInstance, ls: *LevelState, guid: u32) bool {
+        const tgt = ls.targets.get(guid) orelse return false;
+        if (ls.units.getPtr(guid)) |u| {
+            if (u.isAlive() and !self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true)) return true;
+        }
+        _ = ls.targets.remove(guid);
+        return false;
     }
 
     /// Life regeneration uses 1/256 HP per frame. Poison is tracked by tickPoison.
@@ -1666,6 +1675,8 @@ pub const GameInstance = struct {
         for (self.clients.items) |c| {
             const ls = self.levels.get(c.level_id) orelse continue;
             var pw = sc.PacketWriter.init(c.outbuf);
+            pw.sink = writeFn;
+            pw.conn = c.conn;
             // Event packets queued by command handlers go out first (chronologically
             // earlier than this frame's diff) — FlushAllClientPackets @0x52e440 order.
             if (c.pending.items.len > 0) {
@@ -2182,14 +2193,14 @@ pub const GameInstance = struct {
                 // opcode-gated on 0x01 and would reject a 0x03 run).
                 const x = std.mem.readInt(u16, buf[1..3], .little);
                 const y = std.mem.readInt(u16, buf[3..5], .little);
-                ls.targets.put(self.gpa, c.player_guid, .{ .x = x, .y = y }) catch {};
+                self.setPath(ls, c.player_guid, x, y) catch {};
             },
             .walk_to_entity, .run_to_entity => {
                 // Walk (0x02) and run (0x04) share the EntityCmd payload; decode the guid
                 // directly (the opcode-gated decoders would reject the other opcode).
                 const guid = std.mem.readInt(u32, buf[5..9], .little);
                 if (ls.units.getPtr(guid)) |t| {
-                    ls.targets.put(self.gpa, c.player_guid, .{ .x = t.x, .y = t.y }) catch {};
+                    self.setPath(ls, c.player_guid, t.x, t.y) catch {};
                 }
             },
             .select_skill => {
@@ -2585,7 +2596,7 @@ pub const GameInstance = struct {
         if (dist >= reach * reach) {
             if (reach != PICKUP_RANGE) return;
             if (dist < 51 * 51 and ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) {
-                ls.targets.put(self.gpa, c.player_guid, .{ .x = gi.x, .y = gi.y }) catch return;
+                self.setPath(ls, c.player_guid, gi.x, gi.y) catch return;
                 c.pickup_target = gi.guid;
             }
             return;
@@ -5090,6 +5101,7 @@ pub const GameInstance = struct {
     /// Returns why the cast was rejected, or `.moved`.
     fn teleportPlayer(self: *GameInstance, c: *Client, ls: *LevelState, caster: *sim.Unit, tx: i32, ty: i32, charged: bool) bool {
         if (self.moveTeleport(ls, caster, c.player_guid, tx, ty, charged) != .moved) return false;
+        c.pickup_target = 0;
         c.x = caster.x;
         c.y = caster.y;
         var scratch: [16]u8 = undefined;
@@ -5134,6 +5146,7 @@ pub const GameInstance = struct {
         if (!charged and !spendCastCost(ls, caster, cost)) return .no_mana;
 
         // Instant reposition — ignore intervening walls/monsters, snap straight to the landing.
+        _ = ls.targets.remove(guid);
         caster.x = landing.x;
         caster.y = landing.y;
         ls.settle(guid, caster);
@@ -5644,16 +5657,17 @@ pub const GameInstance = struct {
         // Homing missiles (Guided Arrow / Bone Spirit): every HOMING_RETARGET_FRAMES, re-aim toward the
         // nearest hostile monster while it is 4..24 subtiles away (recon Missiles_SrvDoFunc_007: refresh
         // target, recalc path when GetCollisionDistance-4 < 0x15), before the standard advance.
-        if (self.tick_count % HOMING_RETARGET_FRAMES == 0) {
-            for (ls.missiles.items) |*m| {
-                if (!m.homing) continue;
-                var it = ls.units.valueIterator();
-                const tgt = sim.select.nearestMatching(&it, m.x, m.y, sim.select.isHostileMonster) orelse continue;
-                const dx: i64 = tgt.x - m.x;
-                const dy: i64 = tgt.y - m.y;
-                const d2 = dx * dx + dy * dy;
-                if (d2 >= 4 * 4 and d2 <= 24 * 24) m.reaim(tgt.x, tgt.y);
-            }
+        for (ls.missiles.items) |*m| {
+            if (!m.homing) continue;
+            m.retarget_age += 1;
+            if (m.retarget_age < HOMING_RETARGET_FRAMES) continue;
+            m.retarget_age = 0;
+            var it = ls.units.valueIterator();
+            const tgt = sim.select.nearestMatching(&it, m.x, m.y, sim.select.isHostileMonster) orelse continue;
+            const dx: i64 = tgt.x - m.x;
+            const dy: i64 = tgt.y - m.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 >= 4 * 4 and d2 <= 24 * 24) m.reaim(tgt.x, tgt.y);
         }
         var children: std.ArrayListUnmanaged(sim.Missile) = .empty;
         defer children.deinit(self.gpa);
@@ -5678,6 +5692,8 @@ pub const GameInstance = struct {
     /// range/mana gate). No-op without a grid or a passable landing.
     fn repositionPlayer(self: *GameInstance, ls: *LevelState, c: *Client, caster: *sim.Unit, tx: i32, ty: i32) void {
         const land = ls.freeNear(tx, ty, PLAYER_MASK, TELEPORT_LANDING_RADIUS) orelse return;
+        c.pickup_target = 0;
+        _ = ls.targets.remove(c.player_guid);
         caster.x = land.x;
         caster.y = land.y;
         c.x = land.x;
@@ -12015,8 +12031,8 @@ test "blocked movement respects walls, step budgets, occupants and death" {
     try std.testing.expect(actor.x != 30 or actor.y != 10);
     const before = actor.x;
     actor.setLife(0);
-    try ls.targets.put(gpa, 1, .{ .x = 36, .y = 10 });
-    gi.playerPathStep(&ls);
+    try gi.setPath(&ls, 1, 36, 10);
+    gi.dispatchAllTimers(&ls);
     try std.testing.expectEqual(before, actor.x);
     try std.testing.expect(!ls.targets.contains(1));
 }
@@ -12286,7 +12302,9 @@ test "Teleport moves the player to a passable in-range cell, rejects blocked/out
     // In-range, passable dest (20,10)->(28,15): dist^2 = 64+25 = 89 < 40^2 -> MOVED, mana deducted.
     {
         const up = ls.units.getPtr(guid).?;
+        try gi.setPath(&ls, guid, 10, 10);
         try std.testing.expectEqual(GameInstance.TeleportResult.moved, gi.tryTeleport(&ls, up, guid, 28, 15));
+        try std.testing.expect(!ls.targets.contains(guid));
         try std.testing.expectEqual(@as(i32, 28), up.x);
         try std.testing.expectEqual(@as(i32, 15), up.y);
         try std.testing.expectEqual(@as(i32, 1000 - cost), up.get(.mana));
@@ -16177,4 +16195,84 @@ test "vendor modifiers use rank instead of trigger chance, remaining charges or 
     const staffmod = GameInstance.merchandiseValue(tables, 168, staff, 1, &.{.{ .stat = 107, .layer = 54, .value = 1 }});
     try std.testing.expectEqual(16273 + 16000 + 10170, staffmod.purchase);
     try std.testing.expectEqual(16194 + 16000 + 2530, staffmod.resale);
+}
+
+test "dispatch follows wire types and replacing a path only moves once" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 0, 1, 2, 4 }, &events.DISPATCH_ORDER);
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+    try gi.setPath(&ls, 1, 10, 30);
+    _ = ls.targets.remove(1);
+    try gi.setPath(&ls, 1, 10, 50);
+    try gi.setPath(&ls, 1, 40, 10);
+    try std.testing.expectEqual(@as(usize, 1), ls.timers.count());
+    gi.dispatchAllTimers(&ls);
+    const u = ls.units.getPtr(1).?;
+    try std.testing.expectEqual(@as(i32, 10 + MOVE_STEP), u.x);
+    try std.testing.expectEqual(@as(i32, 10), u.y);
+    for (0..6) |_| gi.dispatchAllTimers(&ls);
+    try std.testing.expectEqual(@as(i32, 40), u.x);
+    try std.testing.expectEqual(@as(usize, 0), ls.timers.count());
+    try std.testing.expect(!ls.targets.contains(1));
+}
+
+test "homing projectiles track elapsed flight independently of global frames" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 2, testMonster(2, 14, 25, 100));
+    gi.tick_count = 10;
+    for (0..7) |i| {
+        if (i == 0 or i == 2) try ls.missiles.append(gpa, .{ .guid = @intCast(10 + i), .owner_id = 1, .x = 10, .y = 10, .vx = 1, .vel = 1, .range_left = 50, .homing = true });
+        gi.stepMissiles(&ls);
+        try std.testing.expectEqual(i >= 4, ls.missiles.items[0].vy > 0);
+        if (i >= 2) try std.testing.expectEqual(i >= 6, ls.missiles.items[1].vy > 0);
+        gi.tick_count += 1;
+    }
+}
+
+test "crowded visibility sends each monster walk exactly once in whole packets" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    const ls = try gpa.create(LevelState);
+    ls.* = testLevelState();
+    try gi.levels.put(gpa, 0, ls);
+    const c = try gpa.create(Client);
+    c.* = .{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = try gpa.alloc(u8, OUT_BUF) };
+    try gi.clients.append(gpa, c);
+    const total = OUT_BUF / 22 + 10;
+    for (0..total) |i| {
+        const id: u32 = @intCast(i + 2);
+        try ls.units.put(gpa, id, testMonster(id, 11, 10, 100));
+        try ls.moved.put(gpa, id, {});
+        try c.known.put(gpa, id, .{ 10, 10 });
+    }
+    const Sink = struct {
+        var seen: [total]bool = @splat(false);
+        var writes: usize = 0;
+        fn write(_: i32, b: []const u8) isize {
+            writes += 1;
+            std.debug.assert(b.len % 22 == 0);
+            for (0..b.len / 22) |i| {
+                const packet = b[i * 22 ..];
+                std.debug.assert(packet[0] == 0x67 and packet[6] == 11 and packet[10] == 10);
+                const index = std.mem.readInt(u32, packet[1..5], .little) - 2;
+                std.debug.assert(!seen[index]);
+                seen[index] = true;
+            }
+            return @intCast(b.len);
+        }
+    };
+    gi.updateClients(Sink.write);
+    try std.testing.expectEqual(@as(usize, 2), Sink.writes);
+    for (Sink.seen) |seen| try std.testing.expect(seen);
+    gi.updateClients(Sink.write);
+    try std.testing.expectEqual(@as(usize, 2), Sink.writes);
 }

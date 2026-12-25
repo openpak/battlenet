@@ -32,7 +32,11 @@ const BUCKET_MASK: i64 = NUM_BUCKETS - 1;
 
 /// The engine's per-frame dispatch order over unit types (EVENT_DispatchAllTimers): the
 /// array is indexed by eD2UnitType, but the five types are VISITED in this order.
-pub const DISPATCH_ORDER = [NUM_TYPES]u8{ 2, 0, 1, 3, 4 }; // missile, player, monster, object, item
+pub const DISPATCH_ORDER = [NUM_TYPES]u8{
+    @backingInt(UnitType.missile), @backingInt(UnitType.player), @backingInt(UnitType.monster),
+    @backingInt(UnitType.object),  @backingInt(UnitType.item),
+};
+const UnitType = @import("unit.zig").UnitType;
 
 /// eD2TimerType (1.14d /Diablo2/SERVER). One name per value (the enum has a few aliases:
 /// 5=ACTIVESTATE/RESET, 7=MONUMOD/QUESTFN, 12=REMOVESTATE/UPDATETRADE).
@@ -128,7 +132,7 @@ pub const TimerQueue = struct {
         for (DISPATCH_ORDER) |ut| self.dispatchType(gpa, ut, now, ctx);
     }
 
-    fn dispatchType(self: *TimerQueue, gpa: std.mem.Allocator, ut: u8, now: i64, ctx: anytype) void {
+    pub fn dispatchType(self: *TimerQueue, gpa: std.mem.Allocator, ut: u8, now: i64, ctx: anytype) void {
         // Immediate list: fire every node this frame; keep it unless the unit is gone.
         var imm = &self.immediate[ut];
         var i: usize = 0;

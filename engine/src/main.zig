@@ -989,10 +989,9 @@ pub fn main() !void {
                                 if (u.x != x or u.y != y) u.analog_move_frame = hg.gi.tick_count + 1;
                                 u.x = x;
                                 u.y = y;
-                                if (hc.client.pickup_target != 0) {
-                                    hc.client.pickup_target = 0;
-                                    _ = ls.targets.remove(hc.client.player_guid);
-                                }
+                                // Stick movement supersedes any previous walk or pickup.
+                                hc.client.pickup_target = 0;
+                                _ = ls.targets.remove(hc.client.player_guid);
                                 hc.client.x = x;
                                 hc.client.y = y;
                                 ls.settle(hc.client.player_guid, u);

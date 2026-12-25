@@ -317,6 +317,8 @@ pub const Missile = struct {
     /// nearest valid target every few frames while it is in range (Missiles_SrvDoFunc_007). `reaim`
     /// recomputes the velocity toward a point at the current speed; the host owns target selection.
     homing: bool = false,
+    // Count flight updates from launch, independent of the global frame.
+    retarget_age: u8 = 0,
 
     /// Re-point the velocity toward (tx,ty) at the current speed — the homing step (Guided Arrow).
     pub fn reaim(self: *Missile, tx: i32, ty: i32) void {

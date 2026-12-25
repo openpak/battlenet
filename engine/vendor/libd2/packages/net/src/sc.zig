@@ -182,8 +182,21 @@ const DecodeError = error{ ShortBuffer, WrongOpcode };
 /// with any packet type in this module (fixed, variable or bit-packed) — they all expose
 /// `encode(self, out) []u8`.
 pub const PacketWriter = struct {
+    // Visibility streams may span multiple host writes. Only flush between
+    // packets so the gateway can parse every batch independently.
+    sink: ?*const fn (i32, []const u8) isize = null,
+    conn: i32 = 0,
+
     buf: []u8,
     len: usize = 0,
+
+    fn reserveBatch(self: *PacketWriter, need: usize) void {
+        const write = self.sink orelse return;
+        if (need <= self.remaining()) return;
+        std.debug.assert(need <= self.buf.len);
+        if (self.len != 0) _ = write(self.conn, self.bytes());
+        self.reset();
+    }
 
     pub fn init(buf: []u8) PacketWriter {
         return .{ .buf = buf };
@@ -192,11 +205,14 @@ pub const PacketWriter = struct {
     /// Encode `pkt` at the current offset and advance. Asserts the remaining space is sufficient
     /// (the packet's own `encode` asserts `out.len >= wire size`).
     pub fn add(self: *PacketWriter, pkt: anytype) void {
+        // Visibility encoders emit fixed records or byte-length item records.
+        self.reserveBatch(255);
         const wire = pkt.encode(self.buf[self.len..]);
         self.len += wire.len;
     }
 
     pub fn appendBytes(self: *PacketWriter, bytes_in: []const u8) void {
+        self.reserveBatch(bytes_in.len);
         if (self.remaining() < bytes_in.len) return;
         @memcpy(self.buf[self.len..][0..bytes_in.len], bytes_in);
         self.len += bytes_in.len;

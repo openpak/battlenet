@@ -2020,6 +2020,28 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Movement and crowded updates in v0.18.54
+
+Dispatch by unit type in the order missile (3), player (0), monster (1),
+object (2), item (4). The old numeric list exchanged object and missile
+IDs. Each active player path owns one immediate timer. Replacing a
+destination during a frame reuses the timer. Arrival, a blocked path,
+death or cancellation retires it. Stick input cancels queued movement
+in the host. A successful teleport or leap clears the previous path
+and pending pickup. A failed cast preserves movement.
+
+Homing checks use five flight updates per projectile. Staggered shots
+no longer all turn on the same global frame. The interval remains a
+simulation estimate. The flight pass still advances each live projectile
+once per frame and admits impact children on the following pass.
+
+A single visibility update can generate several ordered 0x90 IPC frames
+for the same connection. Before a record would exceed the 64 KiB buffer,
+flush complete packets and resume at offset zero. This also protects
+the 22-byte 0x67 walk records from silent loss after the viewer's position
+cache advances. The stress case sends 2,988 distinct monster walks and
+checks both batch boundaries, uniqueness and the next idle update.
+
 ### Quest items and travel in v0.18.53
 
 The engine handles these objectives per character and difficulty. It applies
