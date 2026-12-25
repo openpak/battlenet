@@ -274,17 +274,21 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	worldsMu.Unlock()
 
 	held = false
-	go p.writer()
+	go p.writer(join.load)
 	return p, engJoin, true
 }
 
-func (p *gsPlayer) writer() {
+func (p *gsPlayer) writer(load *joinLoad) {
 	for b := range p.out {
-		if _, err := p.conn.Write(b); err != nil {
+		if n, err := p.conn.Write(b); err != nil || n != len(b) {
 			p.conn.Close()
 			for range p.out {
 			}
 			return
+		}
+		if load != nil && len(b) > 0 && load.burst.CompareAndSwap(&b[0], nil) {
+			load.progress(true)
+			load = nil
 		}
 	}
 }

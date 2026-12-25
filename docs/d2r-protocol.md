@@ -2020,6 +2020,28 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Duplicate dials during loading in v0.18.57
+
+After a complete opening heartbeat claims a seat, the gateway holds the
+next GameJoin response until both of these events occur in either order.
+
+- The writer completes the entire initial load buffer for this connection.
+- The reader receives a subsequent complete 0x6D heartbeat or a 0x6B load report.
+
+The writer tracks the exact slice queued by the engine or town fallback.
+The unsolicited pong, optional logon, opening heartbeat and a partial
+write cannot release the queue. A duplicate accepted before the next
+response cannot claim that seat even if its heartbeat arrives later.
+
+The loading hold lasts at most 30 seconds from the claim. An interrupted
+load or failed seat recheck preserves the unused portion of the original
+30-second dial window. A queued RPC still waits at most eight seconds.
+Late callbacks from a previous connection cannot release another load.
+
+This supersedes immediate promotion on the first heartbeat in earlier
+versions. A heartbeat alone cannot identify a fresh dial after promotion
+or expiry. The load checks establish connection progress only.
+
 ### Ladder rollover and club rankings in v0.18.56
 
 Only characters in the configured season retain runtime flag 0x40. Legacy

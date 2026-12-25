@@ -558,6 +558,10 @@ func TestGameListShowsExpansionCreateAsExpansion(t *testing.T) {
 }
 
 func TestGameAdmissionRechecksRosterAndMode(t *testing.T) {
+	synctest.Test(t, checkGameAdmissionRechecksRosterAndMode)
+}
+
+func checkGameAdmissionRechecksRosterAndMode(t *testing.T) {
 	testGameEnv(t)
 	seedJoinRoster(t)
 	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
@@ -596,6 +600,7 @@ func TestGameAdmissionRechecksRosterAndMode(t *testing.T) {
 	if !takePendingJoin().at.IsZero() || rec.Seated[b.subject] != 0 {
 		t.Fatal("deleted character claimed seat")
 	}
+	time.Sleep(pendingJoinTTL)
 	guest, _ = addCharacter(b.subject, d2rCharacter{Name: "Guest", Field4: 2})
 	if !join(b, guest.ID) {
 		t.Fatal("second join")
@@ -610,6 +615,7 @@ func TestGameAdmissionRechecksRosterAndMode(t *testing.T) {
 	charMu.Lock()
 	roster[len(roster)-1].Level = 4
 	charMu.Unlock()
+	time.Sleep(pendingJoinTTL)
 	if !join(b, guest.ID) || takePendingJoin().subject != b.subject {
 		t.Fatal("inclusive level boundary")
 	}

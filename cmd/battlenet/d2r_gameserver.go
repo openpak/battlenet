@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"openpak/battlenet/redact"
@@ -126,6 +127,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	}
 	// Capacity was claimed atomically with the reservation.
 	defer leaveGame(join.gameID, join.subject)
+	defer join.load.abort()
 	player, engJoin, ok := joinWorld(join, conn)
 	if !ok {
 		log.Printf("D2GS %s: game %d is full", remote, join.gameID)
@@ -147,6 +149,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	flags[6] = join.edition
 	flags[7] = join.ladder
 	burstSent := false
+	waitingForActivity := true
 
 	for {
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
@@ -180,6 +183,12 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			log.Printf("D2GS %s: short packet %#x: %s", remote, id, redact.Err(err))
 			return
 		}
+		// The initial ping and optional logon are already buffered. Neither
+		// shows the client has continued beyond the opening handshake.
+		if waitingForActivity && burstSent && (id == 0x6B || id == 0x6D) {
+			join.load.progress(false)
+			waitingForActivity = false
+		}
 		worldsMu.Lock()
 		dead := player.dead
 		hardcore := player.char.Flags&4 != 0
@@ -194,12 +203,12 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			if !burstSent {
 				burstSent = true
 				if engJoin != nil {
-					player.send(engineJoinBurst(player, engJoin, flags))
+					join.load.sendBurst(player, engineJoinBurst(player, engJoin, flags))
 					player.enterTown()
 					log.Printf("D2GS %s: engine join burst sent (player %d, class %d, edition %d, game %d, seed %#x, act %d, area %d, rooms %d)",
 						remote, player.id, join.class, join.edition, join.gameID, engJoin.Seed, engJoin.Act, engJoin.LevelID, len(engJoin.Rooms))
 				} else {
-					player.send(append(joinBurst(player.id, join.class, player.name, player.char, flags), assignNPCs()...))
+					join.load.sendBurst(player, append(joinBurst(player.id, join.class, player.name, player.char, flags), assignNPCs()...))
 					player.enterTown()
 					log.Printf("D2GS %s: join burst sent (player %d, class %d, edition %d, game %d, seed %#x, area %d)",
 						remote, player.id, join.class, join.edition, join.gameID, townSeed, townArea)
@@ -410,6 +419,7 @@ func npcDialog(npcID uint32, quests [96]byte) []byte {
 }
 
 type pendingJoin struct {
+	load       *joinLoad
 	record     *gameRecord
 	owner      <-chan struct{} // services connection that requested the seat
 	expiry     *time.Timer
@@ -433,9 +443,59 @@ var (
 	pendingJoins []pendingJoin
 	// A withdrawn reply may still reach the client. Never advertise another
 	// seat until the write outcome and any unconsumed dial window are known.
-	joinWriter *gameAdmission
-	joinResume time.Time
+	joinWriter  *gameAdmission
+	loadingJoin *joinLoad
+	joinResume  time.Time
 )
+
+// A claimed socket can still fail while loading. Keep the listener
+// unadvertised until the complete join burst has been written AND a
+// subsequent heartbeat or load report arrives. Both orders are possible.
+// Protected by pendingMu. The original dial window bounds a failed load.
+type joinLoad struct {
+	burst           atomic.Pointer[byte] // exact queued buffer, shared with the writer
+	until           time.Time
+	written, active bool
+}
+
+func (l *joinLoad) sendBurst(player *gsPlayer, b []byte) {
+	l.burst.Store(&b[0])
+	player.send(b)
+}
+
+func (l *joinLoad) progress(written bool) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if loadingJoin != l {
+		return
+	}
+	if written {
+		l.written = true
+	} else {
+		l.active = true
+	}
+	if l.written && l.active {
+		loadingJoin = nil
+		joinResume = time.Time{}
+		if len(pendingJoins) > 0 {
+			wakeJoinLocked(pendingJoins[0])
+		}
+	}
+}
+
+func (l *joinLoad) abort() {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if loadingJoin != l {
+		return
+	}
+	loadingJoin = nil
+	l.burst.Store(nil)
+	joinResume = l.until
+	if len(pendingJoins) > 0 {
+		wakeJoinLocked(pendingJoins[0])
+	}
+}
 
 func newPendingJoin(subject string, characterID uint64, gameID uint32, difficulty byte) pendingJoin {
 	j := pendingJoin{
@@ -537,7 +597,11 @@ func awaitGameJoin(j pendingJoin, deadline time.Time) bool {
 			return false
 		}
 		// Do not make a client wait for a window beyond its RPC deadline.
-		cancelled := !now.Before(deadline) || !joinResume.Before(deadline)
+		// A load can finish early. A withdrawn or failed dial cannot.
+		if loadingJoin != nil && !now.Before(joinResume) {
+			loadingJoin = nil
+		}
+		cancelled := !now.Before(deadline) || (loadingJoin == nil && !joinResume.Before(deadline))
 		select {
 		case <-j.owner:
 			cancelled = true
@@ -675,10 +739,6 @@ func removePendingLocked(i int) {
 	}
 }
 
-func takePendingJoinAt(accepted time.Time) pendingJoin {
-	return claimPendingJoin(accepted, "")
-}
-
 func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
@@ -692,9 +752,8 @@ func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 	if j.at.IsZero() || accepted.Before(j.at) || (name != "" && name != j.name) {
 		return pendingJoin{}
 	}
-	// A complete dial consumed the advertised opportunity, even if the
-	// roster or seat has since changed. No outstanding dial remains.
-	pendingJoins[0].at = time.Time{}
+	// Preserve the original window even if the seat was withdrawn or
+	// became invalid between the response and the first heartbeat.
 	removePendingLocked(0)
 	select {
 	case <-j.owner:
@@ -704,6 +763,10 @@ func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 	if !time.Now().Before(j.at.Add(pendingJoinTTL)) || !canSeatReservation(j, true) {
 		return pendingJoin{}
 	}
+	j.load = &joinLoad{until: j.at.Add(pendingJoinTTL)}
+	loadingJoin = j.load
+	// A dial just before expiry still needs a full loading interval.
+	joinResume = time.Now().Add(pendingJoinTTL)
 	return j
 }
 

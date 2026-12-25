@@ -329,3 +329,118 @@ func TestCancelledWriteFailureReleasesNextJoin(t *testing.T) {
 		t.Fatal("failed write blocked guest")
 	}
 }
+
+func TestJoinLoadBarrier(t *testing.T) {
+	for _, mode := range []string{"write-first", "ping-first", "abort", "stalled"} {
+		t.Run(mode, func(t *testing.T) {
+			testGameEnv(t)
+			seedJoinRoster(t, "100", "200")
+			synctest.Test(t, func(t *testing.T) {
+				defer resetGameRegistry()
+				rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "load", MaxPlayers: 2})
+				a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+				a.subject, b.subject = "100", "200"
+				if !reserveGameJoin(a, 1, rec) {
+					t.Fatal("host")
+				}
+				start := time.Now()
+				host := claimPendingJoin(start, "")
+				if host.subject != "100" {
+					t.Fatal("missing host")
+				}
+				result := make(chan bool, 1)
+				go func() { result <- reserveGameJoin(b, 2, rec) }()
+				synctest.Wait()
+				checkHeld := func() {
+					t.Helper()
+					select {
+					case <-result:
+						t.Fatal("guest released during load")
+					default:
+					}
+					if !claimPendingJoin(time.Now(), "").at.IsZero() {
+						t.Fatal("duplicate stole guest")
+					}
+				}
+				checkHeld()
+				switch mode {
+				case "abort", "stalled":
+					if mode == "abort" {
+						host.load.abort()
+					}
+					if <-result {
+						t.Fatal("guest admitted during incomplete load")
+					}
+					time.Sleep(pendingJoinTTL - 3*time.Second - time.Since(start))
+					if !reserveGameJoin(b, 2, rec) || time.Since(start) != pendingJoinTTL {
+						t.Fatal("wrong recovery window")
+					}
+					host.load.progress(true)
+					host.load.progress(false)
+					host.load.abort()
+				default:
+					host.load.progress(mode == "write-first")
+					synctest.Wait()
+					checkHeld()
+					host.load.progress(mode != "write-first")
+					if !<-result {
+						t.Fatal("guest rejected after load")
+					}
+				}
+				if takePendingJoin().subject != "200" {
+					t.Fatal("guest lost")
+				}
+			})
+		})
+	}
+}
+
+// Run both ends of the game connection. An extra ping sent while the
+// client is still draining the server's load burst must not unlock a seat.
+func TestDuplicateDialDuringLoad(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "100", "200")
+	defer resetGameRegistry()
+	rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "loading", MaxPlayers: 2})
+	a, b := newGatewaySession("proxy"), newGatewaySession("proxy")
+	a.subject, b.subject = "100", "200"
+	if !reserveGameJoin(a, 1, rec) {
+		t.Fatal("host")
+	}
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); serveGame(server) }()
+	defer func() { client.Close(); <-done }()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	readN(t, client, 35)
+	ping := append([]byte{0x6d}, make([]byte, 12)...)
+	if _, err := client.Write(ping); err != nil {
+		t.Fatal(err)
+	}
+	readN(t, client, 33)
+	if _, err := client.Write(ping); err != nil {
+		t.Fatal(err)
+	}
+	ok, next := enqueueGameJoin(b, 2, rec)
+	if !ok || next.wait == nil {
+		t.Fatal("released before load write")
+	}
+	extra, duplicate := net.Pipe()
+	defer duplicate.Close()
+	go serveGame(extra)
+	duplicate.SetDeadline(time.Now().Add(2 * time.Second))
+	readN(t, duplicate, 35)
+	if _, err := duplicate.Write(ping); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := duplicate.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("duplicate reached guest: %v", err)
+	}
+	drained := make(chan struct{})
+	go func() { defer close(drained); io.Copy(io.Discard, client) }()
+	if !next.admitDirect() || takePendingJoin().subject != "200" {
+		t.Fatal("guest lost")
+	}
+	client.Close()
+	<-drained
+}

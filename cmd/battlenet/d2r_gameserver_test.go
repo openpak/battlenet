@@ -33,6 +33,17 @@ func rememberPendingJoin(subject string, characterID uint64, gameID uint32, diff
 	pendingJoins = []pendingJoin{j}
 	pendingMu.Unlock()
 }
+
+// Reservation-only tests model a fully loaded player without a socket.
+func takePendingJoinAt(accepted time.Time) pendingJoin {
+	j := claimPendingJoin(accepted, "")
+	if j.load != nil {
+		j.load.progress(true)
+		j.load.progress(false)
+	}
+	return j
+}
+
 func takePendingJoin() pendingJoin { return takePendingJoinAt(time.Now()) }
 
 func TestInterruptedHandshakePreservesJoin(t *testing.T) {
