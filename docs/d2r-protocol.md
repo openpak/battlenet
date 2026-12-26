@@ -2020,6 +2020,45 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Belt drops and quick transfers in v0.18.64
+
+Keep all 33 bytes of Switch C2S 0x5E and all 24 bytes of 0x24 through
+the gateway and engine. Both start with an item GUID at +1. For 0x5E
+the inferred fields are owner at +5, packed u16 x/y at +9, destination
+page at +13 and belt index at +14. The page 255 drop uses zero coordinates.
+Pages 0, 3 and 4 require the exact free cell in the backpack, Cube or
+personal stash. Only the all-ones owner sentinel or the current player
+on page 4 is accepted. Shared tab ownership remains unresolved.
+
+The drop sender calls the column builder at 0x3b9988 (75de0294), sets
+0x5E at 0x3b9990 (c80b8052), writes the sentinel and zero cell at
+0x3b9998–9c (08008012 e8d300f8) and the page at 0x3b99a4–a8
+(ea1f8052 ea570039). For a grid move, see 0x393528 (ead303b8),
+0x39353c (0a3d1033), 0x393550 (ea1304b8), 0x393574 (f4170139)
+and the 33-byte send at 0x39356c (21048052) and 0x393588 (4aedfc97).
+
+For 0x24 the belt index is at +5. See the same builder call at 0x393280
+(37780394) and store at 0x39329c (e9f70039). In both commands the last
+18 bytes describe three (u32 GUID, u8 old slot, u8 new slot) records.
+The initial all-ones identifiers and zero positions follow 0x4713ac
+(09008092), 0x4713b8 (890200f9), 0x4713c8 (890a00b9) and 0x4713cc
+(9fc200f8). The column mask and row stride are visible at 0x4713c0
+(17050012) and 0x47147c (39130091). The builder stores the old index,
+GUID and destination at 0x4714d8 (590d00b9), 0x4714dc (480100b9) and
+0x4714e4 (481900b9). Recompute the shifts from the current column before
+any mutation. A stale request leaves every item in place. TestBeltQuickTransfer
+covers sparse rows, replay, pickup, occupied cells, range and ownership.
+
+In the reverse direction, preserve the full 21-byte 0x53. The source
+page and packed cell are stored at 0x3c2090 (ea1301b8) and 0x3c2094
+(eb5301b8), followed by the belt slot at 0x3c2098 (ed9301b8). The
+word at +5 comes from a page-dependent lookup or sentinel, inferred
+from 0x3c1d18 (1f110071), 0x3c1d7c (080140b9), 0x3c1d88 (08008012)
+and 0x3c208c (e8d300b8). Apply the same owner check as 0x5E and require
+an empty slot. Explicit swaps still use 0x25, whose sender reads the
+displaced item's GUID at 0x3c1fa8 (080940b9) and stores it at
+0x3c1fc0 (e8d300b8).
+
 ### Mercenary combat in v0.18.63
 
 Hirelings use increased attack speed for weapon attacks and faster cast

@@ -619,14 +619,21 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return append([]byte(nil), pkt...)
-	case 0x24:
-		if len(pkt) != 24 || pkt[5] >= 16 {
+	case 0x24, 0x5e:
+		// Both forms carry the expected changes to the other three rows.
+		if len(pkt) != clientPacketSizes[pkt[0]] || pkt[len(pkt)-19] >= 16 {
 			return nil
 		}
-		return append([]byte(nil), pkt[:6]...)
-	case 0x23, 0x25, 0x53:
+		return pkt
+	case 0x53:
+		// Quick placement includes the source owner and cell, not a swap GUID.
+		if len(pkt) != 21 || binary.LittleEndian.Uint32(pkt[17:]) >= 16 {
+			return nil
+		}
+		return pkt
+	case 0x23, 0x25:
 		// Normalize to item, expected occupant and belt index.
-		size := map[byte]int{0x23: 9, 0x25: 13, 0x53: 21}[pkt[0]]
+		size := clientPacketSizes[pkt[0]]
 		if len(pkt) != size {
 			return nil
 		}

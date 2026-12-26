@@ -91,10 +91,13 @@ func TestBeltMoves(t *testing.T) {
 	check("hp1", 3)
 	send(0x25, ids[1], ids[0], 2)
 	check("mp1", 3)
-	send(0x53, ids[0], ids[1], 2)
+	send(0x25, ids[0], ids[1], 2)
 	check("hp1", 3)
 	take := make([]byte, 24)
 	take[0] = 0x24
+	for _, offset := range []int{6, 12, 18} {
+		binary.LittleEndian.PutUint32(take[offset:], 0xffffffff)
+	}
 	binary.LittleEndian.PutUint32(take[1:], ids[0])
 	take[5] = 3
 	engineClientCmd(555, 1, translateC2SUPDTo114d(take))
@@ -579,15 +582,15 @@ func TestBeltStorageSwap(t *testing.T) {
 		t.Fatalf("missing %s from %d", code, container)
 	}
 	engineClientPos(555, 1, x+65, y)
-	send(0x53, stash, belt, 0, 4, 0)
+	send(0x53, stash, 0xffffffff, 4, 0, 1)
 	check("hp1", 2)
-	send(0x53, cube, belt, 0, 3, 0)
+	send(0x25, cube, belt, 0)
 	check("hp1", 3)
 	check("mp1", 2)
 	engineClientPos(555, 1, x+1, y)
 	send(0x19, stash, 0, 0, 4)
 	engineClientPos(555, 1, x+65, y)
-	send(0x53, stash, cube, 0, 4, 0)
+	send(0x25, stash, cube, 0)
 	check("mp1", 0)
 	check("hp2", 2)
 }
@@ -660,4 +663,130 @@ func TestQuickGearLocation(t *testing.T) {
 	check("lea", 4, 3, 1)
 	send(0x58, worn, 0, 3, 3, 0)
 	check("qui", 3, 0, 0)
+}
+
+func TestBeltQuickTransfer(t *testing.T) {
+	hero := d2rCharacter{Name: "Supplies", Level: 50, Strength: 80, StarterReceived: true}
+	startProgressGame(t, hero)
+	if !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "box", Quality: 2},
+		{Code: "hbl", Quality: 2, Container: 1, BodyLoc: 8},
+		{Code: "hp1", Quality: 2, Container: 2, X: 1},
+		{Code: "mp1", Quality: 2, Container: 2, X: 9},
+		{Code: "hp2", Quality: 2, Container: 2, X: 13},
+		{Code: "mp2", Quality: 2, Container: 2, X: 2},
+	}, nil) {
+		t.Fatal("load")
+	}
+	var ids [16]uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+		if b[0] == 0x9d && b[1] == 14 {
+			ids[readBitsLE(b[13:], 49, 4)] = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if x == 0 || ids[1] == 0 || ids[9] == 0 || ids[13] == 0 || ids[2] == 0 {
+		t.Fatalf("missing belt or stash %v", ids)
+	}
+	check := func(code string, page, col, row uint8, count int) {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != count {
+			t.Fatalf("item count %d want %d", len(items), count)
+		}
+		for _, it := range items {
+			if it.Code == code && it.Container == page && it.X == col && it.Y == row {
+				return
+			}
+		}
+		t.Fatalf("%s missing from page %d cell %d,%d", code, page, col, row)
+	}
+	request := func(id uint32, slot, page, col, row byte) []byte {
+		p := goldRequest(0x5e, id, 0xffffffff, uint32(col)|uint32(row)<<16)
+		p = append(p, page, slot)
+		for i := 0; i < 3; i++ {
+			p = append(p, 255, 255, 255, 255, 0, 0)
+		}
+		return p
+	}
+	send := func(p []byte) {
+		t.Helper()
+		raw := translateC2SUPDTo114d(p)
+		if len(raw) != len(p) {
+			t.Fatalf("lost belt fields in %#x", p[0])
+		}
+		engineClientCmd(555, 1, raw)
+	}
+	drop := request(ids[1], 1, 255, 0, 0)
+	if translateC2SUPDTo114d(drop[:32]) != nil {
+		t.Fatal("short drop")
+	}
+	send(drop)
+	check("hp1", 2, 1, 0, 6)
+	binary.LittleEndian.PutUint32(drop[15:], ids[9])
+	drop[19], drop[20] = 9, 1
+	binary.LittleEndian.PutUint32(drop[21:], ids[13])
+	drop[25], drop[26] = 13, 9
+	send(drop)
+	check("hp1", 2, 1, 0, 6)
+	drop[26] = 5
+	send(drop)
+	send(drop)
+	check("mp1", 2, 1, 0, 5)
+	check("hp2", 2, 5, 0, 5)
+	check("mp2", 2, 2, 0, 5)
+	ground := 0
+	for _, p := range collectGamePackets(t) {
+		if p[0] == 0x9c && p[1] == 0 && binary.LittleEndian.Uint32(p[4:]) == ids[1] {
+			ground++
+		}
+	}
+	if ground != 1 {
+		t.Fatalf("ground copies %d", ground)
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x43, 4, ids[1])))
+	check("hp1", 0, 2, 0, 6)
+	send(request(ids[2], 2, 0, 0, 0))
+	check("mp2", 2, 2, 0, 6)
+	send(request(ids[2], 2, 3, 2, 3))
+	check("mp2", 3, 2, 3, 6)
+	engineClientPos(555, 1, x+65, y)
+	bank := request(ids[13], 5, 4, 9, 9)
+	send(bank)
+	check("hp2", 2, 5, 0, 6)
+	engineClientPos(555, 1, x+1, y)
+	binary.LittleEndian.PutUint32(bank[5:], 123456)
+	send(bank)
+	check("hp2", 2, 5, 0, 6)
+	send(request(ids[13], 5, 4, 9, 9))
+	check("hp2", 4, 9, 9, 6)
+	send(request(ids[9], 1, 0, 9, 3))
+	check("mp1", 0, 9, 3, 6)
+	// Quick placement must never swap a different item or use stale grid data.
+	for _, p := range [][]byte{
+		goldRequest(0x53, ids[13], 0xffffffff, 4, 9, 1),
+		goldRequest(0x53, ids[13], 123456, 4, 9|9<<16, 1),
+		goldRequest(0x53, ids[13], 0xffffffff, 0, 9|9<<16, 1),
+	} {
+		send(p)
+		check("hp2", 4, 9, 9, 6)
+	}
+	send(goldRequest(0x53, ids[13], 0xffffffff, 4, 9|9<<16, 1))
+	check("hp2", 2, 1, 0, 6)
+	send(goldRequest(0x53, ids[9], 0xffffffff, 0, 9|3<<16, 1))
+	check("mp1", 0, 9, 3, 6)
+	send(goldRequest(0x53, ids[9], 0xffffffff, 0, 9|3<<16, 5))
+	check("mp1", 2, 5, 0, 6)
+	take := append(goldRequest(0x24, ids[13]), 1)
+	take = binary.LittleEndian.AppendUint32(take, ids[9])
+	take = append(take, 5, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0)
+	send(take)
+	check("hp2", 2, 1, 0, 6)
+	take[11] = 1
+	send(take)
+	check("mp1", 2, 1, 0, 6)
+	check("hp2", 0, 3, 0, 6)
 }

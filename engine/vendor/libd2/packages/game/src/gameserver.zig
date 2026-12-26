@@ -9116,6 +9116,17 @@ pub const GameInstance = struct {
             0x50 => self.switchWeapons(c, player, cmd),
             0x4e => self.arrangeGrid(c, ls, cmd),
             0x5d => self.fillBelt(c, ls, cmd),
+            0x24, 0x5e => self.takeFromBelt(c, ls, player, cmd),
+            0x53 => {
+                if (cmd.len != 21) return;
+                const id = std.mem.readInt(u32, cmd[1..5], .little);
+                const src = c.gridSource(ls, id) orelse return;
+                if (src.page != std.mem.readInt(u32, cmd[9..13], .little)) return;
+                if (!personalGridOwner(c, src.page, std.mem.readInt(u32, cmd[5..9], .little))) return;
+                const item = src.grid.items[src.index];
+                if (item.x != std.mem.readInt(u16, cmd[13..15], .little) or item.y != std.mem.readInt(u16, cmd[15..17], .little)) return;
+                self.placeBelt(c, ls, id, 0, std.mem.readInt(u32, cmd[17..21], .little));
+            },
             else => {},
         }
     }
@@ -9512,16 +9523,84 @@ pub const GameInstance = struct {
         self.emitOwnedItemPage(c, 0x0e, &incoming, 2, incoming.x, 0, 0);
     }
 
+    // The client describes up to three survivors above the first gap
+    // in the selected column, including gaps that predate the removal.
+    fn beltShifts(c: *const Client, slot: u8) [18]u8 {
+        var result: [18]u8 = @splat(0);
+        for (0..3) |i| @memset(result[i * 6 ..][0..4], 0xff);
+        var dest = slot % 4;
+        var src = dest;
+        var offset: usize = 0;
+        while (src < 16) : (src += 4) {
+            if (src == slot) continue;
+            for (c.belt.items) |item| {
+                if (item.x != src) continue;
+                if (src != dest) {
+                    const row = result[offset..];
+                    std.mem.writeInt(u32, row[0..4], item.guid, .little);
+                    row[4] = src;
+                    row[5] = dest;
+                    offset += 6;
+                }
+                dest += 4;
+                break;
+            }
+        }
+        return result;
+    }
+
+    fn personalGridOwner(c: *const Client, page: u8, owner: u32) bool {
+        return owner == 0xffffffff or (page == 4 and owner == c.player_guid);
+    }
+
+    fn takeFromBelt(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
+        const quick = cmd[0] == 0x5e;
+        if (cmd.len != @as(usize, if (quick) 33 else 24)) return;
+        const id = std.mem.readInt(u32, cmd[1..5], .little);
+        const slot = cmd[cmd.len - 19];
+        if (slot >= 16) return;
+        const index = for (c.belt.items, 0..) |item, i| {
+            if (item.guid == id and item.x == slot) break i;
+        } else return;
+        if (!std.mem.eql(u8, cmd[cmd.len - 18 ..], &beltShifts(c, slot))) return;
+        c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return;
+        if (!quick) {
+            _ = self.moveItemToBuffer(c, ls, id, 255, 255, 0);
+            return;
+        }
+        const owner = std.mem.readInt(u32, cmd[5..9], .little);
+        const x = std.math.cast(u8, std.mem.readInt(u16, cmd[9..11], .little)) orelse return;
+        const y = std.math.cast(u8, std.mem.readInt(u16, cmd[11..13], .little)) orelse return;
+        const page = cmd[13];
+        if (!personalGridOwner(c, page, owner)) return;
+        const item = c.belt.items[index];
+        if (page == 255) {
+            if (x != 0 or y != 0 or !self.publishDrop(c, ls, player, item)) return;
+            self.consumeOwned(c, true, index);
+            return;
+        }
+        if (!c.canAccessGrid(ls, page)) return;
+        if (page == 0) {
+            if (!c.invFitsAt(x, y, item.w, item.h)) return;
+        } else {
+            const cell = c.storageSlot(page, item, x, y) orelse return;
+            if (cell[0] != x or cell[1] != y) return;
+        }
+        _ = self.moveItemToBuffer(c, ls, id, x, y, page);
+    }
+
     fn shiftBelt(self: *GameInstance, c: *Client, slot: u8) void {
-        var hole = slot;
-        while (hole < 12) : (hole += 4) {
+        const shifts = beltShifts(c, slot);
+        for (0..3) |i| {
+            const row = shifts[i * 6 ..];
+            if (row[4] == row[5]) break;
             for (c.belt.items) |*next| {
-                if (next.x != hole + 4) continue;
+                if (next.x != row[4]) continue;
                 self.emitOwnedItemPage(c, 0x0f, next, 2, next.x, 0, 0);
-                next.x = hole;
+                next.x = row[5];
                 self.emitOwnedItemPage(c, 0x0e, next, 2, next.x, 0, 0);
                 break;
-            } else break;
+            }
         }
     }
 

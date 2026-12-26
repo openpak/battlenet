@@ -944,14 +944,6 @@ pub fn main() !void {
                             hg.gi.npcTravel(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x2e) {
                             hg.gi.questService(hc.client, cmd_bytes);
-                        } else if (cmd_bytes[0] == 0x24) {
-                            if (cmd_bytes.len != 6) continue;
-                            const guid = std.mem.readInt(u32, cmd_bytes[1..5], .little);
-                            for (hc.client.belt.items) |item| {
-                                if (item.guid != guid or item.x != cmd_bytes[5]) continue;
-                                _ = hg.gi.handleCommand(hc.client, cmd_bytes[0..5]);
-                                break;
-                            }
                         } else if (cmd_bytes[0] == 0x1c and cmd_bytes.len == 9) {
                             const slot = std.mem.readInt(u32, cmd_bytes[5..9], .little);
                             if (slot == 0 or slot > 12) continue;
@@ -961,7 +953,7 @@ pub fn main() !void {
                             _ = hg.gi.handleCommand(hc.client, &.{ 0x1c, @intCast(slot), 0 });
                         } else if (cmd_bytes[0] == 0x51 or cmd_bytes[0] == 0x5b) {
                             hg.gi.hirelingGear(hc.client, cmd_bytes);
-                        } else if ((cmd_bytes[0] == 0x19 and cmd_bytes.len == 17) or cmd_bytes[0] == 0x1b or cmd_bytes[0] == 0x50 or cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
+                        } else if ((cmd_bytes[0] == 0x19 and cmd_bytes.len == 17) or cmd_bytes[0] == 0x1b or cmd_bytes[0] == 0x50 or cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x24 or cmd_bytes[0] == 0x5e or cmd_bytes[0] == 0x53 or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
                             hg.gi.controllerBatch(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x54 or cmd_bytes[0] == 0x56 or cmd_bytes[0] == 0x57 or cmd_bytes[0] == 0x58) {
                             hg.gi.controllerGear(hc.client, cmd_bytes);
