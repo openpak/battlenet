@@ -53,12 +53,12 @@ func TestSharedStashStorage(t *testing.T) {
 	}
 	p := &gsPlayer{subject: "owner", charID: hero.ID, stash: lease, world: &gsWorld{}}
 	items := []d2rSavedItem{{Code: "r01"}, {Code: "hp1", Container: 7}}
-	if !p.saveInventory(nil, items, nil, 0, nil) {
+	if !p.saveInventory(&charSnapshot{SharedGold: &tabGold{}}, items, nil, 0, nil) {
 		t.Fatal("save")
 	}
 	path := charStorePath()
 	t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
-	if p.saveInventory(nil, nil, nil, 0, nil) || lease.version != 1 {
+	if p.saveInventory(&charSnapshot{SharedGold: &tabGold{}}, nil, nil, 0, nil) || lease.version != 1 {
 		t.Fatal("failed save")
 	}
 	t.Setenv("BATTLENET_CHARACTER_STORE", path)
@@ -73,7 +73,7 @@ func TestSharedStashStorage(t *testing.T) {
 	if got, ok := second.restore(other); !ok || !reflect.DeepEqual(got, items[1:]) {
 		t.Fatal("restore")
 	}
-	if p.saveInventory(nil, nil, nil, 0, nil) {
+	if p.saveInventory(&charSnapshot{SharedGold: &tabGold{}}, nil, nil, 0, nil) {
 		t.Fatal("expired lease")
 	}
 	for _, test := range []struct {
@@ -254,6 +254,16 @@ func TestSharedStashEngine(t *testing.T) {
 }
 
 func TestSharedStashFullRejoin(t *testing.T) {
+	for _, past := range []bool{false, true} {
+		name := "current"
+		if past {
+			name = "current_and_past"
+		}
+		t.Run(name, func(t *testing.T) { testFullStashRejoin(t, past) })
+	}
+}
+func testFullStashRejoin(t *testing.T, past bool) {
+	t.Setenv("BATTLENET_D2_SEASON", "1")
 	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
 	if dir == "" {
 		t.Skip("requires engine tables")
@@ -273,10 +283,24 @@ func TestSharedStashFullRejoin(t *testing.T) {
 	}
 	s := acquireStash("shared", first)
 	p := &gsPlayer{subject: "shared", charID: first.ID, world: &gsWorld{}, stash: s}
-	if !p.saveInventory(nil, items, nil, 0, nil) {
+	if !p.saveInventory(&charSnapshot{SharedGold: &tabGold{}}, items, nil, 0, nil) {
 		t.Fatal("seed tabs")
 	}
 	s.release()
+	if past {
+		ladder, _ := addCharacter("shared", d2rCharacter{Name: "Charlie", Flags: 64, Field4: 2, StarterReceived: true})
+		p.charID = ladder.ID
+		p.stash = acquireStash("shared", ladder)
+		if !p.saveInventory(&charSnapshot{SharedGold: &tabGold{}}, items, nil, 0, nil) {
+			t.Fatal("seed past tabs")
+		}
+		p.stash.release()
+		t.Setenv("BATTLENET_D2_SEASON", "2")
+		for _, it := range items {
+			it.Container += 3
+			items = append(items, it)
+		}
+	}
 	enter := func(id uint64, game uint32, shared bool) *gsPlayer {
 		t.Helper()
 		server, client := net.Pipe()
@@ -290,7 +314,7 @@ func TestSharedStashFullRejoin(t *testing.T) {
 			t.Fatal("lease mismatch")
 		}
 		got, _, ok := engineQueryState(game, player.connID)
-		if !ok || (shared && len(got) != 300) || (!shared && len(got) != 0) {
+		if !ok || (shared && len(got) != len(items)) || (!shared && len(got) != 0) {
 			t.Fatalf("restored %d items", len(got))
 		}
 		for i, it := range got {

@@ -60,7 +60,7 @@ func saveWaypoints(subject string, id uint64, mask [12]byte, difficulty byte) {
 			for j, v := range mask {
 				dst[j] |= v
 			}
-			commitRosterLocked(subject, i, c, nil, nil, nil)
+			commitRosterLocked(subject, i, c, nil)
 			return
 		}
 	}

@@ -23,6 +23,8 @@
 //!   0x08 CLIENT_WARP   : u32 game_id, u32 conn_id, u16 dest_level
 //!   0x09 TICK_ALL      : u32 game_id (0 = all active games)
 //!   0x0A QUERY_SNAP    : u32 game_id, u32 conn_id
+//!   0x0D LOAD_STATE    : game and client, flags (1 merc, 128 tabs, 64 gold, 32 previous season),
+//!                        optional merc, u16 count, item records, optional 3 or 6 u32 balances
 //!   0x0B PING          : (no payload) -> replies 0x8B PONG
 //!
 //! Responses / Events (d2engine -> Go):
@@ -36,7 +38,7 @@
 //!                        u16 str, u16 dex, u16 vit, u16 ene,
 //!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
 //!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
-//!                        u16 stat_pts, u16 skill_pts, u8 current_act, stages[48], completed[6], u32 stash_gold
+//!                        u16 stat_pts, u16 skill_pts, u8 current_act, stages[48], completed[6], u32 stash_gold, weapon sets[9], optional 3 or 6 u32 balances
 //!   0x89 TICK_DONE     : u32 game_id
 //!   0x8B PONG          : u32 version
 //!   0x90 S2C_PACKETS   : u32 game_id, u32 conn_id, raw 1.14d S2C bytes[]
@@ -604,7 +606,9 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     }
     var hire_items: usize = 0;
     for (hc.client.merc_gear) |it| hire_items += @intFromBool(it != null);
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + hc.client.shared[0].items.len + hc.client.shared[1].items.len + hc.client.shared[2].items.len + hc.client.equipped.count() + hire_items));
+    var tab_items: usize = 0;
+    for (&hc.client.shared) |*tab| tab_items += tab.items.len;
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + tab_items + hc.client.equipped.count() + hire_items));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
@@ -630,7 +634,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
-    var payload: [133]u8 = @splat(0);
+    var payload: [145]u8 = @splat(0);
     std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
     std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
     var lvl: u8 = 1;
@@ -687,7 +691,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     }
     if (c.shared_ids[0] != 0) {
         for (c.shared_gold, 0..) |balance, i| std.mem.writeInt(u32, payload[121 + 4 * i ..][0..4], balance, .little);
-        writeFrame(REP_CLIENT_SNAP, &payload);
+        writeFrame(REP_CLIENT_SNAP, payload[0..if (c.shared_ids[3] != 0) @as(usize, 145) else 133]);
     } else writeFrame(REP_CLIENT_SNAP, payload[0..121]);
 }
 
@@ -1214,35 +1218,37 @@ pub fn main() !void {
                         var off: usize = 8;
                         const shared = body[off] & 128 != 0;
                         const balances = body[off] & 64 != 0;
-                        const has_merc = body[off] & 63;
+                        const past = body[off] & 32 != 0;
+                        const tab_count: usize = if (past) 6 else if (shared) 3 else 0;
+                        const has_merc = body[off] & 31;
                         off += 1;
                         // Validate the entire record layout before restoring any unit.
                         const count_off = off + @as(usize, has_merc) * 16;
-                        if ((balances and !shared) or has_merc > 1 or count_off + 2 > body.len) {
+                        if ((past and !balances) or (balances and !shared) or has_merc > 1 or count_off + 2 > body.len) {
                             writeFrame(REP_OK, &.{});
                             continue;
                         }
                         const expected: usize = std.mem.readInt(u16, body[count_off..][0..2], .little);
                         const end = count_off + 2 + expected * item_record_size;
-                        if (expected > 512 or body.len != end + @as(usize, if (balances) 12 else 0)) {
+                        if (expected > (if (past) @as(usize, 800) else 512) or body.len != end + (if (balances) 4 * tab_count else 0)) {
                             writeFrame(REP_OK, &.{});
                             continue;
                         }
-                        var gold: [3]u32 = @splat(0);
+                        var gold: [6]u32 = @splat(0);
                         if (balances) {
-                            for (&gold, 0..) |*amount, i| amount.* = std.mem.readInt(u32, body[end + 4 * i ..][0..4], .little);
-                            if (@max(gold[0], gold[1], gold[2]) > 2500000) {
+                            for (gold[0..tab_count], 0..) |*amount, i| amount.* = std.mem.readInt(u32, body[end + 4 * i ..][0..4], .little);
+                            if (@max(gold[0], gold[1], gold[2], gold[3], gold[4], gold[5]) > 2500000) {
                                 writeFrame(REP_OK, &.{});
                                 continue;
                             }
                         }
-                        var slots: [512]gs.GameInstance.RestoreSlot = undefined;
+                        var slots: [800]gs.GameInstance.RestoreSlot = undefined;
                         for (slots[0..expected], 0..) |*slot, i| {
                             const rec = body[count_off + 2 + i * item_record_size ..];
                             slot.* = .{ .container = rec[0], .body_loc = rec[1], .x = rec[2], .y = rec[3], .code = rec[4..8].* };
                         }
                         const with_merc = has_merc != 0 and std.mem.readInt(u16, body[off..][0..2], .little) != 0;
-                        hg.gi.prepareRestore(hc.client, slots[0..expected], with_merc, shared) catch {
+                        hg.gi.prepareRestore(hc.client, slots[0..expected], with_merc, tab_count) catch {
                             writeFrame(REP_OK, &.{});
                             continue;
                         };
@@ -1301,10 +1307,10 @@ pub fn main() !void {
                             for (gold, 0..) |amount, i| {
                                 if (amount != 0) hg.gi.sendSharedGold(hc.client, i);
                             }
-                            var reply: [20]u8 = undefined;
+                            var reply: [32]u8 = undefined;
                             @memcpy(reply[0..8], body[0..8]);
                             for (hc.client.shared_ids, 0..) |id, index| std.mem.writeInt(u32, reply[8 + 4 * index ..][0..4], id, .little);
-                            writeFrame(REP_OK, &reply);
+                            writeFrame(REP_OK, reply[0 .. 8 + tab_count * 4]);
                             continue;
                         }
                         writeFrame(REP_OK, body[0..8]);

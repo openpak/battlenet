@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -48,6 +49,7 @@ type stashLease struct {
 	version     int64
 	ids         [3]uint32
 	initialGold tabGold
+	past        *stashLease
 }
 
 var sharedTabs = map[string]map[string]stashData{} // guarded by charMu
@@ -62,20 +64,41 @@ func acquireStash(subject string, c d2rCharacter) *stashLease {
 	if flags&0x40 != 0 {
 		season = max(c.Season, 1)
 	}
-	key := stashKey{subject, fmt.Sprintf("%d:%d", flags&4, season)}
-	lease := &stashLease{stashKey: key, hero: c.ID}
-	if _, busy := playingStashes.LoadOrStore(key, lease); busy {
+	charMu.Lock()
+	defer charMu.Unlock()
+	reserve := func(n uint64, past bool) *stashLease {
+		key := stashKey{subject, fmt.Sprintf("%d:%d", flags&4, n)}
+		data := sharedTabs[subject][key.mode]
+		if past && len(data.Items) == 0 && data.Gold == (tabGold{}) {
+			return nil
+		}
+		lease := &stashLease{stashKey: key, hero: c.ID, version: data.Version, initialGold: data.Gold}
+		if _, busy := playingStashes.LoadOrStore(key, lease); busy {
+			return nil
+		}
+		return lease
+	}
+	lease := reserve(season, false)
+	// Never lend a previous-season row while its final Ladder session owns it.
+	if current := currentLadderSeason(); lease != nil && season == 0 && current > 1 {
+		lease.past = reserve(current-1, true)
+	}
+	return lease
+}
+
+func (s *stashLease) groups() []*stashLease {
+	if s == nil {
 		return nil
 	}
-	charMu.Lock()
-	data := sharedTabs[subject][key.mode]
-	lease.version, lease.initialGold = data.Version, data.Gold
-	charMu.Unlock()
-	return lease
+	if s.past == nil {
+		return []*stashLease{s}
+	}
+	return []*stashLease{s, s.past}
 }
 
 func (s *stashLease) release() {
 	if s != nil {
+		s.past.release()
 		playingStashes.CompareAndDelete(s.stashKey, s)
 	}
 }
@@ -96,16 +119,22 @@ func (s *stashLease) restore(c d2rCharacter) ([]d2rSavedItem, bool) {
 	}
 	charMu.Lock()
 	defer charMu.Unlock()
-	if !s.valid(s.subject, c.ID) {
-		return nil, false
-	}
-	tabs := sharedTabs[s.subject][s.mode].Items
-	for _, it := range tabs {
-		if it.Container < 6 || it.Container > 8 {
+	items := slices.Clone(c.Items)
+	for group, lease := range s.groups() {
+		if !lease.valid(s.subject, c.ID) {
 			return nil, false
 		}
+		for _, it := range sharedTabs[s.subject][lease.mode].Items {
+			if it.Container < 6 || it.Container > 8 {
+				return nil, false
+			}
+			// Keep the stored page stable across rollover. Only the engine needs
+			// different container numbers while both sets are present.
+			it.Container += uint8(group * 3)
+			items = append(items, it)
+		}
 	}
-	return append(slices.Clone(c.Items), tabs...), true
+	return items, true
 }
 
 func (s *stashLease) registration(player uint32, x, y uint16) []byte {
@@ -113,42 +142,58 @@ func (s *stashLease) registration(player uint32, x, y uint16) []byte {
 		return nil
 	}
 	var out []byte
-	for i, id := range s.ids {
-		out = append(out, assignPlayer(id, 0, fmt.Sprintf("SharedStash%d", i+1), x, y)...)
-		out = appendUnitState(out, 0xa7, 0, id, 186)
-		var bind [24]byte
-		bind[0] = 0x83
-		binary.LittleEndian.PutUint32(bind[1:], player)
-		binary.LittleEndian.PutUint32(bind[5:], id)
-		binary.LittleEndian.PutUint32(bind[19:], uint32(i))
-		bind[23] = 1
-		out = append(out, bind[:]...)
+	for group, lease := range s.groups() {
+		for i, id := range lease.ids {
+			out = append(out, assignPlayer(id, 0, fmt.Sprintf("SharedStash%d", group*3+i+1), x, y)...)
+			out = appendUnitState(out, 0xa7, 0, id, 186)
+			var bind [24]byte
+			bind[0] = 0x83
+			bind[17] = byte(group)
+			binary.LittleEndian.PutUint32(bind[1:], player)
+			binary.LittleEndian.PutUint32(bind[5:], id)
+			binary.LittleEndian.PutUint32(bind[19:], uint32(i))
+			bind[23] = 1
+			out = append(out, bind[:]...)
+		}
 	}
 	return out
 }
 
+type stashWrite struct {
+	lease *stashLease
+	data  stashData
+}
+
 func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte) bool {
+	groups := p.stash.groups()
+	writes := make([]stashWrite, len(groups))
+	if snap == nil || (len(groups) > 0) != (snap.SharedGold != nil) || (len(groups) > 1) != (snap.PastGold != nil) {
+		return false
+	}
+	balances := [2]*tabGold{snap.SharedGold, snap.PastGold}
+	for i, s := range groups {
+		writes[i].lease = s
+		writes[i].data.Gold = *balances[i]
+	}
 	private := items
-	var tabs []d2rSavedItem
-	if p.stash != nil {
+	if len(groups) > 0 {
 		private = nil
 	}
 	for _, it := range items {
-		switch {
-		case it.Container <= 5:
-			if p.stash != nil {
+		if it.Container <= 5 {
+			if len(groups) > 0 {
 				private = append(private, it)
 			}
-		case it.Container <= 8 && p.stash != nil:
-			tabs = append(tabs, it)
-		default:
+			continue
+		}
+		group := int(it.Container-6) / 3
+		if group >= len(writes) {
 			return false
 		}
+		it.Container -= uint8(group * 3)
+		writes[group].data.Items = append(writes[group].data.Items, it)
 	}
-	if snap != nil && (p.stash != nil) != (snap.SharedGold != nil) {
-		return false
-	}
-	if !commitCharacterState(p.subject, p.charID, snap, progress, &private, merc, p.world.difficulty, quests, p.stash, tabs) {
+	if !commitCharacterState(p.subject, p.charID, snap, progress, &private, merc, p.world.difficulty, quests, writes) {
 		return false
 	}
 	worldsMu.Lock()
@@ -157,58 +202,84 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 	return true
 }
 
-// Publish both halves of a move under charMu. A subsequent unrelated file
-// rewrite must never include a failed character or tab update.
-func commitRosterLocked(subject string, index int, c d2rCharacter, s *stashLease, items []d2rSavedItem, gold *tabGold) bool {
+// The engine enforces withdrawal-only actions. Check the persisted cells too,
+// so a misrouted snapshot cannot add anything to a previous-season tab.
+func withdrawalOnly(old, next stashData) bool {
+	for i, n := range next.Gold {
+		if n > old.Gold[i] {
+			return false
+		}
+	}
+	cells := make(map[[3]byte]string, len(old.Items))
+	for _, it := range old.Items {
+		cells[[3]byte{it.Container, it.X, it.Y}] = it.Code
+	}
+	for _, it := range next.Items {
+		cell := [3]byte{it.Container, it.X, it.Y}
+		if code, ok := cells[cell]; !ok || it.Code != code {
+			return false
+		}
+		delete(cells, cell)
+	}
+	return true
+}
+
+// Publish the hero and all attached tabs under charMu. Reject a stale
+// version on either set before allowing a subsequent save to see the changes.
+func commitRosterLocked(subject string, index int, c d2rCharacter, writes []stashWrite) bool {
 	roster := charRosters[subject]
 	old := roster[index]
-	if (s != nil && !s.valid(subject, c.ID)) || (gold != nil && (s == nil || !gold.valid())) {
-		return false
-	}
-	roster[index] = c
-	if s == nil {
+	if len(writes) == 0 {
+		roster[index] = c
 		if saveCharacterLocked(subject, c) {
 			return true
 		}
 		roster[index] = old
 		return false
 	}
-	modes := sharedTabs[subject]
-	previous := modes[s.mode]
-	next := stashData{Version: s.version + 1, Items: items, Gold: previous.Gold}
-	if gold != nil {
-		next.Gold = *gold
-	}
+	previous := sharedTabs[subject]
+	modes := maps.Clone(previous)
 	if modes == nil {
 		modes = map[string]stashData{}
-		sharedTabs[subject] = modes
 	}
-	modes[s.mode] = next
+	for i := range writes {
+		w := &writes[i]
+		s := w.lease
+		if !s.valid(subject, c.ID) || !w.data.Gold.valid() {
+			return false
+		}
+		if i == 1 && !withdrawalOnly(previous[s.mode], w.data) {
+			return false
+		}
+		w.data.Version = s.version + 1
+		modes[s.mode] = w.data
+	}
+	roster[index] = c
+	sharedTabs[subject] = modes
 	ok := false
 	if rewardsDB == nil {
 		ok = saveCharactersLocked()
-	} else if err := s.saveDB(c, next); err != nil {
+	} else if err := saveStashesDB(subject, c, writes); err != nil {
 		log.Printf("CHARACTERS: shared checkpoint id=%d failed: %v", c.ID, err)
 	} else {
 		ok = true
 	}
 	if ok {
-		s.version = next.Version
+		for _, w := range writes {
+			w.lease.version = w.data.Version
+		}
 		return true
 	}
 	roster[index] = old
-	if previous.Version == 0 {
-		delete(modes, s.mode)
-	} else {
-		modes[s.mode] = previous
-	}
-	if len(modes) == 0 {
+	if previous == nil {
 		delete(sharedTabs, subject)
+	} else {
+		sharedTabs[subject] = previous
 	}
 	return false
 }
 
-func (s *stashLease) saveDB(c d2rCharacter, next stashData) error {
+func saveStashesDB(subject string, c d2rCharacter, writes []stashWrite) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	tx, err := rewardsDB.pool.Begin(ctx)
@@ -220,27 +291,30 @@ func (s *stashLease) saveDB(c d2rCharacter, next stashData) error {
 	if err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE d2r_characters SET data=$3,updated_at=now() WHERE id=$1 AND subject=$2`, int64(c.ID), s.subject, string(raw))
+	tag, err := tx.Exec(ctx, `UPDATE d2r_characters SET data=$3,updated_at=now() WHERE id=$1 AND subject=$2`, int64(c.ID), subject, string(raw))
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
 		return fmt.Errorf("missing character")
 	}
-	raw, err = json.Marshal(next.Items)
-	if err != nil {
-		return err
-	}
-	if s.version == 0 {
-		tag, err = tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items,gold) VALUES ($1,$2,1,$3,$4) ON CONFLICT DO NOTHING`, s.subject, s.mode, string(raw), next.Gold)
-	} else {
-		tag, err = tx.Exec(ctx, `UPDATE d2r_shared_stash SET version=version+1,items=$3,gold=$5 WHERE subject=$1 AND mode=$2 AND version=$4`, s.subject, s.mode, string(raw), s.version, next.Gold)
-	}
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("stale shared stash")
+	for _, w := range writes {
+		s, next := w.lease, w.data
+		raw, err = json.Marshal(next.Items)
+		if err != nil {
+			return err
+		}
+		if s.version == 0 {
+			tag, err = tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items,gold) VALUES ($1,$2,1,$3,$4) ON CONFLICT DO NOTHING`, s.subject, s.mode, string(raw), next.Gold)
+		} else {
+			tag, err = tx.Exec(ctx, `UPDATE d2r_shared_stash SET version=version+1,items=$3,gold=$5 WHERE subject=$1 AND mode=$2 AND version=$4`, s.subject, s.mode, string(raw), s.version, next.Gold)
+		}
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("stale shared stash")
+		}
 	}
 	return tx.Commit(ctx)
 }

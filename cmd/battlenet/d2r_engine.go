@@ -131,6 +131,7 @@ type charSnapshot struct {
 	StashGold    uint32
 	HasStashGold bool
 	SharedGold   *tabGold
+	PastGold     *tabGold
 	XP           uint32
 	StatPts      uint16
 	SkillPts     uint16
@@ -399,7 +400,7 @@ func parseLevelRoomsFrame(body []byte) (engineLevelRooms, bool) {
 }
 
 func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
-	if len(body) != 54 && len(body) != 108 && len(body) != 112 && len(body) != 121 && len(body) != 133 {
+	if len(body) != 54 && len(body) != 108 && len(body) != 112 && len(body) != 121 && len(body) != 133 && len(body) != 145 {
 		return nil, false
 	}
 	snap := &charSnapshot{
@@ -422,15 +423,19 @@ func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
 		SkillPts:   binary.LittleEndian.Uint16(body[51:53]),
 		CurrentAct: body[53],
 	}
-	if len(body) == 133 {
+	for off := 121; off < len(body); off += 12 {
 		var gold tabGold
 		for i := range gold {
-			gold[i] = binary.LittleEndian.Uint32(body[121+4*i:])
+			gold[i] = binary.LittleEndian.Uint32(body[off+4*i:])
 		}
 		if !gold.valid() {
 			return nil, false
 		}
-		snap.SharedGold = &gold
+		if off == 121 {
+			snap.SharedGold = &gold
+		} else {
+			snap.PastGold = &gold
+		}
 	}
 	if len(body) >= 121 {
 		if body[112] > 1 {
@@ -814,19 +819,23 @@ func engineLoadTabs(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc, 
 		mercBytes = 16
 	}
 	count := len(items)
-	if count > 512 {
+	if count > 800 || (count > 512 && (stash == nil || stash.past == nil)) {
 		return false
 	}
 	body := make([]byte, 9+mercBytes+2+count*engineItemSize)
 	binary.LittleEndian.PutUint32(body[0:4], gameID)
 	binary.LittleEndian.PutUint32(body[4:8], connID)
 	body[8] = hasMerc
-	if stash != nil {
-		if !stash.initialGold.valid() {
+	groups := stash.groups()
+	for i, group := range groups {
+		if !group.initialGold.valid() {
 			return false
 		}
 		body[8] |= 128 | 64
-		for _, amount := range stash.initialGold {
+		if i == 1 {
+			body[8] |= 32
+		}
+		for _, amount := range group.initialGold {
 			body = binary.LittleEndian.AppendUint32(body, amount)
 		}
 	}
@@ -901,21 +910,20 @@ func engineLoadTabs(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc, 
 	// An earlier command may already have queued a transition. Preserve
 	// arrival order even if a different client is restoring equipment.
 	op, rep, err := d2Engine.responseLocked()
-	if stash != nil {
-		if err != nil || op != engRepOK || len(rep) != 20 {
+	if len(groups) > 0 {
+		if err != nil || op != engRepOK || len(rep) != 8+12*len(groups) {
 			return false
 		}
-		for i := range stash.ids {
-			id := binary.LittleEndian.Uint32(rep[8+4*i:])
-			if id == 0 || id == 0xffffffff {
-				return false
-			}
-			for _, old := range stash.ids[:i] {
-				if old == id {
+		seen := map[uint32]bool{}
+		for g, group := range groups {
+			for i := range group.ids {
+				id := binary.LittleEndian.Uint32(rep[8+g*12+i*4:])
+				if id == 0 || id == 0xffffffff || seen[id] {
 					return false
 				}
+				seen[id] = true
+				group.ids[i] = id
 			}
-			stash.ids[i] = id
 		}
 		rep = rep[:8]
 	}
@@ -994,7 +1002,7 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 	}
 	count := int(binary.LittleEndian.Uint16(rep[off : off+2]))
 	off += 2
-	if count > 512 || len(rep)-off != count*engineItemSize {
+	if count > 800 || len(rep)-off != count*engineItemSize {
 		return nil, nil, false
 	}
 	items := make([]d2rSavedItem, 0, count)

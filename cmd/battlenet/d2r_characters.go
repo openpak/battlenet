@@ -102,7 +102,7 @@ type socketFiller struct {
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
 // (1, BodyLoc=1..12), Belt (2), Cube (3), Personal Stash (4), or hireling
-// equipment (5). Only account tabs and engine snapshots use containers 6..8.
+// equipment (5). Account tabs use 6..8. Previous tabs use 9..11 only in the engine.
 type d2rSavedItem struct {
 	Container    uint8    `json:"container"`
 	BodyLoc      uint8    `json:"body_loc,omitempty"`
@@ -530,10 +530,10 @@ func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minP
 
 // A nil items pointer means a progress-only update. An empty inventory is authoritative.
 func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte) bool {
-	return commitCharacterState(subject, id, snap, minProgression, items, merc, difficulty, nil, nil, nil)
+	return commitCharacterState(subject, id, snap, minProgression, items, merc, difficulty, nil, nil)
 }
 
-func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte, lease *stashLease, tabs []d2rSavedItem) bool {
+func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte, writes []stashWrite) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -581,7 +581,7 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 			}
 			if snap.Level != 0 {
 				// A progress-only save cannot commit one half of a shared transfer.
-				if snap.SharedGold == nil || lease != nil {
+				if snap.SharedGold == nil || len(writes) > 0 {
 					c.Gold = snap.Gold
 					if snap.HasStashGold {
 						c.StashGold = snap.StashGold
@@ -636,11 +636,7 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}
-		var gold *tabGold
-		if lease != nil && snap != nil {
-			gold = snap.SharedGold
-		}
-		return commitRosterLocked(subject, i, c, lease, tabs, gold)
+		return commitRosterLocked(subject, i, c, writes)
 	}
 	return false
 }
@@ -691,7 +687,7 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 		c.Skills = maps.Clone(c.Skills)
 		c.Skills[skillID] = level
 		c.SkillPts = skillPts
-		return commitRosterLocked(subject, i, c, nil, nil, nil)
+		return commitRosterLocked(subject, i, c, nil)
 	}
 	return false
 }
@@ -735,7 +731,7 @@ func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgre
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}
-		return commitRosterLocked(subject, i, c, nil, nil, nil)
+		return commitRosterLocked(subject, i, c, nil)
 	}
 	return false
 }

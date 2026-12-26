@@ -2020,6 +2020,37 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Previous-season withdrawals in v0.18.67
+
+Shared storage remains experimental and defaults off. The intended recovery
+window follows [Blizzard's Ladder rollover rules](https://news.blizzard.com/en-us/article/24208340/diablo-ii-resurrected-ladder-season-11-has-concluded).
+For season N greater than 1, non-Ladder expansion heroes can withdraw from
+the same account's N−1 stash in the matching Hardcore mode. Current Ladder
+heroes see only their own season. Empty and older sets are hidden. The
+server retains old rows so operators can recover from a configuration
+mistake. Account erasure removes all seasons.
+
+On Switch 1.0.35.0 the 0x83 handler loads byte +17 at 0x2ec644
+(`bb464039`) and stores it at node +8 at 0x2ec698 (`1b200039`).
+The selectors read this byte at 0x652734 and 0x652864 (`09214039`).
+One skips nonzero values at 0x652738 (`49ffff35`), the other skips
+zero at 0x652868 (`49ffff34`). We interpret 1 as Past, with the
+same three indices as the current tabs. Display and selection still
+need verification in the client.
+
+- The server acquires both account rows at join and keeps them through
+  the final save. If an outgoing session still holds the old row the
+  new session cannot see it. Rejoin after that session ends.
+- LOAD_STATE bit 5 requires bits 6 and 7. It adds three more u32 balances
+  and three more u32 owner IDs in the reply. A six-tab CLIENT_SNAP is
+  145 bytes. Ordinary and three-tab snapshots remain 121 and 133 bytes.
+  Up to 800 records accommodate all 600 shared cells and character gear.
+  Engine containers 9 through 11 map back to 6 through 8 in the old row.
+- C2S 0x55 and 0x27 reject deposits into previous tabs. The save path
+  also checks for new item cells or increasing balances in those tabs.
+  Persist both versioned rows and the character in one transaction or
+  one file replacement. A stale version rolls back all three writes.
+
 ### Shared stash gold in v0.18.66
 
 The experimental expansion stash can hold 2,500,000 gold per tab.
@@ -2086,8 +2117,7 @@ non-Ladder. Use a single server process and drain games before rollover.
   packed x/y, destination page, packed x/y and withdrawal flag at offsets
   9, 13, 17, 21 and 25. Require an accessible backpack or Cube, a nearby
   stash and an empty destination. Reject quest items and duplicate unique
-  charm withdrawals. Previous-season withdrawals and direct
-  tab-to-tab moves are outside this implementation.
+  charm withdrawals. Direct tab-to-tab moves are outside this implementation.
 - File storage uses the optional `shared` map in characters.json. PostgreSQL
   imports it once into `d2r_shared_stash(subject, mode, version, items)`.
   The character and version-checked tab writes commit together. A failed

@@ -336,9 +336,9 @@ pub const Client = struct {
     /// Cube (3x4) and personal stash (10x10) are independent persisted grids.
     cube: std.ArrayListUnmanaged(StoredItem) = .empty,
     stash: std.ArrayListUnmanaged(StoredItem) = .empty,
-    shared: [3]std.ArrayListUnmanaged(StoredItem) = @splat(.empty),
-    shared_ids: [3]u32 = @splat(0),
-    shared_gold: [3]u32 = @splat(0),
+    shared: [6]std.ArrayListUnmanaged(StoredItem) = @splat(.empty),
+    shared_ids: [6]u32 = @splat(0),
+    shared_gold: [6]u32 = @splat(0),
     /// Worn gear keyed by BodyLocs slot id (head 1, torso 3, r-arm/weapon 4, …). An equipped item's
     /// rolled mods are added to the player unit's stats on equip and removed on unequip.
     equipped: std.AutoHashMapUnmanaged(u8, StoredItem) = .empty,
@@ -593,7 +593,7 @@ pub const Client = struct {
         const contents = switch (page) {
             3 => self.cube.items,
             4 => self.stash.items,
-            6...8 => self.shared[page - 6].items,
+            6...11 => self.shared[page - 6].items,
             else => return null,
         };
         if (si.w == 0 or si.h == 0 or si.w > width or si.h > height) return null;
@@ -8924,7 +8924,9 @@ pub const GameInstance = struct {
     // Use the live placement rules including first-fit repair of legacy
     // coordinates. Temporary footprints reserve list capacity and are
     // discarded on every exit. No equipment, stats, GUIDs or packets change.
-    pub fn prepareRestore(self: *GameInstance, c: *Client, slots: []RestoreSlot, has_merc: bool, shared: bool) !void {
+    pub fn prepareRestore(self: *GameInstance, c: *Client, slots: []RestoreSlot, has_merc: bool, tab_count: usize) !void {
+        if (tab_count != 0 and tab_count != 3 and tab_count != 6) return error.InvalidContainer;
+        const shared = tab_count != 0;
         try self.ensureItemTables();
         const bag = c.inventory.items.len;
         const belt = c.belt.items.len;
@@ -8979,8 +8981,8 @@ pub const GameInstance = struct {
                     if (!has_merc or !validHireSlot(loc) or hire[loc] or c.merc_gear[loc] != null) return error.InvalidHireSlot;
                     hire[loc] = true;
                 },
-                6...8 => {
-                    if (!shared or !self.shareable(&si)) return error.InvalidContainer;
+                6...11 => {
+                    if (slot.container - 6 >= tab_count or !self.shareable(&si)) return error.InvalidContainer;
                     const xy = c.storageSlot(slot.container, si, si.x, si.y) orelse return error.NoSpace;
                     if (xy[0] != si.x or xy[1] != si.y) return error.NoSpace;
                     try c.shared[slot.container - 6].append(self.gpa, si);
@@ -8992,7 +8994,7 @@ pub const GameInstance = struct {
         }
         try c.equipped.ensureUnusedCapacity(self.gpa, worn);
         if (shared) {
-            for (&c.shared_ids) |*id| id.* = self.allocGuid();
+            for (c.shared_ids[0..tab_count]) |*id| id.* = self.allocGuid();
         }
     }
 
@@ -9113,7 +9115,7 @@ pub const GameInstance = struct {
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
         var slots = [_]RestoreSlot{.{ .container = 0, .body_loc = 0, .x = 0, .y = 0, .code = .{ 't', 'b', 'k', 0 } }};
-        self.prepareRestore(c, &slots, false, false) catch return;
+        self.prepareRestore(c, &slots, false, 0) catch return;
         self.loadPersistedItem(c, slots[0], 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(0), @splat(.{}), 0);
     }
 
@@ -9129,10 +9131,12 @@ pub const GameInstance = struct {
         if (cmd.len != 29 or c.shared_ids[0] == 0 or !nearStash(ls, player)) return;
         const id = std.mem.readInt(u32, cmd[1..5], .little);
         const owner = std.mem.readInt(u32, cmd[5..9], .little);
+        if (owner == 0 or owner == 0xffffffff) return;
         const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
         const from = std.mem.readInt(u32, cmd[9..13], .little);
         const to = std.mem.readInt(u32, cmd[17..21], .little);
         const withdraw = from == 4;
+        if (tab >= 3 and !withdraw) return; // Previous Ladder tabs are withdrawal only.
         if ((to == 4) == withdraw or std.mem.readInt(u32, cmd[25..29], .little) != @intFromBool(withdraw)) return;
         const page = if (withdraw) to else from;
         if ((page != 0 and page != 3) or !c.canAccessGrid(ls, page)) return;
@@ -11427,6 +11431,9 @@ pub const GameInstance = struct {
             std.mem.readInt(u32, cmd[9..13], .little) != carried) return;
         if (!nearStash(ls, p)) return;
         const encoded: i64 = std.mem.readInt(i32, cmd[13..17], .little);
+        if (tab) |i| {
+            if (i >= 3 and encoded < 0) return;
+        }
         const delta = if (encoded < 0) encoded else encoded + 1;
         const next_gold = @as(i64, carried) + delta;
         const bank = @as(i64, before) - delta;
