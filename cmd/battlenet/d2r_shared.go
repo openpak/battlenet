@@ -12,9 +12,30 @@ import (
 	"time"
 )
 
+// The client splits transfers across three independently capped balances.
+type tabGold [3]uint32
+
+func (g tabGold) valid() bool { return max(g[0], g[1], g[2]) <= 2500000 }
+
+func (g *tabGold) UnmarshalJSON(raw []byte) error {
+	var values []uint32
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return err
+	}
+	if len(values) != len(g) {
+		return fmt.Errorf("invalid shared balance count")
+	}
+	*g = tabGold(values)
+	if !g.valid() {
+		return fmt.Errorf("invalid shared balance")
+	}
+	return nil
+}
+
 // Shared tabs belong to an account and mode, even after its last hero is deleted.
 // Pin the mode at join so a season change cannot redirect a pending checkpoint.
 type stashData struct {
+	Gold    tabGold        `json:"gold"`
 	Version int64          `json:"version"`
 	Items   []d2rSavedItem `json:"items"`
 }
@@ -23,9 +44,10 @@ type stashKey struct{ subject, mode string }
 
 type stashLease struct {
 	stashKey
-	hero    uint64
-	version int64
-	ids     [3]uint32
+	hero        uint64
+	version     int64
+	ids         [3]uint32
+	initialGold tabGold
 }
 
 var sharedTabs = map[string]map[string]stashData{} // guarded by charMu
@@ -46,7 +68,8 @@ func acquireStash(subject string, c d2rCharacter) *stashLease {
 		return nil
 	}
 	charMu.Lock()
-	lease.version = sharedTabs[subject][key.mode].Version
+	data := sharedTabs[subject][key.mode]
+	lease.version, lease.initialGold = data.Version, data.Gold
 	charMu.Unlock()
 	return lease
 }
@@ -122,6 +145,9 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 			return false
 		}
 	}
+	if snap != nil && (p.stash != nil) != (snap.SharedGold != nil) {
+		return false
+	}
 	if !commitCharacterState(p.subject, p.charID, snap, progress, &private, merc, p.world.difficulty, quests, p.stash, tabs) {
 		return false
 	}
@@ -133,10 +159,10 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 
 // Publish both halves of a move under charMu. A subsequent unrelated file
 // rewrite must never include a failed character or tab update.
-func commitRosterLocked(subject string, index int, c d2rCharacter, s *stashLease, items []d2rSavedItem) bool {
+func commitRosterLocked(subject string, index int, c d2rCharacter, s *stashLease, items []d2rSavedItem, gold *tabGold) bool {
 	roster := charRosters[subject]
 	old := roster[index]
-	if s != nil && !s.valid(subject, c.ID) {
+	if (s != nil && !s.valid(subject, c.ID)) || (gold != nil && (s == nil || !gold.valid())) {
 		return false
 	}
 	roster[index] = c
@@ -149,7 +175,10 @@ func commitRosterLocked(subject string, index int, c d2rCharacter, s *stashLease
 	}
 	modes := sharedTabs[subject]
 	previous := modes[s.mode]
-	next := stashData{Version: s.version + 1, Items: items}
+	next := stashData{Version: s.version + 1, Items: items, Gold: previous.Gold}
+	if gold != nil {
+		next.Gold = *gold
+	}
 	if modes == nil {
 		modes = map[string]stashData{}
 		sharedTabs[subject] = modes
@@ -203,9 +232,9 @@ func (s *stashLease) saveDB(c d2rCharacter, next stashData) error {
 		return err
 	}
 	if s.version == 0 {
-		tag, err = tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items) VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING`, s.subject, s.mode, string(raw))
+		tag, err = tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items,gold) VALUES ($1,$2,1,$3,$4) ON CONFLICT DO NOTHING`, s.subject, s.mode, string(raw), next.Gold)
 	} else {
-		tag, err = tx.Exec(ctx, `UPDATE d2r_shared_stash SET version=version+1,items=$3 WHERE subject=$1 AND mode=$2 AND version=$4`, s.subject, s.mode, string(raw), s.version)
+		tag, err = tx.Exec(ctx, `UPDATE d2r_shared_stash SET version=version+1,items=$3,gold=$5 WHERE subject=$1 AND mode=$2 AND version=$4`, s.subject, s.mode, string(raw), s.version, next.Gold)
 	}
 	if err != nil {
 		return err

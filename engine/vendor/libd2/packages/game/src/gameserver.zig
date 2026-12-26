@@ -338,6 +338,7 @@ pub const Client = struct {
     stash: std.ArrayListUnmanaged(StoredItem) = .empty,
     shared: [3]std.ArrayListUnmanaged(StoredItem) = @splat(.empty),
     shared_ids: [3]u32 = @splat(0),
+    shared_gold: [3]u32 = @splat(0),
     /// Worn gear keyed by BodyLocs slot id (head 1, torso 3, r-arm/weapon 4, …). An equipped item's
     /// rolled mods are added to the player unit's stats on equip and removed on unequip.
     equipped: std.AutoHashMapUnmanaged(u8, StoredItem) = .empty,
@@ -11416,17 +11417,37 @@ pub const GameInstance = struct {
             return;
         }
         if (cmd.len != 17 or cmd[0] != 0x27 or !isTownLevelId(c.level_id)) return;
-        if (std.mem.readInt(u32, cmd[1..5], .little) != c.player_guid or
-            std.mem.readInt(u32, cmd[5..9], .little) != c.stash_gold or
+        const owner = std.mem.readInt(u32, cmd[1..5], .little);
+        const tab: ?usize = if (owner == c.player_guid) null else blk: {
+            if (owner == 0 or owner == 0xffffffff) return;
+            break :blk std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
+        };
+        const before = if (tab) |i| c.shared_gold[i] else c.stash_gold;
+        if (std.mem.readInt(u32, cmd[5..9], .little) != before or
             std.mem.readInt(u32, cmd[9..13], .little) != carried) return;
         if (!nearStash(ls, p)) return;
         const encoded: i64 = std.mem.readInt(i32, cmd[13..17], .little);
         const delta = if (encoded < 0) encoded else encoded + 1;
         const next_gold = @as(i64, carried) + delta;
-        const bank = @as(i64, c.stash_gold) - delta;
+        const bank = @as(i64, before) - delta;
         if (next_gold < 0 or bank < 0 or (delta > 0 and next_gold > 10000 * p.get(.level)) or (delta < 0 and bank > 2500000)) return;
-        self.setBank(c, @intCast(bank));
+        c.pending.ensureUnusedCapacity(self.gpa, 10 + sc.SetDWordAttr.SIZE) catch return;
+        if (tab) |i| {
+            c.shared_gold[i] = @intCast(bank);
+            self.sendSharedGold(c, i);
+        } else self.setBank(c, @intCast(bank));
         self.setGold(c, p, @intCast(next_gold));
+    }
+
+    // Only the owning client has these stash units. A local stat 15 update
+    // would overwrite the personal stash balance instead.
+    pub fn sendSharedGold(self: *GameInstance, c: *Client, i: usize) void {
+        var msg: [10]u8 = undefined;
+        msg[0] = 0x20;
+        std.mem.writeInt(u32, msg[1..5], c.shared_ids[i], .little);
+        msg[5] = @intCast(@backingInt(sim.Stat.goldbank));
+        std.mem.writeInt(u32, msg[6..10], c.shared_gold[i], .little);
+        self.queueToClient(c, &msg);
     }
 
     fn setGold(self: *GameInstance, c: *Client, p: *sim.Unit, total: i32) void {

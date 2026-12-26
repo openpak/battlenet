@@ -1937,7 +1937,7 @@ The console panel transitions still need a client trace.
   0xc55b88 (`e8d301b8`) encode deposits as negative amounts and withdrawals
   as amount minus one. This interpretation comes from the client sender
   and engine tests. Require the current balances and a nearby town bank
-  (object 267). Only the personal balance is supported.
+  (object 267). Shared owners use the same command starting in v0.18.66.
 - ADD_CLIENT flag 128 adds u32 stash gold after stages and before skill
   records. CLIENT_SNAP adds the balance at offset 108. Old 54 and 108 byte
   snapshots leave the saved stash balance unchanged. Send absolute stat
@@ -2020,6 +2020,36 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Shared stash gold in v0.18.66
+
+The experimental expansion stash can hold 2,500,000 gold per tab.
+Keep `BATTLENET_D2_SHARED_STASH` off on production until client registration
+and display have been verified. Gold transfers require a living player
+near a town stash. Shops and hirelings cannot spend shared gold.
+
+On Switch 1.0.35.0 the multi-owner sender reads the unit ID at +8
+(0xc55d1c `480b40b9`, 0xc55e30 `080b40b9`). It stores this at +1 in
+each 17-byte 0x27 request (0xc55d3c `e89302b8`, 0xc55e4c `e89302b8`).
+The withdrawal subtracts one from the amount (0xc55d28 `89070051`).
+The deposit negates it (0xc55e34 `e903194b`). The next request adjusts
+carried gold at 0xc55c98 (`9503190b`) or 0xc55e64 (`b502194b`).
+Treat each request as a separate transfer with independent balance
+checks. Only accept the local hero or one of its three registered IDs.
+Never trust a client-supplied amount to select an account or tab.
+
+S2C 0x20 updates a specific player unit. The client reads the stat and
+parameter at +1 and +3 (0x2e7aa4 `96124078`, 0x2e7aac `83324078`),
+the unit ID at +5 (0x2e7a80 `025040b8`) and the value at +9
+(0x2e7a8c `139040b8`). Use stat 15 on the tab owner. Keep local
+0x1F updates for carried and personal gold.
+
+LOAD_STATE bit 6 requires bit 7 and appends three little-endian u32
+balances after the item records. Shared CLIENT_SNAP frames use 133
+bytes with balances at offsets 121, 125 and 129. Ordinary frames stay
+at 121 bytes. Shared saves commit the character and the versioned
+account row together. Progress-only snapshots cannot commit one side
+of a transfer. Existing account rows start with three zero balances.
+
 ### Storage and state updates in v0.18.65
 
 The 1.0.35.0 client reads S2C 0xA7 and 0xA9 as opcode, unit type,
@@ -2056,7 +2086,7 @@ non-Ladder. Use a single server process and drain games before rollover.
   packed x/y, destination page, packed x/y and withdrawal flag at offsets
   9, 13, 17, 21 and 25. Require an accessible backpack or Cube, a nearby
   stash and an empty destination. Reject quest items and duplicate unique
-  charm withdrawals. Shared gold, previous-season withdrawals and direct
+  charm withdrawals. Previous-season withdrawals and direct
   tab-to-tab moves are outside this implementation.
 - File storage uses the optional `shared` map in characters.json. PostgreSQL
   imports it once into `d2r_shared_stash(subject, mode, version, items)`.

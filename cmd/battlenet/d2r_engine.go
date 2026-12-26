@@ -130,6 +130,7 @@ type charSnapshot struct {
 	Gold         uint32
 	StashGold    uint32
 	HasStashGold bool
+	SharedGold   *tabGold
 	XP           uint32
 	StatPts      uint16
 	SkillPts     uint16
@@ -398,7 +399,7 @@ func parseLevelRoomsFrame(body []byte) (engineLevelRooms, bool) {
 }
 
 func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
-	if len(body) != 54 && len(body) != 108 && len(body) != 112 && len(body) != 121 {
+	if len(body) != 54 && len(body) != 108 && len(body) != 112 && len(body) != 121 && len(body) != 133 {
 		return nil, false
 	}
 	snap := &charSnapshot{
@@ -421,7 +422,17 @@ func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
 		SkillPts:   binary.LittleEndian.Uint16(body[51:53]),
 		CurrentAct: body[53],
 	}
-	if len(body) == 121 {
+	if len(body) == 133 {
+		var gold tabGold
+		for i := range gold {
+			gold[i] = binary.LittleEndian.Uint32(body[121+4*i:])
+		}
+		if !gold.valid() {
+			return nil, false
+		}
+		snap.SharedGold = &gold
+	}
+	if len(body) >= 121 {
 		if body[112] > 1 {
 			return nil, false
 		}
@@ -811,7 +822,13 @@ func engineLoadTabs(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc, 
 	binary.LittleEndian.PutUint32(body[4:8], connID)
 	body[8] = hasMerc
 	if stash != nil {
-		body[8] |= 128
+		if !stash.initialGold.valid() {
+			return false
+		}
+		body[8] |= 128 | 64
+		for _, amount := range stash.initialGold {
+			body = binary.LittleEndian.AppendUint32(body, amount)
+		}
 	}
 	off := 9
 	if hasMerc != 0 {

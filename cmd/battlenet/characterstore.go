@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS d2r_shared_stash (
  items jsonb NOT NULL,
  PRIMARY KEY(subject, mode)
 );
+ALTER TABLE d2r_shared_stash ADD COLUMN IF NOT EXISTS gold jsonb NOT NULL DEFAULT '[0,0,0]'::jsonb;
 CREATE TABLE IF NOT EXISTS d2r_club_members (
   club_id numeric(20,0) NOT NULL CHECK (club_id BETWEEN 1 AND 18446744073709551615),
   subject text NOT NULL CHECK (subject <> ''),
@@ -106,7 +107,7 @@ func loadCharactersDB(path string) error {
 		return err
 	}
 	sharedTabs = map[string]map[string]stashData{}
-	tabs, err := p.Query(ctx, `SELECT subject,mode,version,items FROM d2r_shared_stash`)
+	tabs, err := p.Query(ctx, `SELECT subject,mode,version,items,gold FROM d2r_shared_stash`)
 	if err != nil {
 		return err
 	}
@@ -114,7 +115,7 @@ func loadCharactersDB(path string) error {
 	for tabs.Next() {
 		var subj, mode, raw string
 		var data stashData
-		if err := tabs.Scan(&subj, &mode, &data.Version, &raw); err != nil {
+		if err := tabs.Scan(&subj, &mode, &data.Version, &raw, &data.Gold); err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(raw), &data.Items); err != nil {
@@ -173,7 +174,7 @@ func importCharactersDB(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items) VALUES ($1,$2,$3,$4)`, subj, mode, data.Version, string(raw)); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items,gold) VALUES ($1,$2,$3,$4,$5)`, subj, mode, data.Version, string(raw), data.Gold); err != nil {
 				return err
 			}
 		}

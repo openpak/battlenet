@@ -123,7 +123,7 @@ func TestSharedStashPostgres(t *testing.T) {
 	lease := acquireStash("owner", hero)
 	defer lease.release()
 	p := &gsPlayer{subject: "owner", charID: hero.ID, stash: lease, world: &gsWorld{}}
-	if !p.saveInventory(nil, []d2rSavedItem{{Code: "r01", Container: 6}}, nil, 0, nil) {
+	if !p.saveInventory(&charSnapshot{Level: 1, Gold: 21, SharedGold: &tabGold{1, 2, 300}}, []d2rSavedItem{{Code: "r01", Container: 6}}, nil, 0, nil) {
 		t.Fatal("file save")
 	}
 	ctx := context.Background()
@@ -139,20 +139,20 @@ func TestSharedStashPostgres(t *testing.T) {
 	defer func() { rewardsDB = nil }()
 	resetCharacters()
 	loadCharacters()
-	if got, ok := lease.restore(hero); !ok || len(got) != 1 {
+	if got, ok := lease.restore(hero); !ok || len(got) != 1 || sharedTabs["owner"][lease.mode].Gold != (tabGold{1, 2, 300}) {
 		t.Fatal("import")
 	}
-	if !p.saveInventory(nil, []d2rSavedItem{{Code: "r01"}}, nil, 0, nil) {
+	if !p.saveInventory(&charSnapshot{Level: 1, Gold: 121, SharedGold: &tabGold{1, 2, 200}}, []d2rSavedItem{{Code: "r01"}}, nil, 0, nil) {
 		t.Fatal("withdraw")
 	}
 	if _, err = st.pool.Exec(ctx, "UPDATE d2r_shared_stash SET version=version+1"); err != nil {
 		t.Fatal(err)
 	}
-	if p.saveInventory(nil, nil, nil, 0, nil) {
+	if p.saveInventory(&charSnapshot{Level: 1, Gold: 321, SharedGold: &tabGold{1, 2, 0}}, nil, nil, 0, nil) {
 		t.Fatal("accepted stale writer")
 	}
 	for range 2 {
-		if c, ok := findCharacter("owner", hero.ID); !ok || len(c.Items) != 1 || c.Items[0].Code != "r01" {
+		if c, ok := findCharacter("owner", hero.ID); !ok || len(c.Items) != 1 || c.Items[0].Code != "r01" || c.Gold != 121 || sharedTabs["owner"][lease.mode].Gold != (tabGold{1, 2, 200}) {
 			t.Fatal("failed transaction leaked")
 		}
 		resetCharacters()
@@ -312,5 +312,157 @@ func TestSharedStashFullRejoin(t *testing.T) {
 		if len(c.Items) > 0 {
 			t.Fatal("tabs leaked into hero")
 		}
+	}
+}
+
+func TestSharedGoldTransfers(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+	c, _ := addCharacter("owner", d2rCharacter{Name: "Alpha", Field4: 2, StarterReceived: true, Gold: 9300, StashGold: 59})
+	s := acquireStash("owner", c)
+	defer s.release()
+	p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+	initial := tabGold{2499990, 1, 2000}
+	if !p.saveInventory(&charSnapshot{Level: 1, Gold: 9300, SharedGold: &initial}, nil, nil, 0, nil) {
+		t.Fatal("seed")
+	}
+	s.release()
+	s = acquireStash("owner", c)
+	defer s.release()
+	p.stash = s
+	player := startProgressMode(t, c, 0x01403123, 0, 0).PlayerGUID
+	if !engineLoadTabs(555, 1, nil, nil, s) {
+		t.Fatal("load")
+	}
+	var x, y uint16
+	updates := func(want map[uint32]uint32) {
+		t.Helper()
+		for _, raw := range collectGamePackets(t) {
+			switch raw[0] {
+			case 0x51:
+				if binary.LittleEndian.Uint16(raw[6:]) == 267 {
+					x = binary.LittleEndian.Uint16(raw[8:])
+					y = binary.LittleEndian.Uint16(raw[10:])
+				}
+			case 0x20:
+				b := translateS2C114dToUPD(raw, player, false)
+				if len(b) != 13 || binary.LittleEndian.Uint32(b[1:]) != 15 {
+					t.Fatalf("bad player attribute %x", b)
+				}
+				owner := binary.LittleEndian.Uint32(b[5:])
+				n, ok := want[owner]
+				if !ok || n != binary.LittleEndian.Uint32(b[9:]) {
+					t.Fatalf("unexpected owner/balance %x", b)
+				}
+				delete(want, owner)
+			}
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing updates %v", want)
+		}
+	}
+	a, b, d := s.ids[0], s.ids[1], s.ids[2]
+	updates(map[uint32]uint32{a: 2499990, b: 1, d: 2000})
+	if x == 0 {
+		t.Fatal("missing stash")
+	}
+	send := func(id, bank, carried uint32, encoded int32) bool {
+		t.Helper()
+		raw := translateC2SUPDTo114d(goldRequest(0x27, id, bank, carried, uint32(encoded)))
+		return len(raw) == 17 && p.transferShared(raw)
+	}
+	check := func(carried, personal uint32, gold tabGold) {
+		t.Helper()
+		snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+		if !ok || snap.Gold != carried || snap.StashGold != personal || snap.SharedGold == nil || *snap.SharedGold != gold {
+			t.Fatalf("unexpected snapshot %+v", snap)
+		}
+		saved, ok := findCharacter("owner", c.ID)
+		if !ok || saved.Gold != carried || saved.StashGold != personal || sharedTabs["owner"][s.mode].Gold != gold {
+			t.Fatal("checkpoint mismatch")
+		}
+	}
+	engineClientPos(555, 1, x+65, y)
+	if !send(a, 2499990, 9300, -10) {
+		t.Fatal("remote checkpoint")
+	}
+	engineClientPos(555, 1, x+1, y)
+	for _, tc := range []struct {
+		id, bank, carry uint32
+		delta           int32
+	}{
+		{a, 2499990, 9300, -11}, {a, 2499990, 9301, -1}, {d, 1, 9300, 0}, {d, 2000, 9300, 700}, {b, 1, 9300, 1}, {0, 0, 9300, -1}, {0xffffffff, 0, 9300, -1}, {b, 1, 9300, -9301}, {b, 1, 9300, -1 << 31}, {d, 2000, 9300, 1<<31 - 1},
+	} {
+		if !send(tc.id, tc.bank, tc.carry, tc.delta) {
+			t.Fatal("rejected request lost checkpoint")
+		}
+	}
+	check(9300, 59, initial)
+	updates(nil)
+	if !send(a, 2499990, 9300, -10) || !send(b, 1, 9290, -90) || !send(b, 1, 9290, -90) {
+		t.Fatal("split deposit")
+	}
+	updates(map[uint32]uint32{a: 2500000, b: 91})
+	check(9200, 59, tabGold{2500000, 91, 2000})
+	if !send(b, 91, 9200, 90) || !send(a, 2500000, 9291, 708) {
+		t.Fatal("split withdrawal")
+	}
+	updates(map[uint32]uint32{b: 0, a: 2499291})
+	check(10000, 59, tabGold{2499291, 0, 2000})
+	if !send(player, 59, 10000, -1) {
+		t.Fatal("personal")
+	}
+	check(9999, 60, tabGold{2499291, 0, 2000})
+	path := charStorePath()
+	t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
+	if send(d, 2000, 9999, 0) {
+		t.Fatal("failed transfer acknowledged")
+	}
+	t.Setenv("BATTLENET_CHARACTER_STORE", path)
+	snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+	if !ok || !updateCharacterProgress("owner", c.ID, snap, 0) {
+		t.Fatal("progress")
+	}
+	resetCharacters()
+	loadCharacters()
+	if saved, _ := findCharacter("owner", c.ID); saved.Gold != 9999 || sharedTabs["owner"][s.mode].Gold[2] != 2000 {
+		t.Fatal("partial gold write")
+	}
+	p.checkpointInventory()
+	check(10000, 60, tabGold{2499291, 0, 1999})
+	s.release()
+	resetCharacters()
+	loadCharacters()
+	other, _ := addCharacter("owner", d2rCharacter{Name: "Bravo", Field4: 2})
+	next := acquireStash("owner", other)
+	defer next.release()
+	if next.initialGold != (tabGold{2499291, 0, 1999}) || other.StashGold != 0 {
+		t.Fatal("account handoff")
+	}
+}
+
+func TestSharedGoldWire(t *testing.T) {
+	raw := []byte{0x20, 0x12, 0x34, 0x56, 0x78, 15, 0xa0, 0x25, 0x26, 0}
+	want := []byte{0x20, 15, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0xa0, 0x25, 0x26, 0}
+	if got := translateS2C114dToUPD(raw, 0, false); !reflect.DeepEqual(got, want) {
+		t.Fatalf("attribute %x", got)
+	}
+	frame := make([]byte, 133)
+	frame[112] = 1
+	binary.LittleEndian.PutUint32(frame[129:], 2500000)
+	snap, ok := parseSnapshotFrame(frame)
+	if !ok || snap.SharedGold == nil || snap.SharedGold[2] != 2500000 || snap.WeaponSets == nil || !snap.WeaponSets.Alternate {
+		t.Fatal("snapshot")
+	}
+	if old, ok := parseSnapshotFrame(frame[:121]); !ok || old.SharedGold != nil {
+		t.Fatal("legacy snapshot")
+	}
+	if _, ok := parseSnapshotFrame(frame[:132]); ok {
+		t.Fatal("truncated snapshot")
+	}
+	binary.LittleEndian.PutUint32(frame[129:], 2500001)
+	if _, ok := parseSnapshotFrame(frame); ok {
+		t.Fatal("balance overflow")
 	}
 }

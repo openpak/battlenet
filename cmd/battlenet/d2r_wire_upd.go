@@ -326,11 +326,11 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
 			binary.LittleEndian.PutUint32(b[5:9], binary.LittleEndian.Uint32(pkt[2:6]))
 			out = append(out, b...)
-		case 0x20: // PlayerAttribute: 1.14d 10B [20|uid:u32|stat:u8|val:u32] -> UPD 13B [20|uid:u32|stat:u16|param:u16|val:u32]
+		case 0x20: // PlayerAttribute: 1.14d 10B [20|uid:u32|stat:u8|val:u32] -> UPD 13B [20|stat:u16|param:u16|uid:u32|val:u32]
 			b := make([]byte, 13)
 			b[0] = 0x20
-			copy(b[1:5], pkt[1:5])
-			binary.LittleEndian.PutUint16(b[5:7], uint16(pkt[5]))
+			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[5]))
+			copy(b[5:9], pkt[1:5])
 			copy(b[9:13], pkt[6:10])
 			out = append(out, b...)
 		case 0xA7, 0xA9:

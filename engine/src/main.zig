@@ -630,7 +630,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
-    var payload: [121]u8 = @splat(0);
+    var payload: [133]u8 = @splat(0);
     std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
     std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
     var lvl: u8 = 1;
@@ -685,7 +685,10 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     for ([_]u16{ c.left_skill, c.right_skill, c.alternate_left, c.alternate_right }, 0..) |id, i| {
         std.mem.writeInt(u16, payload[113 + 2 * i ..][0..2], id, .little);
     }
-    writeFrame(REP_CLIENT_SNAP, &payload);
+    if (c.shared_ids[0] != 0) {
+        for (c.shared_gold, 0..) |balance, i| std.mem.writeInt(u32, payload[121 + 4 * i ..][0..4], balance, .little);
+        writeFrame(REP_CLIENT_SNAP, &payload);
+    } else writeFrame(REP_CLIENT_SNAP, payload[0..121]);
 }
 
 pub fn main() !void {
@@ -1210,18 +1213,28 @@ pub fn main() !void {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         var off: usize = 8;
                         const shared = body[off] & 128 != 0;
-                        const has_merc = body[off] & 127;
+                        const balances = body[off] & 64 != 0;
+                        const has_merc = body[off] & 63;
                         off += 1;
                         // Validate the entire record layout before restoring any unit.
                         const count_off = off + @as(usize, has_merc) * 16;
-                        if (has_merc > 1 or count_off + 2 > body.len) {
+                        if ((balances and !shared) or has_merc > 1 or count_off + 2 > body.len) {
                             writeFrame(REP_OK, &.{});
                             continue;
                         }
                         const expected: usize = std.mem.readInt(u16, body[count_off..][0..2], .little);
-                        if (expected > 512 or body.len != count_off + 2 + expected * item_record_size) {
+                        const end = count_off + 2 + expected * item_record_size;
+                        if (expected > 512 or body.len != end + @as(usize, if (balances) 12 else 0)) {
                             writeFrame(REP_OK, &.{});
                             continue;
+                        }
+                        var gold: [3]u32 = @splat(0);
+                        if (balances) {
+                            for (&gold, 0..) |*amount, i| amount.* = std.mem.readInt(u32, body[end + 4 * i ..][0..4], .little);
+                            if (@max(gold[0], gold[1], gold[2]) > 2500000) {
+                                writeFrame(REP_OK, &.{});
+                                continue;
+                            }
                         }
                         var slots: [512]gs.GameInstance.RestoreSlot = undefined;
                         for (slots[0..expected], 0..) |*slot, i| {
@@ -1284,6 +1297,10 @@ pub fn main() !void {
                         }
                         if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
                         if (shared) {
+                            hc.client.shared_gold = gold;
+                            for (gold, 0..) |amount, i| {
+                                if (amount != 0) hg.gi.sendSharedGold(hc.client, i);
+                            }
                             var reply: [20]u8 = undefined;
                             @memcpy(reply[0..8], body[0..8]);
                             for (hc.client.shared_ids, 0..) |id, index| std.mem.writeInt(u32, reply[8 + 4 * index ..][0..4], id, .little);

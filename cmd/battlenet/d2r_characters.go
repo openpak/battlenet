@@ -580,9 +580,12 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 				c.Stamina = snap.Stamina
 			}
 			if snap.Level != 0 {
-				c.Gold = snap.Gold
-				if snap.HasStashGold {
-					c.StashGold = snap.StashGold
+				// A progress-only save cannot commit one half of a shared transfer.
+				if snap.SharedGold == nil || lease != nil {
+					c.Gold = snap.Gold
+					if snap.HasStashGold {
+						c.StashGold = snap.StashGold
+					}
 				}
 				c.XP = snap.XP
 				c.StatPts = snap.StatPts
@@ -633,7 +636,11 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}
-		return commitRosterLocked(subject, i, c, lease, tabs)
+		var gold *tabGold
+		if lease != nil && snap != nil {
+			gold = snap.SharedGold
+		}
+		return commitRosterLocked(subject, i, c, lease, tabs, gold)
 	}
 	return false
 }
@@ -684,7 +691,7 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 		c.Skills = maps.Clone(c.Skills)
 		c.Skills[skillID] = level
 		c.SkillPts = skillPts
-		return commitRosterLocked(subject, i, c, nil, nil)
+		return commitRosterLocked(subject, i, c, nil, nil, nil)
 	}
 	return false
 }
@@ -728,7 +735,7 @@ func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgre
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}
-		return commitRosterLocked(subject, i, c, nil, nil)
+		return commitRosterLocked(subject, i, c, nil, nil, nil)
 	}
 	return false
 }
