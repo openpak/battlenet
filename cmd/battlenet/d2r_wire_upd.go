@@ -151,6 +151,14 @@ func s2cPacketLen114d(buf []byte) int {
 	return 0
 }
 
+// The update client reads the state at +2 and the unit GUID at +4
+// for both set (0x2ef100) and clear (0x2ef630).
+func appendUnitState(out []byte, op, kind byte, id uint32, state uint16) []byte {
+	out = append(out, op, kind)
+	out = binary.LittleEndian.AppendUint16(out, state)
+	return binary.LittleEndian.AppendUint32(out, id)
+}
+
 // translateS2C114dToUPD converts a raw stream of 1.14d S2C packets emitted by
 // d2engine into exact D2R Switch v1.0.34.0 (UPD) packets. localUnitID is the
 // recipient player's unit id; local 0x15 movement echoes are dropped unless
@@ -325,15 +333,13 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			binary.LittleEndian.PutUint16(b[5:7], uint16(pkt[5]))
 			copy(b[9:13], pkt[6:10])
 			out = append(out, b...)
-		case 0x9E, 0x9F, 0xA0, 0xA1, 0xA2, 0xA7, 0xA9:
-			// Unit attribute / state packets widened by 1 byte in UPD (u8 stat/state -> u16).
+		case 0xA7, 0xA9:
+			out = appendUnitState(out, op, pkt[1], binary.LittleEndian.Uint32(pkt[2:]), uint16(pkt[6]))
+		case 0x9E, 0x9F, 0xA0, 0xA1, 0xA2:
+			// Unit attributes widen from u8 to u16.
 			b := make([]byte, len(pkt)+1)
 			b[0] = op
-			if op == 0xA7 || op == 0xA9 {
-				// [op|unitType:u8|unitId:u32|state:u8] -> [op|unitType:u8|unitId:u32|state:u16]
-				copy(b[1:6], pkt[1:6])
-				binary.LittleEndian.PutUint16(b[6:8], uint16(pkt[6]))
-			} else if op == 0x9E || op == 0xA1 {
+			if op == 0x9E || op == 0xA1 {
 				// Byte updates place the value before the widened stat and GUID.
 				b[1] = pkt[6]
 				b[2] = pkt[1]
@@ -622,6 +628,11 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 	case 0x24, 0x5e:
 		// Both forms carry the expected changes to the other three rows.
 		if len(pkt) != clientPacketSizes[pkt[0]] || pkt[len(pkt)-19] >= 16 {
+			return nil
+		}
+		return pkt
+	case 0x55:
+		if len(pkt) != 29 || binary.LittleEndian.Uint32(pkt[1:]) == 0 || binary.LittleEndian.Uint32(pkt[5:]) == 0 {
 			return nil
 		}
 		return pkt

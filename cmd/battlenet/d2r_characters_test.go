@@ -51,6 +51,7 @@ func decodeTestFields(t *testing.T, body []byte) (varints map[uint64]uint64, dat
 // resetCharacters empties every roster the way a fresh process starts.
 func resetCharacters() {
 	charMu.Lock()
+	sharedTabs = map[string]map[string]stashData{}
 	charRosters = map[string][]d2rCharacter{}
 	charUnowned = nil
 	charNext = 1
@@ -350,7 +351,7 @@ func TestCharactersPostgresRestart(t *testing.T) {
 	}
 	defer st.Close()
 	_, _ = st.pool.Exec(ctx, charSchema)
-	_, _ = st.pool.Exec(ctx, `TRUNCATE d2r_characters, d2r_char_state`)
+	_, _ = st.pool.Exec(ctx, `TRUNCATE d2r_characters, d2r_char_state, d2r_shared_stash`)
 	rewardsDB = st
 	defer func() { rewardsDB = nil }()
 	file := t.TempDir() + "/characters.json"

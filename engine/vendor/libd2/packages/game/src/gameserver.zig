@@ -336,6 +336,8 @@ pub const Client = struct {
     /// Cube (3x4) and personal stash (10x10) are independent persisted grids.
     cube: std.ArrayListUnmanaged(StoredItem) = .empty,
     stash: std.ArrayListUnmanaged(StoredItem) = .empty,
+    shared: [3]std.ArrayListUnmanaged(StoredItem) = @splat(.empty),
+    shared_ids: [3]u32 = @splat(0),
     /// Worn gear keyed by BodyLocs slot id (head 1, torso 3, r-arm/weapon 4, …). An equipped item's
     /// rolled mods are added to the player unit's stats on equip and removed on unequip.
     equipped: std.AutoHashMapUnmanaged(u8, StoredItem) = .empty,
@@ -497,6 +499,7 @@ pub const Client = struct {
         self.belt.deinit(gpa);
         self.inventory.deinit(gpa);
         self.stash.deinit(gpa);
+        for (&self.shared) |*tab| tab.deinit(gpa);
         self.cube.deinit(gpa);
         self.equipped.deinit(gpa);
         self.pending.deinit(gpa);
@@ -586,7 +589,12 @@ pub const Client = struct {
     fn storageSlot(self: *const Client, page: u32, si: StoredItem, x: u8, y: u8) ?[2]u8 {
         const width: u8 = if (page == 3) 3 else STASH_W;
         const height: u8 = if (page == 3) 4 else STASH_H;
-        const contents = if (page == 3) self.cube.items else self.stash.items;
+        const contents = switch (page) {
+            3 => self.cube.items,
+            4 => self.stash.items,
+            6...8 => self.shared[page - 6].items,
+            else => return null,
+        };
         if (si.w == 0 or si.h == 0 or si.w > width or si.h > height) return null;
         // Try the requested cell first, then scan in row order for quick moves.
         var index: u8 = 0;
@@ -8593,6 +8601,10 @@ pub const GameInstance = struct {
     }
 
     fn emitForOwner(self: *GameInstance, c: *Client, hireling: bool, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) void {
+        self.emitForGuid(c, if (hireling) c.merc_guid else c.player_guid, hireling, action, si, dest, a, b, page_raw);
+    }
+
+    fn emitForGuid(self: *GameInstance, c: *Client, owner: u32, hireling: bool, action: u8, si: *const StoredItem, dest: u8, a: u16, b: u16, page_raw: u8) void {
         var body: [239]u8 = @splat(0);
         var n: usize = 0;
         if (si.drop.quality != .invalid) {
@@ -8624,7 +8636,7 @@ pub const GameInstance = struct {
             .action = action,
             .guid = si.guid,
             .owner_type = @intFromBool(hireling),
-            .owner_guid = if (hireling) c.merc_guid else c.player_guid,
+            .owner_guid = owner,
             .body = body[0..n],
         }).encode(&abuf));
         if (action == 4 or action == 6) self.emitSocketContents(c, si);
@@ -8911,12 +8923,16 @@ pub const GameInstance = struct {
     // Use the live placement rules including first-fit repair of legacy
     // coordinates. Temporary footprints reserve list capacity and are
     // discarded on every exit. No equipment, stats, GUIDs or packets change.
-    pub fn prepareRestore(self: *GameInstance, c: *Client, slots: []RestoreSlot, has_merc: bool) !void {
+    pub fn prepareRestore(self: *GameInstance, c: *Client, slots: []RestoreSlot, has_merc: bool, shared: bool) !void {
         try self.ensureItemTables();
         const bag = c.inventory.items.len;
         const belt = c.belt.items.len;
         const cube = c.cube.items.len;
         const stash = c.stash.items.len;
+        if (shared and c.shared_ids[0] != 0) return error.InvalidContainer;
+        defer if (shared) {
+            for (&c.shared) |*tab| tab.clearRetainingCapacity();
+        };
         defer {
             c.inventory.shrinkRetainingCapacity(bag);
             c.belt.shrinkRetainingCapacity(belt);
@@ -8962,12 +8978,21 @@ pub const GameInstance = struct {
                     if (!has_merc or !validHireSlot(loc) or hire[loc] or c.merc_gear[loc] != null) return error.InvalidHireSlot;
                     hire[loc] = true;
                 },
+                6...8 => {
+                    if (!shared or !self.shareable(&si)) return error.InvalidContainer;
+                    const xy = c.storageSlot(slot.container, si, si.x, si.y) orelse return error.NoSpace;
+                    if (xy[0] != si.x or xy[1] != si.y) return error.NoSpace;
+                    try c.shared[slot.container - 6].append(self.gpa, si);
+                },
                 else => return error.InvalidContainer,
             }
             slot.x = si.x;
             slot.y = si.y;
         }
         try c.equipped.ensureUnusedCapacity(self.gpa, worn);
+        if (shared) {
+            for (&c.shared_ids) |*id| id.* = self.allocGuid();
+        }
     }
 
     /// Install a slot reserved by prepareRestore. Placement cannot fail
@@ -9043,7 +9068,10 @@ pub const GameInstance = struct {
             .item_seed = item_seed,
         };
         for (si.drop.fillers[0..si.drop.filled()]) |*part| part.guid = self.allocGuid();
-        if (container == 5) {
+        if (container >= 6) {
+            c.shared[container - 6].appendAssumeCapacity(si);
+            self.emitForGuid(c, c.shared_ids[container - 6], false, 4, &si, 0, si.x, si.y, 5);
+        } else if (container == 5) {
             c.merc_gear[body_loc] = si;
             if (self.levels.get(c.level_id)) |ls| {
                 if (ls.units.getPtr(c.merc_guid)) |merc| {
@@ -9084,8 +9112,55 @@ pub const GameInstance = struct {
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
         var slots = [_]RestoreSlot{.{ .container = 0, .body_loc = 0, .x = 0, .y = 0, .code = .{ 't', 'b', 'k', 0 } }};
-        self.prepareRestore(c, &slots, false) catch return;
+        self.prepareRestore(c, &slots, false, false) catch return;
         self.loadPersistedItem(c, slots[0], 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(0), @splat(.{}), 0);
+    }
+
+    fn shareable(self: *GameInstance, item: *const StoredItem) bool {
+        const code = std.mem.sliceTo(&item.code, 0);
+        if (std.mem.eql(u8, code, "box")) return false;
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(code) orelse return false;
+        return tables.itemTable(ref.table).int(ref.row, "quest") == 0;
+    }
+
+    fn sharedMove(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
+        if (cmd.len != 29 or c.shared_ids[0] == 0 or !nearStash(ls, player)) return;
+        const id = std.mem.readInt(u32, cmd[1..5], .little);
+        const owner = std.mem.readInt(u32, cmd[5..9], .little);
+        const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
+        const from = std.mem.readInt(u32, cmd[9..13], .little);
+        const to = std.mem.readInt(u32, cmd[17..21], .little);
+        const withdraw = from == 4;
+        if ((to == 4) == withdraw or std.mem.readInt(u32, cmd[25..29], .little) != @intFromBool(withdraw)) return;
+        const page = if (withdraw) to else from;
+        if ((page != 0 and page != 3) or !c.canAccessGrid(ls, page)) return;
+        const personal = if (page == 0) &c.inventory else &c.cube;
+        const src = if (withdraw) &c.shared[tab] else personal;
+        const dst = if (withdraw) personal else &c.shared[tab];
+        const x = std.math.cast(u8, std.mem.readInt(u16, cmd[21..23], .little)) orelse return;
+        const y = std.math.cast(u8, std.mem.readInt(u16, cmd[23..25], .little)) orelse return;
+        for (src.items, 0..) |it, index| {
+            if (it.guid != id) continue;
+            if (it.x != std.mem.readInt(u16, cmd[13..15], .little) or it.y != std.mem.readInt(u16, cmd[15..17], .little)) return;
+            if (!self.shareable(&it) or (withdraw and duplicateCharm(c, &it.drop))) return;
+            if (to == 0) {
+                if (!c.invFitsAt(x, y, it.w, it.h)) return;
+            } else {
+                const xy = c.storageSlot(if (withdraw) 3 else @intCast(tab + 6), it, x, y) orelse return;
+                if (xy[0] != x or xy[1] != y) return;
+            }
+            dst.ensureUnusedCapacity(self.gpa, 1) catch return;
+            c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return;
+            var moved = src.orderedRemove(index);
+            self.emitForGuid(c, if (withdraw) owner else c.player_guid, false, 5, &moved, 0, it.x, it.y, @intCast(from + 1));
+            moved.x = x;
+            moved.y = y;
+            dst.appendAssumeCapacity(moved);
+            self.emitForGuid(c, if (withdraw) c.player_guid else owner, false, 4, &moved, 0, x, y, @intCast(to + 1));
+            if (moved.drop.isCharm()) self.refreshEquipmentSkills(c, player);
+            return;
+        }
     }
 
     pub fn controllerBatch(self: *GameInstance, c: *Client, cmd: []const u8) void {
@@ -9094,6 +9169,7 @@ pub const GameInstance = struct {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         if (!player.isAlive()) return;
         switch (cmd[0]) {
+            0x55 => self.sharedMove(c, ls, player, cmd),
             0x19 => {
                 if (cmd.len != 17) return;
                 const src = c.gridSource(ls, std.mem.readInt(u32, cmd[1..5], .little)) orelse return;

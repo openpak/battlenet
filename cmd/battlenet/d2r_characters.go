@@ -101,7 +101,8 @@ type socketFiller struct {
 }
 
 // d2rSavedItem persists one owned item in Inventory (Container=0), Equipped
-// (Container=1, BodyLoc=1..12), Belt (Container=2), Cube (Container=3), or Personal Stash (Container=4, 10x10 grid) or hireling equipment (Container=5).
+// (1, BodyLoc=1..12), Belt (2), Cube (3), Personal Stash (4), or hireling
+// equipment (5). Only account tabs and engine snapshots use containers 6..8.
 type d2rSavedItem struct {
 	Container    uint8    `json:"container"`
 	BodyLoc      uint8    `json:"body_loc,omitempty"`
@@ -264,7 +265,8 @@ func charStorePath() string {
 }
 
 type charStore struct {
-	Next uint64 `json:"next_id"`
+	Shared map[string]map[string]stashData `json:"shared,omitempty"`
+	Next   uint64                          `json:"next_id"`
 	// Characters is the v0.2.0 box-wide roster. Read for migration; written
 	// back only while it still has no owner.
 	Characters []d2rCharacter            `json:"characters,omitempty"`
@@ -308,6 +310,10 @@ func loadCharacters() {
 
 	charMu.Lock()
 	defer charMu.Unlock()
+	sharedTabs = st.Shared
+	if sharedTabs == nil {
+		sharedTabs = map[string]map[string]stashData{}
+	}
 	charRosters = st.Accounts
 	if charRosters == nil {
 		charRosters = map[string][]d2rCharacter{}
@@ -364,7 +370,7 @@ func saveCharactersLocked() bool {
 		log.Printf("CHARACTERS: creating %s: %v", filepath.Dir(path), err)
 		return false
 	}
-	blob, err := json.Marshal(charStore{Next: charNext, Characters: charUnowned, Accounts: charRosters})
+	blob, err := json.Marshal(charStore{Next: charNext, Characters: charUnowned, Accounts: charRosters, Shared: sharedTabs})
 	if err != nil {
 		log.Printf("CHARACTERS: encoding rosters: %v", err)
 		return false
@@ -440,6 +446,7 @@ func recordSubjectNSAID(subject, idToken string) {
 	subjectNSAIDs[subject] = nsaID
 	roster := charRosters[subject]
 	changed := false
+	original := append([]d2rCharacter(nil), roster...)
 	for i := range roster {
 		if roster[i].NSAID != nsaID {
 			old := roster[i].NSAID
@@ -451,8 +458,8 @@ func recordSubjectNSAID(subject, idToken string) {
 			changed = true
 		}
 	}
-	if changed && rewardsDB == nil {
-		saveCharactersLocked()
+	if changed && rewardsDB == nil && !saveCharactersLocked() {
+		copy(roster, original)
 	}
 }
 
@@ -523,10 +530,10 @@ func updateCharacterProgress(subject string, id uint64, snap *charSnapshot, minP
 
 // A nil items pointer means a progress-only update. An empty inventory is authoritative.
 func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte) bool {
-	return saveCharacterState(subject, id, snap, minProgression, items, merc, difficulty, nil)
+	return commitCharacterState(subject, id, snap, minProgression, items, merc, difficulty, nil, nil, nil)
 }
 
-func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte) bool {
+func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte, lease *stashLease, tabs []d2rSavedItem) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -626,9 +633,7 @@ func saveCharacterState(subject string, id uint64, snap *charSnapshot, minProgre
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}
-		roster[i] = c
-		charRosters[subject] = roster
-		return saveCharacterLocked(subject, roster[i])
+		return commitRosterLocked(subject, i, c, lease, tabs)
 	}
 	return false
 }
@@ -679,9 +684,7 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 		c.Skills = maps.Clone(c.Skills)
 		c.Skills[skillID] = level
 		c.SkillPts = skillPts
-		roster[i] = c
-		charRosters[subject] = roster
-		return saveCharacterLocked(subject, roster[i])
+		return commitRosterLocked(subject, i, c, nil, nil)
 	}
 	return false
 }
@@ -725,9 +728,7 @@ func updateCharacterQuests(subject string, id uint64, quests [96]byte, minProgre
 		if minProgression > c.Progression {
 			c.Progression = minProgression
 		}
-		roster[i] = c
-		charRosters[subject] = roster
-		return saveCharacterLocked(subject, roster[i])
+		return commitRosterLocked(subject, i, c, nil, nil)
 	}
 	return false
 }

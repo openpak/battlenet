@@ -790,6 +790,9 @@ func (it d2rSavedItem) fitsEngineRecord() bool {
 }
 
 func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc) bool {
+	return engineLoadTabs(gameID, connID, items, merc, nil)
+}
+func engineLoadTabs(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc, stash *stashLease) bool {
 	if d2Engine == nil {
 		return false
 	}
@@ -807,6 +810,9 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 	binary.LittleEndian.PutUint32(body[0:4], gameID)
 	binary.LittleEndian.PutUint32(body[4:8], connID)
 	body[8] = hasMerc
+	if stash != nil {
+		body[8] |= 128
+	}
 	off := 9
 	if hasMerc != 0 {
 		binary.LittleEndian.PutUint16(body[off:off+2], merc.Kind)
@@ -878,6 +884,24 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 	// An earlier command may already have queued a transition. Preserve
 	// arrival order even if a different client is restoring equipment.
 	op, rep, err := d2Engine.responseLocked()
+	if stash != nil {
+		if err != nil || op != engRepOK || len(rep) != 20 {
+			return false
+		}
+		for i := range stash.ids {
+			id := binary.LittleEndian.Uint32(rep[8+4*i:])
+			if id == 0 || id == 0xffffffff {
+				return false
+			}
+			for _, old := range stash.ids[:i] {
+				if old == id {
+					return false
+				}
+			}
+			stash.ids[i] = id
+		}
+		rep = rep[:8]
+	}
 	return err == nil && op == engRepOK && len(rep) == 8 && binary.LittleEndian.Uint32(rep) == gameID && binary.LittleEndian.Uint32(rep[4:]) == connID
 }
 

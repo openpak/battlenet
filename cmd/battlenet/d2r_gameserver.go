@@ -244,6 +244,12 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 					}
 				}
 			}
+		case 0x55:
+			if burstSent && engJoin != nil && player.stash != nil {
+				if raw := translateC2SUPDTo114d(pkt); raw != nil && !player.transferShared(raw) {
+					return
+				}
+			}
 		case 0x4B:
 			if burstSent && engJoin != nil {
 				dest := binary.LittleEndian.Uint32(pkt[1:5])
@@ -819,6 +825,7 @@ func engineJoinBurst(p *gsPlayer, ej *engineJoinResult, flags []byte) []byte {
 	out = append(out, idle...)
 	out = append(out, buildCharacterStats(p.char)...)
 	out = append(out, buildPlayerAlignmentA8(p.id)...)
+	out = append(out, p.stash.registration(p.id, ej.X, ej.Y)...)
 	for skillID, lvl := range p.char.Skills {
 		if lvl > 0 {
 			out = append(out, buildUpdateSkill21(p.id, skillID, lvl)...)

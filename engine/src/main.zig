@@ -604,7 +604,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     }
     var hire_items: usize = 0;
     for (hc.client.merc_gear) |it| hire_items += @intFromBool(it != null);
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + hc.client.equipped.count() + hire_items));
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + hc.client.shared[0].items.len + hc.client.shared[1].items.len + hc.client.shared[2].items.len + hc.client.equipped.count() + hire_items));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
@@ -615,6 +615,9 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     for (hc.client.cube.items) |*si| appendSerializedItem(gpa, &out, 3, 0, si) catch return;
     for (hc.client.stash.items) |*si| {
         appendSerializedItem(gpa, &out, 4, 0, si) catch return;
+    }
+    for (&hc.client.shared, 6..) |*tab, container| {
+        for (tab.items) |*si| appendSerializedItem(gpa, &out, @intCast(container), 0, si) catch return;
     }
     var eq_it = hc.client.equipped.iterator();
     while (eq_it.next()) |e| {
@@ -953,7 +956,7 @@ pub fn main() !void {
                             _ = hg.gi.handleCommand(hc.client, &.{ 0x1c, @intCast(slot), 0 });
                         } else if (cmd_bytes[0] == 0x51 or cmd_bytes[0] == 0x5b) {
                             hg.gi.hirelingGear(hc.client, cmd_bytes);
-                        } else if ((cmd_bytes[0] == 0x19 and cmd_bytes.len == 17) or cmd_bytes[0] == 0x1b or cmd_bytes[0] == 0x50 or cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x24 or cmd_bytes[0] == 0x5e or cmd_bytes[0] == 0x53 or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
+                        } else if ((cmd_bytes[0] == 0x19 and cmd_bytes.len == 17) or cmd_bytes[0] == 0x1b or cmd_bytes[0] == 0x50 or cmd_bytes[0] == 0x4e or cmd_bytes[0] == 0x5d or cmd_bytes[0] == 0x24 or cmd_bytes[0] == 0x5e or cmd_bytes[0] == 0x55 or cmd_bytes[0] == 0x53 or cmd_bytes[0] == 0x5a or cmd_bytes[0] == 0x1e) {
                             hg.gi.controllerBatch(hc.client, cmd_bytes);
                         } else if (cmd_bytes[0] == 0x54 or cmd_bytes[0] == 0x56 or cmd_bytes[0] == 0x57 or cmd_bytes[0] == 0x58) {
                             hg.gi.controllerGear(hc.client, cmd_bytes);
@@ -1206,7 +1209,8 @@ pub fn main() !void {
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         var off: usize = 8;
-                        const has_merc = body[off];
+                        const shared = body[off] & 128 != 0;
+                        const has_merc = body[off] & 127;
                         off += 1;
                         // Validate the entire record layout before restoring any unit.
                         const count_off = off + @as(usize, has_merc) * 16;
@@ -1225,7 +1229,7 @@ pub fn main() !void {
                             slot.* = .{ .container = rec[0], .body_loc = rec[1], .x = rec[2], .y = rec[3], .code = rec[4..8].* };
                         }
                         const with_merc = has_merc != 0 and std.mem.readInt(u16, body[off..][0..2], .little) != 0;
-                        hg.gi.prepareRestore(hc.client, slots[0..expected], with_merc) catch {
+                        hg.gi.prepareRestore(hc.client, slots[0..expected], with_merc, shared) catch {
                             writeFrame(REP_OK, &.{});
                             continue;
                         };
@@ -1279,6 +1283,13 @@ pub fn main() !void {
                             if (zone.units.getPtr(hc.client.player_guid)) |player| hg.gi.refreshEquipmentSkills(hc.client, player);
                         }
                         if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
+                        if (shared) {
+                            var reply: [20]u8 = undefined;
+                            @memcpy(reply[0..8], body[0..8]);
+                            for (hc.client.shared_ids, 0..) |id, index| std.mem.writeInt(u32, reply[8 + 4 * index ..][0..4], id, .little);
+                            writeFrame(REP_OK, &reply);
+                            continue;
+                        }
                         writeFrame(REP_OK, body[0..8]);
                         continue;
                     }

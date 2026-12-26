@@ -1204,7 +1204,7 @@ func TestShadowStateChanges(t *testing.T) {
 				continue
 			}
 			up := translateS2C114dToUPD(b, 0, false)
-			if len(up) != 8 || up[0] != b[0] || up[1] != b[1] || binary.LittleEndian.Uint32(up[2:]) != binary.LittleEndian.Uint32(b[2:]) || binary.LittleEndian.Uint16(up[6:]) != uint16(b[6]) {
+			if len(up) != 8 || up[0] != b[0] || up[1] != b[1] || binary.LittleEndian.Uint32(up[4:]) != binary.LittleEndian.Uint32(b[2:]) || binary.LittleEndian.Uint16(up[2:]) != uint16(b[6]) {
 				t.Fatalf("bad state %x -> %x", b, up)
 			}
 			if b[1] == 1 && b[6] == 156 && b[0] == 0xa7 {
@@ -1751,5 +1751,13 @@ func TestSameTickRedrop(t *testing.T) {
 	engineClientCmd(555, 1, pick)
 	if got := tick(); got != "remove " {
 		t.Fatalf("pickup %q", got)
+	}
+}
+
+func TestUpdateStateLayout(t *testing.T) {
+	raw := []byte{0xa7, 1, 0x78, 0x56, 0x34, 0x12, 156, 0xa9, 0, 0x12, 0x34, 0x56, 0x78, 176}
+	want := []byte{0xa7, 1, 156, 0, 0x78, 0x56, 0x34, 0x12, 0xa9, 0, 176, 0, 0x12, 0x34, 0x56, 0x78}
+	if got := translateS2C114dToUPD(raw, 0, false); string(got) != string(want) {
+		t.Fatalf("set and clear: %x", got)
 	}
 }

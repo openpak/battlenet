@@ -48,7 +48,7 @@ func saveWaypoints(subject string, id uint64, mask [12]byte, difficulty byte) {
 	charMu.Lock()
 	defer charMu.Unlock()
 	for i := range charRosters[subject] {
-		c := &charRosters[subject][i]
+		c := charRosters[subject][i]
 		if c.ID == id {
 			dst := &c.Waypoints
 			if difficulty > 2 {
@@ -60,7 +60,7 @@ func saveWaypoints(subject string, id uint64, mask [12]byte, difficulty byte) {
 			for j, v := range mask {
 				dst[j] |= v
 			}
-			saveCharacterLocked(subject, *c)
+			commitRosterLocked(subject, i, c, nil, nil)
 			return
 		}
 	}

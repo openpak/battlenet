@@ -296,8 +296,8 @@ func TestHirelingPrayer(t *testing.T) {
 				guard = binary.LittleEndian.Uint32(b[8:])
 			case 0xa7:
 				upd := translateS2C114dToUPD(b, join.PlayerGUID, false)
-				if len(upd) == 8 && binary.LittleEndian.Uint16(upd[6:]) == 34 {
-					seen[binary.LittleEndian.Uint32(upd[2:])] = true
+				if len(upd) == 8 && binary.LittleEndian.Uint16(upd[2:]) == 34 {
+					seen[binary.LittleEndian.Uint32(upd[4:])] = true
 				}
 			}
 		}

@@ -2020,6 +2020,50 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Storage and state updates in v0.18.65
+
+The 1.0.35.0 client reads S2C 0xA7 and 0xA9 as opcode, unit type,
+u16 state and u32 unit ID. The loads at 0x2ef118 and 0x2ef648
+(`020440b9`) read the ID at +4. The loads at 0x2ef130 and 0x2ef660
+(`73064079`) read the state at +2. Keep the original seven-byte engine
+format until translation. This applies to effects on players and monsters
+regardless of the shared stash setting.
+
+Failed character writes roll back roster changes for inventory, progress,
+skills, quests and waypoints. Hardcore death remains latched in memory.
+A failed file erase restores the affected rosters and tabs and returns
+an error. Keep backups of both the character and stash tables together.
+
+#### Experimental expansion storage
+
+`BATTLENET_D2_SHARED_STASH=1` enables three item tabs for isolated tests.
+Leave this off on live servers. Only one session per subject, Hardcore
+mode and active season can use the tabs. Other sessions retain personal
+storage. The mode stays fixed through the last save. Season zero means
+non-Ladder. Use a single server process and drain games before rollover.
+
+- The engine load flags byte uses bit 7 to request shared tabs. A successful
+  load returns three additional u32 owner IDs. Containers 6 through 8
+  exist only in the engine snapshot and account stash. A character record
+  containing one of these containers fails restore.
+- The Switch 0x83 handler loads IDs at +1 and +5 (0x2ec2ac `021040b8`,
+  0x2ec2d0 `a25240b8`), tests bit 2 at +0xb47 (0x2ec3ec `081d6d39`,
+  0x2ec3f0 `c8021036`) and reads the type at +23 (0x2ec3f4 `b75e4039`).
+  Assigning a player unit per tab, setting state 186 and binding type 1
+  with a zero-based index at +19 are hypotheses pending client verification.
+- C2S 0x55 is 29 bytes. The stores at 0x3bde70 (`ec1301b8`) and
+  0x3bde68 (`e25301b8`) supply the item and owner. Validate source page,
+  packed x/y, destination page, packed x/y and withdrawal flag at offsets
+  9, 13, 17, 21 and 25. Require an accessible backpack or Cube, a nearby
+  stash and an empty destination. Reject quest items and duplicate unique
+  charm withdrawals. Shared gold, previous-season withdrawals and direct
+  tab-to-tab moves are outside this implementation.
+- File storage uses the optional `shared` map in characters.json. PostgreSQL
+  imports it once into `d2r_shared_stash(subject, mode, version, items)`.
+  The character and version-checked tab writes commit together. A failed
+  transfer checkpoint ends the session and leave retries the save. Erasing
+  the account removes all modes. Deleting a character preserves its tabs.
+
 ### Belt drops and quick transfers in v0.18.64
 
 Keep all 33 bytes of Switch C2S 0x5E and all 24 bytes of 0x24 through

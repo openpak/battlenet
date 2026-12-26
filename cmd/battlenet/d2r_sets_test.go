@@ -27,7 +27,7 @@ func TestSetEquipment(t *testing.T) {
 			}
 			if (b[0] == 0xa7 || b[0] == 0xa9) && b[1] == 0 && b[6] == 176 {
 				upd := translateS2C114dToUPD(b, 1, false)
-				if len(upd) != 8 || binary.LittleEndian.Uint16(upd[6:]) != 176 {
+				if len(upd) != 8 || binary.LittleEndian.Uint16(upd[2:]) != 176 {
 					t.Fatal("state translation")
 				}
 				if seen != 0 {

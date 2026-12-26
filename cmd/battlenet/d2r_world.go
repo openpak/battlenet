@@ -49,6 +49,7 @@ type characterKey struct {
 var playingCharacters sync.Map
 
 type gsPlayer struct {
+	stash *stashLease
 	// Keep an engine read and its durable write in the same order, even
 	// when the tick and socket readers both save this character.
 	saveMu  sync.Mutex
@@ -131,9 +132,11 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	if _, busy := playingCharacters.LoadOrStore(key, struct{}{}); busy {
 		return nil, nil, false
 	}
+	var stash *stashLease
 	held := true
 	defer func() {
 		if held {
+			stash.release()
 			playingCharacters.Delete(key)
 		}
 	}()
@@ -219,7 +222,9 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 			d2Engine.tickGate.RLock()
 			defer d2Engine.tickGate.RUnlock()
 			res, ok := engineAddClient(w.gameID, connID, c)
-			if !ok || !engineLoadState(w.gameID, connID, c.Items, c.Merc) {
+			stash = acquireStash(join.subject, c)
+			items, valid := stash.restore(c)
+			if !ok || !valid || !engineLoadTabs(w.gameID, connID, items, c.Merc, stash) {
 				if ok {
 					engineRemoveClient(w.gameID, connID)
 				}
@@ -236,6 +241,7 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	}
 
 	p := &gsPlayer{
+		stash:       stash,
 		id:          fallbackID,
 		connID:      connID,
 		charID:      join.charID,
@@ -354,11 +360,8 @@ func (p *gsPlayer) checkpointInventory() {
 	if !ok {
 		return
 	}
-	worldsMu.Lock()
-	p.char.Items, p.char.Merc = items, merc
-	worldsMu.Unlock()
 	p.applySnapshot(snap)
-	saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
+	p.saveInventory(snap, items, merc, 0, nil)
 }
 
 // leave removes the player, persists its character snapshot to Postgres, tells
@@ -371,6 +374,7 @@ func (p *gsPlayer) leave() {
 		return
 	}
 	p.retired = true
+	defer p.stash.release()
 	if p.stopEngineClose != nil {
 		p.stopEngineClose()
 	}
@@ -406,7 +410,7 @@ func (p *gsPlayer) leave() {
 
 	if engineBacked {
 		if snap, items, merc, ok := d2Engine.checkpoint(gameID, connID, true); ok {
-			saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
+			p.saveInventory(snap, items, merc, 0, nil)
 		}
 		if empty {
 			engineDestroyGame(gameID)
@@ -1387,9 +1391,8 @@ func dispatchEngineEvent(ev engineEvent) {
 		worldsMu.Lock()
 		p.char.QuestStages[p.world.difficulty][ev.Arg1] |= byte(ev.Arg2)
 		q := p.char.clientQuests()
-		p.char.Items, p.char.Merc = items, merc
 		worldsMu.Unlock()
-		saveCharacterSnapshot(p.subject, p.charID, snap, 0, &items, merc, p.world.difficulty)
+		p.saveInventory(snap, items, merc, 0, nil)
 		if ev.Arg2&128 != 0 && (ev.Arg1 == 3 || ev.Arg1 == 35 || ev.Arg1 == 38) {
 			p.send(buildQuestList52(q))
 			p.send(buildQuestUpdate28(q))
@@ -1406,10 +1409,9 @@ func dispatchEngineEvent(ev engineEvent) {
 		worldsMu.Lock()
 		p.char.Quests[ev.Arg1*2] |= 1
 		p.char.SkillPts = snap.SkillPts
-		p.char.Items, p.char.Merc = items, merc
 		c := p.char
 		worldsMu.Unlock()
-		saveCharacterState(p.subject, p.charID, snap, c.Progression, &items, merc, p.world.difficulty, &c.Quests)
+		p.saveInventory(snap, items, merc, c.Progression, &c.Quests)
 		p.send(buildQuestList52(c.clientQuests()))
 		p.send(buildQuestUpdate28(c.clientQuests()))
 		p.send(buildCharacterStats(c))

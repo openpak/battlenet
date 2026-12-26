@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS d2r_characters (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS d2r_characters_subject ON d2r_characters (subject);
+CREATE TABLE IF NOT EXISTS d2r_shared_stash (
+ subject text NOT NULL CHECK(subject <> ''),
+ mode text NOT NULL,
+ version bigint NOT NULL CHECK(version > 0),
+ items jsonb NOT NULL,
+ PRIMARY KEY(subject, mode)
+);
 CREATE TABLE IF NOT EXISTS d2r_club_members (
   club_id numeric(20,0) NOT NULL CHECK (club_id BETWEEN 1 AND 18446744073709551615),
   subject text NOT NULL CHECK (subject <> ''),
@@ -62,6 +69,7 @@ func loadCharactersDB(path string) error {
 			if charNext == 0 {
 				charNext = 1
 			}
+			sharedTabs = st.Shared
 			if err := importCharactersDB(ctx); err != nil {
 				return err
 			}
@@ -95,6 +103,29 @@ func loadCharactersDB(path string) error {
 		}
 	}
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	sharedTabs = map[string]map[string]stashData{}
+	tabs, err := p.Query(ctx, `SELECT subject,mode,version,items FROM d2r_shared_stash`)
+	if err != nil {
+		return err
+	}
+	defer tabs.Close()
+	for tabs.Next() {
+		var subj, mode, raw string
+		var data stashData
+		if err := tabs.Scan(&subj, &mode, &data.Version, &raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(raw), &data.Items); err != nil {
+			return err
+		}
+		if sharedTabs[subj] == nil {
+			sharedTabs[subj] = map[string]stashData{}
+		}
+		sharedTabs[subj][mode] = data
+	}
+	if err := tabs.Err(); err != nil {
 		return err
 	}
 	var next string
@@ -135,6 +166,17 @@ func importCharactersDB(ctx context.Context) error {
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO d2r_characters (id, subject, data) VALUES ($1,$2,$3)`, int64(c.ID), subj, string(raw))
 		return err
+	}
+	for subj, modes := range sharedTabs {
+		for mode, data := range modes {
+			raw, err := json.Marshal(data.Items)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO d2r_shared_stash(subject,mode,version,items) VALUES ($1,$2,$3,$4)`, subj, mode, data.Version, string(raw)); err != nil {
+				return err
+			}
+		}
 	}
 	for subj, r := range charRosters {
 		for _, c := range r {

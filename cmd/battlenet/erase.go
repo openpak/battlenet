@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -70,29 +71,35 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 	charMu.Lock()
 	if rewardsDB != nil && len(bn) > 0 {
 		var deleted int
-		err := rewardsDB.pool.QueryRow(ctx, `WITH memberships AS (
+		err := rewardsDB.pool.QueryRow(ctx, `WITH stash AS (DELETE FROM d2r_shared_stash WHERE subject = ANY($1) RETURNING 1), memberships AS (
             DELETE FROM d2r_club_members WHERE subject = ANY($1) RETURNING 1
         ), characters AS (
             DELETE FROM d2r_characters WHERE subject = ANY($1) RETURNING 1
-        ) SELECT (SELECT count(*) FROM memberships)+(SELECT count(*) FROM characters)`, bn).Scan(&deleted)
+        ) SELECT (SELECT count(*) FROM stash)+(SELECT count(*) FROM memberships)+(SELECT count(*) FROM characters)`, bn).Scan(&deleted)
 		if err != nil {
 			charMu.Unlock()
 			return rows, err
 		}
 		rows += deleted
 		for _, s := range bn {
+			delete(sharedTabs, s)
 			delete(charRosters, s)
 		}
 	} else {
 		removed := 0
+		oldRosters, oldTabs := charRosters, sharedTabs
+		charRosters, sharedTabs = maps.Clone(oldRosters), maps.Clone(oldTabs)
 		for _, s := range bn {
-			removed += len(charRosters[s])
+			removed += len(charRosters[s]) + len(sharedTabs[s])
 			delete(charRosters, s)
+			delete(sharedTabs, s)
+		}
+		if removed > 0 && !saveCharactersLocked() {
+			charRosters, sharedTabs = oldRosters, oldTabs
+			charMu.Unlock()
+			return rows, errors.New("character store erase failed")
 		}
 		rows += removed
-		if removed > 0 {
-			saveCharactersLocked() // file mode: rewrite characters.json without them
-		}
 	}
 	for _, s := range bn {
 		delete(subjectNSAIDs, s)
