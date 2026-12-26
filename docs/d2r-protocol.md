@@ -2020,6 +2020,26 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Mercenary combat in v0.18.63
+
+Hirelings use increased attack speed for weapon attacks and faster cast
+rate for spells. The host scales the eight-frame base interval by
+100 / (100 + effective bonus), rounding up. Equipment contributes
+floor(120 × bonus / (120 + bonus)). Weapon attacks also include the
+unit attack rate. These are server timing estimates. Exact animation
+breakpoints for the Switch client remain unverified.
+
+Jab schedules the second strike against the original target using the
+same spacing as player multi-hit attacks. Recheck hostility, reach,
+line of sight and control effects each frame. Death, replacement and
+area changes clear the pending strike.
+
+Charged Bolt casts from Iron Wolves and monsters use the same Skills.txt
+calc1 count and fan geometry as player casts. Each bolt has its own GUID,
+collision and allegiance. The current two-subtile spacing approximates
+the spread. Iron Wolf missile hits retain the hireling GUID for direct
+kill experience and the owner still receives party and quest credit.
+
 ### Multiplayer ground items in v0.18.62
 
 A successful pickup cancels other walks targeting that pile on the same

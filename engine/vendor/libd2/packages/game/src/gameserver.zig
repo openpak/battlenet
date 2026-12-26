@@ -346,6 +346,7 @@ pub const Client = struct {
     tp_town_guid: u32 = 0,
     /// Active or dead hired Mercenary state, persisted across sessions.
     merc_guid: u32 = 0,
+    jab: ?struct { due: u64, target: u32, ed: i32, ar: i32 } = null,
     merc_gear: [6]?StoredItem = @splat(null),
     merc_kind: u16 = 0,
     merc_profile: u8 = 0,
@@ -1644,7 +1645,9 @@ pub const GameInstance = struct {
             ls.timers.dispatchType(self.gpa, kind, @intCast(self.tick_count), &ctx);
             if (kind == @backingInt(sim.UnitType.player)) {
                 for (self.clients.items) |c| {
-                    if (c.level_id == ls.level_id and c.sequence != null) self.nextStrike(c, ls);
+                    if (c.level_id != ls.level_id) continue;
+                    if (c.sequence != null) self.nextStrike(c, ls);
+                    if (c.jab != null) self.nextJab(c, ls);
                 }
             }
         }
@@ -2591,6 +2594,7 @@ pub const GameInstance = struct {
         }
 
         c.pickup_target = 0;
+        c.jab = null;
         c.level_id = dest_level;
         if (dest_level == 74) c.finish(12, 0);
         c.awake_level = 0;
@@ -3202,21 +3206,8 @@ pub const GameInstance = struct {
                         }
                     },
                     .spread => {
-                        var fan: [24]sim.Missile = undefined;
-                        const n = sim.skill.castSpreadMissiles(sk, md, c.player_guid, sm.skill_id, sm.x, sm.y, sm.tx, sm.ty, @min(sm.count, fan.len), MISSILE_FAN_SPACING, cst, &fan);
-                        const data = md.byName(sk.byId(sm.skill_id).?.serverMissile()) orelse return;
-                        const group = if (data.next_delay > 0) self.allocGuid() else 0;
-                        for (fan[0..n]) |m| {
-                            var mm = m;
-                            if (mm.elem_cast != null) {
-                                if (!self.spellFlight(ls, &mm, data, false, sm.skill_id, book)) continue;
-                                mm.release_group = group;
-                            }
-                            mm.guid = self.allocGuid();
-                            if (sm.homing) mm.homing = true;
-                            if (ls.units.getPtr(c.player_guid)) |shooter| mm.weapon = shooter.weapon;
-                            ls.missiles.append(self.gpa, mm) catch {};
-                        }
+                        const shooter = ls.units.getPtr(c.player_guid) orelse return;
+                        _ = self.launchFan(ls, shooter, null, sm, book, cst);
                     },
                 }
             },
@@ -6742,10 +6733,39 @@ pub const GameInstance = struct {
         return book;
     }
 
-    fn hireAction(self: *GameInstance, c: *Client, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, close: bool) bool {
-        if (self.skills == null) return false;
-        if (self.missile_data == null or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
-        const stats = online.hireStats(c.hireProfile(), c.merc_level) orelse return false;
+    fn nextJab(self: *GameInstance, c: *Client, ls: *LevelState) void {
+        const jab = c.jab orelse return;
+        const merc = ls.units.getPtr(c.merc_guid) orelse {
+            c.jab = null;
+            return;
+        };
+        const target = ls.units.getPtr(jab.target) orelse {
+            c.jab = null;
+            return;
+        };
+        if (!merc.isAlive() or self.hireOwner(merc) != c or self.tick_count < merc.stunned_until or
+            self.tick_count < (ls.frozen.get(merc.unit_id) orelse 0) or !canStrike(ls, merc, target, AI_CONFIG.melee_range))
+        {
+            c.jab = null;
+            return;
+        }
+        if (self.tick_count < jab.due) return;
+        c.jab = null;
+        const hit = sim.combat.resolveAttack(merc, target, &self.combat_seed, .{ .ed_percent = jab.ed, .bonus_ar = jab.ar });
+        self.applyWeaponHit(ls, merc, target, hit, .{});
+    }
+
+    fn hireInterval(m: *const sim.Unit, base: u64, spell: bool) u64 {
+        const bonus = std.math.clamp(m.get(if (spell) .item_fastercastrate else .item_fasterattackrate), 0, 1000);
+        const rate: i64 = if (spell) 0 else m.get(.attackrate);
+        const speed: u64 = @intCast(std.math.clamp(100 + rate + @divTrunc(120 * bonus, 120 + bonus), 25, 250));
+        return @max(1, (base * 100 + speed - 1) / speed);
+    }
+
+    fn hireAction(self: *GameInstance, c: *Client, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, close: bool) ?u16 {
+        if (self.skills == null) return null;
+        if (self.missile_data == null or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return null;
+        const stats = online.hireStats(c.hireProfile(), c.merc_level) orelse return null;
         var choices = stats.skills;
         var total: u32 = if (close or c.merc_kind == 271) stats.basic else 0;
         for (&choices) |*a| {
@@ -6764,13 +6784,13 @@ pub const GameInstance = struct {
             }
             total += a.weight;
         }
-        if (total == 0) return false;
+        if (total == 0) return null;
         var roll = self.combat_seed.pick(total);
         for (choices) |a| {
-            if (roll < a.weight) return self.useHireSkill(c, ls, m, t, hireBook(stats), a.id);
+            if (roll < a.weight) return if (self.useHireSkill(c, ls, m, t, hireBook(stats), a.id)) a.id else null;
             roll -= a.weight;
         }
-        return false;
+        return null;
     }
 
     fn useHireSkill(self: *GameInstance, c: *Client, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, book: sim.skill.SkillBook, id: u16) bool {
@@ -6803,16 +6823,16 @@ pub const GameInstance = struct {
                 const row = sk.rowById(id) orelse return false;
                 const ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + (rank - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0);
                 const ed = sk.evalCalc(book, 0, id, rank, "calc1");
-                const count: usize = if (id == 10) 2 else 1;
-                for (0..count) |_| {
-                    if (!t.isAlive() or !m.isAlive()) break;
-                    const hit = sim.combat.resolveAttack(m, t, &self.combat_seed, .{ .ed_percent = ed, .bonus_ar = ar });
-                    self.applyWeaponHit(ls, m, t, hit, .{});
-                    if (!hit.hit or hit.blocked or !t.isAlive() or t.quest_unique or self.isBoss(t)) continue;
+                const hit = sim.combat.resolveAttack(m, t, &self.combat_seed, .{ .ed_percent = ed, .bonus_ar = ar });
+                self.applyWeaponHit(ls, m, t, hit, .{});
+                if (!t.isAlive() or !m.isAlive()) return true;
+                if (id == 10) {
+                    c.jab = .{ .due = self.tick_count + strikeSpacing(m), .target = t.unit_id, .ed = ed, .ar = ar };
+                } else if (hit.hit and !hit.blocked and !t.quest_unique and !self.isBoss(t)) {
                     if (id == 139) {
                         const frames: u64 = @intCast(std.math.clamp(sk.param(id, 1) + (rank - 1) * sk.param(id, 2), 1, 250));
                         t.stunned_until = @max(t.stunned_until, self.tick_count + frames);
-                    } else if (id == 126) {
+                    } else {
                         _ = self.advanceUnit(ls, t, t.unit_id, t.x + std.math.sign(t.x - m.x), t.y + std.math.sign(t.y - m.y), 1, false, 0);
                     }
                 }
@@ -7106,7 +7126,11 @@ pub const GameInstance = struct {
             .attack => if (tgt) |t| {
                 st.close_after_retreat = false;
                 if (hire) |c| {
-                    if (!blind and self.hireAction(c, ls, m, t, sim.select.dist2(m.x, m.y, t.x, t.y) <= pace.melee_range * pace.melee_range)) {
+                    const skill = if (blind) null else self.hireAction(c, ls, m, t, sim.select.dist2(m.x, m.y, t.x, t.y) <= pace.melee_range * pace.melee_range);
+                    if (skill) |id| {
+                        const spell = id == 8 or c.merc_kind == 359;
+                        st.next_attack_tick = self.tick_count + hireInterval(m, pace.attack_interval, spell);
+                        if (c.jab) |jab| st.next_attack_tick = @max(st.next_attack_tick, jab.due + 1);
                         self.emitMonsterAttack(ls, m, t, m.class_id == 271);
                         return;
                     }
@@ -7114,7 +7138,9 @@ pub const GameInstance = struct {
                 const shot = !blind and !taunted and self.fireBasicShot(ls, m, t);
                 const launched = shot or (!blind and !taunted and self.tryMonsterCast(ls, m, t));
                 const speed = m.get(if (launched and !shot) .item_fastercastrate else .item_fasterattackrate) + m.get(.attackrate);
-                if (speed != 0 and !is_pet) {
+                if (hire != null) {
+                    st.next_attack_tick = self.tick_count + hireInterval(m, pace.attack_interval, launched and !shot);
+                } else if (speed != 0 and !is_pet) {
                     const scale: u64 = @intCast(std.math.clamp(100 + speed, 15, 1000));
                     st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + scale / 2) / scale);
                 }
@@ -7301,11 +7327,46 @@ pub const GameInstance = struct {
         return self.castMonsterSkill(ls, m, t, cast_id, lvl, mc.book);
     }
 
+    fn launchFan(self: *GameInstance, ls: *LevelState, shooter: *const sim.Unit, target: ?*const sim.Unit, sm: @FieldType(sim.effect.Effect, "spawn_missiles"), book: sim.skill.SkillBook, cast: sim.spell.Cast) bool {
+        const sk = &self.skills.?;
+        const md = &self.missile_data.?;
+        const data = md.byName(sk.byId(sm.skill_id).?.serverMissile()) orelse return false;
+        const hostile = shooter.unit_type == .monster and !shooter.isPet();
+        var fan: [24]sim.Missile = undefined;
+        const n = sim.skill.castSpreadMissiles(sk, md, shooter.unit_id, sm.skill_id, sm.x, sm.y, sm.tx, sm.ty, @min(sm.count, fan.len), MISSILE_FAN_SPACING, cast, &fan);
+        ls.missiles.ensureUnusedCapacity(self.gpa, n) catch return false;
+        const group = if (data.next_delay > 0) self.allocGuid() else 0;
+        const before = ls.missiles.items.len;
+        for (fan[0..n]) |*bolt| {
+            if (bolt.elem_cast != null) {
+                if (!self.spellFlight(ls, bolt, data, hostile, sm.skill_id, book)) continue;
+                bolt.release_group = group;
+            }
+            if (target) |t| bolt.setAllegiance(shooter, t);
+            bolt.guid = self.allocGuid();
+            if (sm.homing) bolt.homing = true;
+            bolt.weapon = shooter.weapon;
+            ls.missiles.appendAssumeCapacity(bolt.*);
+        }
+        return ls.missiles.items.len != before;
+    }
+
     fn castMonsterSkill(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, cast_id: u16, lvl: i32, book: sim.skill.SkillBook) bool {
         // A monster's DIRECT-AoE cast (direct spell — EType, no missile) splashes onto every
         // player + pet within MONSTER_AOE_RADIUS of the target, re-resolving the element per victim — not
         // just the primary target. (Missile / single-hit casts fall through to cast below.)
         if (self.skills.?.byId(cast_id)) |csd| {
+            if (csd.doFunc() == .charged_bolt) {
+                const sk = &self.skills.?;
+                var effects: [4]sim.effect.Effect = undefined;
+                for (sim.skill.resolve(sk, book, cast_id, m.x, m.y, t.x, t.y, t.unit_id, &effects)) |effect| {
+                    if (effect != .spawn_missiles or effect.spawn_missiles.kind != .spread) continue;
+                    var storage: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
+                    const damage = monsterSpell(m, sim.skill.castElemental(sk, book, cast_id, lvl, &storage));
+                    return self.launchFan(ls, m, t, effect.spawn_missiles, book, damage);
+                }
+                return false;
+            }
             if (cast_id == 56 or cast_id == 59 or cast_id == 171 or cast_id == 205 or cast_id == 213)
                 return self.fallingSpell(ls, m, t, t.x, t.y, cast_id, lvl, book);
             if (csd.doFunc() == .cast_curse_aoe) {
@@ -7351,7 +7412,7 @@ pub const GameInstance = struct {
         var bolt = out.missile;
         bolt.guid = self.allocGuid();
         bolt.setAllegiance(m, t);
-        if (m.isPet()) bolt.owner_id = m.owner_id;
+        if (m.isPet() and self.hireOwner(m) == null) bolt.owner_id = m.owner_id;
         if (self.missile_data.?.byId(bolt.id)) |md| {
             if (md.srv_do_func == 15 and !self.configureOrb(&bolt, md, cast_id, !m.isPet())) return false;
             if (md.vel > 1 and md.collide_type != 0 and (md.srv_do_func == 1 or (md.collide_kill and !md.pierce))) {
@@ -7837,6 +7898,7 @@ pub const GameInstance = struct {
                 if (cl.merc_guid == guid) {
                     if (ls.units.getPtr(guid)) |merc| self.trigger(ls, merc, ls.units.getPtr(merc.last_attacker) orelse merc, .death, 0);
                     cl.merc_alive = false;
+                    cl.jab = null;
                     cl.merc_guid = 0;
                     was_merc = true;
                     var rb: [sc.MercReviveCost.SIZE]u8 = undefined;
@@ -10213,6 +10275,7 @@ pub const GameInstance = struct {
 
     fn despawnMerc(self: *GameInstance, c: *Client) void {
         if (c.merc_guid == 0) return;
+        c.jab = null;
         const old_guid = c.merc_guid;
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
@@ -16852,4 +16915,96 @@ test "inactive weapons cannot wound and hirelings cannot prevent healing" {
     try std.testing.expectEqual(3, victim.wound.?.owner);
     try std.testing.expectEqual(120000, victim.heal_blocked_until);
     try std.testing.expect(ls.poison_dots.contains(2));
+}
+
+test "hireling weapon and casting rates, delayed Jab, and Charged Bolt ownership" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .merc_guid = 2, .merc_alive = true, .merc_level = 45, .merc_kind = 338, .merc_profile = 7 };
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 12, 10, 200));
+    try ls.units.put(gpa, 2, testMonster(2, 10, 10, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 11, 10, 100000));
+    try ls.ai.put(gpa, 2, .{});
+    const owner = ls.units.getPtr(1).?;
+    const merc = ls.units.getPtr(2).?;
+    const foe = ls.units.getPtr(3).?;
+    merc.owner_id = 1;
+    merc.class_id = 338;
+    merc.set(.level, 45);
+    merc.set(.tohit, 9999);
+    merc.weapon = .{ .min_damage = 20, .max_damage = 20 };
+    foe.set(.level, 1);
+    merc.set(.item_fasterattackrate, 120);
+    try std.testing.expectEqual(5, GameInstance.hireInterval(merc, 8, false));
+    try std.testing.expectEqual(8, GameInstance.hireInterval(merc, 8, true));
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(5, ls.ai.get(2).?.next_attack_tick);
+    c.jab = null;
+    const guard = GameInstance.hireBook(online.hireStats(7, 45).?);
+    try std.testing.expect(gi.useHireSkill(&c, &ls, merc, foe, guard, 10));
+    const first = foe.life();
+    const due = c.jab.?.due;
+    try std.testing.expectEqual(4, due);
+    gi.tick_count = due - 1;
+    gi.dispatchAllTimers(&ls);
+    try std.testing.expectEqual(first, foe.life());
+    gi.tick_count = due;
+    gi.dispatchAllTimers(&ls);
+    try std.testing.expect(c.jab == null and foe.life() < first);
+    try std.testing.expect(gi.useHireSkill(&c, &ls, merc, foe, guard, 10));
+    const last = foe.life();
+    foe.x = 30;
+    gi.tick_count = c.jab.?.due;
+    gi.dispatchAllTimers(&ls);
+    try std.testing.expect(c.jab == null and foe.life() == last);
+
+    c.merc_kind = 359;
+    merc.class_id = 359;
+    c.merc_profile = 18;
+    merc.set(.item_fasterattackrate, 0);
+    merc.set(.item_fastercastrate, 120);
+    try std.testing.expectEqual(8, GameInstance.hireInterval(merc, 8, false));
+    foe.x = 18;
+    const wolf = GameInstance.hireBook(online.hireStats(18, 45).?);
+    const count = std.math.clamp(gi.skills.?.evalCalc(wolf, 0, 38, wolf.get(38), "calc1"), 1, 24);
+    try std.testing.expect(count > 1);
+    try std.testing.expect(gi.useHireSkill(&c, &ls, merc, foe, wolf, 38));
+    try std.testing.expectEqual(@as(usize, @intCast(count)), ls.missiles.items.len);
+    const bolts = ls.missiles.items;
+    try std.testing.expect(bolts[0].vy != bolts[bolts.len - 1].vy);
+    for (bolts) |bolt| {
+        try std.testing.expectEqual(2, bolt.credit());
+        try std.testing.expect(!bolt.flight.?.spell_hostile.?);
+    }
+    for (0..64) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(200, owner.life());
+    try std.testing.expect(foe.life() < last);
+    try std.testing.expectEqual(2, foe.last_attacker);
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(gi.tick_count + 5, ls.ai.get(2).?.next_attack_tick);
+
+    // The hostile version must use the opposite collision filter.
+    for (0..100) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    const enemyLife = foe.life();
+    try std.testing.expect(gi.castMonsterSkill(&ls, foe, owner, 38, wolf.get(38), wolf));
+    try std.testing.expectEqual(@as(usize, @intCast(count)), ls.missiles.items.len);
+    for (ls.missiles.items) |bolt| {
+        try std.testing.expectEqual(3, bolt.credit());
+        try std.testing.expect(bolt.flight.?.spell_hostile.?);
+    }
+    for (0..64) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(enemyLife, foe.life());
+    try std.testing.expect(owner.life() < 200);
+    try std.testing.expectEqual(3, owner.last_attacker);
 }
