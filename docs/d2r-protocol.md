@@ -2020,6 +2020,29 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Individual shared stash trials in v0.18.68
+
+Startup adds a nullable `shared_stash_until timestamptz` column to
+`d2r_characters`. Leave `BATTLENET_D2_SHARED_STASH` unset for individual
+trials. With no grant, no database, or a failed lookup, the hero uses
+personal storage only. Set the variable to `0` to deny every trial.
+Reserve `1` for isolated test servers.
+
+Use a disposable expansion hero on a dedicated test account. Other heroes
+on that account can share the same stash if also enrolled. Confirm the
+account and character first, then bind their identifiers as $1 and $2.
+
+```sql
+UPDATE d2r_characters SET shared_stash_until = now() + interval '30 minutes'
+WHERE subject = $1 AND id = $2 RETURNING shared_stash_until;
+```
+
+Check for one affected row. The server checks ownership and database time
+at game entry, before locking the world. Expiry or setting the column to
+NULL prevents the next admission. An active game retains its lease until
+exit so it can save pending transfers. Withdraw test items and gold before
+leaving. Expiry does not delete the stored contents.
+
 ### Previous-season withdrawals in v0.18.67
 
 Shared storage remains experimental and defaults off. The intended recovery

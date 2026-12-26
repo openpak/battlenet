@@ -490,3 +490,76 @@ func TestSharedGoldWire(t *testing.T) {
 		t.Fatal("balance overflow")
 	}
 }
+
+func TestSharedStashTrial(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("requires PostgreSQL")
+	}
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "")
+	seedJoinRoster(t)
+	defer resetCharacters()
+	ctx := context.Background()
+	st, err := openRewardsStore(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = st.pool.Exec(ctx, charSchema+"TRUNCATE d2r_shared_stash,d2r_characters,d2r_char_state"); err != nil {
+		t.Fatal(err)
+	}
+	rewardsDB = st
+	defer func() { rewardsDB = nil }()
+	loadCharacters()
+	hero, _ := addCharacter("trial", d2rCharacter{Name: "Alpha", Field4: 2})
+	other, _ := addCharacter("trial", d2rCharacter{Name: "Bravo", Field4: 2})
+	if hero.ID == 0 || other.ID == 0 || acquireStash("trial", hero) != nil {
+		t.Fatal("trial must default off")
+	}
+	set := func(seconds int) {
+		t.Helper()
+		tag, err := st.pool.Exec(ctx, `UPDATE d2r_characters SET shared_stash_until=now()+make_interval(secs=>$1) WHERE id=$2 AND subject='trial'`, seconds, int64(hero.ID))
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("set trial: %v", err)
+		}
+	}
+	set(3600)
+	classic := hero
+	classic.Field4 = 1
+	classic.Flags = 0
+	if acquireStash("trial", other) != nil || acquireStash("other", hero) != nil || acquireStash("trial", classic) != nil {
+		t.Fatal("trial leaked to another character or owner")
+	}
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "0")
+	if acquireStash("trial", hero) != nil {
+		t.Fatal("explicit disable ignored")
+	}
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "")
+	s := acquireStash("trial", hero)
+	if s == nil {
+		t.Fatal("eligible hero denied")
+	}
+	defer s.release()
+	p := &gsPlayer{subject: "trial", charID: hero.ID, stash: s, world: &gsWorld{}}
+	set(-1)
+	if !p.saveInventory(&charSnapshot{Level: 1, SharedGold: &tabGold{10}}, nil, nil, 0, nil) {
+		t.Fatal("lost final checkpoint")
+	}
+	s.release()
+	if acquireStash("trial", hero) != nil {
+		t.Fatal("expired trial renewed by checkpoint")
+	}
+	set(60)
+	next := acquireStash("trial", hero)
+	defer next.release()
+	if next == nil || next.initialGold[0] != 10 {
+		t.Fatal("trial restore")
+	}
+	next.release()
+	if ok, _ := removeCharacter("trial", hero.ID); !ok || acquireStash("trial", hero) != nil {
+		t.Fatal("deleted trial still admitted")
+	}
+	if _, err = eraseAccount(ctx, fakeLinks{eraseA: {nil, {"trial"}}}, eraseA); err != nil {
+		t.Fatal(err)
+	}
+}

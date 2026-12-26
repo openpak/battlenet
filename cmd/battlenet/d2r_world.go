@@ -157,6 +157,9 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		c.Name = "Player"
 	}
 
+	if join.gameID != 0 && engineAvailable() {
+		stash = acquireStash(join.subject, c)
+	}
 	lock := &gameLifecycle[join.gameID%64]
 	lock.Lock()
 	defer lock.Unlock()
@@ -222,7 +225,6 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 			d2Engine.tickGate.RLock()
 			defer d2Engine.tickGate.RUnlock()
 			res, ok := engineAddClient(w.gameID, connID, c)
-			stash = acquireStash(join.subject, c)
 			items, valid := stash.restore(c)
 			if !ok || !valid || !engineLoadTabs(w.gameID, connID, items, c.Merc, stash) {
 				if ok {
@@ -240,6 +242,10 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		}
 	}
 
+	if engJoin == nil {
+		stash.release()
+		stash = nil
+	}
 	p := &gsPlayer{
 		stash:       stash,
 		id:          fallbackID,

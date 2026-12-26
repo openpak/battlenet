@@ -55,9 +55,31 @@ type stashLease struct {
 var sharedTabs = map[string]map[string]stashData{} // guarded by charMu
 var playingStashes sync.Map
 
+// Only an operator can grant a time-limited trial. Keep the deadline outside
+// the game save so neither client fields nor checkpoints can extend it.
+// Check admission before taking the engine tick gate or any world locks.
+func sharedStashAllowed(subject string, id uint64) bool {
+	switch os.Getenv("BATTLENET_D2_SHARED_STASH") {
+	case "1":
+		return true
+	case "":
+	default:
+		return false
+	}
+	if rewardsDB == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var allowed bool
+	err := rewardsDB.pool.QueryRow(ctx, `SELECT COALESCE(shared_stash_until > now(), false)
+ FROM d2r_characters WHERE subject=$1 AND id=$2`, subject, int64(id)).Scan(&allowed)
+	return err == nil && allowed
+}
+
 func acquireStash(subject string, c d2rCharacter) *stashLease {
 	flags := c.runtimeFlags()
-	if os.Getenv("BATTLENET_D2_SHARED_STASH") != "1" || flags&0x20 == 0 || subject == "" || c.ID == 0 {
+	if flags&0x20 == 0 || subject == "" || c.ID == 0 || !sharedStashAllowed(subject, c.ID) {
 		return nil
 	}
 	season := uint64(0)

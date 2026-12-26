@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS d2r_characters (
   data    jsonb NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE d2r_characters ADD COLUMN IF NOT EXISTS shared_stash_until timestamptz;
 CREATE INDEX IF NOT EXISTS d2r_characters_subject ON d2r_characters (subject);
 CREATE TABLE IF NOT EXISTS d2r_shared_stash (
  subject text NOT NULL CHECK(subject <> ''),
