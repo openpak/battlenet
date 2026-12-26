@@ -1684,3 +1684,72 @@ func TestCasterStorms(t *testing.T) {
 		})
 	}
 }
+
+// A pickup and another drop can both arrive before the next visibility pass.
+// The new pile has the old GUID, even if its owner or location has changed.
+func TestSameTickRedrop(t *testing.T) {
+	host := startProgressMode(t, d2rCharacter{Name: "Host", Level: 5}, 0x01403123, 0, 0)
+	if _, ok := engineAddClient(555, 2, d2rCharacter{Name: "Guest", Level: 5, StarterReceived: true}); !ok {
+		t.Fatal("guest")
+	}
+	if !engineLoadState(555, 1, nil, nil) || !engineLoadState(555, 2, nil, nil) {
+		t.Fatal("load")
+	}
+	var guid uint32
+	tick := func() (events string) {
+		t.Helper()
+		pkts, _, _ := engineTickAll(555)
+		for _, p := range pkts {
+			for b := p.Raw114d; len(b) > 0; {
+				n := s2cPacketLen114d(b)
+				if n <= 0 || n > len(b) {
+					t.Fatalf("bad frame %x", b[0])
+				}
+				if p.ConnID == 1 && b[0] == 0x9d && b[1] == 4 {
+					guid = binary.LittleEndian.Uint32(b[4:])
+				}
+				if p.ConnID == 2 {
+					if b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == guid {
+						events += "remove "
+					}
+					if b[0] == 0x9c && b[1] == 0 && binary.LittleEndian.Uint32(b[4:]) == guid {
+						events += "add "
+					}
+				}
+				b = b[n:]
+			}
+		}
+		return
+	}
+	tick()
+	if guid == 0 {
+		t.Fatal("no starter item")
+	}
+	drop := binary.LittleEndian.AppendUint32([]byte{0x17}, guid)
+	pick := append(binary.LittleEndian.AppendUint32([]byte{0x16, 4, 0, 0, 0}, guid), 0, 0, 0, 0)
+	engineClientCmd(555, 1, drop)
+	if got := tick(); got != "add " {
+		t.Fatalf("first drop %q", got)
+	}
+	// The guest starts walking to pick up the first pile. The host
+	// wins the race and drops it again within reach of the guest.
+	engineClientPos(555, 2, host.X-13, host.Y)
+	engineClientCmd(555, 2, pick)
+	engineClientCmd(555, 1, pick)
+	engineClientPos(555, 1, host.X-2, host.Y)
+	engineClientCmd(555, 1, drop)
+	got := tick()
+	if items, _, ok := engineQueryState(555, 2); !ok || len(items) != 0 {
+		t.Fatalf("old pickup walk collected replacement: %+v", items)
+	}
+	if got != "remove add " {
+		t.Fatalf("replacement %q", got)
+	}
+	if got := tick(); got != "" {
+		t.Fatalf("replayed %q", got)
+	}
+	engineClientCmd(555, 1, pick)
+	if got := tick(); got != "remove " {
+		t.Fatalf("pickup %q", got)
+	}
+}

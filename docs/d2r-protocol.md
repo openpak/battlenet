@@ -2020,6 +2020,19 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Multiplayer ground items in v0.18.62
+
+A successful pickup cancels other walks targeting that pile on the same
+level. Clients that saw the pile receive a type 4 RemoveObject (0x0A)
+before any new ground ItemAction (0x9C, action 0) for the same GUID.
+For an ordinary pickup, the picker receives action 1 instead of a removal.
+Gold and scroll refills remove the pile for the picker as well. A failed
+pickup leaves the pile visible and other players can still collect it.
+
+TestSameTickRedrop covers a second player walking toward the original
+drop while the first picks it up and drops it within the second player's
+reach before the next tick. A new pickup command is required.
+
 ### Inventory restore in v0.18.61
 
 Before applying LoadState (0x0D), validate the complete list against the

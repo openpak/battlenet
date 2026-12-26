@@ -2666,15 +2666,13 @@ pub const GameInstance = struct {
                     .value = @intCast(@max(0, total)),
                 }).encode(&scratch));
             }
-            // The pile vanishing reaches every client (incl. the picker) via the ground-
-            // item exit pass -> RemoveObject.
         } else {
             // Store it in the server-side inventory. Resolve the grid footprint from the item tables
             // (default 1x1 when unknown); a FULL inventory rejects the pickup, leaving it on the ground.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
             if (duplicateCharm(c, &gi.drop)) return;
             if (self.refillBook(c, code_slice, null)) {
-                _ = ls.ground_items.swapRemove(idx);
+                self.finishPickup(c, ls, idx);
                 return;
             }
             const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
@@ -2719,10 +2717,28 @@ pub const GameInstance = struct {
             self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = gi.guid, .body = body[0..n] }).encode(&abuf));
             self.emitSocketContents(c, &c.inventory.items[c.inventory.items.len - 1]);
             // The ItemAction moves it off the ground client-side; drop it from the picker's known set so
-            // the exit pass doesn't also RemoveObject.
+            // finishPickup doesn't also send RemoveObject.
             _ = c.known_items.remove(gi.guid);
         }
-        _ = ls.ground_items.swapRemove(idx);
+        self.finishPickup(c, ls, idx);
+    }
+
+    // A player can drop the same GUID again before the next visibility
+    // pass. End the old pile's lifetime now, including any queued walks.
+    fn finishPickup(self: *GameInstance, picker: *Client, ls: *LevelState, idx: usize) void {
+        const guid = ls.ground_items.swapRemove(idx).guid;
+        var buf: [16]u8 = undefined;
+        const remove = (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = guid }).encode(&buf);
+        for (self.clients.items) |peer| {
+            if (peer.level_id != picker.level_id) continue;
+            if (peer.pickup_target == guid) {
+                peer.pickup_target = 0;
+                _ = ls.targets.remove(peer.player_guid);
+            }
+            // Ordinary pickups already moved the picker's item with ItemAction.
+            // Gold and scroll refills also need a removal for the picker.
+            if (peer.known_items.remove(guid)) self.queueToClient(peer, remove);
+        }
     }
 
     /// Queue an event packet on a client's pending buffer (the engine's per-client packet
