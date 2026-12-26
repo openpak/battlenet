@@ -1227,25 +1227,16 @@ pub fn main() !void {
                             writeFrame(REP_OK, &.{});
                             continue;
                         }
-                        // Validate the entire hireling rack before installing any saved items.
-                        var occupied: [6]bool = @splat(false);
-                        var valid = true;
-                        for (0..expected) |i| {
+                        var slots: [512]gs.GameInstance.RestoreSlot = undefined;
+                        for (slots[0..expected], 0..) |*slot, i| {
                             const rec = body[count_off + 2 + i * item_record_size ..];
-                            if (rec[0] != 5) continue;
-                            const slot = rec[1];
-                            if (has_merc == 0 or std.mem.readInt(u16, body[off..][0..2], .little) == 0 or
-                                !gs.validHireSlot(slot) or occupied[slot] or hc.client.merc_gear[slot] != null)
-                            {
-                                valid = false;
-                                break;
-                            }
-                            occupied[slot] = true;
+                            slot.* = .{ .container = rec[0], .body_loc = rec[1], .x = rec[2], .y = rec[3], .code = rec[4..8].* };
                         }
-                        if (!valid) {
+                        const with_merc = has_merc != 0 and std.mem.readInt(u16, body[off..][0..2], .little) != 0;
+                        hg.gi.prepareRestore(hc.client, slots[0..expected], with_merc) catch {
                             writeFrame(REP_OK, &.{});
                             continue;
-                        }
+                        };
                         if (has_merc != 0) {
                             const kind = std.mem.readInt(u16, body[off..][0..2], .little);
                             const hire_id = std.mem.readInt(u16, body[off + 2 ..][0..2], .little);
@@ -1263,22 +1254,16 @@ pub fn main() !void {
                             hg.gi.loadPersistedMerc(hc.client, kind, profile, hire_id, name_id, mseed, mlvl, mxp, malive);
                         }
                         off += 2;
-                        for (0..expected) |_| {
+                        for (slots[0..expected]) |slot| {
                             const rec = body[off .. off + item_record_size];
                             off += item_record_size;
                             var fillers: [6]gs.Filler = @splat(.{});
                             for (&fillers, 0..) |*f, k| @memcpy(&f.bytes, rec[55 + k * 32 ..][0..32]);
                             var mods: [11]u16 = undefined;
                             for (&mods, 0..) |*id, j| id.* = std.mem.readInt(u16, rec[27 + j * 2 ..][0..2], .little);
-                            var code: [4]u8 = undefined;
-                            @memcpy(&code, rec[4..8]);
                             hg.gi.loadPersistedItem(
                                 hc.client,
-                                rec[0],
-                                rec[1],
-                                rec[2],
-                                rec[3],
-                                code,
+                                slot,
                                 std.mem.readInt(i32, rec[8..12], .little),
                                 rec[12],
                                 rec[13],

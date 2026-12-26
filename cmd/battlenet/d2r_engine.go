@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -754,7 +755,7 @@ func readSocketFillers(buf []byte) (fillers [6]socketFiller) {
 	for i := range fillers {
 		rec := buf[i*engineFillerSize:][:engineFillerSize]
 		if rec[0] == 0 {
-			break
+			continue
 		}
 		f := &fillers[i]
 		f.Code = string(rec[:3])
@@ -769,6 +770,23 @@ func readSocketFillers(buf []byte) (fillers [6]socketFiller) {
 		}
 	}
 	return
+}
+
+// The wire record has fixed-size strings and a dense list of socket
+// contents. Refuse lossy conversions before sending or saving a character.
+func (it d2rSavedItem) fitsEngineRecord() bool {
+	if len(it.Code) == 0 || len(it.Code) > 4 || strings.IndexByte(it.Code, 0) >= 0 || it.Quality > 8 || it.Sockets > 6 || it.Quantity < 0 || len(it.Personalized) > 15 || strings.IndexByte(it.Personalized, 0) >= 0 {
+		return false
+	}
+	for i, f := range it.Fillers {
+		if f == (socketFiller{}) {
+			continue
+		}
+		if i >= int(it.Sockets) || len(f.Code) != 3 || strings.IndexByte(f.Code, 0) >= 0 || i > 0 && it.Fillers[i-1].Code == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc) bool {
@@ -810,6 +828,9 @@ func engineLoadState(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc)
 	off += 2
 	for i := 0; i < count; i++ {
 		it := items[i]
+		if !it.fitsEngineRecord() {
+			return false
+		}
 		rec := body[off : off+engineItemSize]
 		rec[0] = it.Container
 		rec[1] = it.BodyLoc
@@ -908,6 +929,9 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 	hasMerc := rep[off]
 	off++
 	var merc *d2rMerc
+	if hasMerc > 1 {
+		return nil, nil, false
+	}
 	if hasMerc != 0 {
 		if off+16 > len(rep) {
 			return nil, nil, false
@@ -929,7 +953,7 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 	}
 	count := int(binary.LittleEndian.Uint16(rep[off : off+2]))
 	off += 2
-	if len(rep)-off != count*engineItemSize {
+	if count > 512 || len(rep)-off != count*engineItemSize {
 		return nil, nil, false
 	}
 	items := make([]d2rSavedItem, 0, count)
@@ -959,6 +983,9 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 			SetID:     binary.LittleEndian.Uint16(rec[20:22]),
 			ItemSeed:  binary.LittleEndian.Uint32(rec[22:26]), Wear: rec[26], Sockets: rec[49] & 7, Ethereal: rec[49]&8 != 0, Recharged: rec[49]&16 != 0, CraftRecipe: binary.LittleEndian.Uint16(rec[50:52]), LevelPenalty: rec[52],
 		})
+		if !items[i].fitsEngineRecord() {
+			return nil, nil, false
+		}
 	}
 	return items, merc, true
 }

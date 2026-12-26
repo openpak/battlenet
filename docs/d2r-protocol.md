@@ -2020,6 +2020,23 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Inventory restore in v0.18.61
+
+Before applying LoadState (0x0D), validate the complete list against the
+loaded item tables and existing client slots. Reserve grid footprints in
+record order, retaining the first-fit fallback within the original page.
+Discard these temporary footprints on every exit. Reserve equipment map
+capacity before installing the hireling, allocating item GUIDs, applying
+modifiers or emitting owned-item updates.
+
+Reject duplicate equipment and belt positions, missing hireling owners,
+unknown containers or base items and grids that cannot fit all items.
+An empty reply payload signals failure. Only the eight-byte game and
+connection acknowledgement permits admission. A failed join removes
+the engine client without checkpointing partial gear. The gateway also
+rejects records with unrepresentable names, codes or socket contents.
+The character storage format and personal stash page remain unchanged.
+
 ### First multiplayer frame in v0.18.60
 
 The 25 Hz engine records visibility as it emits each delta. A tick between

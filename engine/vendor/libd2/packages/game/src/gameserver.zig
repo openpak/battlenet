@@ -8820,16 +8820,84 @@ pub const GameInstance = struct {
         return false;
     }
 
-    /// Restore a persisted item (from Postgres via Go IPC) into Inventory (0), Equipped (1),
-    /// Belt (2), Cube (3) or Personal Stash (4) and queue the corresponding S2C 0x9D packet for the client.
-    pub fn loadPersistedItem(
-        self: *GameInstance,
-        c: *Client,
+    pub const RestoreSlot = struct {
         container: u8,
         body_loc: u8,
         x: u8,
         y: u8,
         code: [4]u8,
+        w: u8 = 0,
+        h: u8 = 0,
+    };
+
+    // Use the live placement rules including first-fit repair of legacy
+    // coordinates. Temporary footprints reserve list capacity and are
+    // discarded on every exit. No equipment, stats, GUIDs or packets change.
+    pub fn prepareRestore(self: *GameInstance, c: *Client, slots: []RestoreSlot, has_merc: bool) !void {
+        try self.ensureItemTables();
+        const bag = c.inventory.items.len;
+        const belt = c.belt.items.len;
+        const cube = c.cube.items.len;
+        const stash = c.stash.items.len;
+        defer {
+            c.inventory.shrinkRetainingCapacity(bag);
+            c.belt.shrinkRetainingCapacity(belt);
+            c.cube.shrinkRetainingCapacity(cube);
+            c.stash.shrinkRetainingCapacity(stash);
+        }
+        var equipped: [13]bool = @splat(false);
+        var hire: [6]bool = @splat(false);
+        var worn: u32 = 0;
+        for (slots) |*slot| {
+            const dims = self.item_tables.?.itemDims(std.mem.sliceTo(&slot.code, 0)) orelse return error.UnknownItem;
+            slot.w = dims[0];
+            slot.h = dims[1];
+            var si = StoredItem{ .guid = 0, .code = slot.code, .x = slot.x, .y = slot.y, .w = slot.w, .h = slot.h };
+            const loc = slot.body_loc;
+            switch (slot.container) {
+                0 => {
+                    if (!c.invFitsAt(si.x, si.y, si.w, si.h)) {
+                        const xy = c.invFindSlot(si.w, si.h) orelse return error.NoSpace;
+                        si.x = xy[0];
+                        si.y = xy[1];
+                    }
+                    try c.inventory.append(self.gpa, si);
+                },
+                1 => {
+                    if (loc == 0 or loc >= equipped.len or equipped[loc] or c.equipped.contains(loc)) return error.InvalidEquipment;
+                    equipped[loc] = true;
+                    worn += 1;
+                },
+                2 => {
+                    if (si.x >= 16) return error.InvalidBelt;
+                    for (c.belt.items) |item| if (item.x == si.x) return error.InvalidBelt;
+                    try c.belt.append(self.gpa, si);
+                },
+                3, 4 => {
+                    const xy = c.storageSlot(slot.container, si, si.x, si.y) orelse return error.NoSpace;
+                    si.x = xy[0];
+                    si.y = xy[1];
+                    const grid = if (slot.container == 3) &c.cube else &c.stash;
+                    try grid.append(self.gpa, si);
+                },
+                5 => {
+                    if (!has_merc or !validHireSlot(loc) or hire[loc] or c.merc_gear[loc] != null) return error.InvalidHireSlot;
+                    hire[loc] = true;
+                },
+                else => return error.InvalidContainer,
+            }
+            slot.x = si.x;
+            slot.y = si.y;
+        }
+        try c.equipped.ensureUnusedCapacity(self.gpa, worn);
+    }
+
+    /// Install a slot reserved by prepareRestore. Placement cannot fail
+    /// after the hireling or earlier items have already been installed.
+    pub fn loadPersistedItem(
+        self: *GameInstance,
+        c: *Client,
+        slot: RestoreSlot,
         quantity: i32,
         quality_raw: u8,
         ilvl: u8,
@@ -8848,9 +8916,10 @@ pub const GameInstance = struct {
         fillers: [6]Filler,
         runeword: u16,
     ) void {
-        self.ensureItemTables() catch {};
+        const code = slot.code;
         const code_slice = std.mem.sliceTo(&code, 0);
-        const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
+        const container = slot.container;
+        const body_loc = slot.body_loc;
         const q: items.Quality = if (quality_raw <= 8) @fromBackingInt(quality_raw) else .invalid;
         var drop = items.Drop{};
         if (q != .invalid) {
@@ -8888,15 +8957,15 @@ pub const GameInstance = struct {
             .guid = self.allocGuid(),
             .code = code,
             .quantity = self.stackQuantity(code_slice, quantity),
-            .x = x,
-            .y = y,
-            .w = dims[0],
-            .h = dims[1],
+            .x = slot.x,
+            .y = slot.y,
+            .w = slot.w,
+            .h = slot.h,
             .drop = drop,
             .item_seed = item_seed,
         };
         for (si.drop.fillers[0..si.drop.filled()]) |*part| part.guid = self.allocGuid();
-        if (container == 5 and validHireSlot(body_loc)) {
+        if (container == 5) {
             c.merc_gear[body_loc] = si;
             if (self.levels.get(c.level_id)) |ls| {
                 if (ls.units.getPtr(c.merc_guid)) |merc| {
@@ -8904,33 +8973,24 @@ pub const GameInstance = struct {
                     self.refreshMercSets(c, merc);
                 }
             }
-        } else if (container == 1 and body_loc >= 1 and body_loc <= 12) {
-            c.equipped.put(self.gpa, body_loc, si) catch return;
+        } else if (container == 1) {
+            c.equipped.putAssumeCapacity(body_loc, si);
             if (self.levels.get(c.level_id)) |ls| {
                 if (body_loc <= 10) if (ls.units.getPtr(c.player_guid)) |p| self.applyItemMods(p, &si, true);
             }
             self.emitOwnedItem(c, 0x06, &si, 1, body_loc, 0);
-        } else if (container == 2 and si.x < 16) {
-            for (c.belt.items) |other| {
-                if (other.x == si.x) return;
-            }
-            c.belt.append(self.gpa, si) catch return;
+        } else if (container == 2) {
+            c.belt.appendAssumeCapacity(si);
             self.emitOwnedItemPage(c, 0x0e, &si, 2, si.x, 0, 0);
-        } else if (container == 3 or container == 4) {
-            const slot = c.storageSlot(container, si, si.x, si.y) orelse return;
-            si.x = slot[0];
-            si.y = slot[1];
-            const storage = if (container == 3) &c.cube else &c.stash;
-            storage.append(self.gpa, si) catch return;
-            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, container + 1);
         } else {
-            if (!c.invFitsAt(si.x, si.y, si.w, si.h)) {
-                const slot = c.invFindSlot(si.w, si.h) orelse return;
-                si.x = slot[0];
-                si.y = slot[1];
-            }
-            c.inventory.append(self.gpa, si) catch return;
-            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
+            const grid = switch (container) {
+                0 => &c.inventory,
+                3 => &c.cube,
+                4 => &c.stash,
+                else => unreachable,
+            };
+            grid.appendAssumeCapacity(si);
+            self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, container + 1);
         }
     }
 
@@ -8945,7 +9005,9 @@ pub const GameInstance = struct {
             const s = std.mem.sliceTo(&it.code, 0);
             if (std.mem.eql(u8, s, "tbk") or std.mem.eql(u8, s, "tsc")) return;
         }
-        self.loadPersistedItem(c, 0, 0, 0, 0, .{ 't', 'b', 'k', 0 }, 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(0), @splat(.{}), 0);
+        var slots = [_]RestoreSlot{.{ .container = 0, .body_loc = 0, .x = 0, .y = 0, .code = .{ 't', 'b', 'k', 0 } }};
+        self.prepareRestore(c, &slots, false) catch return;
+        self.loadPersistedItem(c, slots[0], 20, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, @splat(0), @splat(0), @splat(0), @splat(.{}), 0);
     }
 
     pub fn controllerBatch(self: *GameInstance, c: *Client, cmd: []const u8) void {
