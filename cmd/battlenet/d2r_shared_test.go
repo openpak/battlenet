@@ -187,7 +187,7 @@ func TestSharedStashEngine(t *testing.T) {
 	burst := s.registration(player, 100, 100)
 	for i, id := range s.ids {
 		b := burst[103*i:][:103]
-		if id == 0 || id == player || b[0] != 0x59 || binary.LittleEndian.Uint32(b[1:]) != id || b[71] != 0xa7 || binary.LittleEndian.Uint32(b[75:]) != id || binary.LittleEndian.Uint16(b[73:]) != 186 || b[79] != 0x83 || binary.LittleEndian.Uint32(b[80:]) != player || binary.LittleEndian.Uint32(b[84:]) != id || b[98] != byte(i) || b[102] != 1 {
+		if id == 0 || id == player || b[0] != 0x59 || binary.LittleEndian.Uint32(b[1:]) != id || b[71] != 0xa7 || binary.LittleEndian.Uint32(b[75:]) != id || binary.LittleEndian.Uint16(b[73:]) != 186 || b[79] != 0x83 || binary.LittleEndian.Uint32(b[80:]) != player || binary.LittleEndian.Uint32(b[84:]) != id || b[98] != byte(i) || b[102] != 0 {
 			t.Fatal("registration")
 		}
 	}

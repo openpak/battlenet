@@ -113,7 +113,7 @@ func TestPastStashEngine(t *testing.T) {
 	for group, l := range s.groups() {
 		for i, id := range l.ids {
 			bind := burst[(group*3+i)*103+79:][:24]
-			if bind[0] != 0x83 || bind[17] != byte(group) || binary.LittleEndian.Uint32(bind[19:]) != uint32(i) || binary.LittleEndian.Uint32(bind[5:]) != id || id == 0 {
+			if bind[0] != 0x83 || bind[17] != byte(group) || bind[23] != 0 || binary.LittleEndian.Uint32(bind[19:]) != uint32(i) || binary.LittleEndian.Uint32(bind[5:]) != id || id == 0 {
 				t.Fatal("bad binding")
 			}
 		}

@@ -2020,6 +2020,22 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Ordinary shared pages in v0.18.69
+
+The Switch 1.0.35.0 client shows Shared and a three-page counter even
+without registered owners. In a private expansion game on v0.18.68,
+both a held Y transfer and an A placement of a town portal tome on
+Shared page 1 wrote personal container 4. The account row remained
+empty. Confirm transfers in the saved account row and again on rejoin.
+
+The 0x83 handler stores the type at node +10 (0x2ec6a0 `18280039`).
+The current page loop reads it at 0x55ee84 (`09294039`) and skips
+type 1 at 0x55ee8c (`00feff54`). The Past loop performs the same
+comparison at 0x55f220 (`3f050071`) and branch at 0x55f224
+(`20ffff54`). Send type 0 at packet +23 for ordinary pages. Keep
+the current or Past selector at +17 and the page index at +19.
+Registration alone does not establish support for all transfers.
+
 ### Individual shared stash trials in v0.18.68
 
 Startup adds a nullable `shared_stash_until timestamptz` column to
@@ -2133,8 +2149,8 @@ non-Ladder. Use a single server process and drain games before rollover.
 - The Switch 0x83 handler loads IDs at +1 and +5 (0x2ec2ac `021040b8`,
   0x2ec2d0 `a25240b8`), tests bit 2 at +0xb47 (0x2ec3ec `081d6d39`,
   0x2ec3f0 `c8021036`) and reads the type at +23 (0x2ec3f4 `b75e4039`).
-  Assigning a player unit per tab, setting state 186 and binding type 1
-  with a zero-based index at +19 are hypotheses pending client verification.
+  Assign a player unit per tab, set state 186 and send a zero-based
+  index at +19. See the v0.18.69 correction to the type field above.
 - C2S 0x55 is 29 bytes. The stores at 0x3bde70 (`ec1301b8`) and
   0x3bde68 (`e25301b8`) supply the item and owner. Validate source page,
   packed x/y, destination page, packed x/y and withdrawal flag at offsets

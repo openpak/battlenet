@@ -174,7 +174,8 @@ func (s *stashLease) registration(player uint32, x, y uint16) []byte {
 			binary.LittleEndian.PutUint32(bind[1:], player)
 			binary.LittleEndian.PutUint32(bind[5:], id)
 			binary.LittleEndian.PutUint32(bind[19:], uint32(i))
-			bind[23] = 1
+			// Ordinary pages use type zero. Both current and Past page lists skip type 1.
+			bind[23] = 0
 			out = append(out, bind[:]...)
 		}
 	}
