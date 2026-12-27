@@ -125,6 +125,10 @@ pub const LevelState = struct {
     diablo_spawned: bool = false,
     summit_guardians: [3]u32 = @splat(0),
 
+    // Only the seeded population has a stable slot across idle reloads.
+    first_spawn: u32 = 0,
+    end_spawn: u32 = 0,
+    keep_encounter: bool = false,
     den_started: bool = false,
     sleeping: std.AutoHashMapUnmanaged(u32, void) = .empty,
     level_id: u16,

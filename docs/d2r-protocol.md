@@ -907,6 +907,21 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Same-game monster deaths in v0.18.118
+
+After 110 idle frames an empty level can release its simulation and
+terrain. The game records deaths by area, allocation offset within
+the initial population and monster class. On reload, generate the
+full seeded population before removing defeated units, their collision
+footprints and immediate timers. This preserves pack placement and
+keeps the record independent of absolute unit IDs. A new game starts
+with an empty record, even on the same map seed.
+
+Active seals, Ancients and throne waves retain their level state because
+those encounters spawn units after initial generation. Ordinary levels
+do not retain surviving monsters' exact positions, health, temporary
+summons or corpses across eviction. This is separate from player saves.
+
 ### Controller position confirmation in v0.18.117
 
 The gateway requires engine PONG version 2. C2S 0x42 sends CLIENT_POS

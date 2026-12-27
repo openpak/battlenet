@@ -682,6 +682,7 @@ pub const SpinLock = struct {
 };
 
 pub const GameInstance = struct {
+    const SpawnKey = struct { area: u16, slot: u32, class: u32 };
     gpa: std.mem.Allocator,
     game_id: u32,
     seed: u32,
@@ -692,6 +693,7 @@ pub const GameInstance = struct {
 
     /// Every hosted level, keyed by level id; generated + populated on demand.
     levels: std.AutoHashMapUnmanaged(u16, *LevelState) = .empty,
+    defeated: std.AutoHashMapUnmanaged(SpawnKey, void) = .empty,
     /// One A* scratch for the whole game — generation-stamped, so it is reused by every path query
     /// on every level without clearing. `path_buf` is the waypoint list those queries write into.
     pather: pf.Pather,
@@ -773,6 +775,7 @@ pub const GameInstance = struct {
             self.gpa.destroy(lp.*);
         }
         self.levels.deinit(self.gpa);
+        self.defeated.deinit(self.gpa);
         self.pather.deinit();
         self.path_buf.deinit(self.gpa);
         self.triggered.deinit(self.gpa);
@@ -1251,6 +1254,7 @@ pub const GameInstance = struct {
         ls.* = .{
             .level_id = level_id,
             .summary = pop.summary,
+            .first_spawn = self.next_guid,
             .entry_x = pop.entry_x,
             .entry_y = pop.entry_y,
             .level = pop.level, // borrowed from self.world; the LevelState does not own it
@@ -1368,6 +1372,21 @@ pub const GameInstance = struct {
         self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
+        ls.end_spawn = self.next_guid;
+        // Recreate the full placement order first so a removed leader cannot
+        // change its pack or move the next monster into its vacant footprint.
+        if (self.defeated.count() != 0) {
+            var id = ls.first_spawn;
+            while (id < ls.end_spawn) : (id += 1) {
+                const mob = ls.units.getPtr(id) orelse continue;
+                if (self.defeated.contains(.{ .area = level_id, .slot = id - ls.first_spawn, .class = mob.class_id })) removeUnit(ls, id);
+            }
+            const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+            var i: usize = 0;
+            while (i < timers.items.len) {
+                if (!ls.units.contains(timers.items[i].unit_guid)) _ = timers.swapRemove(i) else i += 1;
+            }
+        }
         // The terrain entry was resolved before the population. A monster
         // footprint may now cover it, especially in narrow preset rooms.
         if (ls.freeNear(ls.entry_x, ls.entry_y, PLAYER_MASK, 32)) |entry| {
@@ -1984,12 +2003,8 @@ pub const GameInstance = struct {
         }
     }
 
-    /// FreeDungeons @0x61aa20 (every ~11 frames) — free fully-idle dungeon levels. A level with no player
-    /// present (engine nActiveCount==0) is torn down once it has stayed empty past the idle timeout
-    /// (~10 FreeDungeons ticks); its layout regenerates deterministically from the seed on re-entry
-    /// (kill/loot state is not persisted — matching the engine). Towns aren't special-cased: they simply
-    /// keep a player and so never go idle. Room-granularity GC (CleanupIdleRooms) isn't modelled — the
-    /// host is level-scoped, not room-scoped.
+    /// Reclaim idle terrain and simulation state. Seeded kills survive in
+    /// the game. Keep scripted encounters whose waves are created at runtime.
     fn freeDungeons(self: *GameInstance) void {
         var to_free: [64]u16 = undefined;
         var nf: usize = 0;
@@ -2002,7 +2017,9 @@ pub const GameInstance = struct {
                 if (c.level_id == ls.level_id or (c.tp_field_guid != 0 and (c.tp_field_level == ls.level_id or c.tp_town_level == ls.level_id))) break true;
             } else false;
             // Do not discard loot or a return portal while another level is active.
-            if (occupied or ls.cube_portal or ls.ground_items.items.len != 0) {
+            if (occupied or ls.cube_portal or ls.ground_items.items.len != 0 or
+                ls.keep_encounter or ls.seals != 0 or ls.baal_wave != 0 or ls.baal_spawned or ls.summitActive())
+            {
                 ls.empty_since = 0;
                 continue;
             }
@@ -2017,6 +2034,9 @@ pub const GameInstance = struct {
         }
         for (to_free[0..nf]) |lid| {
             if (self.levels.fetchRemove(lid)) |kv| {
+                // Parked terrain can outlive its LevelState. Old footprints
+                // would displace the next population and block empty tiles.
+                if (kv.value.level) |lv| lv.units.clear();
                 kv.value.deinit(self.gpa);
                 self.gpa.destroy(kv.value);
                 if (self.world) |*world| {
@@ -9552,6 +9572,11 @@ pub const GameInstance = struct {
             }
             if (ls.units.getPtr(guid)) |u| {
                 if (!was_merc and !u.isPet()) {
+                    if (guid >= ls.first_spawn and guid < ls.end_spawn) {
+                        self.defeated.put(self.gpa, .{ .area = ls.level_id, .slot = guid - ls.first_spawn, .class = u.class_id }, {}) catch {
+                            ls.keep_encounter = true;
+                        };
+                    }
                     if (u.killing_hand != 0) if (ls.units.getPtr(u.last_attacker)) |killer| self.trigger(ls, killer, u, .kill, u.killing_hand);
                     if (ls.level_id == 120 and u.class_id >= 540 and u.class_id <= 542 and ls.summit_guardians[u.class_id - 540] == guid) {
                         ls.summit_guardians[u.class_id - 540] = 0;
@@ -21449,4 +21474,62 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     try std.testing.expectEqual(landing.x, moved.x);
     try std.testing.expectEqual(landing.y, moved.y);
     try std.testing.expectEqual(gi.tick_count + 1, moved.analog_move_frame);
+}
+
+test "idle re-entry preserves kills without removing survivors or affecting a new game" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 2, 8, 37 }) |area| {
+        var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+        defer gi.deinit();
+        // Keep Act I loaded for the outdoor case. The other cases
+        // exercise a full act release and regeneration.
+        if (area == 2) {
+            gi.setLevel(1);
+            _ = try gi.generateLevel();
+            _ = try gi.addClient(-1, "", "");
+        }
+        const ls = try gi.ensureLevel(area);
+        const terrain = ls.level;
+        const initial = ls.ai.count();
+        try std.testing.expect(initial > 1);
+        var ids = ls.ai.keyIterator();
+        const id = ids.next().?.*;
+        const slot = id - ls.first_spawn;
+        ls.units.getPtr(id).?.setLife(0);
+        gi.sweepDeaths(ls);
+        try std.testing.expectEqual(initial - 1, ls.ai.count());
+        ls.ground_items.clearRetainingCapacity();
+        for (0..2) |_| {
+            gi.tick_count += 1;
+            gi.freeDungeons();
+            gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+            gi.freeDungeons();
+            try std.testing.expect(!gi.levels.contains(area));
+            if (area == 2) try std.testing.expectEqual(0, terrain.?.units.count());
+            const restored = try gi.ensureLevel(area);
+            try std.testing.expectEqual(initial - 1, restored.ai.count());
+            try std.testing.expect(!restored.units.contains(restored.first_spawn + slot));
+            for (restored.timers.immediate[@backingInt(sim.UnitType.monster)].items) |timer| {
+                try std.testing.expect(restored.units.contains(timer.unit_guid));
+            }
+        }
+        var fresh = GameInstance.init(gpa, 2, gi.seed, 0, .normal);
+        defer fresh.deinit();
+        try std.testing.expectEqual(initial, (try fresh.ensureLevel(area)).ai.count());
+    }
+}
+
+test "idle cleanup retains scripted encounters after seals or waves start" {
+    var gi = GameInstance.init(std.testing.allocator, 1, 0x13572468, 0, .normal);
+    defer gi.deinit();
+    const chaos = try gi.ensureLevel(108);
+    const throne = try gi.ensureLevel(131);
+    chaos.seals = 1;
+    throne.baal_wave = 2;
+    gi.tick_count = 1;
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+    gi.freeDungeons();
+    try std.testing.expectEqual(1, (try gi.ensureLevel(108)).seals);
+    try std.testing.expectEqual(2, (try gi.ensureLevel(131)).baal_wave);
 }
