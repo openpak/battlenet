@@ -1952,9 +1952,11 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1 };
         const guid = u.unit_id;
         var active: u32 = 0;
+        if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
+        if (self.tick_count < (ls.frozen.get(guid) orelse 0)) active |= 1 << 29;
         if (u.conversion != null) active |= 1 << 15;
         if (self.tick_count < u.stunned_until) active |= 1 << 16;
         if (u.influence) |fx| active |= switch (fx.skill) {
@@ -6001,10 +6003,7 @@ pub const GameInstance = struct {
                 u.last_attacker = m.owner_id;
                 sim.combat.applyToLife(u, elemental.applied);
                 if ((f.skill == 11 or f.skill == 21 or f.skill == 31) and cast.e_len > 0 and u.isAlive() and !u.quest_unique) {
-                    const len = @as(u64, @intCast(cast.e_len)) >> @intCast(@backingInt(self.gi.difficulty));
-                    const timers = if (f.skill == 11) &self.ls.chilled else &self.ls.frozen;
-                    const until = @max(timers.get(u.unit_id) orelse 0, self.gi.tick_count + len);
-                    timers.put(self.gi.gpa, u.unit_id, until) catch {};
+                    self.gi.applyColdTimer(self.ls, u, cast.e_len >> @intCast(@backingInt(self.gi.difficulty)), f.skill != 11);
                 }
             }
         }
@@ -6053,15 +6052,24 @@ pub const GameInstance = struct {
                         damage = sim.combat.applyDamageComponent(roll, .none, victim).applied;
                     }
                     if (self.ls.units.getPtr(m.owner_id)) |source| self.gi.trigger(self.ls, victim, source, .struck, 0);
-                    if (flight.elem_damage > 0) {
+                    // Preserve fire, poison and other payloads alongside the rank bonus.
+                    var raw_cold = flight.ghostly_cold;
+                    var frames: i32 = if (raw_cold > 0) ghostly_frames else 0;
+                    if (flight.element == .cold and flight.elem_damage > 0) {
+                        raw_cold += flight.elem_damage;
+                        frames += flight.duration;
+                    } else if (flight.elem_damage > 0) {
                         const extra = sim.combat.applyDamageComponent(flight.elem_damage, flight.element, victim).applied;
                         if (flight.element == .poison and flight.duration > 1) {
                             self.ls.poisonSink(self.gi.gpa).apply(victim, m.credit(), extra, flight.duration, false);
                         } else damage += extra;
                     }
+                    const cold = sim.combat.applyDamageComponent(raw_cold, .cold, victim).applied;
+                    damage += cold;
                     if (damage > 0) {
                         victim.last_attacker = m.credit();
                         sim.combat.applyToLife(victim, damage);
+                        if (cold > 0) self.gi.applyColdTimer(self.ls, victim, frames, false);
                         if (flight.knockback) self.gi.knockPlayerBack(self.ls, victim, m.vx, m.vy);
                     }
                     return;
@@ -6084,12 +6092,9 @@ pub const GameInstance = struct {
                     }
                 }
                 if (m.flight != null and h.element == .cold and h.applied > 0 and h.e_len > 0 and victim.isAlive()) {
-                    const duration = sim.combat.applyPercent(h.e_len, 100 - std.math.clamp(victim.get(.coldresist), 0, 100), 100);
-                    const until = self.gi.tick_count + @as(u64, @intCast(duration));
                     const skill = m.flight.?.skill;
                     const freeze = (skill == 45 or skill == 55 or skill == 280) and sim.select.isHostileMonster(victim) and !victim.quest_unique and !self.gi.isBoss(victim);
-                    const timers = if (freeze) &self.ls.frozen else &self.ls.chilled;
-                    if (duration > 0 and until > (timers.get(victim.unit_id) orelse 0)) timers.put(self.gi.gpa, victim.unit_id, until) catch {};
+                    self.gi.applyColdTimer(self.ls, victim, h.e_len, freeze);
                 }
                 if (m.chain_jumps != 0) {
                     if (self.children) |queue| self.gi.chainLink(self.ls, queue, victim, m);
@@ -7073,6 +7078,29 @@ pub const GameInstance = struct {
         return null;
     }
 
+    const ghostly_frames = 150;
+
+    fn ghostlyCold(self: *GameInstance, m: *const sim.Unit) i32 {
+        if (m.pack_rank != .ghostly) return 0;
+        const tables = if (self.mon_combat) |*t| t else return 0;
+        const d: u8 = @intCast(@backingInt(self.difficulty));
+        const dm = (tables.lvlRow(m.level()) orelse return 0).dm[d];
+        const lo = sim.combat.applyPercent(dm, modConstant(22 + d, 33), 100);
+        const hi = sim.combat.applyPercent(dm, modConstant(25 + d, 50), 100);
+        return sim.combat.rollInclusive(&self.combat_seed, lo, hi);
+    }
+
+    fn applyColdTimer(self: *GameInstance, ls: *LevelState, target: *const sim.Unit, frames: i32, freeze: bool) void {
+        if (frames <= 0 or !target.isAlive() or target.get(.item_cannotbefrozen) > 0) return;
+        const resist = sim.spell.ResistProfile.fromUnit(target, .cold).percent;
+        var duration = sim.spell.applyResist(frames, resist);
+        if (target.get(.item_halffreezeduration) > 0) duration = @divTrunc(duration, 2);
+        if (duration <= 0) return;
+        const timers = if (freeze) &ls.frozen else &ls.chilled;
+        const until = self.tick_count + @as(u64, @intCast(duration));
+        if (until > (timers.get(target.unit_id) orelse 0)) timers.put(self.gpa, target.unit_id, until) catch {};
+    }
+
     fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32) bool {
         if (self.evades(ls, t, false)) return false;
         self.trigger(ls, t, m, .struck, 0);
@@ -7087,8 +7115,11 @@ pub const GameInstance = struct {
             const resist = std.math.clamp(t.get(.damageresist), 0, 100);
             extra = sim.combat.applyPercent(@divTrunc(t.life(), divisor), 100 - resist, 100);
         }
+        const cold = sim.combat.applyDamageComponent(self.ghostlyCold(m), .cold, t).applied;
+        extra += cold;
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
+        if (cold > 0) self.applyColdTimer(ls, t, ghostly_frames, false);
         var reflected = sim.combat.thornsReturn(t, damage);
         if (ls.curses.getPtr(m.unit_id)) |curse| {
             const rank = curse.activeLevel(76);
@@ -7163,7 +7194,8 @@ pub const GameInstance = struct {
             }
         }
         if (flight.attack) |atk| {
-            if (atk.max_damage <= 0 and flight.elem_damage <= 0) return false;
+            flight.ghostly_cold = self.ghostlyCold(m);
+            if (atk.max_damage <= 0 and flight.elem_damage <= 0 and flight.ghostly_cold <= 0) return false;
         }
         var shot = sim.Missile.launch(data, m, t, flight);
         shot.setAllegiance(m, t);
@@ -7633,8 +7665,10 @@ pub const GameInstance = struct {
                     if (!sim.select.isMonsterEnemy(e.value_ptr)) continue;
                     const dx: i64 = e.value_ptr.x - m.x;
                     const dy: i64 = e.value_ptr.y - m.y;
-                    if (sim.monai.withinRadius(dx * dx + dy * dy, AURA_CHILL_RANGE))
-                        ls.chilled.put(self.gpa, e.key_ptr.*, self.tick_count + AURA_CHILL_FRAMES) catch {};
+                    if (sim.monai.withinRadius(dx * dx + dy * dy, AURA_CHILL_RANGE)) {
+                        const until = self.tick_count + AURA_CHILL_FRAMES;
+                        if (until > (ls.chilled.get(e.key_ptr.*) orelse 0)) ls.chilled.put(self.gpa, e.key_ptr.*, until) catch {};
+                    }
                 }
             },
             .burrower => {
@@ -16097,6 +16131,79 @@ test "weapon combat piercing cannot hit an earlier victim again in a crowd" {
     try std.testing.expect(ctx.target(&shot) == null);
     shot.flight.?.pierced = 1;
     try std.testing.expectEqual(@as(u32, 12), ctx.target(&shot).?.unit_id);
+}
+
+test "Ghostly melee and missiles chill on hit and report cold expiry" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var monster = testMonster(2, 5, 20, 100);
+    monster.class_id = sim.skill.monClassByName(gpa, "trap-firebolt") orelse return error.MissingTrap;
+    monster.set(.level, 80);
+    try ls.units.put(gpa, 2, monster);
+    try ls.units.put(gpa, 1, testPlayer(1, 18, 20, 1000));
+    const player = ls.units.getPtr(1).?;
+    const source = ls.units.getPtr(2).?;
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 5));
+    try std.testing.expectEqual(995, player.life());
+    source.pack_rank = .ghostly;
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0));
+    const dm = gi.mon_combat.?.lvlRow(80).?.dm[0];
+    const dealt = 995 - player.life();
+    try std.testing.expect(dealt >= @divTrunc(dm * 33, 100) and dealt <= @divTrunc(dm * 50, 100));
+    try std.testing.expectEqual(gi.tick_count + 150, ls.chilled.get(1).?);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.known_states.deinit(gpa);
+    var bytes: [64]u8 = undefined;
+    var writer = sc.PacketWriter.init(&bytes);
+    gi.diffStates(&c, &ls, &writer, player);
+    player.set(.coldresist, 50);
+    player.set(.item_halffreezeduration, 1);
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0));
+    gi.tick_count += 149;
+    gi.diffStates(&c, &ls, &writer, player);
+    try std.testing.expectEqualSlices(u8, &.{ 0xa7, 0, 1, 0, 0, 0, 11 }, writer.bytes());
+    gi.tick_count += 1;
+    gi.diffStates(&c, &ls, &writer, player);
+    try std.testing.expectEqualSlices(u8, &.{ 0xa9, 0, 1, 0, 0, 0, 11 }, writer.bytes()[7..]);
+    ls.chilled.clearRetainingCapacity();
+    // A native cold projectile has no rank bonus. Overcapped resistance
+    // must use the player cap for both damage and duration.
+    source.pack_rank = .ordinary;
+    player.set(.coldresist, 120);
+    try std.testing.expect(gi.fireBasicShot(&ls, source, player));
+    const flight = &ls.missiles.items[0].flight.?;
+    flight.element = .cold;
+    flight.elem_damage = 80;
+    flight.duration = 80;
+    flight.attack.?.max_damage = 0;
+    flight.check_accuracy = false;
+    const prior = player.life();
+    for (0..20) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(prior - 20, player.life());
+    try std.testing.expectEqual(gi.tick_count + 10, ls.chilled.get(1).?);
+    ls.chilled.clearRetainingCapacity();
+    source.pack_rank = .ghostly;
+    player.set(.coldresist, 50);
+    player.set(.item_cannotbefrozen, 1);
+    const before = player.life();
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0));
+    try std.testing.expect(player.life() < before and !ls.chilled.contains(1));
+    player.set(.item_cannotbefrozen, 0);
+    try std.testing.expect(gi.fireBasicShot(&ls, source, player));
+    try std.testing.expect(!ls.chilled.contains(1));
+    try std.testing.expect(ls.missiles.items[0].flight.?.element == .fire);
+    _ = ls.units.remove(2);
+    for (0..20) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(gi.tick_count + 37, ls.chilled.get(1).?);
 }
 
 test "weapon combat stationary fire traps respect range, walls, cooldown and resistance" {

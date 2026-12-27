@@ -907,6 +907,26 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Cold attacks and state changes in v0.18.103
+
+Ghostly Champions roll additional cold damage from the promoted level's
+MonLvl DM and difficulty-specific MonUMod constants 22–27. The base
+chill lasts 150 frames at 25 Hz. Basic shots retain the roll at launch
+alongside their native damage, even if the shooter disappears. Cold
+damage does not increase Thorns or Iron Maiden returns.
+
+Basic cold projectiles, Ghostly attacks and timed cold spells use the
+target's effective cold resistance for duration. Half Freeze Duration
+and Cannot Be Frozen affect the timer independently of damage.
+Shorter chills preserve the later deadline. Visible units receive
+0xA7 and 0xA9 transitions for cold (11) and freeze (1), including
+expiry while standing still. The gateway widens each state to 16 bits.
+
+See the [Ghostly bonuses](https://www.theamazonbasin.com/wiki/index.php/Ghostly)
+and [cold damage mechanics](https://theamazonbasin.com/wiki/index.php/Cold_Damage).
+Monster critical hits, exact attack speed penalties and the presentation
+of these states on the Switch remain unverified. No schema changes.
+
 ### Random Unique and Champion packs in v0.18.102
 
 The host now distinguishes randomly selected elite groups from fixed
@@ -929,8 +949,8 @@ Champion loot uses TreasureClass2. Ordinary minions keep TreasureClass1.
 See the [Unique](https://theamazonbasin.com/wiki/index.php/Unique_%28monster%29)
 and [Champion](https://www.theamazonbasin.com/wiki/index.php/Champion)
 mechanics tables. The pack seed and nearby placement are approximations.
-This does not implement every random or fixed boss modifier, Ghostly
-cold attacks or the client's elite name and appearance flags. No new
+This does not implement every random or fixed boss modifier
+or the client's elite name and appearance flags. No new
 data files, configuration or database migration are required.
 
 ### Monster groups and targets behind cover in v0.18.101

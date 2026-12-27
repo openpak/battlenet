@@ -1941,6 +1941,15 @@ func TestUpdateStateLayout(t *testing.T) {
 	if got := translateS2C114dToUPD(raw, 0, false); string(got) != string(want) {
 		t.Fatalf("set and clear: %x", got)
 	}
+	for _, effect := range []struct{ unit, state byte }{{0, 11}, {1, 1}} {
+		for _, op := range []byte{0xa7, 0xa9} {
+			raw := []byte{op, effect.unit, 1, 0, 0, 0, effect.state}
+			want := []byte{op, effect.unit, effect.state, 0, 1, 0, 0, 0}
+			if got := translateS2C114dToUPD(raw, 0, false); string(got) != string(want) {
+				t.Fatalf("cold state %x translated to %x, want %x", raw, got, want)
+			}
+		}
+	}
 }
 
 func TestSkillCheckpointRecovery(t *testing.T) {

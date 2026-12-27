@@ -255,6 +255,7 @@ pub const WeaponFlight = struct {
     victims: [65]u32 = @splat(0),
     element: spell.Element = .none,
     elem_damage: i32 = 0,
+    ghostly_cold: i32 = 0,
     duration: i32 = 0,
     frac_x: i32 = 0,
     frac_y: i32 = 0,
