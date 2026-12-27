@@ -2100,3 +2100,51 @@ func TestMonsterRateUpdates(t *testing.T) {
 	}
 	t.Fatal("no double-speed monster rate after assignment")
 }
+
+func TestMonsterAuras(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Faith", Class: 3, Field4: 2, Level: 90, HP: 9000, MaxHP: 9000, Skills: map[uint16]uint8{102: 10, 118: 10, 122: 10}}, 1, 2, 4)
+	collectGamePackets(t)
+	states := func(op byte, kind byte, id uint32, state uint16, packets [][]byte) bool {
+		t.Helper()
+		for _, b := range packets {
+			if b[0] != op || b[1] != kind || binary.LittleEndian.Uint32(b[2:]) != id || uint16(b[6]) != state {
+				continue
+			}
+			wire := translateS2C114dToUPD(b, j.PlayerGUID, false)
+			if len(wire) != 8 || wire[0] != op || wire[1] != kind || binary.LittleEndian.Uint16(wire[2:]) != state || binary.LittleEndian.Uint32(wire[4:]) != id {
+				t.Fatalf("bad aura state %x -> %x", b, wire)
+			}
+			return true
+		}
+		return false
+	}
+	var prev uint16
+	for _, pair := range [][2]uint16{{102, 35}, {118, 46}, {122, 49}, {0, 0}} {
+		engineClientCmd(555, 1, []byte{0x3c, byte(pair[0]), 0, 0, 0, 255, 255, 255, 255})
+		packets := collectGamePackets(t)
+		if prev != 0 && !states(0xa9, 0, j.PlayerGUID, prev, packets) {
+			t.Fatalf("missing removal %d", prev)
+		}
+		if pair[1] != 0 && !states(0xa7, 0, j.PlayerGUID, pair[1], packets) {
+			t.Fatalf("missing activation %d", pair[1])
+		}
+		prev = pair[1]
+	}
+	engineClientWarp(555, 1, 136)
+	packets := collectGamePackets(t)
+	for _, b := range packets {
+		if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 704 {
+			continue
+		}
+		meph := binary.LittleEndian.Uint32(b[1:])
+		if !states(0xa7, 1, meph, 28, packets) {
+			t.Fatal("missing Uber Mephisto Conviction")
+		}
+		engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+2, binary.LittleEndian.Uint16(b[9:]))
+		if !states(0xa7, 0, j.PlayerGUID, 28, append(packets, collectGamePackets(t)...)) {
+			t.Fatal("missing player Conviction penalty")
+		}
+		return
+	}
+	t.Fatal("no Uber Mephisto assignment")
+}

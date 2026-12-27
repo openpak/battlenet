@@ -373,6 +373,12 @@ pub const CalcCtx = struct {
     /// (aura/passive field reads etc.), which the VM treats as 0.
     pub fn keyword(self: CalcCtx, skill_id: u16, lvl: i32, code: []const u8) ?i32 {
         const sd = self.skills.byId(skill_id) orelse return null;
+        if (std.mem.eql(u8, code, "toht")) {
+            const row = self.skills.rowById(skill_id) orelse return null;
+            const base = self.skills.table.getInt(i32, row, "ToHit") orelse 0;
+            const per_level = self.skills.table.getInt(i32, row, "LevToHit") orelse 0;
+            return base + @max(0, lvl - 1) * per_level;
+        }
         const d = sd.dmg;
         // Whole-damage min/max (edmn/edmx) and their 1/256 forms (edns/edxs).
         if (std.mem.eql(u8, code, "edmn")) return d.minAt(lvl);
@@ -771,7 +777,9 @@ pub fn adjustPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *co
         const lvl = book.get(@intCast(id));
         if (lvl <= 0) continue;
         const row = skills.rowById(@intCast(id)) orelse continue;
-        if (id == 264) continue; // Cloak grants defense only while active.
+        // Cloak and the supplier's weapon bonuses require the active state.
+        // Resist auras and Blessed Aim still grant their hard-point passives.
+        if (id == 264 or id == 102 or id == 114 or id == 118 or id == 122) continue;
         // Weapon-specific mastery bonuses are resolved for the attacking hand.
         if (skills.table.get(row, "passiveitype").len != 0 and id != 263) continue;
         // Every passivestatN slot (Natural Resistance grants 4 resists across slots 1..4; a mastery

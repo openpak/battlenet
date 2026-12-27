@@ -960,6 +960,7 @@ pub const GameInstance = struct {
         const stone = 28;
         const teleport = 26;
         const multishot = 29;
+        const aura = 30;
     };
 
     fn uniqueRoll(self: *GameInstance, seed: *sim.Seed, base: i32, monster: *const sim.montable.MonCombat, fixed: u8) [3]u8 {
@@ -974,7 +975,7 @@ pub const GameInstance = struct {
                     Mod.teleport => if (!monster.can_teleport or monster.velocity <= 0) continue,
                     Mod.multishot => if (!monster.can_multishot) continue,
                     Mod.lightning => if (base == 78) continue, // sandleaper
-                    Mod.strong, Mod.cursed, Mod.resistant, Mod.fire, Mod.cold, Mod.mana, Mod.spectral, Mod.stone => {},
+                    Mod.strong, Mod.cursed, Mod.resistant, Mod.fire, Mod.cold, Mod.mana, Mod.spectral, Mod.stone, Mod.aura => {},
                     else => continue,
                 }
                 const weights = [_]u16{ row.upick, row.upick_n, row.upick_h };
@@ -1017,6 +1018,7 @@ pub const GameInstance = struct {
                     u.stats.add(.item_tohit_percent, sim.combat.applyPercent(bonus, rating, 100));
                     u.stats.add(.damagepercent, sim.combat.applyPercent(bonus, damage, if (base == 118) 200 else 100));
                 },
+                Mod.aura => u.monster_aura = self.pickMonsterAura(u),
                 Mod.fast => u.stats.add(.velocitypercent, 100),
                 Mod.stone => {
                     u.set(.armorclass, u.get(.armorclass) *| 2);
@@ -2059,7 +2061,7 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
@@ -2079,8 +2081,11 @@ pub const GameInstance = struct {
                 if (list.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
             }
         }
+        if (sim.select.isHostileMonster(u)) active |= auraSourceState(u.monster_aura);
         const aura_skills = [_]u16{ 8, 40, 98, 99, 103, 104, 108, 114 };
         if (ls.aura_debuffs.getPtr(guid)) |list| {
+            if (list.isActive(122)) active |= auraSourceState(122);
+            if (list.isActive(123)) active |= auraSourceState(123);
             for (aura_skills, 17..) |skill, index| {
                 if (list.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
             }
@@ -2110,7 +2115,11 @@ pub const GameInstance = struct {
                 for (aura_skills[0..7], 17..) |skill, index| {
                     if (owner.buffs.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
                 }
-                if (owner.active_aura == 114 and u.isAlive()) active |= 1 << 25;
+                if (u.isAlive()) {
+                    if (owner.buffs.isActive(122)) active |= auraSourceState(122);
+                    if (owner.active_aura != 0 and self.skills != null and owner.skillBook(&self.skills.?).get(owner.active_aura) > 0)
+                        active |= auraSourceState(owner.active_aura);
+                }
                 for ([_]u16{ 264, 258, 267 }, 7..) |skill, index| {
                     if (owner.buffs.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
                 }
@@ -2892,6 +2901,10 @@ pub const GameInstance = struct {
         src.unsettle(c.player_guid);
 
         var u = removed.value;
+        if (src.aura_debuffs.fetchRemove(c.player_guid)) |entry| {
+            var effects = entry.value;
+            effects.clearAll(&u);
+        }
         var dest_x = target_x orelse dst.entry_x;
         var dest_y = target_y orelse dst.entry_y;
         if (target_x != null and target_y != null) {
@@ -2950,6 +2963,10 @@ pub const GameInstance = struct {
             const guid = pet.unit_id;
             if (!src.stationary.contains(guid)) {
                 var copy = pet.*;
+                if (src.aura_debuffs.fetchRemove(guid)) |entry| {
+                    var effects = entry.value;
+                    effects.clearAll(&copy);
+                }
                 const free = dst.freeNear(dest_x + 2, dest_y + 2, PLAYER_MASK, 10);
                 copy.x = if (free) |p| p.x else dest_x;
                 copy.y = if (free) |p| p.y else dest_y;
@@ -6722,6 +6739,8 @@ pub const GameInstance = struct {
         u.set(.dexterity, 20);
         const world = &self.world.?;
         u.quest_unique = unique;
+        if (class_id == 704) u.monster_aura = 123;
+        if (unique and level_id == 108 and class_id == 312) u.monster_aura = 122;
         u.collision = world.monCollision(class_id, false);
         // MonLvl-scaled HP (MONSTER_CalculateLevelScaledStats 0x6538a0): faithful HP for this
         // difficulty at the AREA monster level; fall back to the class' default when the area has none.
@@ -6747,6 +6766,10 @@ pub const GameInstance = struct {
             u.set(.tohit, 100);
             u.set(.mindamage, 1);
             u.set(.maxdamage, 3);
+        }
+        if (class_id == 409 or (unique and level_id == 102 and class_id == 347)) {
+            u.monster_aura = self.pickMonsterAura(&u);
+            u.unique_mods[0] = Mod.aura;
         }
         self.grantMonsterProperties(&u);
         // The 6 MonStats elemental/physical resists (ResistProfile.fromUnit reads them for the
@@ -7367,6 +7390,17 @@ pub const GameInstance = struct {
         for (m.unique_mods, 0..) |id, i| {
             const bonus = &result[i];
             switch (id) {
+                Mod.aura => {
+                    const aura = m.monster_aura;
+                    if ((aura != 102 and aura != 114 and aura != 118) or self.skills == null) continue;
+                    const rank = self.monsterAuraRank(m);
+                    const sk = &self.skills.?;
+                    bonus.element = sk.byId(aura).?.dmg.etype;
+                    const low = sk.evalCalc(.{}, 0, aura, rank, "passivecalc1");
+                    const high = sk.evalCalc(.{}, 0, aura, rank, "passivecalc2");
+                    bonus.amount = sim.combat.rollInclusive(&self.combat_seed, low, high);
+                    continue;
+                },
                 Mod.cursed => {
                     bonus.curse_rank = 1 + @divTrunc(m.level(), 5);
                     continue;
@@ -8548,6 +8582,97 @@ pub const GameInstance = struct {
         target.setLife(@min(target.get(.maxhp), target.life() + gain));
     }
 
+    fn pickMonsterAura(self: *GameInstance, m: *const sim.Unit) u16 {
+        // Use the pack's identity without advancing the combat or loot RNG.
+        var seed = sim.Seed.fromValue(self.seed ^ (m.unit_id *% 0x9e3779b9));
+        const pool = [_]u16{ 98, 102, 108, 114, 122, 123, 118 };
+        return pool[seed.pick(if (m.level() < 20) 6 else 7)];
+    }
+
+    fn monsterAuraRank(self: *GameInstance, m: *const sim.Unit) i32 {
+        if (m.class_id == 704 and m.monster_aura == 123) return 20;
+        if (m.class_id == 312 and m.pack_rank == .ordinary and m.monster_aura == 122)
+            return ([_]i32{ 4, 7, 11 })[@backingInt(self.difficulty)];
+        const divisor: i32 = switch (m.monster_aura) {
+            98, 102 => 6,
+            108 => 5,
+            114 => 7,
+            118, 122, 123 => 8,
+            else => return 0,
+        };
+        return @max(1, @divTrunc(m.level(), divisor));
+    }
+
+    fn auraSourceState(id: u16) u64 {
+        return switch (id) {
+            114 => 1 << 25,
+            102 => 1 << 42,
+            118 => 1 << 43,
+            122 => 1 << 44,
+            123 => 1 << 45,
+            else => 0,
+        };
+    }
+
+    fn suppliesStrongerConviction(self: *GameInstance, target: *const sim.Unit, rank: i32) bool {
+        if (target.unit_type == .monster) return target.monster_aura == 123 and self.monsterAuraRank(target) > rank;
+        for (self.clients.items) |c| {
+            if (c.player_guid == target.unit_id) return c.active_aura == 123 and c.skillBook(&self.skills.?).get(123) > rank;
+        }
+        return false;
+    }
+
+    fn refreshAreaAura(self: *GameInstance, ls: *LevelState, target: *sim.Unit, id: u16, rank: i32) void {
+        if (id == 123 and self.suppliesStrongerConviction(target, rank)) return;
+        const entry = ls.aura_debuffs.getOrPut(self.gpa, target.unit_id) catch return;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.refreshAura(target, &self.skills.?, &self.buff_ctx.?.isc, id, rank, false);
+    }
+
+    fn tickMonsterAuras(self: *GameInstance, ls: *LevelState, pulses: bool) void {
+        const sk = &self.skills.?;
+        var sources = ls.units.valueIterator();
+        while (sources.next()) |m| {
+            const id = m.monster_aura;
+            if (id == 0 or !sim.select.isHostileMonster(m) or ls.sleeping.contains(m.unit_id)) continue;
+            const friendly = id == 98 or id == 108 or id == 122;
+            if (pulses) {
+                if (id != 102 and id != 114 and id != 118) continue;
+            } else if (!friendly and id != 114 and id != 123) continue;
+            const rank = self.monsterAuraRank(m);
+            if (pulses) {
+                const delay: u64 = @intCast(@max(5, sk.evalCalc(.{}, 0, id, rank, "perdelay")));
+                if (self.tick_count % delay != 0) continue;
+            }
+            const radius = sk.evalCalc(.{}, 0, id, rank, "aurarangecalc");
+            if (radius <= 0) continue;
+            var targets = ls.units.valueIterator();
+            while (targets.next()) |target| {
+                if (friendly) {
+                    if (!sim.select.isHostileMonster(target) or !ls.ai.contains(target.unit_id)) continue;
+                } else if (!sim.select.isMonsterEnemy(target)) continue;
+                const d2 = sim.select.dist2(m.x, m.y, target.x, target.y);
+                if (d2 > @as(i64, radius) * radius) continue;
+                if (!pulses) {
+                    self.refreshAreaAura(ls, target, id, rank);
+                    continue;
+                }
+                const row = sk.byId(id) orelse continue;
+                const cast = sim.spell.Cast{ .dmg = row.dmg, .skill_level = rank };
+                // D2R radial damage falls from double damage at melee
+                // distance to the base roll at the edge of the aura.
+                const dist: i32 = @intCast(std.math.sqrt(@as(u64, @intCast(d2))));
+                const span = @max(1, radius - 2);
+                const raw = sim.combat.applyPercent(cast.roll(&self.combat_seed), span + @min(span, radius - dist), span);
+                const damage = sim.combat.incomingDamage(raw, row.dmg.etype, target);
+                if (damage > 0) {
+                    target.last_attacker = m.unit_id;
+                    sim.combat.applyToLife(target, damage);
+                }
+            }
+        }
+    }
+
     /// Refresh ally buffs and enemy debuffs in range, then apply periodic damage or healing.
     fn tickAuras(self: *GameInstance) void {
         if (self.buff_ctx == null or self.skills == null) return;
@@ -8590,6 +8715,8 @@ pub const GameInstance = struct {
                     }
                     continue;
                 }
+                if (!guard and (aura == 102 or aura == 114 or aura == 118))
+                    c.buffs.refreshAura(caster, sk, isc, aura, lvl, true);
                 if (filter & AURA_TARGETS_OWN_SIDE != 0) {
                     const heals = pulse and (aura == 99 or aura == 109 or aura == 120) and book.get(99) > 0;
                     const gain = if (heals) sk.byId(99).?.dmg.minAt(book.get(99)) else 0;
@@ -8600,7 +8727,7 @@ pub const GameInstance = struct {
                         if (!samePartyArea(c, ally)) continue;
                         const u = ls.units.getPtr(ally.player_guid) orelse continue;
                         if (!u.isAlive() or sim.select.dist2(u.x, u.y, caster.x, caster.y) > r2) continue;
-                        ally.buffs.apply(u, sk, isc, aura, lvl, 2);
+                        ally.buffs.refreshAura(u, sk, isc, aura, lvl, aura == 122 and u == caster);
                         healAuraTarget(caster, u, gain, cost, &spent);
                     }
                     // Skills.txt bit 1 includes monsters. Meditation only targets players.
@@ -8611,9 +8738,7 @@ pub const GameInstance = struct {
                         for (self.clients.items) |owner| {
                             if (owner.player_guid == pet.owner_id and samePartyArea(c, owner)) break;
                         } else continue;
-                        const entry = ls.aura_debuffs.getOrPut(self.gpa, pet.unit_id) catch continue;
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.apply(pet, sk, isc, aura, lvl, 2);
+                        self.refreshAreaAura(ls, pet, aura, lvl);
                         healAuraTarget(caster, pet, gain, cost, &spent);
                     }
                 } else {
@@ -8626,9 +8751,7 @@ pub const GameInstance = struct {
                             const dx: i64 = u.x - caster.x;
                             const dy: i64 = u.y - caster.y;
                             if (dx * dx + dy * dy > r2) continue;
-                            const gop = ls.aura_debuffs.getOrPut(self.gpa, u.unit_id) catch continue;
-                            if (!gop.found_existing) gop.value_ptr.* = .{};
-                            gop.value_ptr.apply(u, sk, isc, aura, lvl, 2);
+                            self.refreshAreaAura(ls, u, aura, lvl);
                         }
                     }
                     // (b) periodic elemental DAMAGE (Holy Fire/Freeze/Shock/Sanctuary). Skills_SrvDoFunc_066
@@ -8657,6 +8780,7 @@ pub const GameInstance = struct {
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
             const ls = lp.*;
+            self.tickMonsterAuras(ls, false);
             var expired: [128]u32 = undefined;
             var ne: usize = 0;
             var it = ls.aura_debuffs.iterator();
@@ -8673,6 +8797,8 @@ pub const GameInstance = struct {
                 }
             }
             for (expired[0..ne]) |g| _ = ls.aura_debuffs.remove(g);
+            // Resolve pulses after all resistance changes, regardless of iteration order.
+            self.tickMonsterAuras(ls, true);
         }
     }
 
@@ -8910,7 +9036,11 @@ pub const GameInstance = struct {
         // Walking monsters use the same modifier in recordStep instead.
         var step = step_in;
         if (ls.chilled.get(guid)) |end| {
-            if (self.tick_count < end) step = @max(1, sim.combat.applyPercent(step_in, @max(25, 100 + self.chillEffect(ls, u)), 100)) else _ = ls.chilled.remove(guid);
+            if (self.tick_count >= end) _ = ls.chilled.remove(guid);
+        }
+        if (is_player) {
+            const rate = std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+            step = @max(1, sim.combat.applyPercent(step_in, rate, 100));
         }
         // Keep chasing monsters at their attack distance instead of snapping onto the
         // target's exact subtile, which traps the client inside the monster's COLLIDE_MONSTER box.
@@ -9546,6 +9676,10 @@ pub const GameInstance = struct {
         var temporary = c.buffs;
         temporary.clearAll(&base);
         if (self.levels.get(c.level_id)) |ls| {
+            if (ls.aura_debuffs.get(unit.unit_id)) |active| {
+                var auras = active;
+                auras.clearAll(&base);
+            }
             if (ls.curses.get(unit.unit_id)) |active| {
                 var curse = active;
                 curse.clearAll(&base);
@@ -19941,7 +20075,7 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
         try std.testing.expectEqual(50, tough.get(.damageresist));
         try std.testing.expectEqual(180, tough.get(.armorclass));
     }
-    for ([_]u8{ 5, 6, 7, 8, 9, 17, 18, 25, 26, 27, 28, 29 }) |id| try std.testing.expect(seen[id]);
+    for ([_]u8{ 5, 6, 7, 8, 9, 17, 18, 25, 26, 27, 28, 29, 30 }) |id| try std.testing.expect(seen[id]);
 }
 
 test "unique attacks apply mana burn, curse, and persistent projectile bonuses" {
@@ -20190,4 +20324,179 @@ test "Teleportation checks low life, range, blocked landings and short repositio
     try std.testing.expectEqual(39, m.life());
     gi.tick_count += 25;
     try std.testing.expect(!gi.tryUniqueEscape(&ls, m, player, state));
+}
+
+test "Aura Enchanted picks by level, refreshes the strongest ally aura and removes it on death" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 123, 0, .hell);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var seen: [124]bool = @splat(false);
+    for (0..256) |i| {
+        var mob = testMonster(@intCast(i + 10), 0, 0, 100);
+        mob.set(.level, 19);
+        try std.testing.expect(gi.pickMonsterAura(&mob) != 118);
+        mob.set(.level, 80);
+        mob.pack_rank = .unique;
+        gi.applyUniqueMods(&mob, .{ GameInstance.Mod.aura, 0, 0 }, 9);
+        try std.testing.expectEqual(gi.pickMonsterAura(&mob), mob.monster_aura);
+        seen[mob.monster_aura] = true;
+    }
+    for ([_]u16{ 98, 102, 108, 114, 118, 122, 123 }) |id| try std.testing.expect(seen[id]);
+    for (2..5) |i| {
+        const id: u32 = @intCast(i);
+        try ls.units.put(gpa, id, testMonster(id, @intCast(i), 5, 500));
+        try ls.ai.put(gpa, id, .{});
+    }
+    try ls.units.put(gpa, 1, testPlayer(1, 3, 5, 500));
+    const high = ls.units.getPtr(2).?;
+    const low = ls.units.getPtr(3).?;
+    const ally = ls.units.getPtr(4).?;
+    high.monster_aura = 122;
+    high.set(.level, 80);
+    low.monster_aura = 122;
+    low.set(.level, 8);
+    ally.set(.damagepercent, 10);
+    for (0..4) |_| gi.tickAuras();
+    try std.testing.expectEqual(111, ally.get(.damagepercent));
+    try std.testing.expectEqual(30, ally.get(.attackrate));
+    try std.testing.expectEqual(85, ally.get(.item_tohit_percent));
+    try std.testing.expectEqual(101, high.get(.damagepercent));
+    try std.testing.expectEqual(0, ls.units.getPtr(1).?.get(.damagepercent));
+    high.x = 100;
+    gi.tickAuras();
+    try std.testing.expectEqual(35, ally.get(.damagepercent));
+    try std.testing.expectEqual(14, ally.get(.attackrate));
+    low.setLife(0);
+    gi.tickAuras();
+    try std.testing.expectEqual(10, ally.get(.damagepercent));
+    try std.testing.expectEqual(0, ally.get(.attackrate));
+    try std.testing.expect(!ls.aura_debuffs.contains(4));
+    high.x = 2;
+    high.monster_aura = 98;
+    gi.tickAuras();
+    try std.testing.expectEqual(170, ally.get(.damagepercent));
+    high.monster_aura = 108;
+    gi.tickAuras();
+    try std.testing.expectEqual(10, ally.get(.damagepercent));
+    try std.testing.expectEqual(300, ally.get(.item_tohit_percent));
+}
+
+test "hostile auras pulse on players and pets, respect Conviction and clear on travel" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .hell);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var dst = testLevelState();
+    defer dst.deinit(gpa);
+    ls.level_id = 2;
+    dst.level_id = 3;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    try gi.levels.put(gpa, 3, &dst);
+    defer _ = gi.levels.remove(3);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.known_states.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 5, 5, 5000));
+    try ls.units.put(gpa, 2, testMonster(2, 6, 5, 100));
+    try ls.units.put(gpa, 3, testMonster(3, 7, 5, 5000));
+    const source = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    const pet = ls.units.getPtr(3).?;
+    pet.owner_id = 1;
+    source.set(.level, 80);
+    source.monster_aura = 123;
+    source.class_id = 704;
+    gi.tick_count = 1;
+    gi.tickAuras();
+    try std.testing.expectEqual(-125, player.get(.fireresist));
+    try std.testing.expectEqual(-125, pet.get(.lightresist));
+    try std.testing.expectEqual(0, gi.withoutEquipment(&c, player).get(.fireresist));
+    c.learned.?.set(123, 21);
+    c.active_aura = 123;
+    gi.tickAuras();
+    try std.testing.expectEqual(0, player.get(.fireresist));
+    try std.testing.expectEqual(-130, source.get(.fireresist));
+    c.learned.?.set(123, 19);
+    gi.tickAuras();
+    try std.testing.expectEqual(0, source.get(.fireresist));
+    try std.testing.expectEqual(-125, player.get(.fireresist));
+    c.active_aura = 0;
+    source.class_id = 63;
+    source.pack_rank = .unique;
+    source.unique_mods[0] = GameInstance.Mod.aura;
+    for ([_]u16{ 102, 118, 114 }) |id| {
+        source.monster_aura = id;
+        const life = player.life();
+        const pet_life = pet.life();
+        gi.tick_count = 49;
+        gi.tickAuras();
+        try std.testing.expectEqual(life, player.life());
+        gi.tick_count = 50;
+        gi.tickAuras();
+        try std.testing.expect(player.life() < life and pet.life() < pet_life);
+        try std.testing.expectEqual(2, player.last_attacker);
+        try std.testing.expectEqual(100, source.life());
+        try std.testing.expect(gi.rollBonuses(source)[0].amount > 0);
+    }
+    try std.testing.expect(player.get(.velocitypercent) < 0 and pet.get(.attackrate) < 0);
+    var bytes: [128]u8 = undefined;
+    var pw = sc.PacketWriter.init(&bytes);
+    gi.diffStates(&c, &ls, &pw, source);
+    gi.diffStates(&c, &ls, &pw, player);
+    try std.testing.expectEqualSlices(u8, &.{ 0xa7, 1, 2, 0, 0, 0, 43, 0xa7, 0, 1, 0, 0, 0, 44 }, pw.bytes());
+    gi.warpClient(&c, 3);
+    for ([_]u32{ 1, 3 }) |guid| {
+        const moved = dst.units.getPtr(guid).?;
+        try std.testing.expectEqual(0, moved.get(.velocitypercent));
+        try std.testing.expectEqual(0, moved.get(.attackrate));
+        try std.testing.expect(!ls.aura_debuffs.contains(guid));
+    }
+}
+
+test "Paladin aura weapon bonuses follow the selected skill and are never saved" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 5, 5, 200));
+    const u = ls.units.getPtr(1).?;
+    for ([_]u16{ 102, 114, 118, 122 }) |id| c.learned.?.set(id, 1);
+    gi.adjustPassives(u, c.learned.?, 1);
+    try std.testing.expectEqual(0, u.get(.damagepercent));
+    try std.testing.expectEqual(0, u.get(.firemindam));
+    try std.testing.expectEqual(0, u.get(.coldmindam));
+    try std.testing.expectEqual(0, u.get(.lightmindam));
+    for ([_]u16{ 102, 114, 118, 122, 0 }) |id| {
+        c.active_aura = id;
+        gi.tickAuras();
+        gi.tickBuffs();
+        try std.testing.expectEqual(@as(i32, if (id == 102) 6 else 0), u.get(.firemindam));
+        try std.testing.expectEqual(@as(i32, if (id == 114) 10 else 0), u.get(.coldmindam));
+        try std.testing.expectEqual(@as(i32, if (id == 118) 1 else 0), u.get(.lightmindam));
+        try std.testing.expectEqual(@as(i32, if (id == 122) 50 else 0), u.get(.damagepercent));
+        try std.testing.expectEqual(@as(i32, if (id == 122) 14 else 0), u.get(.attackrate));
+        const base = gi.withoutEquipment(&c, u);
+        try std.testing.expectEqual(0, base.get(.damagepercent));
+        try std.testing.expectEqual(0, base.get(.firemindam));
+    }
 }

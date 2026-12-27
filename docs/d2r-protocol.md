@@ -907,6 +907,30 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Aura Enchanted in v0.18.110
+
+[Monster auras](https://www.theamazonbasin.com/wiki/index.php/Aura_Enchanted)
+use MonUMod 30. The game seed and unit ID select a skill without advancing
+loot or combat rolls. Divide monster level by six for Might or Holy Fire,
+five for Blessed Aim, seven for Holy Freeze and eight for Fanaticism,
+Conviction or Holy Shock. Round down with a minimum rank of one.
+Holy Shock requires monster level 20. Uber Mephisto uses rank 20 Conviction.
+The Lord De Seis override applies to a Unique class 312 spawn in area 108.
+This change does not add missing seal encounters.
+
+Nearby monsters receive attack, damage or speed bonuses. Conviction
+and Holy Freeze affect players and companions. Elemental pulses use
+Skills perdelay and aurarangecalc, with resistance and shield handling.
+The linear falloff from double damage within two subtiles to base damage
+at the edge is an estimate. Pulse timing follows the world clock.
+The strongest active copy of a stat bonus wins. A departing source
+stops refreshing its bonus and a weaker source can take over.
+Paladin elemental weapon bonuses now follow the selected aura.
+
+Gateway tests cover 0xA7 and 0xA9 transitions and Uber Mephisto's
+Conviction on both source and target. Exact retail random selection,
+pulse phase, animation and sound playback remain unverified.
+
 ### Unique volleys and escapes in v0.18.109
 
 [Multiple Shots](https://theamazonbasin.com/wiki/index.php/Multiple_Shots)
@@ -956,7 +980,7 @@ when they differ from the gateway defaults of 100 or the last value
 sent to that viewer. The gateway widens the stat ID to 16 bits.
 Chill expiry restores the effective rates before subsequent walks.
 
-The pool excludes Aura Enchanted, Teleportation and Multiple Shots.
+Versions 0.18.109 and 0.18.110 add Multiple Shots, Teleportation and Aura Enchanted.
 Elemental death effects, lightning retaliation, spell-specific bonus
 handling, elite name flags and exact retail roll order remain open.
 The packet tests verify rates and state changes, not rendering.
