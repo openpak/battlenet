@@ -274,6 +274,7 @@ pub const WeaponFlight = struct {
     ghostly_cold: i32 = 0,
     bonuses: [5]MonsterBonus = @splat(.{}),
     duration: i32 = 0,
+    // Signed displacement from the current cell center, in 1/65536 cells.
     frac_x: i32 = 0,
     frac_y: i32 = 0,
 };
@@ -300,6 +301,10 @@ pub const Missile = struct {
     y: i32 = 0,
     vx: i32 = 0,
     vy: i32 = 0,
+    // Preserve the fraction discarded by the integer velocity used for
+    // knockback and non-flight missiles. One velocity unit is 1/16 cell.
+    residual_x: i32 = 0,
+    residual_y: i32 = 0,
     vel: i32 = 0,
     /// Speed ramp: `vel` climbs by `accel` each tick toward `max_vel` (0 => constant velocity).
     max_vel: i32 = 0,
@@ -343,10 +348,14 @@ pub const Missile = struct {
         const dx = tx - self.x;
         const dy = ty - self.y;
         if (dx == 0 and dy == 0) return;
-        const len = std.math.sqrt(@as(f64, @floatFromInt(dx * dx + dy * dy)));
-        const fv: f64 = @floatFromInt(@max(1, self.vel));
-        self.vx = @intFromFloat(@round(@as(f64, @floatFromInt(dx)) / len * fv));
-        self.vy = @intFromFloat(@round(@as(f64, @floatFromInt(dy)) / len * fv));
+        const x: f64 = @floatFromInt(dx);
+        const y: f64 = @floatFromInt(dy);
+        const speed: f64 = @floatFromInt(@max(1, self.vel));
+        const scale = speed / std.math.sqrt(x * x + y * y);
+        self.vx = @intFromFloat(@round(x * scale));
+        self.vy = @intFromFloat(@round(y * scale));
+        self.residual_x = @as(i32, @intFromFloat(@round(x * scale * 4096))) - self.vx * 4096;
+        self.residual_y = @as(i32, @intFromFloat(@round(y * scale * 4096))) - self.vy * 4096;
     }
 
     /// MISSILE_InitMissileUnit @0x4cd0a0 / MISSILE_CreateFromUnitWithOffset @0x4cdc30:
@@ -354,23 +363,12 @@ pub const Missile = struct {
     /// (target on the caster) defaults to +X so the missile is still well-formed.
     pub fn create(data: MissileData, owner_id: u32, sx: i32, sy: i32, tx: i32, ty: i32, dmg_min: i32, dmg_max: i32) Missile {
         const vel = @max(1, data.vel);
-        var vx: i32 = vel;
-        var vy: i32 = 0;
-        const dx = tx - sx;
-        const dy = ty - sy;
-        if (dx != 0 or dy != 0) {
-            const len = std.math.sqrt(@as(f64, @floatFromInt(dx * dx + dy * dy)));
-            const fv: f64 = @floatFromInt(vel);
-            vx = @intFromFloat(@round(@as(f64, @floatFromInt(dx)) / len * fv));
-            vy = @intFromFloat(@round(@as(f64, @floatFromInt(dy)) / len * fv));
-        }
-        return .{
+        var result = Missile{
             .id = data.id,
             .owner_id = owner_id,
             .x = sx,
             .y = sy,
-            .vx = vx,
-            .vy = vy,
+            .vx = vel,
             .vel = vel,
             .max_vel = data.max_vel,
             .accel = data.accel,
@@ -385,6 +383,8 @@ pub const Missile = struct {
             .dmg_min = dmg_min,
             .dmg_max = dmg_max,
         };
+        result.reaim(tx, ty);
+        return result;
     }
 
     pub fn launch(data: MissileData, shooter: *const Unit, target: *const Unit, flight: WeaponFlight) Missile {
@@ -400,6 +400,18 @@ pub const Missile = struct {
         return m;
     }
 
+    // Round the accumulated position once per frame. A point exactly
+    // halfway between centers stays in the cell it came from.
+    fn flightStep(fraction: *i32, velocity: i32, residual: i32, diagonal: bool) i32 {
+        const pos = fraction.* + velocity * 4096 + residual;
+        // Axial paths have no angular error. Keep their whole-cell
+        // travel cadence, including the final burst point of Frozen Orb.
+        const bias: i32 = if (diagonal) @as(i32, std.math.sign(pos)) * 32767 else 0;
+        const cells = @divTrunc(pos + bias, 65536);
+        fraction.* = pos - cells * 65536;
+        return cells;
+    }
+
     // Model 16 velocity units per subtile. Sample every crossed cell,
     // stopping at the first obstruction or unit in travel order.
     fn advanceFlight(self: *Missile, ctx: anytype) bool {
@@ -407,12 +419,9 @@ pub const Missile = struct {
         if (@hasDecl(@TypeOf(ctx), "emit") and f.pattern != .ordinary) ctx.emit(self);
         const inactive = f.inactive_frames > 0;
         if (inactive) f.inactive_frames -= 1;
-        f.frac_x += self.vx;
-        f.frac_y += self.vy;
-        const dx = @divTrunc(f.frac_x, 16);
-        const dy = @divTrunc(f.frac_y, 16);
-        f.frac_x -= dx * 16;
-        f.frac_y -= dy * 16;
+        const diagonal = (self.vx != 0 or self.residual_x != 0) and (self.vy != 0 or self.residual_y != 0);
+        const dx = flightStep(&f.frac_x, self.vx, self.residual_x, diagonal);
+        const dy = flightStep(&f.frac_y, self.vy, self.residual_y, diagonal);
         const steps: i32 = @intCast(@max(@abs(dx), @abs(dy)));
         const sx = self.x;
         const sy = self.y;
@@ -896,4 +905,90 @@ test "step travels and eventually expires; canHit respects owner + radius" {
     while (!m.expired() and ticks < 100) : (ticks += 1) m.step();
     try testing.expect(m.expired());
     try testing.expect(m.x > 0);
+}
+
+test "aimed flight reaches stationary targets across all octants and respects cover" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const Trace = struct {
+        victim: *Unit,
+        hit: *bool,
+        wall: bool = false,
+
+        fn blockedAt(self: @This(), x: i32, _: i32) bool {
+            return self.wall and x == 5;
+        }
+
+        fn target(self: @This(), m: *const Missile) ?*Unit {
+            return if (m.canHit(self.victim)) self.victim else null;
+        }
+
+        fn applyHit(self: @This(), _: *const Missile, _: *Unit) void {
+            self.hit.* = true;
+        }
+    };
+    var tables = try Missiles.load(testing.allocator);
+    defer tables.deinit();
+    var shooter = Unit.init(.monster);
+    shooter.unit_id = 1;
+    var victim = Unit.init(.player);
+    victim.unit_id = 2;
+    victim.setLife(100);
+    var hit = false;
+    var trace = Trace{ .victim = &victim, .hit = &hit };
+    var misses: usize = 0;
+    var monsters = try @import("montable.zig").Tables.load(testing.allocator);
+    defer monsters.deinit();
+    var seen = std.StaticBitSet(65536).empty;
+    var attempts: usize = 0;
+    for (monsters.mon) |*row| {
+        const name = std.mem.sliceTo(&row.projectile, 0);
+        if (name.len == 0) continue;
+        const data = tables.byName(name) orelse return error.UnknownProjectile;
+        if (data.vel <= 0 or data.collide_type == 0 or seen.isSet(data.id)) continue;
+        seen.set(data.id);
+        const reach = @min(24, @divTrunc(data.vel * data.range, 16) + @max(1, data.size));
+        var x = -reach;
+        while (x <= reach) : (x += 1) {
+            var y = -reach;
+            while (y <= reach) : (y += 1) {
+                const d2 = x * x + y * y;
+                if (d2 < 9 or d2 > reach * reach) continue;
+                victim.x = x;
+                victim.y = y;
+                hit = false;
+                var m = Missile.launch(data, &shooter, &victim, .{});
+                while (m.advanceFlight(trace)) {}
+                attempts += 1;
+                if (!hit) misses += 1;
+            }
+        }
+    }
+    // Coverage floor for the 1.0.35.0 MonStats and Missiles tables.
+    try testing.expect(seen.count() >= 74);
+    try testing.expect(attempts >= 116176);
+    try testing.expectEqual(0, misses);
+    trace.wall = true;
+    hit = false;
+    victim.x = 19;
+    victim.y = 8;
+    var m = Missile.launch(tables.byName("bighead1").?, &shooter, &victim, .{});
+    while (m.advanceFlight(trace)) {}
+    try testing.expectEqual(5, m.x);
+    try testing.expect(!hit);
+
+    // Ordinary shots keep their launch direction when the target moves.
+    trace.wall = false;
+    m = Missile.launch(tables.byName("bighead1").?, &shooter, &victim, .{});
+    victim.y = -8;
+    var frames: usize = 1;
+    while (m.advanceFlight(trace)) frames += 1;
+    try testing.expectEqual(40, frames);
+    try testing.expect(!hit);
+
+    // Re-aiming at launch must also replace the fractional direction.
+    m = Missile.launch(tables.byName("bighead1").?, &shooter, &victim, .{});
+    victim.y = 8;
+    m.reaim(victim.x, victim.y);
+    while (m.advanceFlight(trace)) {}
+    try testing.expect(hit);
 }

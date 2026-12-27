@@ -2089,6 +2089,21 @@ the original deadline to fire again. A rejected ranged action does
 not start a new attack interval.
 A monster that cannot launch must close to melee range to land a blow.
 
+Aimed flights retain 16 fractional bits per subtile. Launch and re-aim
+keep the fractional part of each velocity component so shallow and
+diagonal shots do not accumulate a full cell of drift. Diagonal flight checks
+the crossed cells up to the nearest cell center, keeping the previous
+cell on a tie. Axial flight keeps its whole-cell timing. Wall checks
+still precede unit collision. Normal shots
+do not track moving targets. Collision alone does not guarantee damage.
+
+The 1.0.35.0 flight regression uses 74 distinct moving, colliding basic
+projectiles from MonStats. It covers 116,176 stationary target positions
+across all octants from three subtiles through the attack limit. Separate
+checks cover wall interception, target movement, expiry and re-aiming.
+This checks simulated flight geometry, not client rendering or exact
+retail impact frames.
+
 Normal shots and Amazon bow attacks check the active weapon and aqv or
 cqv before charging mana. Magic Arrow needs no quiver. Multiple Shot and
 Strafe each spend one round per volley. The server sends 0x9D updates
