@@ -2020,6 +2020,37 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Death penalties and recovery in v0.18.87
+
+On the first dead frame outside town, apply the
+[online character death rules](https://classic.battle.net/Diablo2exp/basics/characters.shtml)
+to a regular character. Debit min(level, 20)% of carried and personal
+bank gold, taking carried gold first. Exclude shared balances. Hold any
+remaining carried gold for publication at the death location.
+
+Event 8 carries total XP and a pending gold token (zero for no pile).
+The gateway checkpoints inventory and progression together, sends
+the current XP as stat 13 and acknowledges a saved pile via opcode
+0x12 with game, connection and token as little-endian u32 values.
+A token can publish only once. Unconfirmed tokens repeat every 25
+frames. The private pile remains session-local. A disconnect before
+publication can still forfeit the gold. Up to 16 simultaneous outstanding
+piles are retained. At capacity, leave the excess on the character.
+
+Use the current level interval in Experience.txt for Nightmare (5%)
+and Hell (10%). Never subtract earned levels. Level 99 has no further
+interval. Expansion characters can recover 75% of each actual loss
+rounded down, including on an unequipped character. Keep up to 16 sites
+per session. Only the original geared body restores equipment. Each
+site requires proximity and line of sight. A refund runs the normal
+level-up path. Leaving the game forfeits unclaimed refunds. Hardcore
+continues to use the permanent death path. PvP is outside this handling.
+
+TestDeathCosts uses monster attacks and verifies the dead snapshot,
+failed save, withheld drop, retry, duplicate rejection, return to town,
+same-game recovery and reload. The engine suite also checks level 98
+and 99, the gold percentage cap, shared storage and repeated deaths.
+
 ### Party gold in v0.18.86
 
 For a successful pickup, divide the pile among party members with player

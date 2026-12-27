@@ -47,6 +47,7 @@ const (
 	engOpParty        = 0x0F
 	engOpStageDrop    = 0x10
 	engOpPublishDrop  = 0x11
+	engOpDeathGold    = 0x12
 
 	engRepGameCreated  = 0x81
 	engRepOK           = 0x82
@@ -66,6 +67,7 @@ const (
 	engEventQuest       = 5
 	engEventStage       = 6
 	engEventPickup      = 7
+	engEventDeathChange = 8
 )
 
 type engineRoom struct {

@@ -358,6 +358,12 @@ func (p *gsPlayer) enterTown() {
 }
 
 func (p *gsPlayer) checkpointInventory() {
+	p.checkpointEvent(nil)
+}
+
+// A death pile stays private until both carried and stashed gold are
+// durable. The engine repeats an unacknowledged pile ID once a second.
+func (p *gsPlayer) checkpointEvent(death *engineEvent) {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.retired {
@@ -368,7 +374,16 @@ func (p *gsPlayer) checkpointInventory() {
 		return
 	}
 	p.applySnapshot(snap)
-	p.saveInventory(snap, items, merc, 0, nil)
+	if death != nil {
+		p.send(buildStatU32(statExperience, snap.XP))
+	}
+	saved := p.saveInventory(snap, items, merc, 0, nil)
+	if saved && death != nil && death.Arg2 != 0 {
+		raw := binary.LittleEndian.AppendUint32(nil, death.Arg2)
+		if _, ok := d2Engine.dropCommand(engOpDeathGold, p.world.gameID, p.connID, raw); !ok {
+			log.Printf("D2GS: death pile not published game=%d connection=%d", p.world.gameID, p.connID)
+		}
+	}
 }
 
 // leave removes the player, persists its character snapshot to Postgres, tells
@@ -1362,6 +1377,10 @@ func dispatchEngineS2C(msg engineS2C) {
 func dispatchEngineEvent(ev engineEvent) {
 	p := lookupWorldPlayer(ev.GameID, ev.ConnID)
 	if p == nil {
+		return
+	}
+	if ev.Kind == engEventDeathChange {
+		p.checkpointEvent(&ev)
 		return
 	}
 	if ev.Kind == engEventPickup {

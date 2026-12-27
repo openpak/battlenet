@@ -174,6 +174,24 @@ const Storm = struct {
     requires_gear: bool,
 };
 
+const RecoveryBody = struct {
+    id: u32 = 0,
+    level: u16 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    refund: u32 = 0,
+    visible: bool = false,
+};
+
+const DeathGold = struct {
+    id: u32 = 0,
+    level: u16 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    amount: i32 = 0,
+    retry: u64 = 0,
+};
+
 /// A connected client. Carries its current level id, its player unit GUID, cached position,
 /// per-hand active skills, the visibility sets it currently knows (units/items/missiles/
 /// warps, each a separate diff space), its persisted identity + quest state, and an owned
@@ -254,10 +272,11 @@ pub const Client = struct {
     hardcore: bool = false,
     ladder: bool = false,
     corpse_id: u32 = 0,
-    corpse_level: u16 = 0,
-    corpse_x: i32 = 0,
-    corpse_y: i32 = 0,
-    corpse_visible: bool = false,
+    bodies: [16]RecoveryBody = @splat(.{}),
+    death_gold: [16]DeathGold = @splat(.{}),
+    experience: u32 = 0,
+    death_changed: bool = false,
+    refunded: bool = false,
     mana_fraction: i64 = 0,
     next_cast: [sim.skill.MAX_SKILLS]u64 = @splat(0),
     sequence: ?StrikeSequence = null,
@@ -1321,6 +1340,7 @@ pub const GameInstance = struct {
                 if (!c.death_triggered) {
                     c.death_triggered = true;
                     self.trigger(zone, player, zone.units.getPtr(player.last_attacker) orelse player, .death, 0);
+                    if (!c.hardcore and c.learned != null and !isTownLevelId(c.level_id)) self.playerDeath(c, player);
                 }
                 zone.cure(c.player_guid);
                 c.tickRemedies(player);
@@ -1329,19 +1349,6 @@ pub const GameInstance = struct {
                 c.pickup_target = 0;
                 c.sequence = null;
                 c.charges = @splat(.{});
-                if (!c.hardcore and c.learned != null and c.corpse_id == 0 and c.equipped.count() > 0 and !isTownLevelId(c.level_id)) {
-                    c.corpse_id = self.allocGuid();
-                    c.corpse_level = c.level_id;
-                    c.corpse_x = player.x;
-                    c.corpse_y = player.y;
-                    var gear = c.equipped.iterator();
-                    while (gear.next()) |eq| {
-                        if (eq.key_ptr.* <= 10) self.applyItemMods(player, eq.value_ptr, false);
-                        self.emitOwnedItem(c, 0x08, eq.value_ptr, 1, eq.key_ptr.*, 0);
-                    }
-                    self.refreshEquipmentSkills(c, player);
-                    player.setLife(0);
-                }
                 continue;
             }
             c.death_triggered = false;
@@ -1361,7 +1368,19 @@ pub const GameInstance = struct {
                 if (self.tick_count < c.pickup_until) self.pickUpAndNotify(c, zone, target, PICKUP_RANGE);
                 if (c.pickup_target == 0) _ = zone.targets.remove(c.player_guid);
             }
-            if (c.corpse_id != 0 and c.corpse_level == c.level_id and @abs(player.x - c.corpse_x) <= 4 and @abs(player.y - c.corpse_y) <= 4 and zone.hasLineOfSight(player.x, player.y, c.corpse_x, c.corpse_y)) self.recoverGear(c, player);
+            for (&c.bodies) |*body| {
+                if (body.id == 0 or body.level != c.level_id or @abs(player.x - body.x) > 4 or @abs(player.y - body.y) > 4 or !zone.hasLineOfSight(player.x, player.y, body.x, body.y)) continue;
+                if (body.id == c.corpse_id) self.recoverGear(c, player);
+                if (body.refund != 0) {
+                    c.experience = @min(online.threshold(98), c.experience +| body.refund);
+                    c.refunded = true;
+                }
+                if (body.visible) {
+                    var buf: [6]u8 = undefined;
+                    self.queueToClient(c, (sc.RemoveObject{ .unit_type = 0, .guid = body.id }).encode(&buf));
+                }
+                body.* = .{};
+            }
         }
         self.drainTriggers();
         self.updateClients(writeFn); //     UpdateClients            @0x52d440
@@ -1377,19 +1396,74 @@ pub const GameInstance = struct {
         self.freeUnusedItems(); //          FreeUnusedItems (self-gates ~1500f) @0x52d310
     }
 
+    fn playerDeath(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        const level = std.math.clamp(player.get(.level), 1, 99);
+        const carried: u32 = @intCast(@max(0, player.get(.gold)));
+        const rate: u64 = @intCast(@min(20, level));
+        const cost: u32 = @intCast((@as(u64, carried) + c.stash_gold) * rate / 100);
+        const remaining = carried -| cost;
+        if (cost > carried) self.setBank(c, c.stash_gold - (cost - carried));
+        if (carried > 0) {
+            // A pile cannot be claimed until the gateway commits the debit.
+            var retained: u32 = remaining;
+            if (remaining > 0) {
+                for (&c.death_gold) |*pile| {
+                    if (pile.id != 0) continue;
+                    pile.* = .{ .id = self.allocGuid(), .level = c.level_id, .x = player.x, .y = player.y, .amount = @intCast(remaining) };
+                    retained = 0;
+                    break;
+                }
+            }
+            self.setGold(c, player, @intCast(retained));
+        }
+        var loss: u32 = 0;
+        if (self.difficulty != .normal and level < 99) {
+            const floor = if (level == 1) 0 else online.threshold(level - 1);
+            const interval = online.threshold(level) -| floor;
+            const penalty = if (@backingInt(self.difficulty) == 1) interval / 20 else interval / 10;
+            loss = @min(c.experience -| floor, penalty);
+            c.experience -= loss;
+        }
+        c.death_changed = loss != 0 or carried != 0 or cost != 0;
+        const gear = c.corpse_id == 0 and c.equipped.count() > 0;
+        const refund = if (c.expansion) loss * 3 / 4 else 0;
+        if (!gear and refund == 0) return;
+        for (&c.bodies) |*body| {
+            if (body.id != 0) continue;
+            body.* = .{ .id = self.allocGuid(), .level = c.level_id, .x = player.x, .y = player.y, .refund = refund };
+            if (!gear) return;
+            c.corpse_id = body.id;
+            var equipped = c.equipped.iterator();
+            while (equipped.next()) |eq| {
+                if (eq.key_ptr.* <= 10) self.applyItemMods(player, eq.value_ptr, false);
+                self.emitOwnedItem(c, 0x08, eq.value_ptr, 1, eq.key_ptr.*, 0);
+            }
+            self.refreshEquipmentSkills(c, player);
+            player.setLife(0);
+            return;
+        }
+    }
+
+    pub fn publishDeathGold(self: *GameInstance, c: *Client, id: u32) bool {
+        if (id == 0) return false;
+        for (&c.death_gold) |*pile| {
+            if (pile.id != id) continue;
+            const ls = self.levels.get(pile.level) orelse return false;
+            ls.ground_items.ensureUnusedCapacity(self.gpa, 1) catch return false;
+            self.spawnGold(ls, pile.x, pile.y, pile.amount);
+            pile.* = .{};
+            return true;
+        }
+        return false;
+    }
+
     fn recoverGear(self: *GameInstance, c: *Client, player: *sim.Unit) void {
         var gear = c.equipped.iterator();
         while (gear.next()) |eq| {
             if (eq.key_ptr.* <= 10) self.applyItemMods(player, eq.value_ptr, true);
             self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
         }
-        if (c.corpse_visible) {
-            var buf: [6]u8 = undefined;
-            self.queueToClient(c, (sc.RemoveObject{ .unit_type = 0, .guid = c.corpse_id }).encode(&buf));
-        }
-        c.corpse_visible = false;
         c.corpse_id = 0;
-        c.corpse_level = 0;
         self.refreshEquipmentSkills(c, player);
     }
 
@@ -1555,8 +1629,10 @@ pub const GameInstance = struct {
         var lit = self.levels.iterator();
         while (lit.next()) |e| {
             const ls = e.value_ptr.*;
-            const occupied = for (self.clients.items) |c| {
-                if (c.level_id == ls.level_id or c.corpse_level == ls.level_id or (c.tp_field_guid != 0 and (c.tp_field_level == ls.level_id or c.tp_town_level == ls.level_id))) break true;
+            const occupied = active: for (self.clients.items) |c| {
+                for (c.bodies) |body| if (body.level == ls.level_id) break :active true;
+                for (c.death_gold) |pile| if (pile.level == ls.level_id) break :active true;
+                if (c.level_id == ls.level_id or (c.tp_field_guid != 0 and (c.tp_field_level == ls.level_id or c.tp_town_level == ls.level_id))) break true;
             } else false;
             // Do not discard loot or a return portal while another level is active.
             if (occupied or ls.cube_portal or ls.ground_items.items.len != 0) {
@@ -1854,7 +1930,7 @@ pub const GameInstance = struct {
             for (c.cube.items) |*si| self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 4);
             for (c.belt.items) |*si| self.emitOwnedItemPage(c, 0x0e, si, 2, si.x, 0, 0);
             c.light_phase = 255;
-            c.corpse_visible = false;
+            for (&c.bodies) |*body| body.visible = false;
             var eq_it = c.equipped.iterator();
             while (eq_it.next()) |eq| {
                 if (c.corpse_id != 0) break;
@@ -1881,19 +1957,20 @@ pub const GameInstance = struct {
                 c.light_phase = state;
             }
         }
-        if (c.corpse_id != 0 and c.corpse_level == c.level_id and !c.corpse_visible and inRange(px, py, c.corpse_x, c.corpse_y)) {
+        for (&c.bodies) |*site| {
+            if (site.id == 0 or site.level != c.level_id or site.visible or !inRange(px, py, site.x, site.y)) continue;
             if (ls.units.getPtr(c.player_guid)) |p| {
                 if (p.isAlive()) {
-                    var body = sc.CreatePlayer{ .guid = c.corpse_id, .class_id = @intCast(std.math.clamp(p.class_id, 0, 6)), .x = clampU16(c.corpse_x), .y = clampU16(c.corpse_y) };
+                    var body = sc.CreatePlayer{ .guid = site.id, .class_id = @intCast(std.math.clamp(p.class_id, 0, 6)), .x = clampU16(site.x), .y = clampU16(site.y) };
                     body.setName(c.charname());
                     pw.add(body);
                     var link: [10]u8 = @splat(0);
                     link[0] = 0x74;
                     link[1] = 1;
                     std.mem.writeInt(u32, link[2..6], c.player_guid, .little);
-                    std.mem.writeInt(u32, link[6..10], c.corpse_id, .little);
+                    std.mem.writeInt(u32, link[6..10], site.id, .little);
                     pw.appendBytes(&link);
-                    c.corpse_visible = true;
+                    site.visible = true;
                 }
             }
         }
@@ -17544,4 +17621,38 @@ test "hireling weapon and casting rates, delayed Jab, and Charged Bolt ownership
     try std.testing.expectEqual(enemyLife, foe.life());
     try std.testing.expect(owner.life() < 200);
     try std.testing.expectEqual(3, owner.last_attacker);
+}
+
+test "death losses use the current level interval and personal wealth only" {
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .hell);
+    defer gi.deinit();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .expansion = true };
+    defer c.pending.deinit(gpa);
+    var u = testPlayer(1, 30, 40, 100);
+    u.set(.level, 98);
+    u.set(.gold, 100000);
+    c.stash_gold = 900000;
+    c.shared_gold[0] = 2500000;
+    c.experience = 3500000000;
+    gi.playerDeath(&c, &u);
+    const loss = (online.threshold(98) - online.threshold(97)) / 10;
+    try std.testing.expectEqual(3500000000 - loss, c.experience);
+    try std.testing.expectEqual(loss * 3 / 4, c.bodies[0].refund);
+    try std.testing.expectEqual(800000, c.stash_gold);
+    try std.testing.expectEqual(2500000, c.shared_gold[0]);
+    try std.testing.expectEqual(0, u.get(.gold));
+    try std.testing.expectEqual(0, c.death_gold[0].id);
+    u.x = 50;
+    gi.playerDeath(&c, &u);
+    try std.testing.expectEqual(3500000000 - 2 * loss, c.experience);
+    try std.testing.expectEqual(30, c.bodies[0].x);
+    try std.testing.expectEqual(50, c.bodies[1].x);
+    try std.testing.expect(c.bodies[1].id != c.bodies[0].id);
+    u.set(.level, 99);
+    c.experience = online.threshold(98);
+    gi.playerDeath(&c, &u);
+    try std.testing.expectEqual(online.threshold(98), c.experience);
+    try std.testing.expectEqual(0, c.bodies[2].id);
 }

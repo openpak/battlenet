@@ -29,6 +29,7 @@
 //!
 //!   0x10 STAGE_DROP    : game and client, validated drop command (0x17, 0x47, 0x5E)
 //!   0x11 PUBLISH_DROP  : game and client. Both return OK with both IDs and a status byte.
+//!   0x12 DEATH_GOLD   : game, client and u32 pending death pile ID. Same reply as PUBLISH_DROP.
 //! Responses / Events (d2engine -> Go):
 //!   0x81 GAME_CREATED  : u32 game_id, u8 ok
 //!   0x82 OK            : u32 game_id
@@ -92,6 +93,7 @@ const OP_QUERY_STATE: u8 = 0x0E;
 const OP_PARTY: u8 = 0x0F;
 const OP_STAGE_DROP: u8 = 0x10;
 const OP_PUBLISH_DROP: u8 = 0x11;
+const OP_DEATH_GOLD: u8 = 0x12;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
@@ -109,6 +111,7 @@ const EVENT_BOSS_KILL: u8 = 2;
 const EVENT_LEVEL_UP: u8 = 3;
 const EVENT_ACT_CLEAR: u8 = 4;
 const EVENT_PICKUP: u8 = 7;
+const EVENT_DEATH_CHANGE: u8 = 8;
 
 fn logErr(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
@@ -243,7 +246,6 @@ const HostedClient = struct {
     conn_id: u32,
     client: *gs.Client,
     party: u16 = 0xffff,
-    xp: u32 = 0,
     gold: u32 = 0,
     stat_pts: u16 = 0,
     skill_pts: u16 = 0,
@@ -315,6 +317,19 @@ fn tickHosted(hg: *HostedGame) void {
     var clients = hg.clients.valueIterator();
     while (clients.next()) |hc| {
         const c = hc.client;
+        if (c.refunded) {
+            if (hg.gi.levels.get(c.level_id)) |ls| checkLevelUp(hg, hc, ls);
+        }
+        var sent = false;
+        for (&c.death_gold) |*pile| {
+            if (pile.id == 0 or pile.retry > hg.gi.tick_count) continue;
+            emitEvent(hg.game_id, hc.conn_id, EVENT_DEATH_CHANGE, c.experience, pile.id);
+            pile.retry = hg.gi.tick_count + 25;
+            sent = true;
+        }
+        if (!sent and (c.death_changed or c.refunded)) emitEvent(hg.game_id, hc.conn_id, EVENT_DEATH_CHANGE, c.experience, 0);
+        c.death_changed = false;
+        c.refunded = false;
         if (c.pickup_completed) {
             c.pickup_completed = false;
             emitEvent(hg.game_id, hc.conn_id, EVENT_PICKUP, 0, 0);
@@ -381,15 +396,15 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
         const summit = level_id == 120 and unique and class_id >= 540 and class_id <= 542;
         if (summit) {
             if (hc.client.quests.isDone(39)) continue;
-            const bonus = gs.online.summitBonus(@backingInt(hg.gi.difficulty), player.get(.level), hc.xp) orelse continue;
-            hc.xp +|= bonus;
+            const bonus = gs.online.summitBonus(@backingInt(hg.gi.difficulty), player.get(.level), hc.client.experience) orelse continue;
+            hc.client.experience +|= bonus;
             completeQuest(hg, hc, 39);
         } else {
             if (hc == source) hg.gi.hireKillCredit(hc.client, ls, player.get(.level), attacker, mlvl, base);
             const xp_gain = gs.online.scaleReward(base * weight / weights, player.get(.item_addexperience));
-            hc.xp +|= xp_gain;
+            hc.client.experience = @min(gs.online.threshold(98), hc.client.experience +| xp_gain);
         }
-        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.xp);
+        emitEvent(hg.game_id, hc.conn_id, EVENT_MONSTER_KILL, @bitCast(class_id), hc.client.experience);
         const client = hc.client;
         if (level_id == 107 and class_id == 409) {
             client.advance(27, 1);
@@ -429,31 +444,34 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             emitEvent(hg.game_id, hc.conn_id, EVENT_BOSS_KILL, @bitCast(class_id), act_num);
             emitEvent(hg.game_id, hc.conn_id, EVENT_ACT_CLEAR, act_num, @backingInt(hg.gi.difficulty));
         }
-        // Award XP and check for level up.
-        if (ls.units.getPtr(hc.client.player_guid)) |u| {
-            var cur_lvl = u.get(.level);
-            while (cur_lvl < 99 and hc.xp >= gs.online.threshold(cur_lvl)) {
-                cur_lvl += 1;
-                u.set(.level, cur_lvl);
-                hg.gi.refreshEquipmentSkills(hc.client, u);
-                hg.gi.levelTrigger(ls, u);
-                hc.stat_pts +|= 5;
-                hc.skill_pts +|= 1;
-                const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));
-                const old = d2game.derive.derive(class, cur_lvl - 1, u.get(.vitality), u.get(.energy));
-                const next = d2game.derive.derive(class, cur_lvl, u.get(.vitality), u.get(.energy));
-                const new_maxhp = u.get(.maxhp) + next.max_life - old.max_life;
-                const new_maxmana = u.get(.maxmana) + next.max_mana - old.max_mana;
-                u.set(.maxhp, new_maxhp);
-                u.setLife(new_maxhp);
-                u.set(.maxmana, new_maxmana);
-                u.set(.mana, new_maxmana);
-                hc.maxstamina += @intCast(@max(0, next.max_stamina - old.max_stamina));
-                u.set(.maxstamina, @intCast(hc.maxstamina));
-                u.set(.stamina, @intCast(hc.maxstamina));
-                hc.stamina = hc.maxstamina;
-                emitEvent(hg.game_id, hc.conn_id, EVENT_LEVEL_UP, @intCast(cur_lvl), hc.xp);
-            }
+        checkLevelUp(hg, hc, ls);
+    }
+}
+
+fn checkLevelUp(hg: *HostedGame, hc: *HostedClient, ls: *d2game.LevelState) void {
+    if (ls.units.getPtr(hc.client.player_guid)) |u| {
+        var cur_lvl = u.get(.level);
+        while (cur_lvl < 99 and hc.client.experience >= gs.online.threshold(cur_lvl)) {
+            cur_lvl += 1;
+            u.set(.level, cur_lvl);
+            hg.gi.refreshEquipmentSkills(hc.client, u);
+            hg.gi.levelTrigger(ls, u);
+            hc.stat_pts +|= 5;
+            hc.skill_pts +|= 1;
+            const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));
+            const old = d2game.derive.derive(class, cur_lvl - 1, u.get(.vitality), u.get(.energy));
+            const next = d2game.derive.derive(class, cur_lvl, u.get(.vitality), u.get(.energy));
+            const new_maxhp = u.get(.maxhp) + next.max_life - old.max_life;
+            const new_maxmana = u.get(.maxmana) + next.max_mana - old.max_mana;
+            u.set(.maxhp, new_maxhp);
+            u.setLife(new_maxhp);
+            u.set(.maxmana, new_maxmana);
+            u.set(.mana, new_maxmana);
+            hc.maxstamina += @intCast(@max(0, next.max_stamina - old.max_stamina));
+            u.set(.maxstamina, @intCast(hc.maxstamina));
+            u.set(.stamina, @intCast(hc.maxstamina));
+            hc.stamina = hc.maxstamina;
+            emitEvent(hg.game_id, hc.conn_id, EVENT_LEVEL_UP, @intCast(cur_lvl), hc.client.experience);
         }
     }
 }
@@ -680,7 +698,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     std.mem.writeInt(u32, payload[33..37], hc.stamina, .little);
     std.mem.writeInt(u32, payload[37..41], hc.maxstamina, .little);
     std.mem.writeInt(u32, payload[41..45], gold, .little);
-    std.mem.writeInt(u32, payload[45..49], hc.xp, .little);
+    std.mem.writeInt(u32, payload[45..49], hc.client.experience, .little);
     std.mem.writeInt(u16, payload[49..51], hc.stat_pts, .little);
     std.mem.writeInt(u16, payload[51..53], hc.skill_pts, .little);
     payload[53] = levelToAct(hc.client.level_id);
@@ -882,10 +900,10 @@ pub fn main() !void {
                         hg.gi.adjustPassives(u, cl.learned.?, 1);
                     }
                 }
+                cl.experience = xp;
                 const hc = HostedClient{
                     .conn_id = conn_id,
                     .client = cl,
-                    .xp = xp,
                     .gold = gold,
                     .stat_pts = stat_pts,
                     .skill_pts = skill_pts,
@@ -951,13 +969,17 @@ pub fn main() !void {
                     }
                 }
             },
-            OP_STAGE_DROP, OP_PUBLISH_DROP => {
+            OP_STAGE_DROP, OP_PUBLISH_DROP, OP_DEATH_GOLD => {
                 var reply: [9]u8 = @splat(0);
                 defer writeFrame(REP_OK, &reply);
                 if (body.len < 8) continue;
                 @memcpy(reply[0..8], body[0..8]);
                 const hg = games.get(std.mem.readInt(u32, body[0..4], .little)) orelse continue;
                 const hc = hg.clients.getPtr(std.mem.readInt(u32, body[4..8], .little)) orelse continue;
+                if (op == OP_DEATH_GOLD) {
+                    if (body.len == 12 and hg.gi.publishDeathGold(hc.client, std.mem.readInt(u32, body[8..12], .little))) reply[8] = 1;
+                    continue;
+                }
                 if (op == OP_PUBLISH_DROP) {
                     const drop = hc.staged orelse continue;
                     const ls = hg.gi.levels.get(drop.level) orelse continue;
