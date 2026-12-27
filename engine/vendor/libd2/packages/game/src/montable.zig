@@ -69,6 +69,8 @@ pub const MonCombat = struct {
     /// MonStats.minion1 / minion2 resolved to class ids (-1 when the column is blank / unresolved).
     /// The summon AIs (spawners, nests) create these classes; the raise AIs use them too.
     minion: [2]i32 = .{ -1, -1 },
+    party_min: i32 = 0,
+    party_max: i32 = 0,
     /// MonStats.spawn resolved to a class id (-1 when blank) — the class a spawner emits (e.g. the
     /// SandMaggotQueen's larva), used when it summons via the spawn column rather than minion1/2.
     spawn: i32 = -1,
@@ -202,6 +204,8 @@ pub const Tables = struct {
                     .ai_name = try gpa.dupe(u8, mt.str(r, "AI")),
                     .ai_delay = triple(&mt, r, "aidel"),
                     .ai_params = ai_params,
+                    .party_min = @intCast(mt.int(r, "PartyMin")),
+                    .party_max = @intCast(mt.int(r, "PartyMax")),
                     .minion = .{
                         id_index.get(mt.str(r, "minion1")) orelse -1,
                         id_index.get(mt.str(r, "minion2")) orelse -1,

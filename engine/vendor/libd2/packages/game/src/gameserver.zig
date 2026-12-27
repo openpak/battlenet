@@ -893,6 +893,42 @@ pub const GameInstance = struct {
         return true;
     }
 
+    // Place companions only after all leaders have claimed their cells.
+    // A group roll is local to this spawn and never advances the room,
+    // combat or treasure stream. Companions do not roll packs themselves.
+    fn populatePack(self: *GameInstance, ls: *LevelState, spawn: drlg.Spawn, guid: u32, index: usize) void {
+        if (spawn.unique or spawn.preset or ls.level == null) return;
+        const leader = ls.units.getPtr(guid) orelse return;
+        if (!ls.ai.contains(guid)) return;
+        const x = leader.x;
+        const y = leader.y;
+        const stats = self.world.?.montbl.stat(spawn.class_id) orelse return;
+        const row = self.mon_combat.?.combat(spawn.class_id) orelse return;
+        var seed = sim.Seed.fromValue(self.seed +% (@as(u32, ls.level_id) << 16) +% @as(u32, @truncate(index)));
+        const single = stats.base_id == 19 or stats.base_id == 91;
+        const size = if (single) 1 else seed.rollRange(spawn.count, stats.max_grp + 1);
+        const party = if (row.minion[0] < 0) 0 else seed.rollRange(row.party_min, row.party_max + 1);
+        var i: i32 = 1;
+        while (i < size + party) : (i += 1) {
+            const cls = if (i < size) spawn.class_id else if (row.minion[1] >= 0) row.minion[seed.pick(2)] else row.minion[0];
+            const collision = self.world.?.monCollision(cls, false);
+            const search = struct {
+                ls: *LevelState,
+                x: i32,
+                y: i32,
+                mask: u16,
+
+                fn accept(ctx: @This(), px: i32, py: i32) bool {
+                    if (px == ctx.x and py == ctx.y) return false;
+                    return ctx.ls.passable(px, py, ctx.mask) and ctx.ls.hasLineOfSight(ctx.x, ctx.y, px, py);
+                }
+            };
+            const query = search{ .ls = ls, .x = x, .y = y, .mask = collision.path_mask | pf.Colbit.monster };
+            const at = @import("d2-world").ringSearch(query, x, y, 8, search.accept) orelse continue;
+            _ = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
+        }
+    }
+
     pub fn ensureLevel(self: *GameInstance, level_id: u16) !*LevelState {
         if (self.levels.get(level_id)) |ls| return ls;
 
@@ -915,7 +951,10 @@ pub const GameInstance = struct {
         };
         errdefer ls.deinit(self.gpa);
 
-        for (pop.spawns) |spawn| {
+        const leaders = try self.gpa.alloc(u32, pop.spawns.len);
+        defer self.gpa.free(leaders);
+        @memset(leaders, 0);
+        for (pop.spawns, leaders) |spawn, *leader| {
             if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue; // released by the fifth seal
             const guid = self.allocGuid();
@@ -939,10 +978,15 @@ pub const GameInstance = struct {
             if (self.aiScript(spawn.class_id) == .passive) {
                 try ls.npcs.put(self.gpa, guid, {});
             } else {
+                leader.* = guid;
                 try ls.ai.put(self.gpa, guid, .{});
                 ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
                 ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
             }
+        }
+
+        for (pop.spawns, leaders, 0..) |spawn, guid, index| {
+            if (guid != 0) self.populatePack(ls, spawn, guid, index);
         }
 
         // Instantiate outgoing warps at their exact DS1 UNIT_TILE preset tile when present,
@@ -7110,6 +7154,26 @@ pub const GameInstance = struct {
         }
     }
 
+    // A blocked unit still matters to a pursuing monster, but cannot
+    // monopolize the attention of a trap or be a second bolt target.
+    fn visibleEnemy(ls: *LevelState, m: *const sim.Unit, exclude: ?*const sim.Unit, max_d2: i64) ?*sim.Unit {
+        var units = ls.units.valueIterator();
+        var best: ?*sim.Unit = null;
+        var limit = max_d2;
+        while (units.next()) |candidate| {
+            if (candidate == exclude or !sim.select.isEnemyOfCaster(m, candidate)) continue;
+            const d2 = sim.select.dist2(m.x, m.y, candidate.x, candidate.y);
+            if (d2 > limit) continue;
+            if (best) |prev| {
+                if (d2 == limit and candidate.unit_id >= prev.unit_id) continue;
+            }
+            if (!ls.hasLineOfSight(m.x, m.y, candidate.x, candidate.y)) continue;
+            limit = d2;
+            best = candidate;
+        }
+        return best;
+    }
+
     fn monsterTarget(ls: *LevelState, m: *const sim.Unit) ?*sim.Unit {
         var units = ls.units.valueIterator();
         var best: ?*sim.Unit = null;
@@ -7319,7 +7383,15 @@ pub const GameInstance = struct {
             }
         }
 
-        const tgt = if (taunted) ls.units.getPtr(m.influence.?.caster) else monsterTarget(ls, m);
+        const script = if (is_pet) sim.monai.Script.generic else self.aiScript(@intCast(m.class_id));
+        const fixed = if (is_pet) ls.stationary.contains(guid) else script == .stationary;
+        if (fixed and self.tick_count < st.next_attack_tick) return;
+        const tgt = if (taunted)
+            ls.units.getPtr(m.influence.?.caster)
+        else if (fixed)
+            visibleEnemy(ls, m, null, MONSTER_CAST_RANGE * MONSTER_CAST_RANGE)
+        else
+            monsterTarget(ls, m);
         const redirected = m.conversion != null or m.attacksBothSides() or (if (tgt) |t| t.attacksBothSides() and !is_pet else false);
 
         if (blind) {
@@ -7329,11 +7401,15 @@ pub const GameInstance = struct {
             if (dx * dx + dy * dy > pace.melee_range * pace.melee_range or !ls.hasLineOfSight(m.x, m.y, enemy.x, enemy.y)) return;
         }
 
-        // A stationary trap sentry never moves: it just fires its own skill at any hostile monster that
-        // has come into cast range (tryMonsterCast self-gates on range), else sits idle.
-        if (is_pet and ls.stationary.contains(guid)) {
-            if (tgt) |t| {
-                if (self.tick_count >= st.next_attack_tick and self.tryMonsterCast(ls, m, t)) st.next_attack_tick = self.tick_count + pace.attack_interval;
+        // A fixed attacker never falls through to pursuit or pet follow.
+        if (fixed) {
+            const t = tgt orelse return;
+            if (blind) return;
+            if (self.tryMonsterCast(ls, m, t)) {
+                st.next_attack_tick = self.tick_count + pace.attack_interval;
+            } else if (!is_pet and self.fireBasicShot(ls, m, t)) {
+                st.next_attack_tick = self.tick_count + pace.attack_interval;
+                self.emitMonsterAttack(ls, m, t, true);
             }
             return;
         }
@@ -7363,7 +7439,7 @@ pub const GameInstance = struct {
 
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
-        if (!is_pet and !blind and !taunted and !redirected) switch (self.aiScript(@intCast(m.class_id))) {
+        if (!is_pet and !blind and !taunted and !redirected) switch (script) {
             .fallen => {
                 // AI_Function1_Fallen: flee from a fellow's corpse — run directly away from the player.
                 if (sim.monai.fallenShouldFlee(self.monsterCorpseWithin(ls, m.x, m.y, sim.monai.FALLEN_CORPSE_FLEE_RANGE))) {
@@ -7380,11 +7456,15 @@ pub const GameInstance = struct {
                 const nearby = d2 <= pace.aggro_radius * pace.aggro_radius;
                 const body = self.revivalTarget(ls, guid, m.x, m.y, self.aip(cls, 4), true);
                 if (!nearby and body == null) return;
-                const close = d2 <= pace.melee_range * pace.melee_range;
-                const dist: i32 = if (nearby) @intCast(std.math.sqrt(@as(u64, @intCast(d2)))) else 0;
+                const visible = nearby and ls.hasLineOfSight(m.x, m.y, tgt.?.x, tgt.?.y);
+                const close = visible and d2 <= pace.melee_range * pace.melee_range;
+                const reach = self.aip(cls, 5);
+                const limit = @min(MONSTER_CAST_RANGE * MONSTER_CAST_RANGE, @as(i64, reach) * reach - 1);
+                const alternate = if (reach > 0 and d2 <= limit) visibleEnemy(ls, m, tgt, limit) else null;
+                const dist: i32 = if (visible) @intCast(std.math.sqrt(@as(u64, @intCast(d2)))) else 0;
                 // Keep the summon roll in sequence. The pack comes from level
                 // generation and a successful roll alone cannot create a new pack.
-                const plan = sim.monai.decideFallenShaman(&self.combat_seed, close, nearby, dist, self.aip(cls, 1), self.aip(cls, 2), self.aip(cls, 3), self.aip(cls, 5), body != null, body != null);
+                const plan = sim.monai.decideFallenShaman(&self.combat_seed, close, visible, dist, self.aip(cls, 1), self.aip(cls, 2), self.aip(cls, 3), reach, body != null, body != null, alternate != null);
                 if (plan.revive) {
                     // A successful raise can invalidate st, m and tgt.
                     st.next_attack_tick = self.tick_count + pace.attack_interval;
@@ -7397,8 +7477,8 @@ pub const GameInstance = struct {
                 }
                 const t = tgt.?;
                 if (plan.flee and self.retreatStep(ls, m, t.x, t.y)) return;
-                const visible = ls.hasLineOfSight(m.x, m.y, t.x, t.y);
-                if (visible and (plan.cast_bolt or plan.flee) and self.tryMonsterCast(ls, m, t)) {
+                const bolt_target = if (plan.use_alternate) alternate.? else t;
+                if ((plan.cast_bolt or plan.flee) and self.tryMonsterCast(ls, m, bolt_target)) {
                     st.next_attack_tick = self.tick_count + pace.attack_interval;
                     return;
                 }
@@ -7460,19 +7540,7 @@ pub const GameInstance = struct {
                     }
                 }
             },
-            .stationary => {
-                // Keep the sentry fixed even when its line of fire is blocked.
-                if (tgt) |t| {
-                    if (self.tick_count < st.next_attack_tick) return;
-                    if (self.tryMonsterCast(ls, m, t)) {
-                        st.next_attack_tick = self.tick_count + pace.attack_interval;
-                    } else if (self.fireBasicShot(ls, m, t)) {
-                        st.next_attack_tick = self.tick_count + pace.attack_interval;
-                        self.emitMonsterAttack(ls, m, t, true);
-                    }
-                }
-                return;
-            },
+            .stationary => unreachable, // handled before pursuit
             .passive => return, // town / neutral NPC — no combat AI
             .boss_teleport => {
                 if (tgt) |t| {
@@ -10656,6 +10724,29 @@ pub const GameInstance = struct {
         }
     }
 
+    // A red portal and its return endpoint share one tile. Prefer a
+    // walkable landing outside immediate melee reach in the entry room.
+    // Keep the normal entry if the room offers no such tile.
+    fn cubeArrival(dest: *LevelState) ?drlg.Point {
+        const entry = dest.freeNear(dest.entry_x, dest.entry_y, PLAYER_MASK, 12) orelse return null;
+        const search = struct {
+            ls: *LevelState,
+            origin: drlg.Point,
+
+            fn accept(ctx: @This(), x: i32, y: i32) bool {
+                if (!ctx.ls.passable(x, y, PLAYER_MASK) or !ctx.ls.hasLineOfSight(ctx.origin.x, ctx.origin.y, x, y)) return false;
+                var it = ctx.ls.units.valueIterator();
+                while (it.next()) |u| {
+                    if (!sim.select.isHostileMonster(u)) continue;
+                    if (sim.select.dist2(x, y, u.x, u.y) <= AI_CONFIG.melee_range * AI_CONFIG.melee_range and ctx.ls.hasLineOfSight(x, y, u.x, u.y)) return false;
+                }
+                return true;
+            }
+        };
+        const query = search{ .ls = dest, .origin = entry };
+        return @import("d2-world").ringSearch(query, entry.x, entry.y, 12, search.accept) orelse entry;
+    }
+
     fn openCubePortal(self: *GameInstance, c: *Client, actor: *sim.Unit, kind: @import("cube.zig").Portal) bool {
         const ls = self.levels.get(c.level_id) orelse return false;
         if (kind == .cow) {
@@ -10682,7 +10773,7 @@ pub const GameInstance = struct {
             break pt;
         } else return false;
         const dest = self.ensureLevel(target) catch return false;
-        const arrival = dest.freeNear(dest.entry_x, dest.entry_y, PLAYER_MASK, 12) orelse return false;
+        const arrival = cubeArrival(dest) orelse return false;
         ls.objects.ensureUnusedCapacity(self.gpa, 1) catch return false;
         dest.objects.ensureUnusedCapacity(self.gpa, 1) catch return false;
         ls.objects.appendAssumeCapacity(.{ .guid = self.allocGuid(), .class_id = 60, .x = source.x, .y = source.y, .portal_dest_level = target, .portal_dest_x = arrival.x, .portal_dest_y = arrival.y });
@@ -18636,4 +18727,178 @@ test "Greater Mummy raises a lesser undead instead of a closer demon or mummy" {
     try std.testing.expect(ls.units.getPtr(10).?.raised_by_monster);
     try std.testing.expectEqual(1, ls.units.getPtr(10).?.class_id);
     try std.testing.expectEqual(gi.tick_count + 15, ls.ai.getPtr(2).?.next_attack_tick);
+}
+
+test "stationary attackers fire past a blocked target at a visible enemy" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    for ([_]bool{ false, true }) |friendly| {
+        var lv = try bareLevel(gpa, 48, 48);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        var turret = testMonster(2, 20, 20, 100);
+        if (friendly) {
+            turret.owner_id = 1;
+            try ls.stationary.put(gpa, 2, 500);
+            try gi.monster_casters.put(gpa, 0, sim.skill.resolveMonsterCaster(&gi.skills.?, &.{.{ .name = "Fire Bolt", .mode = "SC", .level = 1 }}));
+            try ls.units.put(gpa, 1, testPlayer(1, 18, 20, 100));
+        } else {
+            turret.class_id = sim.skill.monClassByName(gpa, "trap-firebolt") orelse return error.MissingTrap;
+        }
+        try ls.units.put(gpa, 2, turret);
+        try ls.ai.put(gpa, 2, .{});
+        try ls.units.put(gpa, 3, if (friendly) testMonster(3, 26, 20, 100) else testPlayer(3, 26, 20, 100));
+        try ls.units.put(gpa, 4, if (friendly) testMonster(4, 20, 30, 100) else testPlayer(4, 20, 30, 100));
+        lv.cells[23 + 20 * 48] = pf.Colbit.wall;
+        gi.aiThinkMonster(&ls, 2);
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        for (0..24) |_| gi.stepMissiles(&ls);
+        try std.testing.expectEqual(100, ls.units.getPtr(3).?.life());
+        try std.testing.expect(ls.units.getPtr(4).?.life() < 100);
+        try std.testing.expectEqual(20, ls.units.getPtr(2).?.x);
+        try std.testing.expectEqual(20, ls.units.getPtr(2).?.y);
+    }
+}
+
+test "Fallen Shaman retargets a blocked or failed bolt to a distinct visible enemy" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try viewer.known.put(gpa, 1, .{ 27, 20 });
+    try viewer.known.put(gpa, 2, .{ 20, 20 });
+    try viewer.known.put(gpa, 3, .{ 20, 30 });
+    for (0..5) |scenario| {
+        var lv = try bareLevel(gpa, 48, 48);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        var shaman = testMonster(2, 20, 20, 100);
+        shaman.class_id = 58;
+        try ls.units.put(gpa, 2, shaman);
+        try ls.ai.put(gpa, 2, .{});
+        try ls.units.put(gpa, 1, testPlayer(1, 27, 20, 100));
+        try ls.units.put(gpa, 3, testPlayer(3, 20, if (scenario == 3) 35 else 30, 100));
+        if (scenario == 0) lv.cells[23 + 20 * 48] = pf.Colbit.wall;
+        if (scenario == 4) ls.units.getPtr(3).?.setLife(0);
+        // Seed 5 misses the primary bolt roll (73) and passes the retry (5).
+        gi.combat_seed = sim.Seed.fromValue(if (scenario == 0 or scenario == 2) 1 else 5);
+        viewer.pending.clearRetainingCapacity();
+        gi.aiThinkMonster(&ls, 2);
+        if (scenario >= 3) {
+            try std.testing.expectEqual(0, viewer.pending.items.len);
+            continue;
+        }
+        try std.testing.expectEqual(16, viewer.pending.items.len);
+        try std.testing.expectEqual(0x6c, viewer.pending.items[0]);
+        try std.testing.expectEqual(@as(u32, if (scenario == 2) 1 else 3), std.mem.readInt(u32, viewer.pending.items[7..11], .little));
+        try std.testing.expectEqual(15, ls.ai.getPtr(2).?.next_attack_tick);
+    }
+}
+
+test "normal monster packs honor group and party bounds without duplicating presets" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    var sizes: [16]usize = undefined;
+    for (0..2) |pass| {
+        for (0..sizes.len) |index| {
+            var lv = try bareLevel(gpa, 48, 48);
+            defer lv.deinit();
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level = &lv;
+            ls.level_id = 3;
+            for (0..48) |y| lv.cells[19 + y * 48] = pf.Colbit.wall;
+            const id = gi.spawnHostileMonster(&ls, 3, 58, 20, 20);
+            var spawn = drlg.Spawn{ .class_id = 58, .x = 20, .y = 20, .count = 1, .unique = true };
+            gi.populatePack(&ls, spawn, id, index);
+            spawn.unique = false;
+            spawn.preset = true;
+            gi.populatePack(&ls, spawn, id, index);
+            try std.testing.expectEqual(1, ls.units.count());
+            spawn.preset = false;
+            gi.populatePack(&ls, spawn, id, index);
+            const members = ls.units.count() - 1;
+            try std.testing.expect(members >= 2 and members <= 6);
+            if (pass == 0) sizes[index] = members else try std.testing.expectEqual(sizes[index], members);
+            var occupied: [48 * 48]bool = @splat(false);
+            var it = ls.units.valueIterator();
+            while (it.next()) |u| {
+                try std.testing.expect(u.x >= 20 and ls.ai.contains(u.unit_id));
+                if (u.unit_id != id) try std.testing.expectEqual(19, u.class_id);
+                const cell: usize = @intCast(u.x + u.y * 48);
+                try std.testing.expect(!occupied[cell]);
+                occupied[cell] = true;
+            }
+        }
+    }
+    try std.testing.expect(std.mem.min(usize, &sizes) < std.mem.max(usize, &sizes));
+}
+
+test "normal group count includes its leader and respects blocked cells" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    for ([_]bool{ false, true }) |blocked| {
+        var lv = try bareLevel(gpa, 48, 48);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        ls.level_id = 3;
+        const id = gi.spawnHostileMonster(&ls, 3, 9, 20, 20);
+        if (blocked) {
+            @memset(lv.cells, pf.Colbit.wall);
+            lv.cells[20 + 20 * 48] = 0;
+        }
+        gi.populatePack(&ls, .{ .class_id = 9, .x = 20, .y = 20, .count = 3, .unique = false }, id, 0);
+        const count = ls.units.count();
+        if (blocked) {
+            try std.testing.expectEqual(1, count);
+        } else {
+            try std.testing.expect(count >= 3 and count <= 4);
+        }
+    }
+}
+
+test "Cube portal prefers open ground outside melee and retains a crowded exit" {
+    const gpa = std.testing.allocator;
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.entry_x = 20;
+    ls.entry_y = 20;
+    try ls.units.put(gpa, 2, testMonster(2, 21, 20, 100));
+    const at = GameInstance.cubeArrival(&ls).?;
+    try std.testing.expect(sim.select.dist2(at.x, at.y, 21, 20) > AI_CONFIG.melee_range * AI_CONFIG.melee_range);
+    @memset(lv.cells, pf.Colbit.wall);
+    lv.cells[20 + 20 * 48] = 0;
+    lv.cells[21 + 20 * 48] = 0;
+    const fallback = GameInstance.cubeArrival(&ls).?;
+    try std.testing.expectEqual(20, fallback.x);
+    try std.testing.expectEqual(20, fallback.y);
 }

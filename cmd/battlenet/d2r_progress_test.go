@@ -1024,13 +1024,21 @@ func TestWeaponSkillTarget(t *testing.T) {
 	}
 }
 
+// Assignments follow map iteration order. Identify the intended encounter
+// by class and position so nearby companions cannot replace the target.
+type encounterTarget struct{ class, x, y uint16 }
+
+func (e encounterTarget) matches(b []byte) bool {
+	return b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == e.class && binary.LittleEndian.Uint16(b[7:]) == e.x && binary.LittleEndian.Uint16(b[9:]) == e.y
+}
+
 func TestZealSequence(t *testing.T) {
 	startProgressGame(t, d2rCharacter{Name: "Knight", Class: 3, Level: 30, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 45, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{106: 4}})
 	engineTickAll(555)
 	engineClientWarp(555, 1, 2)
 	var target uint32
 	for _, b := range collectGamePackets(t) {
-		if b[0] != 0xac {
+		if !(encounterTarget{19, 5742, 5740}).matches(b) {
 			continue
 		}
 		target = binary.LittleEndian.Uint32(b[1:])
@@ -1393,6 +1401,14 @@ func TestMonsterControl(t *testing.T) {
 }
 
 func TestTerrorRetreat(t *testing.T) {
+	leader := [...]encounterTarget{
+		{160, 5305, 5373}, {6, 5263, 5373}, {0, 5357, 5333}, {6, 5228, 5336},
+		{15, 5303, 5285}, {53, 5262, 5335}, {15, 5307, 5393}, {0, 5339, 5373},
+		{0, 5330, 5374}, {0, 5339, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
+		{0, 5278, 5342}, {6, 5227, 5328}, {15, 5381, 5299}, {6, 5330, 5374},
+		{53, 5270, 5333}, {0, 5267, 5315}, {0, 5295, 5355}, {53, 5316, 5324},
+		{0, 5283, 5302}, {160, 5322, 5325}, {15, 5288, 5351}, {160, 5244, 5373},
+	}
 	for seed := uint32(1); seed <= 24; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			startProgressGameSeed(t, d2rCharacter{Name: "Control", Class: 2, Level: 40, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{77: 1}}, seed)
@@ -1401,7 +1417,7 @@ func TestTerrorRetreat(t *testing.T) {
 			var target uint32
 			var x, y int
 			for _, b := range collectGamePackets(t) {
-				if b[0] != 0xac {
+				if !leader[seed-1].matches(b) {
 					continue
 				}
 				target = binary.LittleEndian.Uint32(b[1:])
@@ -1418,8 +1434,8 @@ func TestTerrorRetreat(t *testing.T) {
 				dx, dy := int(binary.LittleEndian.Uint16(pos))-x, int(binary.LittleEndian.Uint16(pos[2:]))-y
 				return dx*dx + dy*dy
 			}
-			// These three Stony Field layouts put a unique monster
-			// first in the visible roster. Terror must leave it alone.
+			// Three of the selected Stony Field targets are unique.
+			// Terror must leave them alone.
 			unique := seed == 6 || seed == 13 || seed == 22
 			afraid := false
 			walks := 0
@@ -1569,8 +1585,12 @@ func TestTimedSpells(t *testing.T) {
 			engineClientWarp(555, 1, 2)
 			var target uint32
 			var x, y uint16
+			rat := encounterTarget{63, 5573, 5929}
+			if tc.seed == 3 {
+				rat = encounterTarget{63, 5029, 4718}
+			}
 			for _, b := range collectGamePackets(t) {
-				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 63 {
+				if !rat.matches(b) {
 					continue
 				}
 				target = binary.LittleEndian.Uint32(b[1:])

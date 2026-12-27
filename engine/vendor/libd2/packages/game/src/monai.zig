@@ -161,11 +161,12 @@ pub const ShamanPlan = struct {
     revive: bool = false,
     /// Cast Skill2 (the shaman's bolt) at the engaged target; then done.
     cast_bolt: bool = false,
+    use_alternate: bool = false,
     /// SetCombatStateAndApproachTarget: walk toward the target. False here == PlanNextAiMove (idle).
     approach: bool = false,
 };
 
-/// AI_Function1_FallenShaman @0x5f1440, ported 1:1 for the host's single-target world.
+/// AI_Function1_FallenShaman @0x5f1440, with a separate bolt retry against a second enemy.
 ///
 /// Params (difficulty-resolved MonStats aip columns, verified against the disassembly displacements
 /// off TreasureClass@0x86): aip1 (0x56) = summon-minion AND revive-cast chance; aip2 (0x5c) = bolt
@@ -174,9 +175,8 @@ pub const ShamanPlan = struct {
 /// scan, so it is not read here. `revival_found`/`revival_valid` are the outcome of that scan plus
 /// AI_Monster_ValidateSkillAtPosition. Rolls advance `seed` in the binary's order.
 ///
-/// The binary re-finds an alternate target and re-rolls the bolt gate when the primary bolt roll
-/// fails; the host's target is already the nearest enemy, so that retry collapses to this single
-/// target — behavior matches, the second (identical) bolt roll is not replayed.
+/// The host supplies a distinct visible alternate already inside the
+/// bolt radius. Retry before the approach roll only when one exists.
 pub fn decideFallenShaman(
     seed: *Seed,
     engaged: bool,
@@ -188,6 +188,7 @@ pub fn decideFallenShaman(
     aip5: i32,
     revival_found: bool,
     revival_valid: bool,
+    has_alternate: bool,
 ) ShamanPlan {
     var plan = ShamanPlan{};
 
@@ -204,6 +205,11 @@ pub fn decideFallenShaman(
     }
     if (has_target and dist < aip5 and roll100(seed) < aip2) {
         plan.cast_bolt = true;
+        return plan;
+    }
+    if (has_alternate and roll100(seed) < aip2) {
+        plan.cast_bolt = true;
+        plan.use_alternate = true;
         return plan;
     }
     if (roll100(seed) < aip3) plan.approach = true;
@@ -359,7 +365,7 @@ test "monai: Fallen flees exactly when a corpse is in range" {
 test "monai: FallenShaman flees in combat when the aip3 roll passes" {
     // aip3 = 100 -> every roll (0..99) is < 100 -> always flee while engaged; nothing else runs.
     var s = Seed.fromValue(0x1234);
-    const p = decideFallenShaman(&s, true, true, 3, 50, 50, 100, 8, true, true);
+    const p = decideFallenShaman(&s, true, true, 3, 50, 50, 100, 8, true, true, false);
     try testing.expect(p.flee);
     try testing.expect(!p.summon_minion and !p.revive and !p.cast_bolt and !p.approach);
 }
@@ -368,7 +374,7 @@ test "monai: FallenShaman never flees when not engaged, and can summon+revive" {
     // Not engaged so the flee branch is skipped. aip1 = 100 -> summon always, and revive when a
     // valid target was found (the second aip1 roll also always passes).
     var s = Seed.fromValue(0x99);
-    const p = decideFallenShaman(&s, false, true, 3, 100, 0, 0, 8, true, true);
+    const p = decideFallenShaman(&s, false, true, 3, 100, 0, 0, 8, true, true, false);
     try testing.expect(!p.flee);
     try testing.expect(p.summon_minion);
     try testing.expect(p.revive);
@@ -378,33 +384,33 @@ test "monai: FallenShaman never flees when not engaged, and can summon+revive" {
 test "monai: FallenShaman casts its bolt within aip5 range when the aip2 roll passes" {
     // aip1 = 0 (no summon, no revive), aip2 = 100 (bolt always), target within aip5 = 8.
     var s = Seed.fromValue(0x7);
-    const p = decideFallenShaman(&s, false, true, 5, 0, 100, 0, 8, false, false);
+    const p = decideFallenShaman(&s, false, true, 5, 0, 100, 0, 8, false, false, false);
     try testing.expect(p.cast_bolt);
     try testing.expect(!p.summon_minion and !p.revive);
     // Out of aip5 range -> no bolt; falls to the approach gate (aip3 = 0 -> plan-move, not approach).
     var s2 = Seed.fromValue(0x7);
-    const p2 = decideFallenShaman(&s2, false, true, 20, 0, 100, 0, 8, false, false);
+    const p2 = decideFallenShaman(&s2, false, true, 20, 0, 100, 0, 8, false, false, false);
     try testing.expect(!p2.cast_bolt and !p2.approach);
 }
 
 test "monai: FallenShaman revive needs BOTH a found AND valid target" {
     // found but NOT valid -> no revive (falls past to bolt/approach).
     var s = Seed.fromValue(0x55);
-    const p = decideFallenShaman(&s, false, true, 3, 100, 0, 0, 8, true, false);
+    const p = decideFallenShaman(&s, false, true, 3, 100, 0, 0, 8, true, false, false);
     try testing.expect(p.summon_minion and !p.revive);
     // not found at all -> no revive regardless of the roll.
     var s2 = Seed.fromValue(0x55);
-    const p2 = decideFallenShaman(&s2, false, true, 3, 100, 0, 0, 8, false, true);
+    const p2 = decideFallenShaman(&s2, false, true, 3, 100, 0, 0, 8, false, true, false);
     try testing.expect(!p2.revive);
 }
 
 test "monai: FallenShaman final gate — aip3 approach vs plan-move" {
     // Nothing else fires (aip1=aip2=0), engaged=false; aip3=100 -> approach; aip3=0 -> idle plan-move.
     var s = Seed.fromValue(0x2);
-    const approach = decideFallenShaman(&s, false, false, 3, 0, 0, 100, 8, false, false);
+    const approach = decideFallenShaman(&s, false, false, 3, 0, 0, 100, 8, false, false, false);
     try testing.expect(approach.approach);
     var s2 = Seed.fromValue(0x2);
-    const idle = decideFallenShaman(&s2, false, false, 3, 0, 0, 0, 8, false, false);
+    const idle = decideFallenShaman(&s2, false, false, 3, 0, 0, 0, 8, false, false, false);
     try testing.expect(!idle.approach);
 }
 

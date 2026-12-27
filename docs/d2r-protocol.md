@@ -907,6 +907,36 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Monster groups and targets behind cover in v0.18.101
+
+For normal encounters the level generator supplies a class and minimum
+group count. The host now places the remaining members after all leaders
+have claimed their cells. Group size includes the leader and can reach
+MaxGrp, with the single-leader exceptions for Fallen and scarabs. The
+leader can also have PartyMin through PartyMax companions of its minion
+classes. Presets, unique encounters, passive NPCs and spawned companions
+do not expand into further packs.
+
+The group roll uses the game seed, level and spawn index. This keeps it
+independent of room and loot rolls. The host probes nearby rings up to
+eight subtiles from the leader, skipping occupied or blocked positions.
+Crowded terrain can yield fewer companions. This radius, the per-leader
+seed and selection between two minion classes are approximations. The
+initial group is distinct from replenishing a pack during combat.
+
+Fixed traps and summoned sentries check line of sight before choosing
+the nearest enemy in range. A Fallen Shaman can retry its bolt decision
+against a second visible enemy inside the difficulty-specific range.
+A successful first roll, a resurrection or a retreat preempts the retry.
+Tests check the 0x6C target GUID, timing, actual trap damage behind and
+beside cover, and placement on open and obstructed maps.
+
+A Cube portal prefers a walkable arrival within 12 subtiles of the
+entry, in sight of that entry and outside the default melee radius
+of visible hostiles. In crowded rooms the ordinary entrance remains
+available. This does not grant damage immunity. The round-trip test
+covers return to Harrogath after opening a key portal in Hell.
+
 ### Fallen Shaman and Greater Mummy encounters in v0.18.100
 
 Fallen Shamans now use the difficulty-specific MonStats decision gates
