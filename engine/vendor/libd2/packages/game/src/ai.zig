@@ -35,6 +35,7 @@ pub const MonsterAI = struct {
     close_after_retreat: bool = false,
     walk_until: u64 = 0,
     walk_rate: i32 = 0,
+    walk_delta: [2]i32 = .{ 0, 0 },
     walk_remainder: i32 = 0,
 
     last_teleport: ?u64 = null,

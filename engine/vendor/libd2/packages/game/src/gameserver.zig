@@ -3335,7 +3335,9 @@ pub const GameInstance = struct {
                 copy.y = if (free) |p| p.y else dest_y;
                 dst.units.putAssumeCapacity(guid, copy);
                 dst.settle(guid, &copy);
-                dst.ai.putAssumeCapacity(guid, src.ai.get(guid) orelse .{});
+                var transferred = src.ai.get(guid) orelse MonsterAI{};
+                transferred.walk_delta = .{ 0, 0 };
+                dst.ai.putAssumeCapacity(guid, transferred);
                 self.moveEffects(src, dst, guid);
                 dst.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch unreachable;
                 dst.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch unreachable;
@@ -4246,7 +4248,7 @@ pub const GameInstance = struct {
                     if (!sim.select.isHostileMonster(u)) continue;
                     const inside = if (wa.sweep) blk: {
                         const at = closestOnSegment(wa.from_x, wa.from_y, wa.x, wa.y, u.x, u.y);
-                        break :blk self.meleeContact(ls, at[0], at[1], 2, u, adder);
+                        break :blk self.meleeContact(ls, at[0], at[1], 2, u, adder, false);
                     } else blk: {
                         const dx: i64 = u.x - wa.x;
                         const dy: i64 = u.y - wa.y;
@@ -5219,7 +5221,18 @@ pub const GameInstance = struct {
         return 2;
     }
 
-    fn meleeContact(self: *GameInstance, ls: *LevelState, x: i32, y: i32, size: i32, victim: *const sim.Unit, adder: i32) bool {
+    // The host commits a step immediately. Its direction is valid only
+    // for the scheduled travel time, never for a teleport or knockback.
+    fn approaching(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *const sim.Unit) bool {
+        const id = victim.unit_id;
+        const state = ls.ai.getPtr(id) orelse return false;
+        if (self.tick_count >= state.walk_until or self.tick_count < victim.stunned_until or
+            self.tick_count < (ls.frozen.get(id) orelse 0) or ls.sleeping.contains(id)) return false;
+        return @as(i64, victim.x - caster.x) * state.walk_delta[0] +
+            @as(i64, victim.y - caster.y) * state.walk_delta[1] < 0;
+    }
+
+    fn meleeContact(self: *GameInstance, ls: *LevelState, x: i32, y: i32, size: i32, victim: *const sim.Unit, adder: i32, closing: bool) bool {
         const distance = sim.select.meleeDistance(@abs(victim.x - x), @abs(victim.y - y), size, self.unitSize(victim));
         if (distance == 0) return true;
         if (victim.unit_type == .monster and distance < adder + 8) {
@@ -5229,14 +5242,14 @@ pub const GameInstance = struct {
                 }
             }
         }
-        return distance <= adder + 1 and ls.clearTrace(x, y, victim.x, victim.y, pf.Colbit.door | pf.Colbit.missile_barrier);
+        return distance <= adder + 1 + @as(i32, @intFromBool(closing)) and ls.clearTrace(x, y, victim.x, victim.y, pf.Colbit.door | pf.Colbit.missile_barrier);
     }
 
     fn playerCanStrike(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *const sim.Unit, reach: StrikeReach) bool {
         return switch (reach) {
             .fixed => |r| canStrike(ls, caster, victim, r),
             .melee => |adder| !isTownLevelId(ls.level_id) and sim.select.isHostileMonster(victim) and
-                self.meleeContact(ls, caster.x, caster.y, 2, victim, adder + @as(i32, if (caster.class_id == 7) 2 else 0)),
+                self.meleeContact(ls, caster.x, caster.y, 2, victim, adder + @as(i32, if (caster.class_id == 7) 2 else 0), self.approaching(ls, caster, victim)),
         };
     }
 
@@ -7070,6 +7083,7 @@ pub const GameInstance = struct {
         }
         victim.x = x;
         victim.y = y;
+        if (ls.ai.getPtr(guid)) |state| state.walk_delta = .{ 0, 0 };
         ls.moved.put(self.gpa, guid, {}) catch {};
     }
 
@@ -8457,7 +8471,7 @@ pub const GameInstance = struct {
     fn monsterContact(self: *GameInstance, ls: *LevelState, attacker: *const sim.Unit, target: *const sim.Unit) bool {
         if (self.mon_combat) |*tables| {
             if (tables.combat(@intCast(attacker.class_id))) |row| {
-                return self.meleeContact(ls, attacker.x, attacker.y, row.size_x, target, row.melee_rng);
+                return self.meleeContact(ls, attacker.x, attacker.y, row.size_x, target, row.melee_rng, false);
             }
         }
         return sim.select.dist2(attacker.x, attacker.y, target.x, target.y) <= AI_CONFIG.melee_range * AI_CONFIG.melee_range and
@@ -9038,6 +9052,7 @@ pub const GameInstance = struct {
         if (ls.ai.getPtr(guid)) |state| {
             state.last_teleport = self.tick_count;
             state.walk_rate = 0;
+            state.walk_delta = .{ 0, 0 };
         }
         ls.moved.put(self.gpa, guid, {}) catch {};
     }
@@ -9834,6 +9849,7 @@ pub const GameInstance = struct {
                 // subtile about 0.707 yards. Sum movement modifiers before capping.
                 const dist: i32 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
                 const rate = velocity * std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+                state.walk_delta = .{ u.x - old_x, u.y - old_y };
                 state.scheduleStep(self.tick_count, dist, rate);
             }
         }
@@ -22601,4 +22617,42 @@ test "crowded pursuit uses reachable steps without crossing an occupied lane" {
         const next = gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) orelse return error.StillBlocked;
         try std.testing.expectEqual(width - 8, next.x);
     }
+}
+
+test "weapon reach gains one only during an approaching step" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 32, 32);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    const player = testPlayer(1, 10, 10, 500);
+    var mob = testMonster(2, 14, 10, 500);
+    mob.class_id = 19;
+    try ls.ai.put(gpa, 2, .{});
+    const fists = GameInstance.StrikeReach{ .melee = 0 };
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    gi.recordStep(&ls, &mob, 2, 13, 10, 5);
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    gi.recordStep(&ls, &mob, 2, 14, 11, 5);
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    gi.recordStep(&ls, &mob, 2, 15, 10, 5);
+    try std.testing.expect(gi.playerCanStrike(&ls, &player, &mob, fists));
+    lv.cells[12 + 10 * 32] = pf.Colbit.door;
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    lv.cells[12 + 10 * 32] = 0;
+    mob.stunned_until = 1;
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    gi.tick_count = ls.ai.get(2).?.walk_until;
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    mob.y = 12;
+    gi.recordStep(&ls, &mob, 2, 15, 12, 5);
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+    gi.relocateMonster(&ls, &mob, 14, 10);
+    try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
 }

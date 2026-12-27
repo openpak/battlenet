@@ -938,15 +938,34 @@ at 0x5c6fa0 (29010a4b) and 0x5c6fb8 (2001080b). The player path
 loads the item byte at +0x115 at 0x5ce494 (08554439). The check at
 0x5cf42c (16050011) adds one to the sum of reach and the caller's
 bonus. A positive gap within reach uses the 0x804 trace mask at
-0x5cf45c (82008152). The hosted check assumes zero extra bonus.
+0x5cf45c (82008152). Version 0.18.124 used zero extra bonus.
 The special base IDs 258 and 261 use the extended threshold for
 tentacle targets. See the [controller targeting analysis](https://github.com/Ali-Bueno/d2r-access/blob/main/docs/controller-targeting.md)
 and [primary weapon rules](https://theamazonbasin.com/wiki/index.php/Melee).
 
 TestWeaponReach compares a dirk and a long sword on the same Fallen.
 The engine tests cover diagonal distance, secondary targets, broken
-gear, barriers and rejected cast costs. Moving-target allowances and
-the exact Whirlwind hit cycle still need comparison.
+gear, barriers and rejected cast costs.
+
+### Approaching melee targets in v0.18.126
+
+On Switch 1.0.35.0 the calls at 0x4aa48c (59940494) and 0x4aa52c
+(31940494) compute a bonus via 0x5cf5f0. The first call moves the
+result to w2 at 0x4aa490 (e203002a) for 0x5cf310. On the player
+path the movement check at 0x5cf63c (9dffff97) gates the calculation.
+The subtractions at 0x5cf760 and 0x5cf768 and signed loads at
+0x5cf764 and 0x5cf76c feed a dot product. The comparison at 0x5cf784
+(0820201e) and conditional set at 0x5cf788 (e0579f1a) indicate one
+extra unit when the target moves toward the attacker.
+
+The host uses the current step direction and committed destination
+until the scheduled step ends. This approximates continuous movement.
+Regular player strikes recheck the direction for each target. The
+bonus does not extend the tentacle exception or bypass barriers.
+TestMovingTargetReach checks the same dirk and Fallen as TestWeaponReach
+during a walk from five cells to four. The engine also checks retreat,
+sideways motion, stun, teleport and expiry. Whirlwind timing and the
+nonplayer attack path still need separate comparisons.
 
 ### Monster pursuit and companion movement in v0.18.123
 

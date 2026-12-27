@@ -2620,3 +2620,40 @@ func TestMaggotPursuit(t *testing.T) {
 	}
 	t.Fatalf("no first larva walk in Far Oasis, egg=%t larva=%d", egg, larva)
 }
+
+func TestMovingTargetReach(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Knight", Class: 4, Level: 35, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 100, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{152: 1}})
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "dir", Quality: 2, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
+		t.Fatal("load dirk")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var target uint32
+	for _, b := range collectGamePackets(t) {
+		if (encounterTarget{19, 5742, 5740}).matches(b) {
+			target = binary.LittleEndian.Uint32(b[1:])
+		}
+	}
+	if target == 0 {
+		t.Fatal("missing Fallen")
+	}
+	standNear(t, 555, 1, 2, 5737, 5740, 0)
+	engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
+	for tick := 0; tick < 100; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x67 || binary.LittleEndian.Uint32(b[1:]) != target {
+				continue
+			}
+			checkBloodMoorWalk(t, b)
+			if binary.LittleEndian.Uint16(b[6:]) != 5741 || binary.LittleEndian.Uint16(b[8:]) != 5740 {
+				t.Fatalf("unexpected Fallen step %x", b)
+			}
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+			if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Mana >= 100 {
+				t.Fatalf("dirk failed against approaching Fallen at four cells: %+v", s)
+			}
+			return
+		}
+	}
+	t.Fatal("Fallen never approached")
+}
