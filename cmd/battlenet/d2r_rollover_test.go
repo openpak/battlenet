@@ -20,7 +20,7 @@ func seedPast(t *testing.T) d2rCharacter {
 		t.Fatal("ladder tabs")
 	}
 	p := &gsPlayer{subject: "owner", charID: c.ID, stash: lease, world: &gsWorld{}}
-	if !p.saveInventory(&charSnapshot{Level: 1, Gold: 500, SharedGold: &tabGold{100, 0, 500}}, []d2rSavedItem{{Code: "r01", Quality: 2, Container: 6}}, nil, 0, nil) {
+	if !p.saveInventory(&charSnapshot{Level: 1, Gold: 500, SharedGold: &tabGold{100, 0, 500}}, []d2rSavedItem{{Code: "r01", Quality: 2, Quantity: 1, Container: 6}}, nil, 0, nil) {
 		t.Fatal("seed ladder")
 	}
 	t.Setenv("BATTLENET_D2_SEASON", "8")
@@ -67,6 +67,15 @@ func TestPastStashRollover(t *testing.T) {
 	if p.saveInventory(snap, []d2rSavedItem{{Code: "r01", Container: 10}}, nil, 0, nil) {
 		t.Fatal("past item inserted")
 	}
+	for _, changed := range []d2rSavedItem{
+		{Code: "r01", Quality: 2, Quantity: 2, Container: 9},
+		{Code: "r01", Quality: 2, Quantity: 1, Container: 9, ItemSeed: 99},
+		{Code: "r01", Quality: 2, Quantity: 1, Container: 9, Sockets: 1, Fillers: [6]socketFiller{{Code: "r02"}}},
+	} {
+		if p.saveInventory(snap, []d2rSavedItem{changed}, nil, 0, nil) {
+			t.Fatal("past item changed in place")
+		}
+	}
 	// Season 9 starts while the outgoing game is still in progress.
 	t.Setenv("BATTLENET_D2_SEASON", "9")
 	snap.Gold = 501
@@ -80,7 +89,7 @@ func TestPastStashRollover(t *testing.T) {
 		t.Fatal("file rollback")
 	}
 	t.Setenv("BATTLENET_CHARACTER_STORE", path)
-	if !p.saveInventory(snap, []d2rSavedItem{{Code: "r01", Container: 9}}, nil, 0, nil) {
+	if !p.saveInventory(snap, []d2rSavedItem{{Code: "r01", Quality: 2, Quantity: 1, Container: 9}}, nil, 0, nil) {
 		t.Fatal("rollover checkpoint")
 	}
 	lease.release()
@@ -140,6 +149,13 @@ func TestPastStashEngine(t *testing.T) {
 		if raw == nil || !p.transferShared(raw) {
 			t.Fatal("shared move")
 		}
+	}
+	send(0x46, id, owner, 0)
+	send(0x45, id, owner, 1)
+	send(0x45, id, s.past.ids[1], 0)
+	send(0x45, id, owner, 0)
+	if saved := sharedTabs["owner"]["0:7"]; len(saved.Items) != 1 || saved.Items[0].Container != 6 || saved.Items[0].X != 0 {
+		t.Fatal("past cursor reservation changed")
 	}
 	send(0x27, owner, 100, 500, 0xffffffff)
 	send(0x27, owner, 100, 500, 99)

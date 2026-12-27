@@ -651,8 +651,8 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 			return nil
 		}
 		return pkt
-	case 0x55:
-		if len(pkt) != 29 || binary.LittleEndian.Uint32(pkt[1:]) == 0 || binary.LittleEndian.Uint32(pkt[5:]) == 0 {
+	case 0x45, 0x46, 0x55:
+		if len(pkt) != clientPacketSizes[pkt[0]] || binary.LittleEndian.Uint32(pkt[1:]) == 0 || binary.LittleEndian.Uint32(pkt[5:]) == 0 {
 			return nil
 		}
 		return pkt

@@ -2020,6 +2020,29 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Manual shared stash transfers in v0.18.79
+
+In Switch 1.0.35.0, pressing A to place an item in Shared sent C2S 0x45
+with 12 more bytes. The old gateway disconnected on the unknown opcode.
+Both manual commands are 13 bytes. They carry the item GUID, tab owner GUID
+and two little-endian u16 grid coordinates.
+
+- Place (0x45). The sender loads the item at 0x3be284 (`680a40b9`),
+  sets the opcode and size at 0x3be2f8 (`ab088052 a1018052`) and stores
+  the three words at 0x3be308, 0x3be30c and 0x3be314
+  (`e81301b8 e25301b8 e99301b8`).
+- Pick up (0x46). The sender at 0x3b598c (`cc088052 a1018052`) stores
+  item, owner and source cell at 0x3b5998–0x3b59a0
+  (`e99300b8 e8d300b8 ea1301b8`).
+
+Reserve the original item through pickup. A successful placement commits
+the hero and attached tabs together, including 0x18 returns to a personal
+grid. Check the exact cell, owner, living player and town stash proximity.
+A Past page only allows cancellation in the original cell or withdrawal.
+Remaining Past items must match their entire saved records, including
+quantity, seed and socket contents. See `TestSharedStashEngine`,
+`TestPastStashEngine` and `TestPastStashRollover`. Trials remain opt-in.
+
 ### Session replies and skill checkpoints in v0.18.78
 
 The gateway consumes packets marked as responses (header field 9) without
@@ -2304,7 +2327,7 @@ non-Ladder. Use a single server process and drain games before rollover.
   packed x/y, destination page, packed x/y and withdrawal flag at offsets
   9, 13, 17, 21 and 25. Require an accessible backpack or Cube, a nearby
   stash and an empty destination. Reject quest items and duplicate unique
-  charm withdrawals. Direct tab-to-tab moves are outside this implementation.
+  charm withdrawals. Use manual pickup and placement for tab-to-tab moves (v0.18.79).
 - File storage uses the optional `shared` map in characters.json. PostgreSQL
   imports it once into `d2r_shared_stash(subject, mode, version, items)`.
   The character and version-checked tab writes commit together. A failed

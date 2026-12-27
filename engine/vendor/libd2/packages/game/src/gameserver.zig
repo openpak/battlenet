@@ -8860,6 +8860,15 @@ pub const GameInstance = struct {
     /// (`container=4`, `page_raw=5`), or reposition it inside the same grid (C2S 0x18 / 0x54).
     pub fn moveItemToBuffer(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, req_x: u8, req_y: u8, container: u32) bool {
         if (c.cursor != null and c.cursor != guid) return false;
+        if (c.cursor == guid and c.shared_ids[0] != 0) {
+            if (cursorSource(c, ls, guid)) |src| {
+                if (src.page >= 6) {
+                    if (container != 0 and container != 3 and container != 4) return false;
+                    const player = ls.units.getPtr(c.player_guid) orelse return false;
+                    return self.placeSharedCursor(c, ls, player, src, container, req_x, req_y);
+                }
+            }
+        }
         if (!c.canAccessGrid(ls, container)) return false;
         if (container == 3) {
             c.cube.ensureUnusedCapacity(self.gpa, 1) catch return false;
@@ -9205,6 +9214,77 @@ pub const GameInstance = struct {
         return tables.itemTable(ref.table).int(ref.row, "quest") == 0;
     }
 
+    // Keep a selected shared item in its original cells until placement, just
+    // like a backpack cursor. A checkpoint or disconnect cannot lose the item.
+    fn sharedCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
+        if (cmd.len != 13 or !nearStash(ls, player)) return;
+        const id = std.mem.readInt(u32, cmd[1..5], .little);
+        const owner = std.mem.readInt(u32, cmd[5..9], .little);
+        if (owner == 0 or owner == 0xffffffff) return;
+        const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
+        const x = std.math.cast(u8, std.mem.readInt(u16, cmd[9..11], .little)) orelse return;
+        const y = std.math.cast(u8, std.mem.readInt(u16, cmd[11..13], .little)) orelse return;
+        if (cmd[0] == 0x46) {
+            if (c.cursor != null) return;
+            for (c.shared[tab].items) |it| {
+                if (it.guid != id or it.x != x or it.y != y) continue;
+                c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return;
+                c.cursor = id;
+                self.emitForGuid(c, owner, false, 5, &it, 4, 0, 0, 5);
+                return;
+            }
+        } else if (c.cursor == id) {
+            const src = cursorSource(c, ls, id) orelse return;
+            _ = self.placeSharedCursor(c, ls, player, src, @intCast(tab + 6), x, y);
+        }
+    }
+
+    fn cursorSource(c: *Client, ls: *LevelState, id: u32) ?Client.GridSource {
+        if (c.cursor != id) return null;
+        for (&c.shared, 6..) |*grid, page| {
+            for (grid.items, 0..) |it, i| {
+                if (it.guid == id) return .{ .grid = grid, .page = @intCast(page), .index = i };
+            }
+        }
+        return c.gridSource(ls, id);
+    }
+
+    fn placeSharedCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, src: Client.GridSource, page: u32, x: u8, y: u8) bool {
+        if (!player.isAlive() or !nearStash(ls, player)) return false;
+        const original = src.grid.items[src.index];
+        // Returning a previous-season item to its original cell cancels pickup.
+        if (page >= 9 and (src.page != page or original.x != x or original.y != y)) return false;
+        if (page < 6 and (!c.canAccessGrid(ls, page) or duplicateCharm(c, &original.drop))) return false;
+        if (!self.shareable(&original)) return false;
+        const dst = switch (page) {
+            0 => &c.inventory,
+            3 => &c.cube,
+            4 => &c.stash,
+            6...11 => &c.shared[page - 6],
+            else => return false,
+        };
+        dst.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return false;
+        var moved = src.grid.orderedRemove(src.index);
+        var committed = false;
+        defer if (!committed) src.grid.insertAssumeCapacity(src.index, original);
+        if (page == 0) {
+            if (!c.invFitsAt(x, y, moved.w, moved.h)) return false;
+        } else {
+            const xy = c.storageSlot(page, moved, x, y) orelse return false;
+            if (xy[0] != x or xy[1] != y) return false;
+        }
+        moved.x = x;
+        moved.y = y;
+        dst.appendAssumeCapacity(moved);
+        committed = true;
+        c.cursor = null;
+        if (page >= 6) self.retireOwnedItem(c, moved.guid);
+        self.emitForGuid(c, if (page >= 6) c.shared_ids[page - 6] else c.player_guid, false, 4, &moved, 0, x, y, if (page >= 6) 5 else @intCast(page + 1));
+        if (moved.drop.isCharm()) self.refreshEquipmentSkills(c, player);
+        return true;
+    }
+
     fn sharedMove(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
         if (cmd.len != 29 or c.shared_ids[0] == 0 or !nearStash(ls, player)) return;
         const id = std.mem.readInt(u32, cmd[1..5], .little);
@@ -9254,11 +9334,12 @@ pub const GameInstance = struct {
     }
 
     pub fn controllerBatch(self: *GameInstance, c: *Client, cmd: []const u8) void {
-        if (cmd.len < 2 or (c.cursor != null and cmd[0] != 0x1e and cmd[0] != 0x1b)) return;
+        if (cmd.len < 2 or (c.cursor != null and cmd[0] != 0x1e and cmd[0] != 0x1b and cmd[0] != 0x45)) return;
         const ls = self.levels.get(c.level_id) orelse return;
         const player = ls.units.getPtr(c.player_guid) orelse return;
         if (!player.isAlive()) return;
         switch (cmd[0]) {
+            0x45, 0x46 => self.sharedCursor(c, ls, player, cmd),
             0x55 => self.sharedMove(c, ls, player, cmd),
             0x19 => {
                 if (cmd.len != 17) return;

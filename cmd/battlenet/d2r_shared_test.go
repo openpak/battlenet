@@ -269,6 +269,40 @@ func TestSharedStashEngine(t *testing.T) {
 	if got, _ := findCharacter("owner", c.ID); len(got.Items) != 1 {
 		t.Fatal("withdrawal missing")
 	}
+	manual := func(op byte, words ...uint32) {
+		t.Helper()
+		wire := goldRequest(op, words...)
+		n, _, ok := clientPacketLen(op, wire[1:])
+		if !ok || n != len(wire) {
+			t.Fatalf("framing %x", op)
+		}
+		raw := translateC2SUPDTo114d(wire)
+		if raw == nil || !p.transferShared(raw) {
+			t.Fatalf("manual move %x", op)
+		}
+	}
+	manual(0x19, item, 0, 0, 0)
+	manual(0x45, item, s.ids[2], 0) // occupied
+	manual(0x45, item, player, 8|7<<16)
+	manual(0x45, item, s.ids[0], 10)
+	manual(0x45, item, s.ids[0], 8|7<<16)
+	check(6)
+	manual(0x46, item, s.ids[0], 8|6<<16)
+	manual(0x46, item, s.ids[1], 8|7<<16)
+	manual(0x45, item, s.ids[1], 0)
+	check(6)
+	manual(0x46, item, s.ids[0], 8|7<<16)
+	check(6) // cursor reservation survives a checkpoint
+	manual(0x45, item, s.ids[0], 8|7<<16)
+	manual(0x46, item, s.ids[0], 8|7<<16)
+	manual(0x45, item, s.ids[1], 1)
+	check(7)
+	manual(0x46, item, s.ids[1], 1)
+	manual(0x18, item, 9, 3, 0)
+	check(0)
+	if got, _ := findCharacter("owner", c.ID); len(got.Items) != 1 || got.Items[0].X != 9 || got.Items[0].Y != 3 {
+		t.Fatal("wrong manual withdrawal cell")
+	}
 }
 
 func TestSharedStashFullRejoin(t *testing.T) {
@@ -297,7 +331,7 @@ func testFullStashRejoin(t *testing.T, past bool) {
 	second, _ := addCharacter("shared", d2rCharacter{Name: "Bravo", Field4: 2, StarterReceived: true})
 	var items []d2rSavedItem
 	for i := range 300 {
-		items = append(items, d2rSavedItem{Code: "r01", Quality: 2, Container: byte(6 + i/100), X: byte(i % 10), Y: byte(i / 10 % 10)})
+		items = append(items, d2rSavedItem{Code: "r01", Quality: 2, Quantity: 1, Container: byte(6 + i/100), X: byte(i % 10), Y: byte(i / 10 % 10)})
 	}
 	s := acquireStash("shared", first)
 	p := &gsPlayer{subject: "shared", charID: first.ID, world: &gsWorld{}, stash: s}

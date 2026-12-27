@@ -233,13 +233,13 @@ func withdrawalOnly(old, next stashData) bool {
 			return false
 		}
 	}
-	cells := make(map[[3]byte]string, len(old.Items))
+	cells := make(map[[3]byte]d2rSavedItem, len(old.Items))
 	for _, it := range old.Items {
-		cells[[3]byte{it.Container, it.X, it.Y}] = it.Code
+		cells[[3]byte{it.Container, it.X, it.Y}] = it
 	}
 	for _, it := range next.Items {
 		cell := [3]byte{it.Container, it.X, it.Y}
-		if code, ok := cells[cell]; !ok || it.Code != code {
+		if saved, ok := cells[cell]; !ok || it != saved {
 			return false
 		}
 		delete(cells, cell)
