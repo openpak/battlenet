@@ -1450,7 +1450,7 @@ pub const GameInstance = struct {
     /// then flushed by PacketUpdateForClient); (2) death resolution — a monster killed this
     /// frame rolls its drops and is removed (the engine frees the corpse later via the
     /// deferred-delete + FreeUnusedItems path). Runs AFTER UpdateClients, exactly as the
-    /// engine — so the client sees the death (RemoveObject) this frame, freed next.
+    /// engine. Viewers see death before the corpse is registered for skills.
     fn processUnitUpdateFlags(self: *GameInstance, ls: *LevelState) void {
         if (ls.summitActive()) {
             for (self.clients.items) |c| {
@@ -1904,6 +1904,25 @@ pub const GameInstance = struct {
         while (kit.next()) |kp| {
             const guid = kp.*;
             if (ls.units.getPtr(guid)) |unit| {
+                if (unit.unit_type == .monster and !unit.isAlive() and !unit.isPet() and
+                    !ls.npcs.contains(guid) and inRange(px, py, unit.x, unit.y))
+                {
+                    // As for players, the sentinel records that this viewer
+                    // already saw the death. Keep the unit targetable by
+                    // corpse skills until the level actually removes it.
+                    const last = c.known.getPtr(guid).?;
+                    if (last[0] != 0xffff) {
+                        var death: [12]u8 = @splat(0);
+                        death[0] = 0x69;
+                        std.mem.writeInt(u32, death[1..5], guid, .little);
+                        death[5] = 8;
+                        std.mem.writeInt(u16, death[6..8], clampU16(unit.x), .little);
+                        std.mem.writeInt(u16, death[8..10], clampU16(unit.y), .little);
+                        pw.appendBytes(&death);
+                        last[0] = 0xffff;
+                    }
+                    continue;
+                }
                 if (unit.unit_type == .player and !unit.isAlive() and inRange(px, py, unit.x, unit.y)) {
                     const last = c.known.getPtr(guid).?;
                     if (last[0] != 0xffff) {
@@ -1933,7 +1952,10 @@ pub const GameInstance = struct {
             }
             if (guid == c.player_guid) continue;
             const u = ls.units.getPtr(guid);
-            const gone = u == null or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
+            // A raised monster may reuse the corpse ID. Reassign the live
+            // unit below instead of trying to walk a dead client instance.
+            const raised = u != null and u.?.unit_type == .monster and u.?.isAlive() and c.known.get(guid).?[0] == 0xffff;
+            const gone = u == null or raised or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
             if (gone) {
                 const utype: u8 = if (u) |uu| @backingInt(uu.unit_type) else @backingInt(sim.UnitType.monster);
                 pw.add(sc.RemoveObject{ .unit_type = utype, .guid = guid });
@@ -2832,14 +2854,14 @@ pub const GameInstance = struct {
     }
 
     fn consumeQuestItems(self: *GameInstance, c: *Client, ls: *LevelState, codes: []const *const [3]u8) void {
-        for ([_]*std.ArrayListUnmanaged(StoredItem){ &c.inventory, &c.cube, &c.stash }, [_]u8{ 1, 4, 5 }) |grid, page| {
+        for ([_]*std.ArrayListUnmanaged(StoredItem){ &c.inventory, &c.cube, &c.stash }) |grid| {
             var i = grid.items.len;
             while (i > 0) {
                 i -= 1;
                 for (codes) |code| {
                     if (!std.mem.eql(u8, grid.items[i].code[0..3], code)) continue;
                     const item = grid.orderedRemove(i);
-                    if (c.cursor == item.guid) c.cursor = null else self.emitOwnedItemPage(c, 0x05, &item, 0, item.x, item.y, page);
+                    self.retireOwnedItem(c, item.guid);
                     break;
                 }
             }
@@ -2854,7 +2876,7 @@ pub const GameInstance = struct {
                     self.applyItemMods(p, &it, false);
                     self.refreshEquipmentSkills(c, p);
                 };
-                self.emitOwnedItem(c, 0x08, &it, 1, slot, 0);
+                self.retireOwnedItem(c, it.guid);
                 break;
             }
         }
@@ -9164,8 +9186,7 @@ pub const GameInstance = struct {
                 // Action 5 puts the item on the local cursor. An insert for a
                 // different owner cannot clear it. Retire the backpack or cube
                 // instance before creating the shared owner's copy.
-                var buf: [16]u8 = undefined;
-                self.queueToClient(c, (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = id }).encode(&buf));
+                self.retireOwnedItem(c, id);
             }
             moved.x = x;
             moved.y = y;
@@ -9799,8 +9820,7 @@ pub const GameInstance = struct {
                 _ = c.equipped.remove(slot);
                 if (slot <= 10) self.applyItemMods(player, &si, false);
                 self.refreshEquipmentSkills(c, player);
-                self.emitOwnedItem(c, 8, &si, 1, slot, 0);
-                c.cursor = null;
+                self.retireOwnedItem(c, id);
                 return;
             },
             else => return,
@@ -9811,7 +9831,7 @@ pub const GameInstance = struct {
             if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
             if (!self.publishDrop(c, ls, player, si)) return;
             _ = grid.orderedRemove(i);
-            if (c.cursor == id) c.cursor = null else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, @intCast(page + 1));
+            self.retireOwnedItem(c, id);
             if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
             return;
         }
@@ -9942,14 +9962,23 @@ pub const GameInstance = struct {
         }
     }
 
+    // Action 5 reserves a grid item on the cursor. When ownership ends
+    // there is no subsequent local insert to clear that cursor. Remove the
+    // client's item instance before the next visibility pass reuses its ID.
+    fn retireOwnedItem(self: *GameInstance, c: *Client, id: u32) void {
+        if (c.cursor == id) c.cursor = null;
+        var buf: [16]u8 = undefined;
+        self.queueToClient(c, (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = id }).encode(&buf));
+    }
+
     fn consumeOwned(self: *GameInstance, c: *Client, from_belt: bool, i: usize) void {
         if (from_belt) {
             const removed = c.belt.orderedRemove(i);
-            self.emitOwnedItemPage(c, 0x0f, &removed, 2, removed.x, 0, 0);
+            self.retireOwnedItem(c, removed.guid);
             self.shiftBelt(c, removed.x);
         } else {
             const removed = c.inventory.orderedRemove(i);
-            self.emitOwnedItemPage(c, 0x05, &removed, 0, removed.x, removed.y, 1);
+            self.retireOwnedItem(c, removed.guid);
         }
     }
 
@@ -10022,7 +10051,7 @@ pub const GameInstance = struct {
         if (result.portal) |kind| {
             if (!self.openCubePortal(c, actor, kind)) return true;
         }
-        for (c.cube.items) |*it| self.emitOwnedItemPage(c, 0x05, it, 0, it.x, it.y, 4);
+        for (c.cube.items) |*it| self.retireOwnedItem(c, it.guid);
         c.cube.clearRetainingCapacity();
         if (result.portal != null) return true;
         c.cube.appendAssumeCapacity(output.*);
@@ -11308,8 +11337,7 @@ pub const GameInstance = struct {
                 if (@as(i64, p.get(.gold)) + price > 10000 * p.get(.level)) return 0x0c;
                 const sold = c.inventory.orderedRemove(index);
                 if (sold.drop.isCharm()) self.refreshEquipmentSkills(c, p);
-                if (c.cursor == guid) c.cursor = null;
-                self.emitOwnedItemPage(c, 0x05, &sold, 0, sold.x, sold.y, 1);
+                self.retireOwnedItem(c, guid);
                 self.setGold(c, p, p.get(.gold) + price);
                 return 1;
             }
@@ -11723,12 +11751,13 @@ test "integration: the composed loop over the wire (join->see->damage->0xAB->dea
     gi.tick(&Cap.sink); // ...flushed at the next UpdateClients
     try std.testing.expect(Cap.seen()[sc.UnitHpPercent.OPCODE]); // 0xAB
 
-    // Kill it — the client should get a RemoveObject, and a drop should hit the ground.
+    // A kill starts the death animation. The unit stays until corpse removal.
     Cap.reset();
     const items_before = ls.ground_items.items.len;
     ls.units.getPtr(mguid).?.setLife(0);
     gi.tick(&Cap.sink);
-    try std.testing.expect(Cap.seen()[sc.RemoveObject.OPCODE]); // 0x0a — client removes the dying unit
+    try std.testing.expect(Cap.seen()[0x69]);
+    try std.testing.expectEqual(@as(u16, 0xffff), c.known.get(mguid).?[0]);
     try std.testing.expect(ls.corpses.contains(mguid)); // held server-side as a corpse (for Corpse Explosion / Revive)
     try std.testing.expect(!ls.units.getPtr(mguid).?.isAlive()); // ...as a dead body, not a live target
     try std.testing.expect(ls.ground_items.items.len > items_before); // dropped loot (rolled once, on death)
@@ -11743,6 +11772,15 @@ test "integration: the composed loop over the wire (join->see->damage->0xAB->dea
     var pbuf: [16]u8 = undefined;
     _ = gi.handleCommand(c, (cs.PickUpItem{ .unit_type = 4, .guid = pick_guid }).encode(&pbuf));
     try std.testing.expectEqual(count_before - 1, ls.ground_items.items.len); // picked up
+    Cap.reset();
+    gi.tick(&Cap.sink);
+    try std.testing.expect(!Cap.seen()[0x69]);
+    try std.testing.expect(c.known.contains(mguid));
+    GameInstance.removeUnit(ls, mguid);
+    Cap.reset();
+    gi.tick(&Cap.sink);
+    try std.testing.expect(Cap.seen()[sc.RemoveObject.OPCODE]);
+    try std.testing.expect(!c.known.contains(mguid));
 }
 
 test "Act-1 town spawns interactable NPCs; interacting queues NpcInteract 0x28" {

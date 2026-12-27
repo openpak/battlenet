@@ -268,6 +268,27 @@ func TestDeathReturn(t *testing.T) {
 	}
 }
 
+// Only the owner retires the inventory instance. Reusing the ID on
+// the ground must not produce a cursor pickup, even for a held item.
+func checkDropPackets(t *testing.T, guid uint32) {
+	t.Helper()
+	var events string
+	for _, b := range collectGamePackets(t) {
+		switch {
+		case b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == guid:
+			events += "remove "
+		case (b[0] == 0x9d || b[0] == 0x9c) && binary.LittleEndian.Uint32(b[4:]) == guid:
+			if b[0] != 0x9c || b[1] != 0 {
+				t.Fatalf("drop sent item action %x/%x", b[0], b[1])
+			}
+			events += "ground "
+		}
+	}
+	if events != "remove ground " {
+		t.Fatalf("drop order %q", events)
+	}
+}
+
 func TestSkillSpendAndItemDrop(t *testing.T) {
 	c := d2rCharacter{Name: "Hero", Class: 1, SkillPts: 2, Level: 5, Gold: 1700}
 	startProgressGame(t, c)
@@ -308,20 +329,7 @@ func TestSkillSpendAndItemDrop(t *testing.T) {
 	if !ok || len(items) != 0 {
 		t.Fatalf("drop: %+v", items)
 	}
-	var removed, ground int
-	for _, b := range collectGamePackets(t) {
-		if (b[0] == 0x9c || b[0] == 0x9d) && binary.LittleEndian.Uint32(b[4:]) == guid {
-			if b[0] == 0x9d && b[1] == 5 {
-				removed++
-			}
-			if b[0] == 0x9c && b[1] == 0 {
-				ground++
-			}
-		}
-	}
-	if removed != 1 || ground != 1 {
-		t.Fatalf("drop removed %d, ground %d", removed, ground)
-	}
+	checkDropPackets(t, guid)
 	pick := binary.LittleEndian.AppendUint32([]byte{0x16, 4, 0, 0, 0}, guid)
 	engineClientCmd(555, 1, append(pick, 0, 0, 0, 0))
 	items, _, ok = engineQueryState(555, 1)
@@ -554,24 +562,32 @@ func TestNearbyPartyKillCredit(t *testing.T) {
 		engineClientWarp(555, id, 2)
 	}
 	var target uint32
+	var deaths [4]int
+	killed := -1
 	for i := 0; i < 200; i++ {
 		pkts, _, events := engineTickAll(555)
-		if len(events) > 0 {
+		if killed < 0 && len(events) > 0 {
 			s, _ := engineSnapshot(555, 1, engOpQuerySnap)
 			if s != nil && s.XP > 0 {
-				break
+				killed = i
 			}
 		}
 		for _, p := range pkts {
-			if p.ConnID != 1 || target != 0 {
-				continue
-			}
 			for b := p.Raw114d; len(b) > 0; {
 				n := s2cPacketLen114d(b)
 				if n <= 0 || n > len(b) {
 					t.Fatal("packet")
 				}
-				if b[0] == 0xac {
+				if b[0] == 0x69 && target != 0 && binary.LittleEndian.Uint32(b[1:]) == target {
+					if n != 12 || b[5] != 8 || binary.LittleEndian.Uint16(b[6:]) == 0 || binary.LittleEndian.Uint16(b[8:]) == 0 || b[11] != 0 || len(translateS2C114dToUPD(b[:n], 0, false)) != n {
+						t.Fatalf("bad death action %x", b[:n])
+					}
+					deaths[p.ConnID]++
+				}
+				if b[0] == 0x0a && b[1] == 1 && target != 0 && binary.LittleEndian.Uint32(b[2:]) == target {
+					t.Fatal("corpse removed before decay")
+				}
+				if p.ConnID == 1 && target == 0 && b[0] == 0xac {
 					target = binary.LittleEndian.Uint32(b[1:])
 					for id := uint32(1); id <= 3; id++ {
 						engineClientPos(555, id, uint16(readBitsLE(b, 56, 16))+uint16(id), uint16(readBitsLE(b, 72, 16)))
@@ -581,11 +597,20 @@ func TestNearbyPartyKillCredit(t *testing.T) {
 				b = b[n:]
 			}
 		}
+		if killed >= 0 {
+			if i >= killed+5 {
+				break
+			}
+			continue
+		}
 		if target != 0 {
 			engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{6, 1, 0, 0, 0}, target))
 		}
 	}
 	for id := uint32(1); id <= 3; id++ {
+		if deaths[id] != 1 {
+			t.Errorf("client %d received %d death actions", id, deaths[id])
+		}
 		s, ok := engineSnapshot(555, id, engOpQuerySnap)
 		if !ok || (s.XP > 0) != (id != 3) {
 			t.Errorf("client %d target %d snapshot %+v", id, target, s)
@@ -697,7 +722,7 @@ func TestCursorAndControllerPickup(t *testing.T) {
 		t.Fatal("cursor lost on save")
 	}
 	engineClientCmd(555, 1, selectItemDrop(guid))
-	engineTickAll(555)
+	checkDropPackets(t, guid)
 	pickup := binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, guid)
 	engineClientCmd(555, 1, translateC2SUPDTo114d(pickup))
 	items, _, ok = engineQueryState(555, 1)

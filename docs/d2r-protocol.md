@@ -2020,6 +2020,31 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Drops and monster deaths in v0.18.75
+
+For an item leaving local ownership, queue 0x0A type 4 before the
+ground visibility pass reuses the GUID. Clear the matching cursor
+reservation. A 0x9D action 5 is a cursor pickup and leaves an extra
+icon when no local insert follows. Use removal for consumed items,
+quest turn-ins, sales, shared deposits and transmutation inputs.
+Keep the pickup action for actual cursor moves. Nearby players only
+need the ground addition on a first drop.
+
+For an in-range hostile monster already known to the viewer, send
+one 12-byte 0x69 death action before the corpse timer starts. Keep
+the unit until it leaves range, decays or a skill consumes it.
+If a live unit reuses the corpse ID, remove the old instance before
+assignment. The player death and pet removal paths are separate.
+
+On Switch 1.0.35.0 the loads at 0x2ea03c (`2a0c4079`) and 0x2ea030
+(`29104079`) read x and y at +6 and +8. The selector load at
+0x2ea084 (`20144039`) reads +5 before the 0x4b6ad0 dispatch.
+The monster lookup at 0x49f814 (`2fcd388b`) indexes eight-byte rows.
+Row 8 at 0x1da7c8c is zero, consistent with death mode 0.
+The jump-table entry at 0x1da79c8 (`6502`) selects 0x4a01c8.
+The three-client regression checks one action per viewer while
+experience remains limited to eligible party members.
+
 ### Belt action numbers in v0.18.74
 
 After the v0.18.73 header change, the character with two saved belt

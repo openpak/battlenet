@@ -414,6 +414,9 @@ func TestBeltResize(t *testing.T) {
 				}
 				return got
 			}
+			if mode == "drop" {
+				checkDropPackets(t, worn)
+			}
 			items := check()
 			if _, ok := engineRemoveClient(555, 1); !ok {
 				t.Fatal("leave")
@@ -738,15 +741,7 @@ func TestBeltQuickTransfer(t *testing.T) {
 	check("mp1", 2, 1, 0, 5)
 	check("hp2", 2, 5, 0, 5)
 	check("mp2", 2, 2, 0, 5)
-	ground := 0
-	for _, p := range collectGamePackets(t) {
-		if p[0] == 0x9c && p[1] == 0 && binary.LittleEndian.Uint32(p[4:]) == ids[1] {
-			ground++
-		}
-	}
-	if ground != 1 {
-		t.Fatalf("ground copies %d", ground)
-	}
+	checkDropPackets(t, ids[1])
 	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x43, 4, ids[1])))
 	check("hp1", 0, 2, 0, 6)
 	send(request(ids[2], 2, 0, 0, 0))

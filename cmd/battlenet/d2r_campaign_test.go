@@ -164,8 +164,8 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	var travel []engineLevelRooms
 	var issued []uint32
 	record := func(b []byte) {
-		if b[0] == 0x9d && b[1] == 5 {
-			id := binary.LittleEndian.Uint32(b[4:])
+		if b[0] == 0x0a && b[1] == 4 {
+			id := binary.LittleEndian.Uint32(b[2:])
 			for i, guid := range issued {
 				if guid == id {
 					issued[i] = 0

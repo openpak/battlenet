@@ -24,7 +24,7 @@ func TestTriggeredSkills(t *testing.T) {
 			engineTickAll(555)
 			engineClientWarp(555, 1, 2)
 			var attacker uint32
-			death, removed := -1, -1
+			death, attackerDeath := -1, -1
 			for tick := 0; tick < 500; tick++ {
 				for _, b := range collectGamePackets(t) {
 					switch b[0] {
@@ -40,9 +40,16 @@ func TestTriggeredSkills(t *testing.T) {
 							}
 							death = tick
 						}
+					case 0x69:
+						if len(b) == 12 && b[5] == 8 && binary.LittleEndian.Uint32(b[1:]) == attacker {
+							if attackerDeath >= 0 {
+								t.Fatal("repeated attacker death")
+							}
+							attackerDeath = tick
+						}
 					case 0x0a:
 						if b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == attacker && death >= 0 {
-							removed = tick
+							t.Fatal("attacker removed before corpse expiry")
 						}
 					}
 				}
@@ -53,10 +60,10 @@ func TestTriggeredSkills(t *testing.T) {
 			if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.HP != 0 {
 				t.Fatalf("expected dead character, got hp %d, snapshot available %v", snap.HP, ok)
 			}
-			if death < 0 || equipped != (removed >= 0) {
-				t.Fatalf("attacker %d death %d removal %d", attacker, death, removed)
+			if death < 0 || equipped != (attackerDeath >= 0) || equipped && attackerDeath < death {
+				t.Fatalf("attacker %d death %d attacker death %d", attacker, death, attackerDeath)
 			}
-			t.Logf("death frame %d attacker removed %d", death, removed)
+			t.Logf("death frame %d attacker death %d", death, attackerDeath)
 		})
 	}
 }
