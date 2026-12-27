@@ -119,6 +119,10 @@ pub const LevelState = struct {
     waves: std.ArrayListUnmanaged(Wave) = .empty,
     wards: std.ArrayListUnmanaged(Ward) = .empty,
     seals: u5 = 0,
+    seal_bosses: [3]u32 = @splat(0),
+    seal_kills: u3 = 0,
+    diablo_due: ?u64 = null,
+    diablo_spawned: bool = false,
     summit_guardians: [3]u32 = @splat(0),
 
     den_started: bool = false,

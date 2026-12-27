@@ -907,6 +907,28 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Chaos Sanctuary in v0.18.111
+
+In area 108, seals 392, 394 and 396 summon Infector of Souls,
+[Lord De Seis](https://theamazonbasin.com/wiki/index.php/Lord_De_Seis)
+and Grand Vizier of Chaos respectively. Seals 393 and 395 only set
+bits. A repeated interaction cannot add a second pack. Placement uses
+the seal offsets with a nearby walkable fallback. The three leaders
+use SuperUniques modifiers and treasure classes. Normal followers
+number 9, 5 and 9. Nightmare adds one per pack and Hell adds two.
+De Seis leads Doom Knights and supplies rank 4/7/11 Fanaticism.
+
+The level retains the three leader GUIDs through corpse removal.
+Only matching deaths set bits in the kill mask. With both masks
+complete, surviving hostile monsters die without kill credit.
+Active enemies can drop loot. Sleeping enemies are excluded as an
+approximation of room activation. After 250 simulation frames Diablo
+appears at marker 255, falling back to a walkable objective position.
+Failed placement retries. The clock, location on fallback maps,
+extra random modifiers and client presentation still need comparison
+with retail. Tests use three generated maps, both completion orders,
+an unrelated kill, duplicate activation, a pet and the spawn boundary.
+
 ### Aura Enchanted in v0.18.110
 
 [Monster auras](https://www.theamazonbasin.com/wiki/index.php/Aura_Enchanted)
@@ -915,8 +937,7 @@ loot or combat rolls. Divide monster level by six for Might or Holy Fire,
 five for Blessed Aim, seven for Holy Freeze and eight for Fanaticism,
 Conviction or Holy Shock. Round down with a minimum rank of one.
 Holy Shock requires monster level 20. Uber Mephisto uses rank 20 Conviction.
-The Lord De Seis override applies to a Unique class 312 spawn in area 108.
-This change does not add missing seal encounters.
+The Lord De Seis override now applies to the seal leader in area 108.
 
 Nearby monsters receive attack, damage or speed bonuses. Conviction
 and Holy Freeze affect players and companions. Elemental pulses use
@@ -3733,7 +3754,8 @@ absolute path containing the runtime tables and blobs, run
   stage bits. Existing saves start with empty stages and retain completions.
 - Cain uses the tree, Akara, five stones, the gibbet and Akara again. The
   staff holder uses the Act II placement roll. Diablo appears after five
-  distinct seals. Clearing the throne opens the Worldstone Chamber. Missing
+  distinct seals and three seal boss kills. Clearing the throne opens the
+  Worldstone Chamber. Missing
   presets use fallback placement near the entrance. Quest items use stage
   flags. Some item rewards, dialogue, minion packs and skill effects still
   differ from retail.

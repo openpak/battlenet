@@ -409,7 +409,7 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 				spawns++
 			}
 		}
-		if (spawns == 1) != (id == 396) || spawns > 1 {
+		if spawns != 0 {
 			t.Fatalf("seal %d spawned %d", id, spawns)
 		}
 	}

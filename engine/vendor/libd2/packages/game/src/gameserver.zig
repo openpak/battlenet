@@ -1124,8 +1124,9 @@ pub const GameInstance = struct {
         defer self.gpa.free(leaders);
         @memset(leaders, 0);
         for (pop.spawns, leaders) |spawn, *leader| {
+            if (level_id == 108 and spawn.unique and (spawn.class_id == 362 or spawn.class_id == 312 or spawn.class_id == 306)) continue;
             if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
-            if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue; // released by the fifth seal
+            if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
             const guid = self.allocGuid();
             var u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
             if (self.aiScript(spawn.class_id) != .passive) {
@@ -1758,6 +1759,7 @@ pub const GameInstance = struct {
         for (ls.ground_items.items) |*item| item.fresh = false;
         self.broadcastHpChanges(ls);
         self.sweepDeaths(ls);
+        if (ls.level_id == 108) self.driveSanctuary(ls);
     }
 
     fn monsterHealth(u: *const sim.Unit) u8 {
@@ -3366,6 +3368,67 @@ pub const GameInstance = struct {
         self.queueToClient(c, (sc.ObjectState{ .guid = o.guid, .active = 1, .anim_mode = mode }).encode(&scratch));
     }
 
+    // Objects OperateFn 54, 55 and 56. The two OperateFn 52 seals only
+    // advance the shared mask. Never retain unit pointers across spawns.
+    fn openSeal(self: *GameInstance, ls: *LevelState, o: *const WorldObject) bool {
+        const bit = @as(u5, 1) << @intCast(o.class_id - 392);
+        if (ls.seals & bit != 0) return false;
+        if (@mod(o.class_id, 2) == 0) {
+            const index: usize = @intCast(@divExact(o.class_id - 392, 2));
+            const pack = &online.sealPacks[index];
+            const cls = ([_]i32{ 362, 312, 306 })[index];
+            const follower: i32 = if (index == 1) 310 else cls;
+            const x = o.x + ([_]i32{ -12, -39, 32 })[index];
+            const y = o.y + ([_]i32{ -52, 33, 16 })[index];
+            const pt = ls.freeNear(x, y, MONSTER_MASK, 8) orelse
+                ls.freeNear(o.x, o.y, MONSTER_MASK, 16) orelse return false;
+            const leader = self.spawnHostileMonster(ls, 108, cls, pt.x, pt.y);
+            const boss = ls.units.getPtr(leader) orelse return false;
+            self.promoteMonster(boss, .unique);
+            self.applyUniqueMods(boss, pack.mods, cls);
+            if (index == 1) boss.monster_aura = 122;
+            ls.seal_bosses[index] = leader;
+            const count = @as(usize, pack.count) + @backingInt(self.difficulty);
+            var spawned: [12]u32 = undefined;
+            for (0..count) |n| {
+                const dx = @as(i32, @intCast(n % 3)) * 3 - 3;
+                const dy = @as(i32, @intCast(n / 3)) * 3 - 3;
+                const id = self.spawnHostileMonster(ls, 108, follower, pt.x + dx, pt.y + dy);
+                const mob = ls.units.getPtr(id) orelse {
+                    for (spawned[0..n]) |member| removeUnit(ls, member);
+                    removeUnit(ls, leader);
+                    ls.seal_bosses[index] = 0;
+                    return false;
+                };
+                spawned[n] = id;
+                self.promoteMonster(mob, .minion);
+                self.applyUniqueMods(mob, pack.mods, follower);
+            }
+        }
+        ls.seals |= bit;
+        return true;
+    }
+
+    fn driveSanctuary(self: *GameInstance, ls: *LevelState) void {
+        if (ls.seals != 31 or ls.seal_kills != 7 or ls.diablo_spawned) return;
+        if (ls.diablo_due == null) {
+            ls.diablo_due = self.tick_count + 250;
+            var units = ls.units.valueIterator();
+            while (units.next()) |mob| {
+                if (!ls.ai.contains(mob.unit_id) or mob.isPet() or mob.conversion != null or !mob.isAlive()) continue;
+                mob.last_attacker = 0;
+                mob.killing_hand = 0;
+                mob.setLife(0);
+            }
+            return;
+        }
+        if (self.tick_count < ls.diablo_due.?) return;
+        const pt: drlg.Point = for (ls.objects.items) |obj| {
+            if (obj.class_id == 255) break .{ .x = obj.x, .y = obj.y };
+        } else objectivePoint(ls, 4, MONSTER_MASK);
+        ls.diablo_spawned = self.spawnHostileMonster(ls, 108, 243, pt.x, pt.y) != 0;
+    }
+
     fn operateObject(self: *GameInstance, c: *Client, ls: *LevelState, o: *WorldObject) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const dx = player.x - o.x;
@@ -3446,13 +3509,7 @@ pub const GameInstance = struct {
             return;
         }
         if (ls.level_id == 108 and o.class_id >= 392 and o.class_id <= 396) {
-            const bit = @as(u5, 1) << @intCast(o.class_id - 392);
-            if (ls.seals & bit != 0) return;
-            if (ls.seals | bit == 31) {
-                const pt = objectivePoint(ls, 4, MONSTER_MASK);
-                if (self.spawnHostileMonster(ls, 108, 243, pt.x, pt.y) == 0) return;
-            }
-            ls.seals |= bit;
+            if (!self.openSeal(ls, o)) return;
             o.anim_mode = 2;
             self.broadcastObjectState(ls, o);
             return;
@@ -6740,7 +6797,6 @@ pub const GameInstance = struct {
         const world = &self.world.?;
         u.quest_unique = unique;
         if (class_id == 704) u.monster_aura = 123;
-        if (unique and level_id == 108 and class_id == 312) u.monster_aura = 122;
         u.collision = world.monCollision(class_id, false);
         // MonLvl-scaled HP (MONSTER_CalculateLevelScaledStats 0x6538a0): faithful HP for this
         // difficulty at the AREA monster level; fall back to the class' default when the area has none.
@@ -8591,7 +8647,7 @@ pub const GameInstance = struct {
 
     fn monsterAuraRank(self: *GameInstance, m: *const sim.Unit) i32 {
         if (m.class_id == 704 and m.monster_aura == 123) return 20;
-        if (m.class_id == 312 and m.pack_rank == .ordinary and m.monster_aura == 122)
+        if (m.class_id == 312 and m.unique_mods[2] == 24 and m.monster_aura == 122)
             return ([_]i32{ 4, 7, 11 })[@backingInt(self.difficulty)];
         const divisor: i32 = switch (m.monster_aura) {
             98, 102 => 6,
@@ -9155,7 +9211,13 @@ pub const GameInstance = struct {
                     }
                     if (ls.level_id == 8) ls.den_started = true;
                     const credit = if (attracted(u) and !liveCaster(ls, u.last_attacker)) u.influence.?.caster else u.last_attacker;
-                    if (!u.raised_by_monster) self.rollMonsterDrops(ls, u.*, credit);
+                    if (ls.level_id == 108) {
+                        for (ls.seal_bosses, 0..) |leader, i| {
+                            if (guid == leader) ls.seal_kills |= @as(u3, 1) << @intCast(i);
+                        }
+                    }
+                    const seal_clear = ls.diablo_due != null and !ls.diablo_spawned and u.last_attacker == 0;
+                    if (!u.raised_by_monster and !(seal_clear and ls.sleeping.contains(guid))) self.rollMonsterDrops(ls, u.*, credit);
                     if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
                         var bosses = ls.units.valueIterator();
                         while (bosses.next()) |boss| {
@@ -9168,7 +9230,7 @@ pub const GameInstance = struct {
                         }
                     }
                     const confused = if (u.influence) |fx| fx.skill == 81 else false;
-                    if (!u.raised_by_monster and u.conversion == null and !confused) {
+                    if (!seal_clear and !u.raised_by_monster and u.conversion == null and !confused) {
                         if (self.on_monster_death) |cb| {
                             cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, u.quest_unique, self.killExperience(u));
                         }
@@ -9238,7 +9300,9 @@ pub const GameInstance = struct {
         }
         self.ensureItemTables() catch return;
         const mlvl = @max(1, m.get(.level));
-        const tc = online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), if (m.pack_rank.isChampion()) .champion else if (m.quest_unique) .unique else .normal);
+        const tc = for (ls.seal_bosses, 0..) |guid, i| {
+            if (guid != 0 and m.unit_id == guid) break std.mem.sliceTo(&online.sealPacks[i].tc[@backingInt(self.difficulty)], 0);
+        } else online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), if (m.pack_rank.isChampion()) .champion else if (m.quest_unique) .unique else .normal);
         if (tc.len == 0) return;
         if (self.item_tables != null and self.tc_set != null) {
             if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{ .magic_find = mf })) |drops| {
@@ -20498,5 +20562,71 @@ test "Paladin aura weapon bonuses follow the selected skill and are never saved"
         const base = gi.withoutEquipment(&c, u);
         try std.testing.expectEqual(0, base.get(.damagepercent));
         try std.testing.expectEqual(0, base.get(.firemindam));
+    }
+}
+
+test "Chaos Sanctuary requires all seals and their own leaders in either order" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    for ([_]bool{ false, true, false }, 0..) |seal_last, n| {
+        var gi = GameInstance.init(gpa, 1, @intCast(1 + n), 0, @fromBackingInt(@intCast(n)));
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        const ls = try gi.ensureLevel(108);
+        var seals: [5]?WorldObject = @splat(null);
+        for (ls.objects.items) |obj| {
+            if (obj.class_id >= 392 and obj.class_id <= 396) seals[@intCast(obj.class_id - 392)] = obj;
+        }
+        for ([_]usize{ 2, 4, 0, 3, 1 }) |i| {
+            if (i == 1 and seal_last) break;
+            const before = ls.units.count();
+            try std.testing.expect(gi.openSeal(ls, &seals[i].?));
+            try std.testing.expect(!gi.openSeal(ls, &seals[i].?));
+            try std.testing.expectEqual(before + ([_]usize{ 10 + n, 0, 6 + n, 0, 10 + n })[i], ls.units.count());
+        }
+        const pet = gi.spawnHostileMonster(ls, 108, 310, seals[2].?.x, seals[2].?.y);
+        ls.units.getPtr(pet).?.owner_id = 555;
+        const other = gi.spawnHostileMonster(ls, 108, 362, seals[0].?.x, seals[0].?.y);
+        ls.units.getPtr(other).?.setLife(0);
+        gi.sweepDeaths(ls);
+        try std.testing.expectEqual(0, ls.seal_kills);
+        for (ls.seal_bosses, 0..) |id, i| {
+            const boss = ls.units.getPtr(id).?;
+            try std.testing.expectEqual(([_]u32{ 362, 312, 306 })[i], boss.class_id);
+            try std.testing.expectEqual(.unique, boss.pack_rank);
+            if (i == 1) {
+                try std.testing.expectEqual(122, boss.monster_aura);
+                try std.testing.expectEqual(([_]i32{ 4, 7, 11 })[n], gi.monsterAuraRank(boss));
+            }
+            gi.driveSanctuary(ls);
+            try std.testing.expect(ls.diablo_due == null);
+            boss.setLife(0);
+            gi.sweepDeaths(ls);
+        }
+        if (seal_last) {
+            gi.driveSanctuary(ls);
+            try std.testing.expect(ls.diablo_due == null);
+            try std.testing.expect(gi.openSeal(ls, &seals[1].?));
+        }
+        gi.driveSanctuary(ls);
+        try std.testing.expect(ls.units.getPtr(pet).?.isAlive());
+        var units = ls.units.valueIterator();
+        while (units.next()) |mob| {
+            if (ls.ai.contains(mob.unit_id)) try std.testing.expect(!sim.select.isHostileMonster(mob));
+        }
+        gi.tick_count += 249;
+        gi.driveSanctuary(ls);
+        try std.testing.expect(!ls.diablo_spawned);
+        gi.tick_count += 1;
+        gi.driveSanctuary(ls);
+        gi.driveSanctuary(ls);
+        var count: usize = 0;
+        units = ls.units.valueIterator();
+        while (units.next()) |mob| {
+            if (mob.class_id == 243) count += 1;
+        }
+        try std.testing.expectEqual(1, count);
     }
 }

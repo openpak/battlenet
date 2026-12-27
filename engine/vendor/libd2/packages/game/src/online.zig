@@ -126,6 +126,12 @@ pub var gambleCount: usize = 0;
 pub var gambleTierRates: [3][2]i32 = @splat(.{ 90, 33 });
 pub var gambleOdds: [3][3]u32 = @splat(.{ 50, 100, 10000 });
 pub var championDamage: [3]i32 = .{ 90, 75, 66 };
+pub const SealPack = struct {
+    count: u8 = 0,
+    mods: [3]u8 = @splat(0),
+    tc: [3][64]u8 = @splat(@splat(0)),
+};
+pub var sealPacks: [3]SealPack = @splat(.{});
 pub var waveSizes: [5]u8 = @splat(0);
 pub var waveMods: [5]u8 = @splat(0);
 pub var beltSlots: [7]u8 = @splat(4);
@@ -141,6 +147,18 @@ pub fn init(gpa: std.mem.Allocator) !void {
     };
     var uniques = try data.open(gpa, "SuperUniques");
     defer uniques.deinit();
+    for ([_][]const u8{ "Infector of Souls", "Lord De Seis", "Grand Vizier of Chaos" }, &sealPacks) |name, *pack| {
+        const row = uniques.findRow("Superunique", name) orelse return error.MissingSealBoss;
+        pack.count = uniques.getInt(u8, row, "MinGrp") orelse return error.MissingSealBoss;
+        if (pack.count > 10) return error.InvalidSealPack;
+        for (&pack.mods, [_][]const u8{ "Mod1", "Mod2", "Mod3" }) |*mod, key| mod.* = uniques.getInt(u8, row, key) orelse 0;
+        for (&pack.tc, [_][]const u8{ "TC", "TC(N)", "TC(H)" }) |*out, key| {
+            const value = uniques.get(row, key);
+            if (value.len >= out.len) return error.InvalidTreasureClass;
+            @memset(out, 0);
+            @memcpy(out[0..value.len], value);
+        }
+    }
     for ([_][]const u8{ "Baal Subject 1", "Baal Subject 2", "Baal Subject 3", "Baal Subject 4", "Baal Subject 5" }, 0..) |name, i| {
         const row = uniques.findRow("Superunique", name) orelse continue;
         waveSizes[i] = uniques.getInt(u8, row, "MinGrp") orelse 0;
