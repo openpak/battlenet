@@ -613,3 +613,155 @@ func TestGambleOffers(t *testing.T) {
 		})
 	}
 }
+
+func TestPartyGold(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		amount, other uint32
+		want          [3]uint32
+		overflow      uint32
+	}{
+		{"remainder", 101, 0, [3]uint32{33, 35, 33}, 0},
+		{"tiny", 2, 0, [3]uint32{0, 2, 0}, 0},
+		{"large", 766, 0, [3]uint32{255, 256, 255}, 0},
+		{"cap", 101, 9990, [3]uint32{33, 35, 10000}, 23},
+		{"full", 101, 10000, [3]uint32{0, 10000, 10000}, 0},
+		{"walk", 101, 9990, [3]uint32{33, 35, 10000}, 23},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedJoinRoster(t)
+			defer resetCharacters()
+			w := &gsWorld{gameID: 555, engineBacked: true, byConn: map[uint32]*gsPlayer{}}
+			var j *engineJoinResult
+			for i, name := range []string{"Giver", "Picker", "Member", "Outsider", "Away"} {
+				id := uint32(i + 1)
+				c := d2rCharacter{Name: name, StarterReceived: true}
+				if id == 1 {
+					c.Gold = tc.amount
+				}
+				if id == 3 || id == 2 && tc.name == "full" {
+					c.Gold = tc.other
+				}
+				c, _ = addCharacter(name, c)
+				if id == 1 {
+					j = startProgressMode(t, c, 0x01403123, 0, 0)
+				} else if _, ok := engineAddClient(555, id, c); !ok {
+					t.Fatal("join", id)
+				}
+				if !engineLoadState(555, id, nil, nil) {
+					t.Fatal("load", id)
+				}
+				w.byConn[id] = &gsPlayer{subject: name, charID: c.ID, world: w, connID: id, char: c}
+				if id != 4 && !(id == 1 && tc.name == "full") {
+					engineParty(555, id, 8)
+				}
+				if id == 5 {
+					engineClientWarp(555, id, 2)
+				} else {
+					engineClientPos(555, id, j.X, j.Y)
+				}
+			}
+			worldsMu.Lock()
+			old := worlds[555]
+			worlds[555] = w
+			worldsMu.Unlock()
+			defer func() {
+				worldsMu.Lock()
+				defer worldsMu.Unlock()
+				delete(worlds, 555)
+				if old != nil {
+					worlds[555] = old
+				}
+			}()
+			collectGamePackets(t)
+			if !w.byConn[1].transferInventory(goldRequest(0x47, tc.amount, tc.amount)) {
+				t.Fatal("drop")
+			}
+			var guid uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9c && b[1] == 0 && readBitsLE(b[8:], 77, 24) == 0x646c67 {
+					guid = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if guid == 0 {
+				t.Fatal("missing pile")
+			}
+			if tc.name == "walk" {
+				engineClientPos(555, 2, j.X-13, j.Y)
+			}
+			for range 2 {
+				engineClientCmd(555, 2, goldRequest(0x16, 4, guid, 0))
+			}
+			w.byConn[2].checkpointInventory()
+			packets, _, events := engineTickAll(555)
+			if tc.name == "walk" {
+				for step := 0; step < 125 && len(events) == 0; step++ {
+					more, _, ev := engineTickAll(555)
+					packets = append(packets, more...)
+					events = append(events, ev...)
+				}
+			}
+			for _, ev := range events {
+				if ev.Kind == engEventPickup {
+					dispatchEngineEvent(ev)
+				}
+			}
+			var overflow uint32
+			credited := map[uint32]uint32{}
+			for _, msg := range packets {
+				for b := msg.Raw114d; len(b) > 0; {
+					n := s2cPacketLen114d(b)
+					if n <= 0 || n > len(b) {
+						t.Fatal("framing")
+					}
+					if b[0] == 0x19 {
+						credited[msg.ConnID] += uint32(b[1])
+					}
+					if b[0] == 0x1f && b[1] == 14 {
+						credited[msg.ConnID] += binary.LittleEndian.Uint32(b[2:])
+					}
+					if msg.ConnID == 2 && b[0] == 0x9c && b[1] == 0 && readBitsLE(b[8:n], 77, 24) == 0x646c67 {
+						if binary.LittleEndian.Uint32(b[4:]) == guid {
+							t.Fatal("reused pile")
+						}
+						overflow += uint32(readBitsLE(b[8:n], 110, 12))
+					}
+					b = b[n:]
+				}
+			}
+			resetCharacters()
+			loadCharacters()
+			for id, p := range w.byConn {
+				var want uint32
+				if id <= 3 {
+					want = tc.want[id-1]
+				}
+				gain := want
+				if id == 3 || id == 2 && tc.name == "full" {
+					gain -= tc.other
+				}
+				if credited[id] != gain {
+					t.Errorf("%s credited packet %d want %d", p.subject, credited[id], gain)
+				}
+				snap, ok := engineSnapshot(555, id, engOpQuerySnap)
+				stored, found := findCharacter(p.subject, p.charID)
+				if !ok || !found {
+					t.Fatal("state", id)
+				}
+				if stored.Gold != want || snap.Gold != want {
+					t.Errorf("%s carried=%d saved=%d want=%d", p.subject, snap.Gold, stored.Gold, want)
+				}
+			}
+			if tc.name == "full" {
+				engineClientCmd(555, 4, goldRequest(0x16, 4, guid, 0))
+				outsider, ok := engineSnapshot(555, 4, engOpQuerySnap)
+				if !ok || outsider.Gold != tc.amount {
+					t.Fatal("original pile lost")
+				}
+			}
+			if overflow != tc.overflow {
+				t.Errorf("overflow %d want %d", overflow, tc.overflow)
+			}
+		})
+	}
+}

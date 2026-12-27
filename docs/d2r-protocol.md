@@ -2020,6 +2020,27 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Party gold in v0.18.86
+
+For a successful pickup, divide the pile among party members with player
+units in the same level. Give the remainder to the picker. This uses the
+[party gold rule](https://classic.battle.net/diablo2exp/basics/parties.shtml)
+and applies to player drops too. The experience distance check does not apply.
+Each recipient can carry 10,000 gold per character level. The host puts
+any excess at the recipient's position under a fresh item ID. If nobody
+can accept a share, the original pile remains. Exact Switch behavior at
+the carry limit still needs comparison.
+
+Send each recipient 0x19 with the gain below 255 or 0x1F with the new
+gold total otherwise. Event 7 requests a checkpoint for each credited
+teammate and for a picker who completes an indirect pickup. Detect a
+successful pickup when removing its original ID, since overflow can leave
+the number of piles unchanged. Each character saves independently.
+
+TestPartyGold covers five clients, two areas, an outsider, a replayed
+request, small and large shares, walk completion, partial and full carry
+limits, packet amounts, overflow and reloaded balances.
+
 ### Restart recovery in v0.18.85
 
 A failed final inventory checkpoint now writes a private recovery file

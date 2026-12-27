@@ -2656,17 +2656,59 @@ pub const GameInstance = struct {
     /// size switch of the 0x19 sender @0x53e9b0. Items: confirm with ItemAction action=1
     /// (picked) and retain the item on the owning client for later use or drop.
     fn pickUpItem(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem) void {
-        self.pickUpWithin(c, ls, cmd, PICKUP_RANGE);
+        self.pickUpWithin(c, ls, cmd, PICKUP_RANGE, false);
     }
     // A walk or Telekinesis can complete outside the direct pickup command.
-    // Only successful transfers remove a pile, including gold and tome refills.
     fn pickUpAndNotify(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, reach: i32) void {
-        const before = ls.ground_items.items.len;
-        self.pickUpWithin(c, ls, .{ .guid = guid, .unit_type = 4 }, reach);
-        if (ls.ground_items.items.len < before) c.pickup_completed = true;
+        self.pickUpWithin(c, ls, .{ .guid = guid, .unit_type = 4 }, reach, true);
     }
 
-    fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32) void {
+    fn shareGold(self: *GameInstance, picker: *Client, ls: *LevelState, player: *sim.Unit, amount: i32) bool {
+        // Gold follows level membership, without the experience radius.
+        // Count the picker once even for a standalone session.
+        var count: i32 = 1;
+        var peer_room = false;
+        for (self.clients.items) |peer| {
+            if (peer == picker or !samePartyArea(picker, peer)) continue;
+            const unit = ls.units.getPtr(peer.player_guid) orelse continue;
+            count += 1;
+            peer_room = peer_room or goldRoom(unit) > 0;
+        }
+        const share = @divTrunc(amount, count);
+        const first = share + @rem(amount, count);
+        // Do not split or renew piles indefinitely when nobody can gain.
+        if (goldRoom(player) == 0 and (share == 0 or !peer_room)) return false;
+        // Reserve room for every possible overflow before crediting anyone.
+        ls.ground_items.ensureUnusedCapacity(self.gpa, @intCast(count)) catch return false;
+        self.creditGold(picker, ls, player, first, false);
+        if (share > 0) {
+            for (self.clients.items) |peer| {
+                if (peer == picker or !samePartyArea(picker, peer)) continue;
+                const unit = ls.units.getPtr(peer.player_guid) orelse continue;
+                self.creditGold(peer, ls, unit, share, true);
+            }
+        }
+        return true;
+    }
+
+    fn goldRoom(unit: *const sim.Unit) i32 {
+        return @max(0, 10000 * @max(1, unit.get(.level)) - unit.get(.gold));
+    }
+
+    fn creditGold(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, amount: i32, notify: bool) void {
+        const gain = @min(amount, goldRoom(player));
+        if (gain < amount) self.spawnGold(ls, player.x, player.y, amount - gain);
+        if (gain == 0) return;
+        const total = player.get(.gold) + gain;
+        if (gain < 255) {
+            player.set(.gold, total);
+            var scratch: [16]u8 = undefined;
+            self.queueToClient(c, (sc.GoldPickup{ .amount = @intCast(gain) }).encode(&scratch));
+        } else self.setGold(c, player, total);
+        if (notify) c.pickup_completed = true;
+    }
+
+    fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32, notify: bool) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const idx = for (ls.ground_items.items, 0..) |*gi, i| {
             if (gi.guid == cmd.guid) break i;
@@ -2689,28 +2731,15 @@ pub const GameInstance = struct {
         if (dist > 0 and !ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) return;
         if (c.pickup_target == cmd.guid) c.pickup_target = 0;
 
-        var scratch: [16]u8 = undefined;
         if (gi.is_gold) {
-            const qty = @max(1, gi.quantity);
-            const cap = 10_000 * @max(1, player.get(.level)); // GetInventoryGoldLimit @0x622e70
-            if (qty > cap - player.get(.gold)) return;
-            const total = player.get(.gold) + qty;
-            player.set(.gold, total);
-            if (qty < 255) {
-                self.queueToClient(c, (sc.GoldPickup{ .amount = @intCast(qty) }).encode(&scratch));
-            } else {
-                self.queueToClient(c, (sc.SetDWordAttr{
-                    .attr = @intCast(@backingInt(sim.Stat.gold)),
-                    .value = @intCast(@max(0, total)),
-                }).encode(&scratch));
-            }
+            if (!self.shareGold(c, ls, player, @max(1, gi.quantity))) return;
         } else {
             // Store it in the server-side inventory. Resolve the grid footprint from the item tables
             // (default 1x1 when unknown); a FULL inventory rejects the pickup, leaving it on the ground.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
             if (duplicateCharm(c, &gi.drop)) return;
             if (self.refillBook(c, code_slice, null)) {
-                self.finishPickup(c, ls, idx);
+                self.finishPickup(c, ls, idx, notify);
                 return;
             }
             const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
@@ -2758,12 +2787,14 @@ pub const GameInstance = struct {
             // finishPickup doesn't also send RemoveObject.
             _ = c.known_items.remove(gi.guid);
         }
-        self.finishPickup(c, ls, idx);
+        self.finishPickup(c, ls, idx, notify);
     }
 
     // A player can drop the same GUID again before the next visibility
     // pass. End the old pile's lifetime now, including any queued walks.
-    fn finishPickup(self: *GameInstance, picker: *Client, ls: *LevelState, idx: usize) void {
+    fn finishPickup(self: *GameInstance, picker: *Client, ls: *LevelState, idx: usize, notify: bool) void {
+        // Gold overflow can replace a consumed pile with several others.
+        if (notify) picker.pickup_completed = true;
         const guid = ls.ground_items.swapRemove(idx).guid;
         var buf: [16]u8 = undefined;
         const remove = (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = guid }).encode(&buf);
@@ -7537,7 +7568,7 @@ pub const GameInstance = struct {
         }
     }
 
-    fn auraAlly(c: *const Client, ally: *const Client) bool {
+    fn samePartyArea(c: *const Client, ally: *const Client) bool {
         return ally.level_id == c.level_id and (ally == c or (c.party != 0xffff and c.party == ally.party));
     }
 
@@ -7600,7 +7631,7 @@ pub const GameInstance = struct {
                     var spent = false;
                     const r2 = @as(i64, radius) * radius;
                     for (self.clients.items) |ally| {
-                        if (!auraAlly(c, ally)) continue;
+                        if (!samePartyArea(c, ally)) continue;
                         const u = ls.units.getPtr(ally.player_guid) orelse continue;
                         if (!u.isAlive() or sim.select.dist2(u.x, u.y, caster.x, caster.y) > r2) continue;
                         ally.buffs.apply(u, sk, isc, aura, lvl, 2);
@@ -7612,7 +7643,7 @@ pub const GameInstance = struct {
                     while (pets.next()) |pet| {
                         if (!pet.isPet() or !pet.isAlive() or sim.select.dist2(pet.x, pet.y, caster.x, caster.y) > r2) continue;
                         for (self.clients.items) |owner| {
-                            if (owner.player_guid == pet.owner_id and auraAlly(c, owner)) break;
+                            if (owner.player_guid == pet.owner_id and samePartyArea(c, owner)) break;
                         } else continue;
                         const entry = ls.aura_debuffs.getOrPut(self.gpa, pet.unit_id) catch continue;
                         if (!entry.found_existing) entry.value_ptr.* = .{};
