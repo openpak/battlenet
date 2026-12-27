@@ -34,7 +34,7 @@ func TestCastCostsAndLight(t *testing.T) {
 }
 
 func TestRecoverGear(t *testing.T) {
-	startProgressGame(t, d2rCharacter{Name: "Recover", Class: 1, Level: 1, HP: 1, MaxHP: 40, StarterReceived: true})
+	join := startProgressMode(t, d2rCharacter{Name: "Recover", Class: 1, Level: 1, HP: 1, MaxHP: 40, StarterReceived: true}, 0x01403123, 0, 0)
 	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "qui", Container: 1, BodyLoc: 3, Quality: 2, ItemLevel: 1}}, nil) {
 		t.Fatal("load")
 	}
@@ -71,18 +71,40 @@ func TestRecoverGear(t *testing.T) {
 		t.Fatal("gear lost on save")
 	}
 	engineClientWarp(555, 1, 2)
-	engineTickAll(555)
+	var corpse uint32
+	linked := false
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x59 && binary.LittleEndian.Uint32(b[1:]) != join.PlayerGUID {
+			corpse = binary.LittleEndian.Uint32(b[1:])
+		}
+		if b[0] == 0x74 {
+			wire := translateS2C114dToUPD(b, join.PlayerGUID, false)
+			if len(wire) != 10 || wire[1] != 0 || binary.LittleEndian.Uint32(wire[2:]) != join.PlayerGUID || corpse == 0 || binary.LittleEndian.Uint32(wire[6:]) != corpse || linked {
+				t.Fatalf("invalid post-respawn corpse link %x", wire)
+			}
+			linked = true
+		}
+	}
+	if !linked {
+		t.Fatal("no corpse on return")
+	}
 	engineClientPos(555, 1, px, py)
-	restored := 0
+	restored, removed := 0, 0
 	for i := 0; i < 3; i++ {
 		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x0a && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == corpse {
+				removed++
+			}
+			if b[0] == 0x74 {
+				t.Fatal("corpse linked twice")
+			}
 			if b[0] == 0x9d && b[1] == 6 {
 				restored++
 			}
 		}
 	}
-	if restored != 1 {
-		t.Fatalf("restored %d times", restored)
+	if restored != 1 || removed != 1 {
+		t.Fatalf("restored gear %d times, removed body %d times", restored, removed)
 	}
 }
 

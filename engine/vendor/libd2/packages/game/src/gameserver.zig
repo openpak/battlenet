@@ -1966,7 +1966,9 @@ pub const GameInstance = struct {
                     pw.add(body);
                     var link: [10]u8 = @splat(0);
                     link[0] = 0x74;
-                    link[1] = 1;
+                    // This is an existing body seen after respawn. A nonzero
+                    // flag replays the death transition on its living owner.
+                    link[1] = 0;
                     std.mem.writeInt(u32, link[2..6], c.player_guid, .little);
                     std.mem.writeInt(u32, link[6..10], site.id, .little);
                     pw.appendBytes(&link);

@@ -2051,6 +2051,13 @@ failed save, withheld drop, retry, duplicate rejection, return to town,
 same-game recovery and reload. The engine suite also checks level 98
 and 99, the gold percentage cap, shared storage and repeated deaths.
 
+### Existing bodies in v0.18.88
+
+After respawn, announce each visible body with 0x59 then 0x74.
+Byte 1 of 0x74 is zero so the client skips the owner's death transition.
+Offsets 2 and 6 hold the owner and body GUIDs respectively (little-endian
+u32). TestRecoverGear checks order, IDs, visibility and single recovery.
+
 ### Party gold in v0.18.86
 
 For a successful pickup, divide the pile among party members with player
@@ -3210,7 +3217,8 @@ absolute path containing the runtime tables and blobs, run
   differ from retail.
 - Regular characters retain ownership of gear while a corpse is active.
   Equipment bonuses return within four subtiles and line of sight or on
-  rejoin. The server tracks one corpse per character. Hardcore cannot revive.
+  rejoin. Up to 16 sites can hold refunds. One holds equipment.
+  Hardcore cannot revive.
 - NPC multipliers use units of 1/1024. Base cost and durability determine
   durability repairs. Recharging adds a separate cost. Gambling uses 14
   unidentified offers. Full equipment
