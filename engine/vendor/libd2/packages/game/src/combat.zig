@@ -556,9 +556,18 @@ pub fn thornsReturn(defender: *const Unit, physical_damage_dealt: i32) i32 {
 }
 
 pub fn applyToLife(u: *Unit, damage: i32) void {
-    var hp = u.life() - damage;
-    if (hp < 0) hp = 0;
-    u.setLife(hp);
+    // Queue direct hits until missile traversal is finished. Periodic
+    // life loss (poison and wounds) does not count as another strike.
+    if (damage > 0) recordStrike(u);
+    applyLifeLoss(u, damage);
+}
+
+pub fn recordStrike(u: *Unit) void {
+    if (u.pack_rank == .unique and u.isAlive()) u.pending_strikes +|= 1;
+}
+
+pub fn applyLifeLoss(u: *Unit, damage: i32) void {
+    u.setLife(@max(0, u.life() - damage));
 }
 
 /// Resolve an attack and, on a hit, subtract the rolled damage from the defender's life —

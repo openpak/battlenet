@@ -907,6 +907,33 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Elemental Unique reactions in v0.18.112
+
+[Lightning Enchanted](https://d2runewizard.com/articles/mechanics/monster-modifiers/lightning-enchanted)
+queues eight lightunique bolts per strike. The queue drains after
+missile traversal so appending a volley cannot invalidate the active
+iterator. Blocked weapon attacks, poison ticks and Open Wounds ticks
+do not count. A landed arrow and its elemental component count once.
+Bolts travel during the initial Activate frames without hitting units.
+Multiple Shots does not duplicate them.
+
+[Cold Enchanted](https://d2runewizard.com/articles/mechanics/monster-modifiers/cold-enchanted)
+releases a 64-ray coldunique wave on death. One hit set covers the
+whole ring. Both missile types use half monster level rounded down,
+minimum one, and the Missiles damage tiers. Allegiance survives the
+source's removal. Minions inherit attack bonuses only.
+
+[Fire Enchanted](https://d2runewizard.com/articles/mechanics/monster-modifiers/fire-enchanted)
+checks players within 4/5/6 subtiles at death. The damage estimate
+uses 11.25–18.75%, 7.5–12.5% or 1.95–3.25% of normal maximum life
+at the leader's level. Avoidance and shield block precede the critical
+roll. Physical and fire halves pass through Energy Shield and mitigation
+separately. Sanctuary seal cleanup does not trigger death bursts.
+
+Exact blast timing, damage ranges, missile trajectories and activation
+timing need comparison with the Switch build. Reactions use the server
+simulation. Visual effects and sound playback remain unverified.
+
 ### Chaos Sanctuary in v0.18.111
 
 In area 108, seals 392, 394 and 396 summon Infector of Souls,
@@ -1002,8 +1029,8 @@ sent to that viewer. The gateway widens the stat ID to 16 bits.
 Chill expiry restores the effective rates before subsequent walks.
 
 Versions 0.18.109 and 0.18.110 add Multiple Shots, Teleportation and Aura Enchanted.
-Elemental death effects, lightning retaliation, spell-specific bonus
-handling, elite name flags and exact retail roll order remain open.
+Version 0.18.112 adds elemental death effects and lightning retaliation.
+Spell-specific bonuses, elite name flags and exact retail roll order remain open.
 The packet tests verify rates and state changes, not rendering.
 
 ### Energy Shield in v0.18.107

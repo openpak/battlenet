@@ -33,6 +33,8 @@ pub const MissileData = struct {
     to_hit: bool = false,
     no_multishot: bool = false,
     elem_len: i32 = 0,
+    elem_len_per_level: i32 = 0,
+    activate: i32 = 0,
     size: i32 = 1,
     /// Vel column — per-tick travel (subtiles, slice interpretation).
     vel: i32 = 0,
@@ -102,6 +104,8 @@ pub const Missiles = struct {
             .id = @intCast(t.getInt(i32, row, "Id") orelse 0),
             .no_multishot = (t.getInt(i32, row, "NoMultiShot") orelse 0) != 0,
             .to_hit = (t.getInt(i32, row, "ToHit") orelse 0) != 0,
+            .elem_len_per_level = t.getInt(i32, row, "ELevLen1") orelse 0,
+            .activate = t.getInt(i32, row, "Activate") orelse 0,
             .elem_len = t.getInt(i32, row, "ELen") orelse 0,
             .source_damage = t.getInt(i32, row, "SrcDamage") orelse 0,
             .size = t.getInt(i32, row, "Size") orelse 1,
@@ -241,6 +245,7 @@ pub const WeaponFlight = struct {
     check_accuracy: bool = true,
     knockback: bool = false,
     spell_hostile: ?bool = null,
+    inactive_frames: i32 = 0,
     // These timers belong to the missile, including casts that overlap or
     // outlive the shooter. Only the emitted shards collide during travel.
     pattern: union(enum) {
@@ -400,6 +405,8 @@ pub const Missile = struct {
     fn advanceFlight(self: *Missile, ctx: anytype) bool {
         const f = &self.flight.?;
         if (@hasDecl(@TypeOf(ctx), "emit") and f.pattern != .ordinary) ctx.emit(self);
+        const inactive = f.inactive_frames > 0;
+        if (inactive) f.inactive_frames -= 1;
         f.frac_x += self.vx;
         f.frac_y += self.vy;
         const dx = @divTrunc(f.frac_x, 16);
@@ -421,7 +428,7 @@ pub const Missile = struct {
                 }
                 return false;
             }
-            if (f.pattern == .orb) continue;
+            if (inactive or f.pattern == .orb) continue;
             if (@hasDecl(@TypeOf(ctx), "travel")) ctx.travel(self);
             if (self.wave_id != 0) {
                 // target() excludes units already crossed by this cast. Drain

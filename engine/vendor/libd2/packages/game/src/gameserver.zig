@@ -2002,7 +2002,7 @@ pub const GameInstance = struct {
             if (whole == 0) continue;
             const hand = w.hand;
             u.last_attacker = w.owner;
-            sim.combat.applyToLife(u, whole);
+            sim.combat.applyLifeLoss(u, whole);
             if (!u.isAlive()) u.killing_hand = hand;
         }
     }
@@ -5034,6 +5034,7 @@ pub const GameInstance = struct {
         };
         if (costs.trigger_strike and !costs.ranged and victim.isAlive()) self.trigger(ls, attacker, victim, .attack, costs.slot);
         if (!hit.hit or hit.blocked or !victim.isAlive()) return;
+        sim.combat.recordStrike(victim);
         if (costs.trigger_strike) self.trigger(ls, attacker, victim, .strike, costs.slot);
         self.trigger(ls, victim, attacker, .struck, 0);
         if (hit.blind_chance > 0 and self.canBlind(victim)) {
@@ -5080,7 +5081,7 @@ pub const GameInstance = struct {
         if (hit.poison_total > 0) ls.poisonSink(self.gpa).applyFromHand(victim, credit, hit.poison_total, hit.poison_frames, false, hand);
         if (hit.damage <= 0) return;
         victim.last_attacker = credit;
-        sim.combat.applyToLife(victim, hit.damage);
+        sim.combat.applyLifeLoss(victim, hit.damage);
         if (!victim.isAlive() and costs.trigger_strike) victim.killing_hand = costs.slot;
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
@@ -6290,7 +6291,8 @@ pub const GameInstance = struct {
                 const elemental = sim.skill.resolveElementalVsUnit(cast, u, &self.gi.combat_seed);
                 if (elemental.applied <= 0) continue;
                 u.last_attacker = m.owner_id;
-                sim.combat.applyToLife(u, elemental.applied);
+                // The arrow and its elemental component are one strike.
+                if (u == victim and landed) sim.combat.applyLifeLoss(u, elemental.applied) else sim.combat.applyToLife(u, elemental.applied);
                 if ((f.skill == 11 or f.skill == 21 or f.skill == 31) and cast.e_len > 0 and u.isAlive() and !u.quest_unique) {
                     self.gi.applyColdTimer(self.ls, u, cast.e_len >> @intCast(@backingInt(self.gi.difficulty)), f.skill != 11);
                 }
@@ -9167,12 +9169,78 @@ pub const GameInstance = struct {
     /// Necromancer to Corpse-Explode / Revive it, matching D2's generous corpse lifetime.
     const CORPSE_TTL: i32 = 500;
 
+    // Lightning fires eight independent bolts per strike. The death nova
+    // instead shares a hit set across all 64 rays, including stacked targets.
+    fn enchantedRing(self: *GameInstance, ls: *LevelState, source: *const sim.Unit, cold: bool) void {
+        const tables = if (self.missile_data) |*t| t else return;
+        const name = if (cold) "coldunique" else "lightunique";
+        const md = tables.byName(name) orelse return;
+        const rank = @max(1, @divTrunc(source.level(), 2));
+        const cast = sim.spell.Cast{
+            .dmg = tables.elementalDamage(name) orelse return,
+            .skill_level = rank,
+            .e_len = md.elem_len + (rank - 1) * md.elem_len_per_level,
+        };
+        const count: usize = if (cold) 64 else 8;
+        ls.missiles.ensureUnusedCapacity(self.gpa, count) catch return;
+        const group = if (cold) self.allocGuid() else 0;
+        if (cold) ls.waves.append(self.gpa, .{ .id = group, .remaining = md.range }) catch return;
+        const start = if (cold) 0 else self.combat_seed.pick(8);
+        for (0..count) |i| {
+            const dir = sim.skill.ringDir(start + i * 64 / count);
+            var shot = sim.Missile.create(md, source.unit_id, source.x, source.y, source.x + dir[0], source.y + dir[1], 0, 0);
+            shot.guid = self.allocGuid();
+            shot.wave_id = group;
+            shot.range_left = md.range;
+            shot.collide_radius = @max(1, md.size);
+            shot.flight = .{ .spell_hostile = true, .inactive_frames = md.activate };
+            shot.caster_derived = true;
+            shot.elem_cast = cast;
+            ls.missiles.appendAssumeCapacity(shot);
+        }
+    }
+
+    fn fireEnchanted(self: *GameInstance, ls: *LevelState, source: *const sim.Unit) void {
+        const world = if (self.world) |*w| w else return;
+        const hp = world.monScaledHp(@intCast(source.class_id), source.level()) orelse return;
+        const d = @backingInt(self.difficulty);
+        const radius: i64 = 4 + @as(i64, d);
+        // Estimated D2R ranges in basis points of an ordinary monster's
+        // maximum life, excluding Unique and player-count multipliers.
+        const low = ([_]u32{ 1125, 750, 195 })[d];
+        const high = ([_]u32{ 1875, 1250, 325 })[d];
+        const rolled = sim.combat.applyPercent(hp[1], @intCast(low + self.combat_seed.pick(high - low + 1)), 10000);
+        const row = if (self.mon_combat) |*tables| tables.combat(@intCast(source.class_id)) else null;
+        var targets = ls.units.valueIterator();
+        while (targets.next()) |u| {
+            if (u.unit_type != .player or !u.isAlive() or sim.select.dist2(source.x, source.y, u.x, u.y) > radius * radius) continue;
+            if (self.evades(ls, u, true)) continue;
+            if (self.blockFactor(u)) |factor| {
+                if (sim.combat.rollBlock(&self.combat_seed, sim.combat.blockChanceForUnit(u, factor))) continue;
+            }
+            const crit = if (row) |r| r.critical > 0 and self.combat_seed.pick(100) < r.critical else false;
+            const total = if (crit) rolled *| 2 else rolled;
+            const half = @divTrunc(total, 2);
+            const fire = sim.combat.incomingDamage(half, .fire, u);
+            const phys = sim.combat.incomingDamage(total - half, .none, u);
+            if (fire + phys > 0) u.last_attacker = source.unit_id;
+            sim.combat.applyToLife(u, fire + phys);
+        }
+    }
+
     fn sweepDeaths(self: *GameInstance, ls: *LevelState) void {
         var newly: std.ArrayListUnmanaged(u32) = .empty;
         defer newly.deinit(self.gpa);
         var it = ls.units.iterator();
         while (it.next()) |e| {
             const u = e.value_ptr;
+            if (u.pending_strikes > 0) {
+                const hits = u.pending_strikes;
+                u.pending_strikes = 0;
+                if (u.pack_rank == .unique and !u.isPet() and u.conversion == null and std.mem.indexOfScalar(u8, &u.unique_mods, Mod.lightning) != null) {
+                    for (0..hits) |_| self.enchantedRing(ls, u, false);
+                }
+            }
             // A newly dead monster (not yet a tracked corpse) rolls its drops once, then becomes a corpse.
             if (u.unit_type == .monster and !u.isAlive() and !ls.corpses.contains(e.key_ptr.*)) {
                 newly.append(self.gpa, e.key_ptr.*) catch {};
@@ -9217,6 +9285,10 @@ pub const GameInstance = struct {
                         }
                     }
                     const seal_clear = ls.diablo_due != null and !ls.diablo_spawned and u.last_attacker == 0;
+                    if (!seal_clear and u.pack_rank == .unique and u.conversion == null) {
+                        if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.fire) != null) self.fireEnchanted(ls, u);
+                        if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.cold) != null) self.enchantedRing(ls, u, true);
+                    }
                     if (!u.raised_by_monster and !(seal_clear and ls.sleeping.contains(guid))) self.rollMonsterDrops(ls, u.*, credit);
                     if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
                         var bosses = ls.units.valueIterator();
@@ -20628,5 +20700,124 @@ test "Chaos Sanctuary requires all seals and their own leaders in either order" 
             if (mob.class_id == 243) count += 1;
         }
         try std.testing.expectEqual(1, count);
+    }
+}
+
+test "Lightning Enchanted queues eight independent bolts per strike without recursive death bursts" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var mob = testMonster(100, 30, 30, 10);
+    mob.pack_rank = .unique;
+    mob.unique_mods = .{ GameInstance.Mod.lightning, GameInstance.Mod.multishot, GameInstance.Mod.cold };
+    mob.set(.level, 80);
+    try ls.units.put(gpa, 100, mob);
+    const source = ls.units.getPtr(100).?;
+    sim.combat.applyToLife(source, 0);
+    sim.combat.applyLifeLoss(source, 1);
+    var archer = testPlayer(201, 25, 30, 1000);
+    var hit = sim.combat.AttackResult{ .hit = true, .blocked = true, .raw_damage = 1, .damage = 2, .elem_damage = 1, .chance = 95, .ar = 100, .def = 1 };
+    gi.applyWeaponHit(&ls, &archer, source, hit, .{ .ranged = true });
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    sim.combat.applyToLife(source, 1);
+    hit.blocked = false;
+    gi.applyWeaponHit(&ls, &archer, source, hit, .{ .ranged = true });
+    gi.sweepDeaths(&ls);
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(16, ls.missiles.items.len);
+    const first = ls.missiles.items[0];
+    for (ls.missiles.items) |shot| {
+        try std.testing.expectEqual(195, shot.id);
+        try std.testing.expectEqual(79, shot.elem_cast.?.roll(&gi.combat_seed));
+    }
+    _ = ls.units.remove(100);
+    try ls.units.put(gpa, 200, testPlayer(200, 30 + first.vx, 30 + first.vy, 1000));
+    for (0..3) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(1000, ls.units.getPtr(200).?.life());
+    for (0..98) |_| gi.stepMissiles(&ls);
+    const player = ls.units.getPtr(200).?;
+    try std.testing.expect(player.life() < 1000);
+    try std.testing.expectEqual(100, player.last_attacker);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+}
+
+test "Cold Enchanted death nova hits stacked enemies once and never triggers on minions" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .hell);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var mob = testMonster(100, 30, 30, 10);
+    mob.pack_rank = .minion;
+    mob.unique_mods[0] = GameInstance.Mod.cold;
+    mob.set(.level, 80);
+    mob.setLife(0);
+    try ls.units.put(gpa, 100, mob);
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    mob.unit_id = 101;
+    mob.pack_rank = .unique;
+    try ls.units.put(gpa, 101, mob);
+    try ls.units.put(gpa, 200, testPlayer(200, 40, 30, 1000));
+    var pet = testMonster(201, 40, 30, 1000);
+    pet.owner_id = 200;
+    try ls.units.put(gpa, 201, pet);
+    try ls.units.put(gpa, 202, testMonster(202, 40, 30, 1000));
+    gi.sweepDeaths(&ls);
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(64, ls.missiles.items.len);
+    gi.stepMissiles(&ls);
+    try std.testing.expectEqual(1000, ls.units.getPtr(200).?.life());
+    for (0..14) |_| gi.stepMissiles(&ls);
+    for ([_]u32{ 200, 201 }) |id| {
+        const target = ls.units.getPtr(id).?;
+        try std.testing.expect(target.life() >= 720 and target.life() <= 722);
+        try std.testing.expectEqual(1050, ls.chilled.get(id).?);
+        try std.testing.expectEqual(101, target.last_attacker);
+    }
+    try std.testing.expectEqual(1000, ls.units.getPtr(202).?.life());
+    try std.testing.expectEqual(0, ls.waves.items.len);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+}
+
+test "Fire Enchanted blast uses ordinary life, affects only players and respects difficulty radius" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for (0..3) |d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, @fromBackingInt(@intCast(d)));
+        defer gi.deinit();
+        const world = try gi.ensureWorld();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        var mob = testMonster(100, 30, 30, 999999);
+        mob.class_id = 362;
+        mob.set(.level, 80);
+        mob.pack_rank = .unique;
+        mob.unique_mods[0] = GameInstance.Mod.fire;
+        mob.setLife(0);
+        const hp = world.monScaledHp(362, 80).?[1];
+        const radius: i32 = 4 + @as(i32, @intCast(d));
+        try ls.units.put(gpa, 100, mob);
+        try ls.units.put(gpa, 200, testPlayer(200, 30 + radius, 30, 100000));
+        try ls.units.put(gpa, 201, testPlayer(201, 31 + radius, 30, 100000));
+        var pet = testMonster(202, 30, 30, 100000);
+        pet.owner_id = 200;
+        try ls.units.put(gpa, 202, pet);
+        var avoiding = testPlayer(203, 30, 30, 100000);
+        avoiding.set(.passive_avoid, 100);
+        try ls.units.put(gpa, 203, avoiding);
+        gi.sweepDeaths(&ls);
+        const taken = 100000 - ls.units.getPtr(200).?.life();
+        try std.testing.expect(taken > 0 and taken <= sim.combat.applyPercent(hp, ([_]i32{ 1875, 1250, 325 })[d], 10000));
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(taken, 100000 - ls.units.getPtr(200).?.life());
+        for ([_]u32{ 201, 202, 203 }) |id| try std.testing.expectEqual(100000, ls.units.getPtr(id).?.life());
     }
 }
