@@ -16610,6 +16610,31 @@ test "duplicate rings need another distinct active piece and merc gear is separa
     try std.testing.expectEqual(0, merc.stats.values[78]);
 }
 
+test "scrolls and tomes use their Books.txt row in inventory and on the ground" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const core = @import("d2-core");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try core.itemtypes.install(arena.allocator());
+    defer core.itemtypes.uninstall();
+    for ([_][]const u8{ "tsc", "isc", "tbk", "ibk" }, [_]u8{ 0, 1, 0, 1 }) |code, row| {
+        var it = StoredItem{ .guid = 1, .code = .{ code[0], code[1], code[2], 0 }, .quantity = if (code[1] == 'b') 7 else 1, .x = 0, .y = 0, .w = 1, .h = 1 };
+        it.drop.quality = .normal;
+        for ([_]u8{ 0, 3 }) |dest| {
+            var buf: [239]u8 = @splat(0);
+            const n = gi.serializeItem(&buf, &it, dest, 1, 2);
+            var r = items.WireBitReader.init(buf[0..n]);
+            const got = items.wire.parseV105(&r);
+            try std.testing.expectEqualStrings(code, got.codeSlice());
+            try std.testing.expectEqual(row, got.file_index);
+            if (code[1] == 'b') try std.testing.expectEqual(7, got.quantity);
+        }
+    }
+}
+
 test "set item packets retain sparse tiers, fixed defense, mana and compact IDs" {
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 1, 0, .normal);

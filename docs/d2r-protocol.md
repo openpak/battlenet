@@ -2020,6 +2020,16 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Scroll and tome labels in v0.18.76
+
+The normal-quality item body includes a five-bit Books.txt row after
+the quality header. Send row 1 for Identify (isc and ibk) and row 0
+for Town Portal (tsc and tbk). The decoder retains the row in file_index.
+The previous constant zero showed an Identify scroll as Town Portal in
+both inventory and the ground label in 1.0.35.0. Saved item codes were
+correct. No character migration is needed. The round-trip test covers
+both destinations and checks that the tome charge count survives.
+
 ### Drops and monster deaths in v0.18.75
 
 For an item leaving local ownership, queue 0x0A type 4 before the

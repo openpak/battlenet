@@ -312,7 +312,7 @@ fn parseBody(r: *BitReader, is_save: bool, v105: bool) Item {
                     _ = r.read(11); // affix id
                 }
             } else if (isScrollBook(it.codeSlice())) {
-                _ = r.read(5);
+                it.file_index = @intCast(r.read(5));
             }
         },
         4 => if (ident) { // magic
@@ -498,7 +498,8 @@ pub fn writeItem(w: *BitWriter, it: *const Item) void {
                     w.write(0, 11);
                 }
             } else if (isScrollBook(it.codeSlice())) {
-                w.write(0, 5);
+                // Books.txt row 0 is Town Portal and row 1 is Identify.
+                w.write(@intFromBool(it.code[0] == 'i'), 5);
             }
         },
         4 => if (ident) {
