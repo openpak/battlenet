@@ -682,7 +682,6 @@ pub const SpinLock = struct {
 };
 
 pub const GameInstance = struct {
-    const SpawnKey = struct { area: u16, slot: u32, class: u32 };
     gpa: std.mem.Allocator,
     game_id: u32,
     seed: u32,
@@ -693,7 +692,7 @@ pub const GameInstance = struct {
 
     /// Every hosted level, keyed by level id; generated + populated on demand.
     levels: std.AutoHashMapUnmanaged(u16, *LevelState) = .empty,
-    defeated: std.AutoHashMapUnmanaged(SpawnKey, void) = .empty,
+    dormant: std.AutoHashMapUnmanaged(u16, Encounter) = .empty,
     /// One A* scratch for the whole game — generation-stamped, so it is reused by every path query
     /// on every level without clearing. `path_buf` is the waypoint list those queries write into.
     pather: pf.Pather,
@@ -775,7 +774,13 @@ pub const GameInstance = struct {
             self.gpa.destroy(lp.*);
         }
         self.levels.deinit(self.gpa);
-        self.defeated.deinit(self.gpa);
+        var sleeping = self.dormant.valueIterator();
+        while (sleeping.next()) |enc| {
+            enc.ls.deinit(self.gpa);
+            self.gpa.destroy(enc.ls);
+            enc.release(self.gpa);
+        }
+        self.dormant.deinit(self.gpa);
         self.pather.deinit();
         self.path_buf.deinit(self.gpa);
         self.triggered.deinit(self.gpa);
@@ -1242,6 +1247,7 @@ pub const GameInstance = struct {
         if (self.levels.get(level_id)) |ls| return ls;
 
         const world = try self.ensureWorld();
+        if (self.dormant.get(level_id)) |enc| return enc.restore(self, world);
         try self.ensureMonCombat();
         try self.ensureSkillTables();
         const pop = try world.populated(level_id);
@@ -1254,7 +1260,6 @@ pub const GameInstance = struct {
         ls.* = .{
             .level_id = level_id,
             .summary = pop.summary,
-            .first_spawn = self.next_guid,
             .entry_x = pop.entry_x,
             .entry_y = pop.entry_y,
             .level = pop.level, // borrowed from self.world; the LevelState does not own it
@@ -1372,21 +1377,6 @@ pub const GameInstance = struct {
         self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
-        ls.end_spawn = self.next_guid;
-        // Recreate the full placement order first so a removed leader cannot
-        // change its pack or move the next monster into its vacant footprint.
-        if (self.defeated.count() != 0) {
-            var id = ls.first_spawn;
-            while (id < ls.end_spawn) : (id += 1) {
-                const mob = ls.units.getPtr(id) orelse continue;
-                if (self.defeated.contains(.{ .area = level_id, .slot = id - ls.first_spawn, .class = mob.class_id })) removeUnit(ls, id);
-            }
-            const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
-            var i: usize = 0;
-            while (i < timers.items.len) {
-                if (!ls.units.contains(timers.items[i].unit_guid)) _ = timers.swapRemove(i) else i += 1;
-            }
-        }
         // The terrain entry was resolved before the population. A monster
         // footprint may now cover it, especially in narrow preset rooms.
         if (ls.freeNear(ls.entry_x, ls.entry_y, PLAYER_MASK, 32)) |entry| {
@@ -2003,8 +1993,138 @@ pub const GameInstance = struct {
         }
     }
 
-    /// Reclaim idle terrain and simulation state. Seeded kills survive in
-    /// the game. Keep scripted encounters whose waves are created at runtime.
+    // The full stat array costs 2 KiB per monster, with most entries zero.
+    // Keep typed copies of the other fields, including any future additions.
+    const ColdUnit = blk: {
+        const names = std.meta.fieldNames(sim.Unit);
+        var types: [names.len]type = undefined;
+        for (names, 0..) |name, i| {
+            types[i] = if (std.mem.eql(u8, name, "stats")) void else @FieldType(sim.Unit, name);
+        }
+        break :blk @Struct(.auto, null, names, &types, &@splat(.{}));
+    };
+
+    const Encounter = struct {
+        const Stat = struct { index: u16, value: i32 };
+        const Record = struct { unit: ColdUnit, end: usize };
+        ls: *LevelState,
+        frame: u64,
+        units: []Record,
+        stats: []Stat,
+
+        fn capture(ls: *LevelState, frame: u64, gpa: std.mem.Allocator) !Encounter {
+            const units = try gpa.alloc(Record, ls.units.count());
+            errdefer gpa.free(units);
+            var stats: std.ArrayListUnmanaged(Stat) = .empty;
+            defer stats.deinit(gpa);
+            var it = ls.units.valueIterator();
+            for (units) |*rec| {
+                const u = it.next().?;
+                inline for (comptime std.meta.fieldNames(sim.Unit)) |name| {
+                    if (comptime !std.mem.eql(u8, name, "stats")) @field(rec.unit, name) = @field(u, name);
+                }
+                for (u.stats.values, 0..) |value, index| {
+                    if (value != 0) try stats.append(gpa, .{ .index = @intCast(index), .value = value });
+                }
+                rec.end = stats.items.len;
+            }
+            return .{ .ls = ls, .frame = frame, .units = units, .stats = try stats.toOwnedSlice(gpa) };
+        }
+
+        fn release(self: Encounter, gpa: std.mem.Allocator) void {
+            gpa.free(self.units);
+            gpa.free(self.stats);
+        }
+
+        fn restore(self: Encounter, gi: *GameInstance, world: *drlg.World) !*LevelState {
+            const ls = self.ls;
+            const map = try world.levelMap(ls.level_id);
+            try gi.levels.ensureUnusedCapacity(gi.gpa, 1);
+            try ls.units.ensureTotalCapacity(gi.gpa, @intCast(self.units.len));
+            // No fallible transfers after this point. Only one map owns ls.
+            _ = gi.dormant.remove(ls.level_id);
+            gi.levels.putAssumeCapacity(ls.level_id, ls);
+            defer self.release(gi.gpa);
+            ls.level = map;
+            ls.empty_since = 0;
+            const elapsed = gi.tick_count -| self.frame;
+            var start: usize = 0;
+            for (self.units) |rec| {
+                var u: sim.Unit = .{};
+                inline for (comptime std.meta.fieldNames(sim.Unit)) |name| {
+                    if (comptime !std.mem.eql(u8, name, "stats")) @field(u, name) = @field(rec.unit, name);
+                }
+                for (self.stats[start..rec.end]) |stat| u.stats.values[stat.index] = stat.value;
+                start = rec.end;
+                const id = u.unit_id;
+                if (ls.corpses.getPtr(id)) |ttl| {
+                    if (elapsed >= ttl.*) {
+                        removeUnit(ls, id);
+                        _ = ls.stationary.remove(id);
+                        continue;
+                    }
+                    ttl.* -= @intCast(elapsed);
+                } else if (u.isAlive()) {
+                    gi.regenerateFrames(ls, &u, elapsed);
+                }
+                ls.units.putAssumeCapacity(id, u);
+            }
+            gi.expireSummons(ls);
+            const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+            var next: usize = 0;
+            while (next < timers.items.len) {
+                if (ls.units.contains(timers.items[next].unit_guid)) next += 1 else _ = timers.swapRemove(next);
+            }
+            // Scheduled callbacks use exact frame buckets. Process missed
+            // object resets once, without simulating every absent frame.
+            for (&ls.timers.active[@backingInt(sim.UnitType.object)]) |*bucket| {
+                var i: usize = 0;
+                while (i < bucket.items.len) {
+                    if (bucket.items[i].frame > gi.tick_count) {
+                        i += 1;
+                        continue;
+                    }
+                    const timer = bucket.swapRemove(i);
+                    _ = gi.fireObjectTimer(ls, &timer);
+                }
+            }
+            for (ls.objects.items) |obj| {
+                if (obj.operate_fn == 8 and obj.last_op_frame != 0) gi.setObjectCollision(ls, obj, obj.anim_mode == 0);
+            }
+            ls.syncOccupancy(gi.gpa);
+            return ls;
+        }
+    };
+
+    fn suspendLevel(self: *GameInstance, ls: *LevelState) !void {
+        // Resolve damaging effects on the live simulation before suspension.
+        if (ls.missiles.items.len != 0 or ls.ground_effects.items.len != 0 or ls.wards.items.len != 0 or
+            ls.poison_dots.count() != 0 or ls.curses.count() != 0 or ls.aura_debuffs.count() != 0) return;
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| if (u.wound != null) return;
+        try self.dormant.ensureUnusedCapacity(self.gpa, 1);
+        const snapshot = try Encounter.capture(ls, self.tick_count, self.gpa);
+        self.dormant.putAssumeCapacity(ls.level_id, snapshot);
+        _ = self.levels.remove(ls.level_id);
+        if (ls.nav) |*nav| nav.deinit();
+        ls.nav = null;
+        if (ls.level) |lv| lv.units.clear();
+        ls.level = null;
+        ls.units.deinit(self.gpa);
+        ls.units = .empty;
+        if (self.world) |*world| {
+            const act = world.actOf(ls.level_id);
+            var keys = self.levels.keyIterator();
+            while (keys.next()) |key| {
+                if (world.actOf(key.*) == act) {
+                    world.parkLevel(ls.level_id);
+                    return;
+                }
+            }
+            world.releaseAct(act);
+        }
+    }
+
     fn freeDungeons(self: *GameInstance) void {
         var to_free: [64]u16 = undefined;
         var nf: usize = 0;
@@ -2018,7 +2138,7 @@ pub const GameInstance = struct {
             } else false;
             // Do not discard loot or a return portal while another level is active.
             if (occupied or ls.cube_portal or ls.ground_items.items.len != 0 or
-                ls.keep_encounter or ls.seals != 0 or ls.baal_wave != 0 or ls.baal_spawned or ls.summitActive())
+                ls.seals != 0 or ls.baal_wave != 0 or ls.baal_spawned or ls.summitActive())
             {
                 ls.empty_since = 0;
                 continue;
@@ -2033,23 +2153,8 @@ pub const GameInstance = struct {
             }
         }
         for (to_free[0..nf]) |lid| {
-            if (self.levels.fetchRemove(lid)) |kv| {
-                // Parked terrain can outlive its LevelState. Old footprints
-                // would displace the next population and block empty tiles.
-                if (kv.value.level) |lv| lv.units.clear();
-                kv.value.deinit(self.gpa);
-                self.gpa.destroy(kv.value);
-                if (self.world) |*world| {
-                    const act = world.actOf(lid);
-                    var keys = self.levels.keyIterator();
-                    while (keys.next()) |key| {
-                        if (world.actOf(key.*) == act) {
-                            world.parkLevel(lid);
-                            break;
-                        }
-                    } else world.releaseAct(act);
-                }
-            }
+            const ls = self.levels.get(lid) orelse continue;
+            self.suspendLevel(ls) catch continue;
         }
     }
 
@@ -2170,14 +2275,22 @@ pub const GameInstance = struct {
     }
 
     fn statRegen(self: *GameInstance, ls: *LevelState, u: *sim.Unit) void {
-        const delta = u.get(.hpregen); // <<8 per-frame life delta
-        if (delta <= 0 or u.wound != null or self.tick_count < u.heal_blocked_until or ls.poison_dots.contains(u.unit_id)) return;
+        self.regenerateFrames(ls, u, 1);
+    }
+
+    // Count only frames after suspension and at or after the first
+    // unblocked frame. Keep the fractional HP remainder across reloads.
+    fn regenerateFrames(self: *GameInstance, ls: *LevelState, u: *sim.Unit, elapsed: u64) void {
+        const rate = u.get(.hpregen);
+        if (rate <= 0 or u.wound != null or ls.poison_dots.contains(u.unit_id)) return;
         const maxhp = u.get(.maxhp);
         if (u.life() >= maxhp) return;
-        const acc = (ls.regen_acc.get(u.unit_id) orelse 0) + delta;
-        const whole = acc >> 8;
-        ls.regen_acc.put(self.gpa, u.unit_id, acc & 0xFF) catch {};
-        if (whole > 0) u.setLife(@min(u.life() + whole, maxhp));
+        if (self.tick_count < u.heal_blocked_until) return;
+        const frames = @min(elapsed, (self.tick_count - u.heal_blocked_until) +| 1);
+        if (frames == 0) return;
+        const acc = @as(i128, rate) * frames + (ls.regen_acc.get(u.unit_id) orelse 0);
+        ls.regen_acc.put(self.gpa, u.unit_id, @intCast(acc & 255)) catch {};
+        if (acc >= 256) u.setLife(@intCast(@min(maxhp, u.life() + (acc >> 8))));
     }
 
     // --- UpdateClients @0x52d440 ---------------------------------------------
@@ -9572,11 +9685,6 @@ pub const GameInstance = struct {
             }
             if (ls.units.getPtr(guid)) |u| {
                 if (!was_merc and !u.isPet()) {
-                    if (guid >= ls.first_spawn and guid < ls.end_spawn) {
-                        self.defeated.put(self.gpa, .{ .area = ls.level_id, .slot = guid - ls.first_spawn, .class = u.class_id }, {}) catch {
-                            ls.keep_encounter = true;
-                        };
-                    }
                     if (u.killing_hand != 0) if (ls.units.getPtr(u.last_attacker)) |killer| self.trigger(ls, killer, u, .kill, u.killing_hand);
                     if (ls.level_id == 120 and u.class_id >= 540 and u.class_id <= 542 and ls.summit_guardians[u.class_id - 540] == guid) {
                         ls.summit_guardians[u.class_id - 540] = 0;
@@ -16002,7 +16110,7 @@ test "freeDungeons reaps an idle empty level while an occupied one persists" {
     try std.testing.expect(gi.levels.get(2) == null); // reaped
     try std.testing.expect(gi.levels.get(8) != null); // client still present
 
-    // A re-entered level regenerates from the seed.
+    // Re-entry restores the parked encounter.
     _ = try gi.ensureLevel(2);
     try std.testing.expect(gi.levels.get(2) != null);
 }
@@ -21494,7 +21602,6 @@ test "idle re-entry preserves kills without removing survivors or affecting a ne
         try std.testing.expect(initial > 1);
         var ids = ls.ai.keyIterator();
         const id = ids.next().?.*;
-        const slot = id - ls.first_spawn;
         ls.units.getPtr(id).?.setLife(0);
         gi.sweepDeaths(ls);
         try std.testing.expectEqual(initial - 1, ls.ai.count());
@@ -21508,7 +21615,7 @@ test "idle re-entry preserves kills without removing survivors or affecting a ne
             if (area == 2) try std.testing.expectEqual(0, terrain.?.units.count());
             const restored = try gi.ensureLevel(area);
             try std.testing.expectEqual(initial - 1, restored.ai.count());
-            try std.testing.expect(!restored.units.contains(restored.first_spawn + slot));
+            try std.testing.expect(!restored.ai.contains(id));
             for (restored.timers.immediate[@backingInt(sim.UnitType.monster)].items) |timer| {
                 try std.testing.expect(restored.units.contains(timer.unit_guid));
             }
@@ -21532,4 +21639,72 @@ test "idle cleanup retains scripted encounters after seals or waves start" {
     gi.freeDungeons();
     try std.testing.expectEqual(1, (try gi.ensureLevel(108)).seals);
     try std.testing.expectEqual(2, (try gi.ensureLevel(131)).baal_wave);
+}
+
+test "idle encounters retain wounded monsters, additions and unexpired bodies across act release" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+    defer gi.deinit();
+    const area = 8;
+    const ls = try gi.ensureLevel(area);
+    var ids = ls.ai.keyIterator();
+    const victim = ids.next().?.*;
+    const survivor = ids.next().?.*;
+    const mob = ls.units.getPtr(survivor).?;
+    const pt = ls.freeNear(ls.entry_x, ls.entry_y, pf.Colmask.player_path, 32).?;
+    mob.x = pt.x;
+    mob.y = pt.y;
+    mob.set(.maxhp, 100);
+    mob.set(.hpregen, 0);
+    mob.setLife(17);
+    ls.units.getPtr(victim).?.setLife(0);
+    gi.sweepDeaths(ls);
+    ls.ground_items.clearRetainingCapacity();
+    const ttl = ls.corpses.get(victim).?;
+    const extra = gi.spawnHostileMonster(ls, area, 19, pt.x, pt.y);
+    try std.testing.expect(extra != 0);
+    const regen = ls.units.getPtr(extra).?;
+    regen.set(.maxhp, 100);
+    regen.setLife(10);
+    regen.set(.hpregen, 128);
+    regen.heal_blocked_until = 131;
+    try ls.regen_acc.put(gpa, extra, 32);
+    const shrine = gi.allocGuid();
+    try ls.objects.append(gpa, .{ .guid = shrine, .class_id = 2, .anim_mode = 1, .x = pt.x, .y = pt.y });
+    try ls.timers.setEvent(gpa, 0, shrine, @backingInt(sim.UnitType.object), .activestate, 120, 0, 0);
+    gi.tick_count = 1;
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+    gi.freeDungeons();
+    try std.testing.expect(!gi.levels.contains(area));
+    gi.tick_count += 30;
+    const back = try gi.ensureLevel(area);
+    const saved = back.units.getPtr(survivor) orelse return error.LostSurvivor;
+    try std.testing.expectEqual(17, saved.life());
+    try std.testing.expectEqual(pt.x, saved.x);
+    try std.testing.expectEqual(pt.y, saved.y);
+    try std.testing.expect(back.level.?.units.get(survivor) != null);
+    try std.testing.expect(back.ai.contains(extra));
+    // Frames 131 through 141 at half a point per frame.
+    try std.testing.expectEqual(15, back.units.getPtr(extra).?.life());
+    try std.testing.expectEqual(160, back.regen_acc.get(extra).?);
+    try std.testing.expectEqual(ttl - 30, back.corpses.get(victim).?);
+    try std.testing.expectEqual(0, GameInstance.objectByGuid(back, shrine).?.anim_mode);
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.CORPSE_TTL;
+    const again = try gi.ensureLevel(area);
+    try std.testing.expect(!again.corpses.contains(victim));
+    try std.testing.expect(!again.units.contains(victim));
+    try std.testing.expect(again.ai.contains(extra));
+    try std.testing.expectEqual(100, again.units.getPtr(extra).?.life());
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+    gi.freeDungeons();
+    const snapshot = gi.dormant.get(area).?;
+    const bytes = snapshot.units.len * @sizeOf(GameInstance.Encounter.Record) + snapshot.stats.len * @sizeOf(GameInstance.Encounter.Stat);
+    try std.testing.expect(bytes < snapshot.units.len * @sizeOf(sim.Unit) / 2);
+    // End the game with an encounter still parked to exercise ownership.
+    try std.testing.expect(snapshot.ls.level == null and snapshot.ls.nav == null);
 }

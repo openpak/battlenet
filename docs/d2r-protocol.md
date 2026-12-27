@@ -907,20 +907,31 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
-### Same-game monster deaths in v0.18.118
+### Idle encounters in v0.18.119
 
-After 110 idle frames an empty level can release its simulation and
-terrain. The game records deaths by area, allocation offset within
-the initial population and monster class. On reload, generate the
-full seeded population before removing defeated units, their collision
-footprints and immediate timers. This preserves pack placement and
-keeps the record independent of absolute unit IDs. A new game starts
-with an empty record, even on the same map seed.
+After 110 idle frames, an empty area can leave the active simulation.
+The game keeps one encounter per visited area until the game ends.
+This replaces the v0.18.118 kill record. Restoring the original unit
+IDs and AI state preserves pack membership, wounded survivors, spawned
+enemies, bodies and consumed rewards without rolling another population.
+The snapshot also retains object states and replays operated door
+collision after terrain loads.
 
-Active seals, Ancients and throne waves retain their level state because
-those encounters spawn units after initial generation. Ordinary levels
-do not retain surviving monsters' exact positions, health, temporary
-summons or corpses across eviction. This is separate from player saves.
+The engine frees navigation caches and stores only nonzero entries of
+each unit's 512-stat array. It parks terrain if another level in the
+act remains active and releases the act otherwise. Terrain and occupancy
+are rebuilt on demand. No player save or deployment setting changes.
+
+Movement pauses during suspension. On return, advance fractional
+regeneration through eligible frames, expire corpses and timed summons,
+and apply overdue shrine and well resets once. Unresolved damage,
+missiles, curses and active scripted encounters keep their level live.
+Player companions travel with their owner. Stationary player traps are
+removed on departure. Starting a new game resets encounters.
+
+Tests cover repeated returns with another area active, full act release,
+same-seed new games, fractional healing after a delay, a runtime spawn,
+corpse expiry, object timers, occupancy and teardown while suspended.
 
 ### Controller position confirmation in v0.18.117
 

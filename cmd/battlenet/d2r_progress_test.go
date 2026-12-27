@@ -2407,3 +2407,50 @@ func standNear(t *testing.T, game, conn uint32, level, x, y uint16, radius int) 
 	t.Fatalf("no standing position on level %d within %d of %d,%d", level, radius, x, y)
 	return 0, 0
 }
+
+// Returning from town after the idle window must restore monsters with
+// their original IDs. Check both parked terrain and a released act.
+func TestIdleEncounterReturn(t *testing.T) {
+	for _, area := range []uint16{2, 8, 43} {
+		t.Run(fmt.Sprint(area), func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
+			engineTickAll(555)
+			visit := func() map[uint32]uint16 {
+				engineClientWarp(555, 1, area)
+				seen := make(map[uint32]uint16)
+				for range 5 {
+					for _, b := range collectGamePackets(t) {
+						if b[0] == 0xac {
+							seen[binary.LittleEndian.Uint32(b[1:])] = binary.LittleEndian.Uint16(b[5:])
+						}
+					}
+				}
+				if len(seen) == 0 {
+					t.Fatal("no monster assignments")
+				}
+				return seen
+			}
+			first := visit()
+			for round := 1; round <= 2; round++ {
+				engineClientWarp(555, 1, 1)
+				for range 150 {
+					engineTickAll(555)
+				}
+				back := visit()
+				matched := 0
+				for id, cls := range first {
+					if got, ok := back[id]; ok {
+						if got != cls {
+							t.Fatalf("monster %d changed class from %d to %d", id, cls, got)
+						}
+						matched++
+					}
+				}
+				if matched != len(first) {
+					t.Fatalf("return %d retained only %d of %d monsters", round, matched, len(first))
+				}
+				t.Logf("return %d retained %d of %d visible monsters", round, matched, len(first))
+			}
+		})
+	}
+}
