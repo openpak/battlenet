@@ -907,6 +907,30 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Mobile enemies and nest behavior in v0.18.116
+
+MonAI.txt lists approach and attack decisions for Wraith, MaggotLarva
+and FrozenHorror. All three now use mobile pursuit. The former stationary
+path could only fire a skill or projectile, so melee enemies could stay
+idle even beside a player. Movement tests start all three beyond cast
+range and require both a position change and a timed walk.
+
+The host reads the spawn class from MonStats.spawn. Pack followers
+listed under minion1 no longer cause Fetish shamans to generate new
+Fetishes. Spawn timers and counts belong to each parent. A blocked
+placement spends no quota. Crow nests and sarcophagi use aip1 as the
+interval and aip3 as the total. Mosquito nests use aip1 for the total,
+aip2 for activation range and aip3 for delay. Sand maggots use aip1
+for lay chance and aip3 for egg count. Eggs wait aip1 frames before
+rolling aip2 for hatching. A successful hatch removes the egg without
+a kill, corpse or drop. The larva receives its own AI and regen timers.
+
+The Normal crow nest test checks six children at 100-frame intervals,
+independent quotas on two nests, and 0x6C action 13 for seq_nestlay
+with a known parent. Skill animation timing, hatch retry cadence,
+family-specific tactics, Vile Mother and GenericSpawner parameters
+remain approximations. The checks do not confirm client playback.
+
 ### Monster group markers in v0.18.115
 
 After placing density packs, the host resolves MonPlace indices from

@@ -35,13 +35,14 @@ pub const Script = enum {
     /// (SkeletonBow retreat @0x5f6070) once the target is close; all lob their ranged Skill from afar.
     ranged_kite,
     /// Immobile emplacement: never walks — holds position and fires its MonStats skill at any enemy
-    /// in range. Towers/turrets/hydras/totems/catapults/traps and static nests all sit on this script.
+    /// in range. Towers/turrets/hydras/totems/catapults/traps all sit on this script.
     stationary,
     /// Resurrects the dead: scans for a nearby monster corpse and raises it (GreaterMummy @0x5f2b10,
     /// MONSTERAI_FindMonsterToResurrect + cast Skill2 on it), then falls through to its attack/curse.
     raiser,
-    /// Lays/spawns its own minion class up to a cap while still fighting (SandMaggot @0x5f1800 /
-    /// SandMaggotQueen @0x5f9cf0 — GetSpawnParameters + SpawnMonsterAtRoomPos, capped by aip1).
+    /// An immobile producer, including eggs which disappear on hatching.
+    nest,
+    /// A monster that can produce offspring between attacks.
     spawner,
     /// Teleporting boss: blinks next to the target when it is out of reach / behind a wall, then casts
     /// and melees. Mephisto @0x5f78b0 (NM/Hell, wall or dist>30 -> Skill6 teleport) and Baal
@@ -87,8 +88,8 @@ pub const Script = enum {
         })) return .ranged_kite;
         // Raise the dead: rez nearby corpses (GreaterMummy) / raise zombies (BloodRaven Skill1).
         if (inAny(name, &.{ "GreaterMummy", "BloodRaven" })) return .raiser;
-        // Lay/spawn own minions up to a cap while fighting (SummonMaster refills its minion1 slots).
-        if (inAny(name, &.{ "SandMaggot", "SandMaggotQueen", "VileMother", "Scarab", "Vulture", "FetishShaman", "SummonMaster" })) return .spawner;
+        if (inAny(name, &.{ "FoulCrowNest", "Sarcophagus", "MosquitoNest", "MaggotEgg", "EvilHole", "MinionSpawner", "GenericSpawner" })) return .nest;
+        if (inAny(name, &.{ "SandMaggot", "SandMaggotQueen", "VileMother" })) return .spawner;
         // Teleporting bosses + their Pandemonium (Uber) counterparts, which share the base mechanics.
         if (inAny(name, &.{ "Mephisto", "BaalCrab", "BaalCrabClone", "UberMephisto", "UberBaal" })) return .boss_teleport;
         if (eq(name, "Duriel")) return .aura_chill;
@@ -102,15 +103,12 @@ pub const Script = enum {
         // Ally supporters (heal/buff/rez fellow monsters).
         if (inAny(name, &.{ "Overseer", "ZakarumPriest", "OblivionKnight", "HighPriest" })) return .ally_support;
         if (eq(name, "SuicideMinion")) return .suicide_rush;
-        // Emplacements that never move — includes FrozenHorror (ranged cold caster, holds position).
         // Emplacements that never move — they must NOT charge like a generic monster.
         if (inAny(name, &.{
             "Hydra",          "ArcaneTower",   "DesertTurret", "Catapult",     "CatapultSpotter",
             "Totem",          "GargoyleTrap",  "Trap-LeftArrow", "Trap-RightArrow", "Trap-Missile",
             "Trap-Melee",     "Trap-Nova",     "Trap-Poison",  "BoneWall",     "HellMeteor",
-            "Sarcophagus",    "EvilHole",      "Vines",        "MosquitoNest", "FoulCrowNest",
-            "MaggotEgg",      "AncientStatue", "FrozenHorror", "Wraith",       "Tentacle",
-            "TentacleHead",   "MaggotLarva",   "GenericSpawner", "MinionSpawner", "BaalTentacle",
+            "Vines",          "AncientStatue", "Tentacle",      "TentacleHead", "BaalTentacle",
             "InvisoSpawner",
         })) return .stationary;
         // Town / neutral NPCs, quest-script walkers and harmless critters — no combat AI.
@@ -255,9 +253,9 @@ pub fn suicideDetonates(target_dist2: i64, contact_range: i32) bool {
     return target_dist2 <= @as(i64, contact_range) * contact_range;
 }
 
-/// A spawner may emit another minion while it owns fewer than `cap` live ones (cap<=0 = never).
-pub fn spawnerUnderCap(live_count: i32, cap: i32) bool {
-    return cap > 0 and live_count < cap;
+/// A producer with an exhausted or missing quota cannot emit another unit.
+pub fn spawnerUnderCap(emitted: i32, cap: i32) bool {
+    return cap > 0 and emitted < cap;
 }
 
 /// A seeded percent-chance gate: advance the LCG once and pass when the 0..99 roll is under `chance_pct`
@@ -322,24 +320,24 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     // Wave-2 reclassifications (RE-verified, not name-guessed).
     try testing.expectEqual(Script.ranged_kite, Script.fromName("CorruptArcher"));
     try testing.expectEqual(Script.ranged_kite, Script.fromName("SkeletonMage"));
-    try testing.expectEqual(Script.stationary, Script.fromName("FrozenHorror"));
+    try testing.expectEqual(Script.generic, Script.fromName("FrozenHorror"));
     try testing.expectEqual(Script.spawner, Script.fromName("VileMother"));
-    try testing.expectEqual(Script.spawner, Script.fromName("Vulture"));
+    try testing.expectEqual(Script.generic, Script.fromName("Vulture"));
     try testing.expectEqual(Script.raiser, Script.fromName("BloodRaven"));
     try testing.expectEqual(Script.coward, Script.fromName("Vampire"));
     try testing.expectEqual(Script.ally_support, Script.fromName("Overseer"));
     try testing.expectEqual(Script.nihlathak, Script.fromName("Nihlathak"));
     // Wave-2b: more RE-verified reclassifications + suicide rushers.
-    try testing.expectEqual(Script.stationary, Script.fromName("Wraith"));
-    try testing.expectEqual(Script.stationary, Script.fromName("MaggotLarva"));
+    try testing.expectEqual(Script.generic, Script.fromName("Wraith"));
+    try testing.expectEqual(Script.generic, Script.fromName("MaggotLarva"));
     try testing.expectEqual(Script.ranged_kite, Script.fromName("Imp"));
     try testing.expectEqual(Script.burrower, Script.fromName("FrogDemon"));
     try testing.expectEqual(Script.coward, Script.fromName("Arach"));
     try testing.expectEqual(Script.ally_support, Script.fromName("HighPriest"));
     try testing.expectEqual(Script.passive, Script.fromName("DarkWanderer"));
     try testing.expectEqual(Script.suicide_rush, Script.fromName("SuicideMinion"));
-    try testing.expectEqual(Script.spawner, Script.fromName("SummonMaster"));
-    try testing.expectEqual(Script.stationary, Script.fromName("GenericSpawner"));
+    try testing.expectEqual(Script.generic, Script.fromName("SummonMaster"));
+    try testing.expectEqual(Script.nest, Script.fromName("GenericSpawner"));
     try testing.expectEqual(Script.stationary, Script.fromName("BaalTentacle"));
     // Summoner is a pure multi-skill caster (no summon/teleport); non-blinking bosses -> generic baseline.
     try testing.expectEqual(Script.generic, Script.fromName("Summoner"));

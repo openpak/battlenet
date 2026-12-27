@@ -7217,24 +7217,83 @@ pub const GameInstance = struct {
         return true;
     }
 
-    /// Spawner step (SandMaggot / SandMaggotQueen): if the spawner owns fewer than `cap` live minions of
-    /// its spawn class, emit one at its position. Returns the spawned guid, or 0 when at cap / no spawn
-    /// class. The maggot keeps fighting afterward (the caller falls through to the generic loop).
-    /// NOTE: on a non-zero return ls.units was mutated — re-fetch the spawner's `*Unit`.
-    fn spawnerEmit(self: *GameInstance, ls: *LevelState, sx: i32, sy: i32, class_id: i32, level_id: u16) u32 {
-        const mc = self.mon_combat orelse return 0;
-        const combat = mc.combat(@intCast(@max(0, class_id))) orelse return 0;
-        const minion_class: i32 = if (combat.spawn >= 0) combat.spawn else combat.minion[0];
-        // A pack of the same class (e.g. Scarab) is not a summon.
-        if (minion_class < 0 or minion_class == class_id) return 0;
-        const cap = self.aip(class_id, 1); // aip1 = live-minion cap
-        var count: i32 = 0;
-        var it = ls.units.valueIterator();
-        while (it.next()) |u| {
-            if (u.unit_type == .monster and u.isAlive() and u.class_id == @as(u32, @intCast(minion_class))) count += 1;
+    // MonAI assigns different meanings to the same aip columns. In
+    // particular, SandMaggot.aip1 is a percentage, not an egg limit.
+    const Brood = struct {
+        quota: i32,
+        delay: i32,
+        radius: i32 = MONSTER_CAST_RANGE,
+        chance: i32 = 100,
+        area_cap: i32 = 0,
+        hatch: bool = false,
+    };
+
+    fn brood(self: *GameInstance, cls: i32) ?Brood {
+        const name = self.mon_combat.?.aiName(cls);
+        const a = self.aip(cls, 1);
+        const b = self.aip(cls, 2);
+        const c = self.aip(cls, 3);
+        if (std.ascii.eqlIgnoreCase(name, "MaggotEgg")) return .{ .quota = 1, .delay = a, .chance = b, .hatch = true };
+        if (std.ascii.eqlIgnoreCase(name, "MosquitoNest")) return .{ .quota = a, .radius = b, .delay = c };
+        if (std.ascii.eqlIgnoreCase(name, "MinionSpawner")) return .{ .quota = a, .radius = self.aip(cls, 4), .delay = c, .area_cap = self.aip(cls, 5) };
+        if (std.ascii.eqlIgnoreCase(name, "SandMaggot")) return .{ .quota = c, .chance = a, .delay = self.aip(cls, 5) };
+        if (std.ascii.eqlIgnoreCase(name, "VileMother")) return .{ .quota = a, .chance = c, .delay = self.aip(cls, 7), .area_cap = b };
+        if (std.ascii.eqlIgnoreCase(name, "EvilHole") or std.ascii.eqlIgnoreCase(name, "SandMaggotQueen")) return .{ .quota = a, .delay = b };
+        if (std.ascii.eqlIgnoreCase(name, "FoulCrowNest") or std.ascii.eqlIgnoreCase(name, "Sarcophagus") or std.ascii.eqlIgnoreCase(name, "GenericSpawner"))
+            return .{ .quota = c, .delay = a };
+        return null;
+    }
+
+    // Only successful placements spend quota. Copy scalar values before
+    // insertion and reacquire both maps afterwards, even for an egg.
+    fn spawnerEmit(self: *GameInstance, ls: *LevelState, guid: u32) bool {
+        const m = ls.units.getPtr(guid) orelse return false;
+        const st = ls.ai.getPtr(guid) orelse return false;
+        const cls: i32 = @intCast(m.class_id);
+        const row = self.mon_combat.?.combat(cls) orelse return false;
+        if (row.spawn < 0 or row.spawn == cls) return false;
+        const spec = self.brood(cls) orelse return false;
+        if (!sim.monai.spawnerUnderCap(st.spawned, spec.quota) or spec.radius <= 0) return false;
+        const interval: u64 = @intCast(@max(1, spec.delay));
+        if (st.next_spawn_tick) |due| {
+            if (self.tick_count < due) return false;
         }
-        if (!sim.monai.spawnerUnderCap(count, cap)) return 0;
-        return self.spawnHostileMonster(ls, level_id, minion_class, sx, sy);
+        const radius2 = @as(i64, spec.radius) * spec.radius;
+        if (!spec.hatch and visibleEnemy(ls, m, null, radius2) == null) return false;
+        if (st.next_spawn_tick == null) {
+            st.next_spawn_tick = self.tick_count + interval;
+            return false;
+        }
+        st.next_spawn_tick = self.tick_count + @as(u64, @intCast(@max(1, row.ai_delay[@backingInt(self.difficulty)])));
+        if (spec.chance < 100 and !sim.monai.rollPasses(&self.combat_seed, spec.chance)) return false;
+        if (spec.area_cap > 0) {
+            var remaining = spec.area_cap;
+            var it = ls.units.valueIterator();
+            while (it.next()) |other| {
+                if (other.class_id != row.spawn or !other.isAlive() or sim.select.dist2(m.x, m.y, other.x, other.y) > radius2) continue;
+                remaining -= 1;
+                if (remaining <= 0) return false;
+            }
+        }
+        const mask = self.world.?.monCollision(row.spawn, false).path_mask | pf.Colbit.monster;
+        const pt = ls.freeNear(m.x, m.y, mask, 5) orelse return false;
+        if (!ls.hasLineOfSight(m.x, m.y, pt.x, pt.y)) return false;
+        const child = self.spawnHostileMonster(ls, ls.level_id, row.spawn, pt.x, pt.y);
+        if (child == 0) return false;
+        const state = ls.ai.getPtr(guid).?;
+        state.spawned += 1;
+        state.next_spawn_tick = self.tick_count + interval;
+        if (self.skills != null) {
+            const mc = self.monsterCaster(@intCast(cls));
+            for (mc.ids[0..mc.count], 0..) |id, slot| {
+                if (id != 159 and id != 167 and id != 302) continue;
+                const parent = ls.units.getPtr(guid).?;
+                self.emitMonsterAction(ls, parent, parent, mc.actions[slot]);
+                break;
+            }
+        }
+        if (spec.hatch) removeUnit(ls, guid);
+        return true;
     }
 
     /// Baal (AI_Function1_BaalCrab, action 0xf) keeps ONE clone up: a hostile "baalclone" with a third
@@ -8151,6 +8210,10 @@ pub const GameInstance = struct {
         }
 
         const script = if (is_pet) sim.monai.Script.generic else self.aiScript(@intCast(m.class_id));
+        if (script == .nest) {
+            if (!blind and !taunted and m.conversion == null and !m.attacksBothSides()) _ = self.spawnerEmit(ls, guid);
+            return;
+        }
         const fixed = if (is_pet) ls.stationary.contains(guid) else script == .stationary;
         if (fixed and self.tick_count < st.next_attack_tick) return;
         const tgt = if (taunted)
@@ -8274,11 +8337,9 @@ pub const GameInstance = struct {
                     return;
                 }
             },
+            .nest => unreachable,
             .spawner => {
-                // AI_Function1_SandMaggot(Queen): lay a larva/egg of its spawn class up to the aip1 cap.
-                // A spawn reallocates ls.units (dangling m/tgt), so end the turn there; at cap it falls
-                // through to the generic loop and keeps fighting.
-                if (self.spawnerEmit(ls, m.x, m.y, @intCast(m.class_id), ls.level_id) != 0) return;
+                if (self.tick_count >= st.next_attack_tick and self.spawnerEmit(ls, guid)) return;
             },
             .ranged_kite => {
                 // Skittish ranged (QuillRat family / SkeletonBow): once the target closes inside the
@@ -14180,24 +14241,6 @@ test "behavior: Nihlathak detonates a nearby corpse, damaging his enemies and co
     try std.testing.expect(!ls.corpses.contains(3)); // the body was consumed
     try std.testing.expect(!ls.units.contains(3));
     try std.testing.expect(ls.units.getPtr(4).?.life() < p_before); // the player took blast damage
-}
-
-test "behavior: a spawner emits its minion class, capped at aip1" {
-    const gpa = std.testing.allocator;
-    var gi = GameInstance.init(gpa, 1, 0x1, 0, .normal);
-    defer gi.deinit();
-    gi.ensureSkillTables() catch return;
-    gi.world = drlg.World.init(gpa, 0x1, .normal) catch return;
-    const cls = firstClassForScript(&gi, .spawner) orelse return; // SandMaggot(Queen) etc.
-    var ls = testLevelState();
-    defer ls.deinit(gpa);
-    const cap = gi.aip(cls, 1);
-    try std.testing.expect(cap > 0);
-    for (0..@intCast(cap)) |_| {
-        try std.testing.expect(gi.spawnerEmit(&ls, 0, 0, cls, 0) != 0);
-    }
-    try std.testing.expectEqual(@as(usize, @intCast(cap)), ls.units.count());
-    try std.testing.expectEqual(@as(u32, 0), gi.spawnerEmit(&ls, 0, 0, cls, 0));
 }
 
 test "outdoor level spawns seeded objects" {
@@ -21194,4 +21237,123 @@ test "Cold Plains camps survive reentry and Blood Raven only appears once" {
         count += 1;
     }
     try std.testing.expectEqual(1, count);
+}
+
+test "Wraiths, larvae and Frozen Horrors pursue players outside casting range" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    for ([_]i32{ 38, 180, 501 }) |cls| {
+        var lv = try bareLevel(gpa, 64, 64);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        ls.level_id = 4;
+        try ls.units.put(gpa, 9000, testPlayer(9000, 46, 20, 200));
+        const id = gi.spawnHostileMonster(&ls, 4, cls, 12, 20);
+        ls.syncOccupancy(gpa);
+        gi.aiThinkMonster(&ls, id);
+        try std.testing.expect(ls.units.getPtr(id).?.x > 12);
+        try std.testing.expect(ls.moved.contains(id));
+        try std.testing.expect(ls.ai.getPtr(id).?.walk_until > gi.tick_count);
+    }
+}
+
+test "each crow nest has its own interval and quota, even after its children die" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 4;
+    const a = gi.spawnHostileMonster(&ls, 4, 206, 26, 30);
+    const b = gi.spawnHostileMonster(&ls, 4, 206, 36, 30);
+    var viewer = Client{ .player_guid = 9000, .conn = 1, .level_id = 4, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try viewer.known.put(gpa, a, .{ 26, 30 });
+    gi.aiThinkMonster(&ls, a);
+    try std.testing.expect(ls.ai.getPtr(a).?.next_spawn_tick == null);
+    try ls.units.put(gpa, 9000, testPlayer(9000, 32, 40, 200));
+    ls.syncOccupancy(gpa);
+    for ([_]u32{ a, b }) |id| gi.aiThinkMonster(&ls, id);
+    gi.tick_count = 99;
+    gi.aiThinkMonster(&ls, a);
+    try std.testing.expectEqual(3, ls.units.count());
+    for (1..7) |n| {
+        gi.tick_count = n * 100;
+        const child = gi.next_guid;
+        gi.aiThinkMonster(&ls, a);
+        gi.aiThinkMonster(&ls, a);
+        try std.testing.expectEqual(child + 1, gi.next_guid);
+        try std.testing.expectEqual(n * 16, viewer.pending.items.len);
+        const action = viewer.pending.items[(n - 1) * 16 ..];
+        try std.testing.expectEqual(0x6c, action[0]);
+        try std.testing.expectEqual(13, action[5]); // seq_nestlay uses S1
+        try std.testing.expectEqual(a, std.mem.readInt(u32, action[7..11], .little));
+        try std.testing.expectEqual(@as(u32, @intCast(gi.mon_combat.?.combat(206).?.spawn)), ls.units.getPtr(child).?.class_id);
+        try std.testing.expect(ls.ai.contains(child));
+        GameInstance.removeUnit(&ls, child);
+    }
+    gi.tick_count = 700;
+    gi.aiThinkMonster(&ls, a);
+    try std.testing.expectEqual(3, ls.units.count());
+    gi.aiThinkMonster(&ls, b);
+    try std.testing.expectEqual(4, ls.units.count());
+    try std.testing.expectEqual(6, ls.ai.getPtr(a).?.spawned);
+    try std.testing.expectEqual(1, ls.ai.getPtr(b).?.spawned);
+    try std.testing.expectEqual(96, viewer.pending.items.len);
+}
+
+test "sand maggot egg limit uses aip3 and hatching consumes the egg without a kill" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 43;
+    try ls.units.put(gpa, 9000, testPlayer(9000, 30, 20, 200));
+    const adult = gi.spawnHostileMonster(&ls, 43, 68, 20, 20);
+    const egg = gi.next_guid;
+    for (0..100) |n| {
+        gi.tick_count = n * 120;
+        _ = gi.spawnerEmit(&ls, adult);
+    }
+    try std.testing.expectEqual(2, ls.ai.getPtr(adult).?.spawned);
+    try std.testing.expectEqual(190, ls.units.getPtr(egg).?.class_id);
+    gi.aiThinkMonster(&ls, egg);
+    gi.tick_count += 249;
+    gi.aiThinkMonster(&ls, egg);
+    try std.testing.expect(ls.units.contains(egg));
+    const larva = gi.next_guid;
+    for (0..100) |_| {
+        gi.tick_count += 15;
+        gi.aiThinkMonster(&ls, egg);
+    }
+    try std.testing.expect(!ls.units.contains(egg) and !ls.ai.contains(egg) and !ls.corpses.contains(egg));
+    try std.testing.expectEqual(larva + 1, gi.next_guid);
+    try std.testing.expectEqual(180, ls.units.getPtr(larva).?.class_id);
+    try std.testing.expect(ls.ai.contains(larva));
+    try std.testing.expectEqual(0, ls.ground_items.items.len);
 }
