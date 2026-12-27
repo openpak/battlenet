@@ -2051,6 +2051,30 @@ failed save, withheld drop, retry, duplicate rejection, return to town,
 same-game recovery and reload. The engine suite also checks level 98
 and 99, the gold percentage cap, shared storage and repeated deaths.
 
+### Ground item effects in v0.18.90
+
+On Switch 1.0.35.0 the first 0x9C dispatch table byte at 0x1da332a
+is 0x14. Action 0 calls 0x468cc0 at 0x2ee88c (0de90594). The client
+checks mode 3 at 0x468eec (1f0d0071) and unit type 4 at 0x468ef8
+(1f110071). At 0x468f08–0x468f0c (08654039 28052836), bit 5 of
+the byte at item data +0x19 gates the transition to mode 5
+(0x468f10, a1008052). This matches the NEW flag (0x2000).
+
+Keep destination 3. Set NEW in the outgoing item flags for the first
+visibility pass after publication, including compact gold and rolled
+equipment. Clear freshness after all viewers and before processing
+monster deaths that may generate the next frame’s drops. Never store
+NEW on the owned item. TestMultiplayerDropVisibility checks three
+viewers and a delayed publish. The simulation also clears the known
+item set and checks that rediscovery omits NEW.
+
+To check audio, use a real audio backend with only Items and Monsters
+enabled under Sound Effects. Mute music, voices, interface, ambient,
+skills and combat. Compare idle town, a cursor move, a fresh drop and
+a nearby attack. In Harbor with v0.18.89 the cursor move and monster
+encounters produced audio but two fresh chipped emerald drops were
+silent. A packet count alone cannot verify playback.
+
 ### Opening heartbeat in v0.18.89
 
 After validating the optional logon, reading the entire 13-byte 0x6D and

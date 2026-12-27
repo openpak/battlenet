@@ -1533,6 +1533,9 @@ pub const GameInstance = struct {
                 if (p.isAlive()) break;
             } else self.resetSummit(ls);
         }
+        // All viewers have now seen this frame. Deaths swept below
+        // produce fresh drops for the next visibility pass.
+        for (ls.ground_items.items) |*item| item.fresh = false;
         self.broadcastHpChanges(ls);
         self.sweepDeaths(ls);
     }
@@ -2207,6 +2210,12 @@ pub const GameInstance = struct {
                 while (cl < 4 and gi.code[cl] != 0 and gi.code[cl] != ' ') cl += 1;
                 it.code_len = cl;
                 n = items.wire.writeItemInto(&body, &it);
+            }
+            // The first 32 bits are flags for both compact and rolled
+            // items. Keep NEW out of saved items and later range updates.
+            if (gi.fresh and n >= 4) {
+                const flags = std.mem.readInt(u32, body[0..4], .little);
+                std.mem.writeInt(u32, body[0..4], flags | items.wire.flag.NEW, .little);
             }
             pw.add(sc.ItemAction{ .action = 0, .guid = gi.guid, .body = body[0..n] });
             c.known_items.put(self.gpa, gi.guid, {}) catch {};
@@ -13231,6 +13240,39 @@ test "Teleport moves the player to a passable in-range cell, rejects blocked/out
         try std.testing.expectEqual(GameInstance.TeleportResult.no_mana, gi.tryTeleport(&ls, up, guid, 10, 20));
         try std.testing.expectEqual(@as(i32, 28), up.x); // unchanged
         try std.testing.expectEqual(cost - 1, up.get(.mana));
+    }
+}
+
+test "ground items announce the drop once even if visibility resets" {
+    var gi = GameInstance.init(std.testing.allocator, 1, 0x13572468, 0, .normal);
+    gi.setLevel(8);
+    defer gi.deinit();
+    _ = try gi.generateLevel();
+    const c = try gi.addClient(-1, "", "");
+    const ls = gi.levels.get(gi.level_id).?;
+    const player = ls.units.getPtr(c.player_guid).?;
+    gi.spawnItem(ls, player.x, player.y, .{ 'g', 'c', 'g', 0 });
+    gi.spawnGold(ls, player.x, player.y, 10);
+    for ([_]bool{ true, false }) |fresh| {
+        c.known_items.clearRetainingCapacity();
+        g_capture_len = 0;
+        gi.tick(&captureSink);
+        var off: usize = 0;
+        var seen: usize = 0;
+        while (off < g_capture_len) {
+            const packet = g_capture[off..g_capture_len];
+            const size = sc.packetSize(packet) orelse return error.InvalidPacket;
+            if (size == 0) return error.InvalidPacket;
+            if (packet[0] == sc.ItemAction.OPCODE) {
+                const action = try sc.ItemAction.decode(packet);
+                const flags = std.mem.readInt(u32, action.body[0..4], .little);
+                try std.testing.expectEqual(fresh, flags & items.wire.flag.NEW != 0);
+                try std.testing.expect(flags & items.wire.flag.COMPACT != 0);
+                seen += 1;
+            }
+            off += size;
+        }
+        try std.testing.expectEqual(2, seen);
     }
 }
 

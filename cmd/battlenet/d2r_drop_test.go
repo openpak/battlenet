@@ -172,6 +172,9 @@ func TestMultiplayerDropVisibility(t *testing.T) {
 		n := 0
 		for _, b := range collectGamePackets(t) {
 			if b[0] == 0x9c && b[1] == 0 && binary.LittleEndian.Uint32(b[4:]) == id {
+				if binary.LittleEndian.Uint32(b[8:])&0x2000 == 0 || readBitsLE(b[8:], 42, 3) != 3 {
+					t.Fatal("published drop missing fresh ground flag or location")
+				}
 				n++
 			}
 		}

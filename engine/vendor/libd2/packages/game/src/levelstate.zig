@@ -26,6 +26,8 @@ const MonsterAI = ai.MonsterAI;
 pub const MoveTarget = struct { x: i32, y: i32 };
 
 pub const GroundItem = struct {
+    /// True until the first visibility pass after publication.
+    fresh: bool = true,
     wear: u8 = 0,
     guid: u32,
     x: i32,
