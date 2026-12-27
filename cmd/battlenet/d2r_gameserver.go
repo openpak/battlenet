@@ -93,7 +93,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	}
 
 	// Keep probes and incomplete connections out of the pending character queue.
-	// Peek leaves the first heartbeat for the normal pong and load sequence.
+	// Leave the opening packets buffered so the normal parser starts the load.
 	r := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(pendingJoinTTL))
 	first, err := r.Peek(1)
@@ -121,6 +121,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		}
 		name = string(field[:end])
 	}
+	heartbeatAt := time.Now()
 	join := claimPendingJoin(accepted, name)
 	if join.at.IsZero() {
 		return
@@ -128,12 +129,22 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	// Capacity was claimed atomically with the reservation.
 	defer leaveGame(join.gameID, join.subject)
 	defer join.load.abort()
+	// No player writer exists yet. Echo the validated tick before waiting
+	// for world setup, without advancing the load barrier.
+	_ = conn.SetWriteDeadline(time.Now().Add(pendingJoinTTL))
+	if _, err := conn.Write(pong(opening[offset:])); err != nil {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	setupAt := time.Now()
 	player, engJoin, ok := joinWorld(join, conn)
 	if !ok {
 		log.Printf("D2GS %s: game %d is full", remote, join.gameID)
 		return
 	}
 	defer player.leave()
+	log.Printf("D2GS %s: join timings accept_to_ping_ms=%d ping_to_reply_ms=%d world_ms=%d",
+		remote, heartbeatAt.Sub(accepted).Milliseconds(), setupAt.Sub(heartbeatAt).Milliseconds(), time.Since(setupAt).Milliseconds())
 
 	burstSent := false
 	waitingForActivity := true
@@ -186,8 +197,10 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		switch id {
 		case 0x6D:
 			log.Printf("D2GS %s: ping tick=%d", remote, binary.LittleEndian.Uint32(pkt[1:5]))
-			player.send(pong(pkt))
-			if !burstSent {
+			if burstSent {
+				player.send(pong(pkt))
+			} else {
+				// The opening heartbeat was answered before joinWorld.
 				burstSent = true
 				if engJoin != nil {
 					join.load.sendBurst(player, engJoin.initialUPD)

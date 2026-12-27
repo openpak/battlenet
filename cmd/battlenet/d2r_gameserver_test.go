@@ -206,3 +206,66 @@ func TestGameServerHandshake(t *testing.T) {
 	}
 	client.Close()
 }
+
+// A cold world can wait for map generation or a previous game's teardown.
+// The opening heartbeat must not wait on that work or count as load progress.
+func TestOpeningHeartbeatBeforeWorld(t *testing.T) {
+	testGameEnv(t)
+	t.Cleanup(resetGameRegistry)
+	seedJoinRoster(t, "cold")
+	rememberPendingJoin("cold", 1, 7, 0)
+	server, client := net.Pipe()
+	serveTestPipe(t, server, client)
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	readN(t, client, 35)
+	func() {
+		gameLifecycle[7].Lock()
+		defer gameLifecycle[7].Unlock()
+		var ping [13]byte
+		ping[0] = 0x6d
+		binary.LittleEndian.PutUint32(ping[1:], 9876)
+		if _, err := client.Write(ping[:]); err != nil {
+			t.Fatal(err)
+		}
+		if reply := readN(t, client, 33); reply[0] != 0x8f || binary.LittleEndian.Uint32(reply[1:]) != 9876 {
+			t.Fatal("wrong opening reply")
+		}
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		if loadingJoin == nil || loadingJoin.active || loadingJoin.written {
+			t.Fatal("opening reply bypassed load barrier")
+		}
+	}()
+	if next := readN(t, client, 1); next[0] != 0x01 {
+		t.Fatalf("expected load after one reply, got %x", next)
+	}
+}
+
+func TestOpeningHeartbeatDisconnect(t *testing.T) {
+	testGameEnv(t)
+	t.Cleanup(resetGameRegistry)
+	seedJoinRoster(t, "disconnect")
+	rememberPendingJoin("disconnect", 1, 7, 0)
+	server, client := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() { defer close(done); serveGame(server) }()
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	readN(t, client, 35)
+	if _, err := client.Write(append([]byte{0x6d}, make([]byte, 12)...)); err != nil {
+		t.Fatal(err)
+	}
+	// net.Pipe blocks the echo until a reader accepts it or closes.
+	client.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked on failed opening echo")
+	}
+	if loadingJoin != nil || len(pendingJoins) != 0 || gamesByKey["fixture"] != nil {
+		t.Fatal("failed echo retained a reservation or seat")
+	}
+	if !time.Now().Before(joinResume) {
+		t.Fatal("failed echo released the dial window early")
+	}
+}

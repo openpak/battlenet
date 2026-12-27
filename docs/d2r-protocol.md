@@ -2051,6 +2051,26 @@ failed save, withheld drop, retry, duplicate rejection, return to town,
 same-game recovery and reload. The engine suite also checks level 98
 and 99, the gold percentage cap, shared storage and repeated deaths.
 
+### Opening heartbeat in v0.18.89
+
+After validating the optional logon, reading the entire 13-byte 0x6D and
+claiming a reservation, echo its tick in 0x8F before entering joinWorld.
+The parser still consumes the buffered opening once to start the load.
+The unsolicited pong at connect is unchanged. Subsequent pings use the
+player writer. A failed echo releases the seat and retains the remaining
+dial window. Neither opening pong counts toward load completion.
+
+The join timings log separates accept_to_ping_ms (including TLS),
+ping_to_reply_ms (including admission) and world_ms (joinWorld only).
+It does not measure when the client finishes loading. TestOpeningHeartbeatBeforeWorld
+holds the lifecycle lock through the echo, then checks the next packet.
+TestOpeningHeartbeatDisconnect closes the reader during the echo.
+
+In a Harbor reconnect across a service update, AuthSession and GameJoin
+succeeded without an intervening ReadCharacterList. The socket closed
+after the initial load. A fresh launch requested the roster and stayed
+connected. The missing request and the disconnect remain under investigation.
+
 ### Existing bodies in v0.18.88
 
 After respawn, announce each visible body with 0x59 then 0x74.
