@@ -907,6 +907,34 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Harbor encounter check on 2026-12-27
+
+Tested v0.18.98 with Harbor 507422b057 on Linux, firmware 23.0.1 and
+Switch game 1.0.35.0. In a private Normal game, a level 1 regular
+Barbarian crossed the bridge into the Blood Moor. Fallen pursued and
+swung at the player. A zombie advanced across successive frames. Life
+fell from 55 to 0, the death prompt appeared and the character returned
+to the town waypoint at 55/55.
+
+For audio checks use an isolated output with music, ambient, combat
+and skill volume at zero. Keep Monsters, Items and Sound Effects at
+100. The idle town sample was silent. During the encounter there was
+audio activity, but the measurement cannot identify each sound or
+establish timing for each attack. The shaman sequence was not observed.
+
+In town away from the waypoint, highlight the Tome of Town Portal,
+tap Y, close inventory, select the label near the player and press A.
+Across three cycles, each drop produced nine active 100 ms windows and
+each pickup produced one (RMS above −85 dBFS). The label disappeared
+and the inventory showed 20/20 after each cycle and after Save and Exit
+followed by a new private game.
+
+The first session ended unexpectedly after distorted geometry appeared.
+The server read EOF. Cause unknown. The rendering problem also appeared
+on character selection. In the next game **ZL + Minus** switched to
+legacy graphics, which made the encounter visible. This run does not
+verify remastered rendering stability, extended play or physical hardware.
+
 ### Monster cast animations in v0.18.98
 
 The Switch 1.0.35.0 0x2C handler reads an event selector at 0x2e8568
@@ -929,8 +957,8 @@ approximates multi-stage animations. Successful casts send one action
 to viewers who know both units, including casts outside the normal
 attack loop. A raise targets the original corpse before its removal.
 TestShamanCastMode checks a Cold Plains shaman using A2 on seed 2.
-These checks establish packet delivery only. Audible playback and
-individual animation timing still need client observation.
+These automated checks establish packet delivery only. Individual cast
+sounds and animation timing still need client observation.
 
 ### Switch action selectors (v0.18.6)
 
