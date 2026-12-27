@@ -99,6 +99,7 @@ type gsPlayer struct {
 	ready         bool                // join burst queued: may receive and be seen
 	pendingEngine [][]byte            // engine S2C/room frames queued before enterTown()
 	out           chan []byte
+	pongs         chan heartbeatReply
 	conn          net.Conn
 	world         *gsWorld
 }
@@ -287,6 +288,7 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		knownRooms:  map[engineRoom]bool{},
 		activeRooms: map[engineRoom]bool{},
 		out:         make(chan []byte, 512),
+		pongs:       make(chan heartbeatReply, 512),
 		conn:        conn,
 		world:       w,
 	}
@@ -314,13 +316,60 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 	return p, engJoin, true
 }
 
+type heartbeatReply struct {
+	data     []byte
+	received time.Time
+}
+
+// A single writer keeps the join burst and each game update intact.
+// Prefer an outstanding ping between updates. If both queues stay
+// busy, alternate so neither gameplay nor control traffic can starve.
+func (p *gsPlayer) nextWrite(preferUpdate bool) ([]byte, time.Time) {
+	if preferUpdate {
+		select {
+		case b := <-p.out:
+			return b, time.Time{}
+		default:
+		}
+	} else {
+		select {
+		case reply := <-p.pongs:
+			return reply.data, reply.received
+		default:
+		}
+	}
+	select {
+	case b := <-p.out:
+		return b, time.Time{}
+	case reply := <-p.pongs:
+		return reply.data, reply.received
+	}
+}
+
 func (p *gsPlayer) writer(load *joinLoad) {
-	for b := range p.out {
+	var preferUpdate bool
+	for {
+		var b []byte
+		var received time.Time
+		if load != nil {
+			b = <-p.out
+		} else {
+			b, received = p.nextWrite(preferUpdate)
+		}
+		if b == nil { // leave closed the update queue
+			return
+		}
+		preferUpdate = !received.IsZero()
+		_ = p.conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
 		if n, err := p.conn.Write(b); err != nil || n != len(b) {
+			log.Printf("D2GS player %d: write stopped sent=%d expected=%d heartbeat=%t updates=%d", p.id, n, len(b), preferUpdate, len(p.out))
 			p.conn.Close()
 			for range p.out {
 			}
 			return
+		}
+		if preferUpdate && time.Since(received) >= time.Second {
+			log.Printf("D2GS player %d: delayed pong elapsed_ms=%d updates=%d", p.id, time.Since(received).Milliseconds(), len(p.out))
 		}
 		if load != nil && len(b) > 0 && load.burst.CompareAndSwap(&b[0], nil) {
 			load.progress(true)

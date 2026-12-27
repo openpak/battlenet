@@ -141,7 +141,6 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	if _, err := conn.Write(pong(opening[offset:])); err != nil {
 		return
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
 	setupAt := time.Now()
 	player, engJoin, ok := joinWorld(join, conn)
 	if !ok {
@@ -172,7 +171,10 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 
 	// The socket reader owns control traffic. Keep game mutations serial,
 	// with bounded read-ahead while a save or engine command is waiting.
-	commands := make(chan []byte, 32)
+	// Allow two 5-second heartbeat intervals of 25 Hz movement plus
+	// intervening actions. Large unhandled messages bypass this queue.
+	commands := make(chan []byte, 512)
+	var readerWait time.Duration
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -187,10 +189,11 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	waitingForActivity := true
 
 	for {
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
+		// Inbound traffic must not extend a stuck outbound write.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 		id, err := r.ReadByte()
 		if err != nil {
-			log.Printf("D2GS %s closed: %s", remote, redact.Err(err))
+			log.Printf("D2GS %s closed: %s last_ping_ms=%d reader_wait_ms=%d commands=%d updates=%d", remote, redact.Err(err), time.Since(heartbeatAt).Milliseconds(), readerWait.Milliseconds(), len(commands), len(player.out))
 			return
 		}
 		hdr := make([]byte, 0x19)
@@ -224,8 +227,21 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		}
 		switch id {
 		case 0x6D:
-			player.send(pong(pkt))
-			log.Printf("D2GS %s: ping tick=%d", remote, binary.LittleEndian.Uint32(pkt[1:5]))
+			now := time.Now()
+			select {
+			case player.pongs <- heartbeatReply{pong(pkt), now}:
+			default:
+				log.Printf("D2GS %s: heartbeat queue full, closing", remote)
+				return
+			}
+			log.Printf("D2GS %s: ping tick=%d gap_ms=%d reader_wait_ms=%d commands=%d updates=%d", remote, binary.LittleEndian.Uint32(pkt[1:5]), now.Sub(heartbeatAt).Milliseconds(), readerWait.Milliseconds(), len(commands), len(player.out))
+			heartbeatAt, readerWait = now, 0
+		case 0x2b, 0x2c:
+			// The two 16-bit length frames have no gameplay handler. Avoid
+			// retaining up to 64 KiB each while a character save is blocked.
+			log.Printf("D2GS %s: client packet %#x (%d bytes)", remote, id, len(pkt)-1)
+		case 0x49, 0x4A, 0x4C, 0x4D, 0x6F:
+			// Notifications without game mutations or replies need no worker.
 		case 0x68:
 			log.Printf("D2GS %s: received optional logon", remote)
 		case 0x6B:
@@ -234,8 +250,10 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			log.Printf("D2GS %s: client left the game", remote)
 			return
 		default:
+			start := time.Now()
 			select {
 			case commands <- pkt:
+				readerWait += time.Since(start)
 			case <-done:
 				return
 			}
@@ -351,8 +369,6 @@ func (player *gsPlayer) runCommands(commands <-chan []byte, engineBacked bool, r
 			}
 		case 0x4F: // party action (invite/cancel/accept/leave)
 			player.handlePartyAction(pkt)
-		case 0x49, 0x4A, 0x4C, 0x4D, 0x6F:
-			// Run toggle, unit release/request-entity-info, quest log view, NPC target, frame marker: no reply required.
 		default:
 			if traceBodies {
 				log.Printf("D2GS %s: client packet %#x %x", remote, id, pkt[1:])

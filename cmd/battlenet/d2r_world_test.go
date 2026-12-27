@@ -579,3 +579,85 @@ func TestResourceUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestHeartbeatBehindMovement(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t)
+	client := joinTestGame(t, 744, "Delayed")
+	ping := make([]byte, 13)
+	ping[0] = 0x6d
+	binary.LittleEndian.PutUint32(ping[1:], 113)
+	// Model two heartbeat intervals of queued 25 Hz stick reports.
+	batch := bytes.Repeat([]byte{0x42, 0x80, 0x79, 0x16, 0x16, 0x94, 0x15}, 250)
+	batch = append(batch, 0x2f, 1, 1, 0, 0)
+	batch = append(batch, ping...)
+	func() {
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		if _, err := client.Write(batch); err != nil {
+			t.Fatal(err)
+		}
+		if got := readN(t, client, 33); !bytes.Equal(got, pong(ping)) {
+			t.Fatalf("unexpected heartbeat %x", got)
+		}
+	}()
+	if dialog := readN(t, client, 143); dialog[0] != 0x27 || dialog[2] != 1 {
+		t.Fatal("dialog was lost after movement backlog")
+	}
+	worldsMu.Lock()
+	p := worlds[744].players[1]
+	x, y := p.x, p.y
+	stats := buildCharacterStats(p.char)
+	worldsMu.Unlock()
+	readN(t, client, len(stats))
+	if x != 0x1616 || y != 0x1594 {
+		t.Fatalf("lost movement before dialog: %d,%d", x, y)
+	}
+}
+
+func TestHeartbeatBeforeQueuedUpdates(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t)
+	client := joinTestGame(t, 745, "Queued")
+	worldsMu.Lock()
+	p := worlds[745].players[1]
+	worldsMu.Unlock()
+	// Hold the writer midway through an update, then queue more updates.
+	p.send([]byte{1, 2, 3})
+	readN(t, client, 1)
+	for i := range 100 {
+		p.send([]byte{byte(i)})
+	}
+	ping := make([]byte, 13)
+	ping[0] = 0x6d
+	binary.LittleEndian.PutUint32(ping[1:], 8123)
+	if _, err := client.Write(ping); err != nil {
+		t.Fatal(err)
+	}
+	second := bytes.Clone(ping)
+	binary.LittleEndian.PutUint32(second[1:], 8124)
+	if _, err := client.Write(second); err != nil {
+		t.Fatal(err)
+	}
+	// The separate pipe write is read only after both pings were handled.
+	if _, err := client.Write([]byte{0x6b}); err != nil {
+		t.Fatal(err)
+	}
+	if tail := readN(t, client, 2); !bytes.Equal(tail, []byte{2, 3}) {
+		t.Fatal("heartbeat split an update")
+	}
+	if got := readN(t, client, 33); !bytes.Equal(got, pong(ping)) {
+		t.Fatalf("heartbeat stuck behind updates: %x", got)
+	}
+	if got := readN(t, client, 1)[0]; got != 0 {
+		t.Fatalf("heartbeat burst starved the first queued update: %x", got)
+	}
+	if got := readN(t, client, 33); !bytes.Equal(got, pong(second)) {
+		t.Fatalf("second heartbeat out of order: %x", got)
+	}
+	for i, b := range readN(t, client, 99) {
+		if b != byte(i+1) {
+			t.Fatalf("update %d arrived out of order", i+1)
+		}
+	}
+}

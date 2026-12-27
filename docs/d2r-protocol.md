@@ -1533,6 +1533,39 @@ pack replenishment and alternate target selection remain unverified.
 The packet fixture checks action timing and translation. It does not
 verify sound playback on the client.
 
+### Heartbeat backlogs in v0.18.129
+
+During a Switch 1.0.35.0 Harbor session a heartbeat arrived 17.58 s
+after its predecessor while the client tick advanced 5.034 s. After
+one more ping the server received no further commands and hit its
+two-minute read deadline. This establishes a gap in server reads.
+The available logs cannot separate network delay from a blocked reader.
+
+The socket reader now queues up to 512 gameplay commands for the
+single ordered worker. It handles no-op notifications and logs only
+the sizes of unhandled 0x2B and 0x2C packets directly. These two forms
+have 16-bit lengths. Their bodies never accumulate in the worker queue.
+A full command queue still applies backpressure. Failed transactional
+drops still stop execution of later commands.
+
+After the join burst the sole socket writer checks a separate bounded
+queue of 512 heartbeat replies between whole updates. When both queues
+stay busy, alternate replies and updates. Preserve FIFO within each
+queue, including 0x6D tick echoes in 0x8F. A full outbound queue ends
+the session. The two-minute read and write deadlines advance separately.
+The original load deadline remains in effect until the join completes.
+
+The ping log records the elapsed interval, time waiting to queue gameplay
+since the last heartbeat and both gameplay queue depths. Replies taking
+at least one second from read to completed write log the elapsed time.
+A successful write only establishes delivery to the local transport.
+
+TestHeartbeatBehindMovement holds the world lock across 250 stick
+reports, a dialog and a ping. TestHeartbeatBeforeQueuedUpdates holds
+a write midway through an update and verifies two tick echoes interleaved
+with 100 ordered updates. An in-flight write, a saturated reader or an
+interrupted link can still delay a reply.
+
 ### Live heartbeat handling in v0.18.99
 
 After the join burst the socket reader can answer 0x6D while gameplay
