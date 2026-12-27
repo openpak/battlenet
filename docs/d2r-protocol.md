@@ -1614,6 +1614,39 @@ on character selection. In the next game **ZL + Minus** switched to
 legacy graphics, which made the encounter visible. This run does not
 verify remastered rendering stability, extended play or physical hardware.
 
+### Remote projectile casts in v0.18.133
+
+When a player skill launches one or more player-owned missiles, queue
+one action for each nearby observer who knows the caster and any target.
+Exclude the caster, clients changing levels and automatic triggers. A
+failed cast cannot reuse a missile from an earlier volley. The gateway
+checks the caster's room before forwarding the action. It still drops
+type 3 object assignments. No client or schema changes are required.
+
+The engine emits the Switch layouts directly. The first six bytes are
+the opcode, player unit type 0 and caster GUID. All integers below are
+little-endian. Both layouts end with the caster's two u16 coordinates
+and two reserved bytes sent as zero.
+
+| Opcode | Size | Fields after caster GUID and before caster position |
+|---|---|---|
+| 0x4C | 20 | skill u16, rank u8, target type u8, target GUID u32 |
+| 0x4D | 21 | skill u32, rank u8, target X u16, target Y u16 |
+
+Switch 1.0.35.0 main 7e0f7c70e61b has dispatch rows at 0x2082348
+and 0x2082360 with sizes 20 and 21. For unit casts, 0x2e9064
+(360c4079) and 0x2e906c (35a040b8) read offsets 6 and 10. The
+byte reads at 0x2e90b0 (89264039) and 0x2e90bc (89224039)
+use offsets 9 and 8. The ground handler at 0x2e9158 (356040b8)
+reads a word at offset 6, followed by coordinate reads at 0x2e9160
+(36b04078 37d04078) and a byte at 0x2e91ac (892a4039).
+The respective action selectors at 0x2e90d4 (c0028052) and
+0x2e91c4 (a0028052) are 22 and 21. We infer the skill rank field
+from the action payload. TestPeerProjectileCast exercises both layouts
+with Charged Bolt and three players. TestPeerCastRooms checks room
+admission, local echo suppression and framing. Client animation and
+audio playback remain unverified.
+
 ### Monster cast animations in v0.18.98
 
 The Switch 1.0.35.0 0x2C handler reads an event selector at 0x2e8568

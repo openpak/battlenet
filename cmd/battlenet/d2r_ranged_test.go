@@ -412,3 +412,111 @@ func TestRangedPursuit(t *testing.T) {
 	}
 	t.Fatalf("no shot after steps %v", steps)
 }
+
+func TestPeerProjectileCast(t *testing.T) {
+	for _, ground := range []bool{false, true} {
+		name := "unit"
+		if ground {
+			name = "ground"
+		}
+		t.Run(name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Caster", Class: 1, Level: 45, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{38: 12}}
+			join := startProgressMode(t, hero, 3, 0, 0)
+			for id := uint32(2); id <= 3; id++ {
+				hero.Name = []string{"", "", "Viewer", "Town"}[id]
+				if _, ok := engineAddClient(555, id, hero); !ok {
+					t.Fatal("join")
+				}
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			engineClientWarp(555, 2, 2)
+			pkts, _, _ := engineTickAll(555)
+			var target uint32
+			for _, p := range pkts {
+				if p.ConnID != 1 {
+					continue
+				}
+				for _, b := range splitGamePackets(t, []engineS2C{p}) {
+					if (encounterTarget{63, 5029, 4718}).matches(b) {
+						target = binary.LittleEndian.Uint32(b[1:])
+					}
+				}
+			}
+			if target == 0 {
+				t.Fatal("missing rat")
+			}
+			engineClientPos(555, 1, 5017, 4718)
+			engineClientPos(555, 2, 5018, 4718)
+			engineTickAll(555)
+			engineClientCmd(555, 1, []byte{0x3c, 38, 0, 0, 0, 255, 255, 255, 255})
+			cmd := goldRequest(0x0d, 1, target)
+			if ground {
+				cmd = goldRequest(0x0c, 5029|4718<<16, 0)
+			}
+			engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
+			count := 0
+			for i := 0; i < 3; i++ {
+				pkts, _, _ = engineTickAll(555)
+				for _, p := range pkts {
+					for _, b := range splitGamePackets(t, []engineS2C{p}) {
+						if b[0] != 0x4c && b[0] != 0x4d {
+							continue
+						}
+						count++
+						if p.ConnID != 2 || b[1] != 0 || binary.LittleEndian.Uint32(b[2:]) != join.PlayerGUID || binary.LittleEndian.Uint16(b[6:]) != 38 {
+							t.Fatalf("cast to %d: %x", p.ConnID, b)
+						}
+						if ground {
+							if b[0] != 0x4d || b[10] != 12 || binary.LittleEndian.Uint16(b[11:]) != 5029 || binary.LittleEndian.Uint16(b[13:]) != 4718 {
+								t.Fatalf("ground %x", b)
+							}
+						} else if b[0] != 0x4c || b[8] != 12 || b[9] != 1 || binary.LittleEndian.Uint32(b[10:]) != target {
+							t.Fatalf("unit %x", b)
+						}
+						pos := b[len(b)-6:]
+						if binary.LittleEndian.Uint16(pos) != 5017 || binary.LittleEndian.Uint16(pos[2:]) != 4718 {
+							t.Fatalf("origin %x", b)
+						}
+						if !bytes.Equal(translateS2C114dToUPD(b, 0, false), b) {
+							t.Fatal("cast lost at gateway")
+						}
+					}
+				}
+			}
+			if count != 1 {
+				t.Fatalf("got %d cast events for one volley", count)
+			}
+		})
+	}
+}
+
+func TestPeerCastRooms(t *testing.T) {
+	for _, op := range []byte{0x4c, 0x4d} {
+		n := int(s2cFixed114d[op])
+		cast := make([]byte, n)
+		cast[0], cast[2], cast[6] = op, 17, 38
+		binary.LittleEndian.PutUint16(cast[n-6:], 5017)
+		binary.LittleEndian.PutUint16(cast[n-4:], 4718)
+		batch := append(cast, 0x02)
+		if got := translateS2C114dToUPD(batch, 17, false); !bytes.Equal(got, []byte{2}) {
+			t.Fatalf("self echo %x", got)
+		}
+		for _, valid := range []bool{false, true} {
+			add := buildAddRoom07(1000, 940, 2)
+			got := translateS2C114dToUPDGuarded(batch, 18, false, func(x, y uint16) ([]byte, bool) {
+				if x != 5017 || y != 4718 {
+					t.Fatalf("cast origin %d,%d", x, y)
+				}
+				return add, valid
+			})
+			want := []byte{2}
+			if valid {
+				want = append(add, batch...)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("guarded cast %x, want %x", got, want)
+			}
+		}
+	}
+}

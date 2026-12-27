@@ -5852,6 +5852,50 @@ pub const GameInstance = struct {
         return self.nearestCorpse(ls, target.x, target.y, if (id == 150) 8 else 16, id);
     }
 
+    // A volley has one casting animation. Children and failed attempts
+    // must not replay it. Only the observer needs the remote player event.
+    fn shareProjectileCast(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget, first: usize, x: i32, y: i32) void {
+        if (first >= ls.missiles.items.len or c.level_id != ls.level_id or x <= 0 or y <= 0) return;
+        const rank = c.learned.?.get(skill);
+        if (rank <= 0 or ls.toLocal(x, y) == null) return;
+        for (ls.missiles.items[first..]) |*shot| {
+            if (shot.owner_id == c.player_guid) break;
+        } else return;
+
+        var packet: [21]u8 = @splat(0);
+        std.mem.writeInt(u32, packet[2..6], c.player_guid, .little);
+        const level: u8 = @intCast(@min(rank, 255));
+        const origin: usize = if (target.guid != 0) blk: {
+            const unit = ls.units.getPtr(target.guid) orelse return;
+            if (unit.unit_type != .player and unit.unit_type != .monster) return;
+            packet[0] = 0x4c;
+            std.mem.writeInt(u16, packet[6..8], skill, .little);
+            packet[8] = level;
+            packet[9] = @intCast(@backingInt(unit.unit_type));
+            std.mem.writeInt(u32, packet[10..14], target.guid, .little);
+            break :blk 14;
+        } else blk: {
+            if (target.x == 0 or target.y == 0 or ls.toLocal(target.x, target.y) == null) return;
+            if (sim.select.dist2(x, y, target.x, target.y) > VIEW_RADIUS * VIEW_RADIUS) return;
+            packet[0] = 0x4d;
+            std.mem.writeInt(u32, packet[6..10], skill, .little);
+            packet[10] = level;
+            std.mem.writeInt(u16, packet[11..13], target.x, .little);
+            std.mem.writeInt(u16, packet[13..15], target.y, .little);
+            break :blk 15;
+        };
+        std.mem.writeInt(u16, packet[origin..][0..2], clampU16(x), .little);
+        std.mem.writeInt(u16, packet[origin + 2 ..][0..2], clampU16(y), .little);
+        for (self.clients.items) |viewer| {
+            if (viewer == c or viewer.level_id != ls.level_id or viewer.pending_loadact) continue;
+            if (!viewer.known.contains(c.player_guid)) continue;
+            if (target.guid != 0 and !viewer.known.contains(target.guid)) continue;
+            const observer = ls.units.getPtr(viewer.player_guid) orelse continue;
+            if (!inRange(observer.x, observer.y, x, y)) continue;
+            self.queueToClient(viewer, packet[0 .. origin + 6]);
+        }
+    }
+
     fn castSkill(self: *GameInstance, c: *Client, ls: *LevelState, skill_id: u16, target: CastTarget) void {
         const before = if (ls.units.getPtr(target.guid)) |victim| victim.life() else 0;
         defer if (ls.units.getPtr(target.guid)) |victim| {
@@ -5872,6 +5916,10 @@ pub const GameInstance = struct {
         defer if (charge != null) {
             c.learned.?.charged = null;
         };
+        const notify = !self.resolving_trigger and skill_id >= 6 and c.learned != null and self.clients.items.len > 1;
+        const first_missile = ls.missiles.items.len;
+        const origin = [2]i32{ caster.x, caster.y };
+        defer if (notify) self.shareProjectileCast(c, ls, skill_id, target, first_missile, origin[0], origin[1]);
         c.expireCharges(self.tick_count);
         if (c.learned != null and !thrownSkill(skill_id) and self.strikeReach(c, skill_id) != null) {
             if (self.throwEmpty(c, if (skill_id == 5) 5 else 4) or (pairedStrike(skill_id) and self.throwEmpty(c, 5))) return;
@@ -22891,4 +22939,54 @@ test "Blessed Hammer snapshots Concentration and hard point synergies per cast" 
     gi.stepMissiles(&ls);
     const loss = 500 - ls.units.getPtr(2).?.life();
     try std.testing.expect(loss >= 39 and loss <= 50);
+}
+
+test "peer casts require an actual launch and visible participants" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 160, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    var viewer = Client{ .player_guid = 2, .conn = 2, .level_id = 2, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try gi.clients.appendSlice(gpa, &.{ &c, &viewer });
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 30, 30, 500));
+    try ls.units.put(gpa, 2, testPlayer(2, 31, 30, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 42, 30, 500));
+    c.learned.?.set(112, 10);
+    const aim = GameInstance.CastTarget{ .guid = 3, .x = 42, .y = 30 };
+    const observer = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    player.set(.mana, 500);
+    gi.castSkill(&c, &ls, 112, aim);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    try viewer.known.put(gpa, 1, .{ 30, 30 });
+    gi.shareProjectileCast(&c, &ls, 112, aim, 0, 30, 30);
+    try viewer.known.put(gpa, 3, .{ 42, 30 });
+    viewer.pending_loadact = true;
+    gi.shareProjectileCast(&c, &ls, 112, aim, 0, 30, 30);
+    viewer.pending_loadact = false;
+    observer.x = 150;
+    gi.shareProjectileCast(&c, &ls, 112, aim, 0, 30, 30);
+    observer.x = 31;
+    gi.shareProjectileCast(&c, &ls, 112, .{ .x = 65535, .y = 65535 }, 0, 30, 30);
+    gi.tick_count = c.next_cast[112];
+    player.set(.mana, 0);
+    gi.castSkill(&c, &ls, 112, aim);
+    try std.testing.expectEqual(0, viewer.pending.items.len);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    player.set(.mana, 500);
+    gi.tick_count = c.next_cast[112];
+    gi.castSkill(&c, &ls, 112, aim);
+    try std.testing.expectEqual(20, viewer.pending.items.len);
+    try std.testing.expectEqual(0, c.pending.items.len);
 }

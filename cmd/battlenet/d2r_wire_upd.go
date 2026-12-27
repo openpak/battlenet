@@ -169,7 +169,7 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 
 // translateS2C114dToUPDGuarded is translateS2C114dToUPD with an optional
 // room-coverage guard. When ensureRoom is non-nil, every coordinate-bearing
-// unit packet (0x09, 0x15, 0x51, 0xAC) checks that its target tile lies in an
+// unit packet (0x09, 0x15, 0x4C, 0x4D, 0x51, 0xAC) checks that its target tile lies in an
 // active room on the client, prepending any needed 0x07 AddRoom packet or
 // dropping out-of-world coordinates so S2C 0x15 never asserts on pRoom1 == nil.
 func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalReassign bool, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
@@ -249,6 +249,21 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			}
 			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
 				continue
+			}
+			out = append(out, pkt...)
+		case 0x4C, 0x4D:
+			// Switch cast handlers synchronize the caster position before
+			// dispatching the animation. Never reposition the local player.
+			if pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID {
+				continue
+			}
+			if ensureRoom != nil {
+				pos := pkt[len(pkt)-6:]
+				add, ok := ensureRoom(binary.LittleEndian.Uint16(pos), binary.LittleEndian.Uint16(pos[2:]))
+				if !ok {
+					continue
+				}
+				out = append(out, add...)
 			}
 			out = append(out, pkt...)
 		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId outside Objects.txt (1..572)
