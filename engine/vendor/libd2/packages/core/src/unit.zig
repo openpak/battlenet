@@ -272,7 +272,7 @@ pub const Unit = struct {
     wound: ?struct { owner: u32, hand: u8, rate: i32, expires: u64, fraction: i32 = 0 } = null,
     pack_rank: PackRank = .ordinary,
     super_unique_id: ?u16 = null,
-    unique_mods: [3]u8 = @splat(0),
+    unique_mods: [5]u8 = @splat(0),
     pending_strikes: u8 = 0,
     monster_aura: u16 = 0,
     quest_unique: bool = false,

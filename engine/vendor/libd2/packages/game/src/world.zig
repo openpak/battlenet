@@ -407,8 +407,9 @@ fn populateSingle(
                 461 => 514,
                 else => continue,
             } else continue;
-            // Skip unresolved SuperUnique / MonPlace markers outside MonStats.
-            if (id < 0 or id >= 734) continue;
+            // The game resolves named markers from the live map on both
+            // indoor and outdoor levels. Only emit ordinary classes here.
+            if (id < 0 or id >= montbl.mon_stats.len) continue;
             try spawns.append(gpa, .{
                 .class_id = id,
                 .x = pu.x + lox,

@@ -8,9 +8,8 @@ var xpBase: [256][3]u32 = @splat(@splat(0));
 pub const TreasureRank = enum { normal, champion, unique };
 const Loot = struct { normal: [64]u8 = @splat(0), champion: [64]u8 = @splat(0), unique: [64]u8 = @splat(0) };
 var loot: [1024][3]Loot = @splat(@splat(.{}));
-pub fn treasureClass(level: u16, id: u32, diff: usize, rank: TreasureRank) []const u8 {
+pub fn treasureClass(_: u16, id: u32, diff: usize, rank: TreasureRank) []const u8 {
     if (id >= loot.len or diff >= 3) return "";
-    if (level == 25 and id == 45 and rank == .unique) return ([_][]const u8{ "Countess", "Countess (N)", "Countess (H)" })[diff];
     const tc = &loot[@intCast(id)][diff];
     const selected = switch (rank) {
         .normal => &tc.normal,
@@ -126,14 +125,24 @@ pub var gambleCount: usize = 0;
 pub var gambleTierRates: [3][2]i32 = @splat(.{ 90, 33 });
 pub var gambleOdds: [3][3]u32 = @splat(.{ 50, 100, 10000 });
 pub var championDamage: [3]i32 = .{ 90, 75, 66 };
-pub const SealPack = struct {
+pub const NamedPack = struct {
+    class_id: i32 = -1,
     count: u8 = 0,
+    max_count: u8 = 0,
     mods: [3]u8 = @splat(0),
     tc: [3][64]u8 = @splat(@splat(0)),
 };
-pub var sealPacks: [3]SealPack = @splat(.{});
-pub var waveSizes: [5]u8 = @splat(0);
-pub var waveMods: [5]u8 = @splat(0);
+pub var namedPacks: [66]NamedPack = @splat(.{});
+
+pub fn isTravincalLeader(id: ?u16) bool {
+    return id == 26 or id == 27 or id == 29;
+}
+
+pub fn namedTreasure(id: u16, diff: usize) []const u8 {
+    if (id >= namedPacks.len or diff >= 3) return "";
+    return std.mem.sliceTo(&namedPacks[id].tc[diff], 0);
+}
+
 pub var beltSlots: [7]u8 = @splat(4);
 pub fn init(gpa: std.mem.Allocator) !void {
     var diffTbl = try data.open(gpa, "DifficultyLevels");
@@ -147,10 +156,21 @@ pub fn init(gpa: std.mem.Allocator) !void {
     };
     var uniques = try data.open(gpa, "SuperUniques");
     defer uniques.deinit();
-    for ([_][]const u8{ "Infector of Souls", "Lord De Seis", "Grand Vizier of Chaos" }, &sealPacks) |name, *pack| {
-        const row = uniques.findRow("Superunique", name) orelse return error.MissingSealBoss;
-        pack.count = uniques.getInt(u8, row, "MinGrp") orelse return error.MissingSealBoss;
-        if (pack.count > 10) return error.InvalidSealPack;
+    var monsters = try data.open(gpa, "MonStats");
+    defer monsters.deinit();
+    namedPacks = @splat(.{});
+    var loaded: usize = 0;
+    for (0..uniques.rowCount()) |row| {
+        if (std.mem.eql(u8, uniques.get(row, "Superunique"), "Expansion")) continue;
+        const id = uniques.getInt(u16, row, "hcIdx") orelse return error.InvalidSuperUnique;
+        if (id != loaded or id >= namedPacks.len) return error.InvalidSuperUnique;
+        const pack = &namedPacks[id];
+        const mon = monsters.findRow("Id", uniques.get(row, "Class")) orelse return error.InvalidSuperUniqueClass;
+        pack.class_id = monsters.getInt(i32, mon, "hcIdx") orelse return error.InvalidSuperUniqueClass;
+        pack.count = uniques.getInt(u8, row, "MinGrp") orelse 0;
+        pack.max_count = uniques.getInt(u8, row, "MaxGrp") orelse pack.count;
+        if (pack.count > pack.max_count or pack.max_count > 10) return error.InvalidSuperUniqueGroup;
+        loaded += 1;
         for (&pack.mods, [_][]const u8{ "Mod1", "Mod2", "Mod3" }) |*mod, key| mod.* = uniques.getInt(u8, row, key) orelse 0;
         for (&pack.tc, [_][]const u8{ "TC", "TC(N)", "TC(H)" }) |*out, key| {
             const value = uniques.get(row, key);
@@ -159,11 +179,7 @@ pub fn init(gpa: std.mem.Allocator) !void {
             @memcpy(out[0..value.len], value);
         }
     }
-    for ([_][]const u8{ "Baal Subject 1", "Baal Subject 2", "Baal Subject 3", "Baal Subject 4", "Baal Subject 5" }, 0..) |name, i| {
-        const row = uniques.findRow("Superunique", name) orelse continue;
-        waveSizes[i] = uniques.getInt(u8, row, "MinGrp") orelse 0;
-        waveMods[i] = uniques.getInt(u8, row, "Mod1") orelse 0;
-    }
+    if (loaded != namedPacks.len) return error.MissingSuperUnique;
     var belts = try data.open(gpa, "Belts");
     defer belts.deinit();
     for (0..@min(belts.rowCount(), beltSlots.len)) |i| beltSlots[i] = @min(16, belts.getInt(u8, i, "numboxes") orelse 4);
@@ -204,8 +220,6 @@ pub fn init(gpa: std.mem.Allocator) !void {
         const lvl = levels.getInt(u8, row, "Level") orelse continue;
         for ([_][]const u8{ "XP", "XP(N)", "XP(H)" }, 0..) |key, i| xpBase[lvl][i] = levels.getInt(u32, row, key) orelse 0;
     }
-    var monsters = try data.open(gpa, "MonStats");
-    defer monsters.deinit();
     var tomes = try data.open(gpa, "Books");
     defer tomes.deinit();
     book_count = 0;

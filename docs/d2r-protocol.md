@@ -907,6 +907,35 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Named encounter markers in v0.18.114
+
+Both indoor and outdoor maps expose level-local preset units. The
+monster namespace starts with 734 MonStats rows, then 66 SuperUniques
+rows, then MonPlace groups. Divider rows do not consume an ID.
+The game converts codes 734–799 to SuperUniques.hcIdx and resolves
+Class through MonStats.Id. Each identity spawns once per level.
+Seal bosses, the Ancients and Baal waves keep their scripted triggers.
+The Summoner uses an ordinary class marker. Missing quest markers
+use walkable fallback positions. A displaced Hellforge keeps its
+guardian nearby.
+
+SuperUniques supplies fixed modifiers, MinGrp/MaxGrp and the three
+difficulty-specific treasure classes. Ordinary named packs with a
+nonzero group size add one follower in Nightmare and two in Hell.
+Followers use MonStats minion1 where available. Leader rolls preserve
+up to three fixed modifiers plus one or two additional rolls on higher
+difficulties. Pack placement, random sequence and special-case
+minion composition remain approximations. Resolving a table row
+does not guarantee that its map marker exists or every modifier
+has a gameplay implementation.
+
+Quest credit for the Countess and Shenk requires the matching named
+identity. Travincal uses 26, 27 and 29. Two leaders share class 345.
+The Durance uses 28, 30 and 31. See the [Council Member reference](https://theamazonbasin.com/wiki/index.php/Council_Member).
+Tests check assignments on the gateway, fixed and random modifier
+slots, ordinary versus named loot selection, repeat population and
+the Hellforge fallback. Client presentation remains unverified.
+
 ### Elite and hireling assignments in v0.18.113
 
 S2C 0xAC keeps the 13-byte header. Byte 12 counts the entire record.
@@ -933,9 +962,8 @@ The inferred LSB-first body for an elite or hireling is
 
 The name seed derives from game seed and GUID so returning viewers
 do not change combat or loot rolls. Fixed identities cover seal leaders,
-Baal waves, the Ancients and selected quest encounters. Random name
-generation, component variations and the remaining preset mappings
-are incomplete. Packet tests verify framing and decoded fields.
+Baal waves, the Ancients and selected quest encounters. See v0.18.114
+for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
 ### Elemental Unique reactions in v0.18.112

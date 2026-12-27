@@ -422,7 +422,7 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             client.advance(18, 8);
             var remaining = ls.units.valueIterator();
             while (remaining.next()) |mob| {
-                if (mob.isAlive() and mob.class_id >= 345 and mob.class_id <= 347 and mob.quest_unique) break;
+                if (mob.isAlive() and gs.online.isTravincalLeader(mob.super_unique_id)) break;
             } else completeQuest(hg, hc, 21);
         }
         if (level_id == 111 and class_id == 434) client.advance(36, if (client.stages[36] & 1 == 0) 1 else if (client.stages[36] & 2 == 0) 2 else 4);

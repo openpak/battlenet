@@ -2221,3 +2221,60 @@ func TestShortMonsterAssignment(t *testing.T) {
 		}
 	}
 }
+
+func TestNamedMonsterAssignments(t *testing.T) {
+	hero := d2rCharacter{Name: "Travel", Level: 80, HP: 9000, MaxHP: 9000, StarterReceived: true}
+	hero.Quests[18*2] = 1 // Khalim’s Will grants entry to the Durance.
+	startProgressGame(t, hero)
+	engineTickAll(555)
+	for _, tc := range []struct {
+		area uint16
+		want map[uint32]uint16
+	}{
+		{3, map[uint32]uint16{0: 58}},
+		{25, map[uint32]uint16{6: 45}},
+		{83, map[uint32]uint16{26: 345, 27: 346, 29: 345}},
+		{102, map[uint32]uint16{28: 347, 30: 346, 31: 347}},
+	} {
+		engineClientWarp(555, 1, tc.area)
+		pkts, rooms, _ := engineTickAll(555)
+		if len(rooms) == 0 {
+			t.Fatalf("area %d has no rooms", tc.area)
+		}
+		seen := map[uint32]uint32{}
+		scan := func(packets []engineS2C) {
+			for _, packet := range packets {
+				for b := packet.Raw114d; len(b) > 0; {
+					n := s2cPacketLen114d(b)
+					if n <= 0 || n > len(b) {
+						t.Fatalf("area %d invalid packet %x", tc.area, b[0])
+					}
+					if b[0] == 0xac && n > 13 && readBitsLE(b[13:n], 8, 1) != 0 {
+						id := readBitsLE(b[13:n], 13, 16)
+						guid := binary.LittleEndian.Uint32(b[1:])
+						class := binary.LittleEndian.Uint16(b[5:])
+						if tc.want[id] != class || readBitsLE(b[13:n], 29, 8) == 0 || (seen[id] != 0 && seen[id] != guid) {
+							t.Fatalf("area %d named monster %d changed or lost modifiers %x", tc.area, id, b[:n])
+						}
+						seen[id] = guid
+					}
+					b = b[n:]
+				}
+			}
+		}
+		scan(pkts)
+		for _, room := range rooms[0].Rooms {
+			if len(seen) == len(tc.want) {
+				break
+			}
+			if uint16(room.Area) == tc.area {
+				engineClientPos(555, 1, room.TileX*5+uint16(room.TileW)*2, room.TileY*5+uint16(room.TileH)*2)
+				pkts, _, _ = engineTickAll(555)
+				scan(pkts)
+			}
+		}
+		if len(seen) != len(tc.want) {
+			t.Fatalf("area %d saw %v, want %v", tc.area, seen, tc.want)
+		}
+	}
+}

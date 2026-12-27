@@ -838,21 +838,12 @@ pub const GameInstance = struct {
         };
         const monsters: []const i32 = switch (ls.level_id) {
             17 => &.{267},
-            25 => &.{45},
             37 => &.{156},
-            49 => &.{229},
             73 => &.{211},
-            74 => &.{250},
-            83 => &.{ 345, 346, 347 },
             102 => &.{242},
             105 => &.{256},
-            107 => &.{409},
-
-            110 => &.{479},
             111 => &.{ 434, 434, 434 },
-            124 => &.{526},
             132 => &.{544},
-            39 => &.{391},
             133 => &.{707},
             134 => &.{708},
             135 => &.{706},
@@ -876,15 +867,13 @@ pub const GameInstance = struct {
             var count: usize = 0;
             while (it.next()) |mob| {
                 if (mob.class_id != id) continue;
-                if ((id == 45 or id == 479 or (id >= 345 and id <= 347)) and !mob.quest_unique) continue;
                 count += 1;
             }
             if (count > if (id == 434) i else @as(usize, 0)) continue;
             const pt = objectivePoint(ls, i + 3, MONSTER_MASK);
             const guid = self.spawnHostileMonster(ls, ls.level_id, id, pt.x, pt.y);
             if (ls.units.getPtr(guid)) |mob| {
-                mob.quest_unique = id != 434 and id != 391;
-                if (mob.quest_unique) mob.super_unique_id = objectiveBossId(ls.level_id, id);
+                mob.quest_unique = id != 434;
             }
         }
     }
@@ -966,10 +955,21 @@ pub const GameInstance = struct {
         const aura = 30;
     };
 
-    fn uniqueRoll(self: *GameInstance, seed: *sim.Seed, base: i32, monster: *const sim.montable.MonCombat, fixed: u8) [3]u8 {
+    fn uniqueRoll(self: *GameInstance, seed: *sim.Seed, base: i32, monster: *const sim.montable.MonCombat, fixed: u8) [5]u8 {
         const d: usize = @intCast(@backingInt(self.difficulty));
-        var mods: [3]u8 = .{ fixed, 0, 0 };
-        for (@as(usize, @intFromBool(fixed != 0))..d + 1) |slot| {
+        return self.rollModifiers(seed, base, monster, .{ fixed, 0, 0 }, d + 1);
+    }
+
+    fn rollModifiers(self: *GameInstance, seed: *sim.Seed, base: i32, monster: *const sim.montable.MonCombat, fixed: [3]u8, count: usize) [5]u8 {
+        const d: usize = @intCast(@backingInt(self.difficulty));
+        var mods: [5]u8 = @splat(0);
+        var used: usize = 0;
+        for (fixed) |id| {
+            if (id == 0) continue;
+            mods[used] = id;
+            used += 1;
+        }
+        for (used..count) |slot| {
             var total: u32 = 0;
             for (sim.monster_umods.rows()) |row| {
                 if (!row.enabled or row.champion or std.mem.indexOfScalar(u8, &mods, row.id) != null) continue;
@@ -991,6 +991,109 @@ pub const GameInstance = struct {
         return mods;
     }
 
+    fn namedModifiers(self: *GameInstance, boss: *const sim.Unit, pack: *const online.NamedPack) [5]u8 {
+        const row = self.mon_combat.?.combat(pack.class_id) orelse return .{ pack.mods[0], pack.mods[1], pack.mods[2], 0, 0 };
+        var seed = sim.Seed.fromValue(self.seed ^ boss.unit_id);
+        const fixed = std.mem.indexOfScalar(u8, &pack.mods, 0) orelse pack.mods.len;
+        const base = self.world.?.montbl.stat(pack.class_id).?.base_id;
+        return self.rollModifiers(&seed, base, row, pack.mods, fixed + @backingInt(self.difficulty));
+    }
+
+    fn armNamed(self: *GameInstance, ls: *LevelState, guid: u32, id: u16) void {
+        const boss = ls.units.getPtr(guid) orelse return;
+        const pack = &online.namedPacks[id];
+        if (pack.class_id < 0) return;
+        boss.super_unique_id = id;
+        const cls = pack.class_id;
+        const row = self.mon_combat.?.combat(cls) orelse return;
+        // Boss classes already have dedicated life, level and XP rows.
+        if (row.boss) {
+            boss.quest_unique = true;
+        } else self.promoteMonster(boss, .unique);
+        const mods = self.namedModifiers(boss, pack);
+        self.applyUniqueMods(boss, mods, cls);
+        if (pack.max_count == 0) return;
+        const follower = if (row.minion[0] >= 0) row.minion[0] else cls;
+        var seed = sim.Seed.fromValue(self.seed ^ guid);
+        const count: usize = @intCast(seed.rollRange(pack.count, @as(i32, pack.max_count) + 1) + @as(i32, @backingInt(self.difficulty)));
+        const x = boss.x;
+        const y = boss.y;
+        const mask = self.world.?.monCollision(follower, false).path_mask | pf.Colbit.monster;
+        for (0..count) |_| {
+            const pt = ls.freeNear(x, y, mask, 12) orelse break;
+            const member = self.spawnHostileMonster(ls, ls.level_id, follower, pt.x, pt.y);
+            const mob = ls.units.getPtr(member) orelse continue;
+            self.promoteMonster(mob, .minion);
+            self.applyUniqueMods(mob, mods, follower);
+        }
+    }
+
+    // Both interior and outdoor maps retain level-local monster markers.
+    // Codes follow MonStats, SuperUniques, then MonPlace. Never treat a
+    // group marker or a scripted boss trigger as an ordinary class ID.
+    fn populateNamed(self: *GameInstance, ls: *LevelState) void {
+        const level = ls.level orelse return;
+        const base: i32 = @intCast(self.world.?.montbl.mon_stats.len);
+        var seen: [online.namedPacks.len]bool = @splat(false);
+        var existing = ls.units.valueIterator();
+        while (existing.next()) |mob| {
+            if (mob.super_unique_id) |id| seen[id] = true;
+        }
+        for (level.presets) |marker| {
+            if (marker.etype != 1 or marker.txt_file_no < base) continue;
+            const code = marker.txt_file_no - base;
+            if (code >= seen.len or (code >= 36 and code <= 38) or (code >= 43 and code <= 45) or code >= 61) continue;
+            const id: u16 = @intCast(code);
+            if (seen[id]) continue;
+            const pack = &online.namedPacks[id];
+            if (pack.class_id < 0) continue;
+            var pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+            // A fallback forge can be several rooms from the original
+            // marker. Keep its guardian with the playable objective.
+            if (id == 41 and ls.level_id == 107) {
+                for (ls.objects.items) |obj| {
+                    if (obj.class_id != 376) continue;
+                    if (!inRange(obj.x, obj.y, pt.x, pt.y)) pt = .{ .x = obj.x + 5, .y = obj.y };
+                    break;
+                }
+            }
+            const guid = self.spawnHostileMonster(ls, ls.level_id, pack.class_id, pt.x, pt.y);
+            if (guid == 0) continue;
+            seen[id] = true;
+            self.armNamed(ls, guid, id);
+        }
+        // Some maps lack a usable preset. Preserve quest progress by
+        // filling the missing identities, including both class 345 leaders.
+        const required: []const u16 = switch (ls.level_id) {
+            25 => &.{6},
+            39 => &.{39},
+            49 => &.{10},
+            74 => &.{18},
+            83 => &.{ 26, 27, 29 },
+            102 => &.{ 28, 30, 31 },
+            107 => &.{41},
+            110 => &.{42},
+            124 => &.{60},
+            else => &.{},
+        };
+        for (required, 0..) |id, i| {
+            if (seen[id]) continue;
+            const cls = online.namedPacks[id].class_id;
+            if (cls < 0) continue;
+            const pt = objectivePoint(ls, i + 3, MONSTER_MASK);
+            const guid = self.spawnHostileMonster(ls, ls.level_id, cls, pt.x, pt.y);
+            if (guid != 0) self.armNamed(ls, guid, id);
+        }
+    }
+
+    fn questKill(area: u16, mob: *const sim.Unit) bool {
+        if (area == 25 and mob.class_id == 45) return mob.super_unique_id == 6;
+        if (area == 110 and mob.class_id == 479) return mob.super_unique_id == 42;
+        if (area == 83 and mob.class_id >= 345 and mob.class_id <= 347)
+            return online.isTravincalLeader(mob.super_unique_id);
+        return mob.quest_unique;
+    }
+
     fn addUniqueResist(u: *sim.Unit, stat: sim.Stat, amount: i32) void {
         if (u.get(stat) + amount >= 100) {
             var immune: usize = 0;
@@ -1002,7 +1105,7 @@ pub const GameInstance = struct {
         u.stats.add(stat, amount);
     }
 
-    fn applyUniqueMods(self: *GameInstance, u: *sim.Unit, mods: [3]u8, base: i32) void {
+    fn applyUniqueMods(self: *GameInstance, u: *sim.Unit, mods: [5]u8, base: i32) void {
         const minion = u.pack_rank == .minion;
         const d = @backingInt(self.difficulty);
         for (mods, 0..) |id, i| {
@@ -1064,7 +1167,7 @@ pub const GameInstance = struct {
         const champions = spawn.unique and seed.pick(100) < @as(u32, @intCast(std.math.clamp(modConstant(0, 20), 0, 100)));
         const size = if (champions) seed.rollRange(2, 5) else if (spawn.unique) seed.rollRange(4, 8) else if (single) 1 else seed.rollRange(spawn.count, stats.max_grp + 1);
         const party = if (spawn.unique or row.minion[0] < 0) 0 else seed.rollRange(row.party_min, row.party_max + 1);
-        var mods: [3]u8 = @splat(0);
+        var mods: [5]u8 = @splat(0);
         if (champions) {
             const variants = [_]PackRank{ .champion, .berserker, .fanatic, .ghostly, .possessed };
             self.promoteMonster(leader, variants[seed.pick(variants.len)]);
@@ -1127,12 +1230,11 @@ pub const GameInstance = struct {
         defer self.gpa.free(leaders);
         @memset(leaders, 0);
         for (pop.spawns, leaders) |spawn, *leader| {
-            if (level_id == 108 and spawn.unique and (spawn.class_id == 362 or spawn.class_id == 312 or spawn.class_id == 306)) continue;
+            if (level_id == 108 and spawn.preset and (spawn.class_id == 362 or spawn.class_id == 312 or spawn.class_id == 306)) continue;
             if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
             const guid = self.allocGuid();
             var u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
-            if (spawn.preset and spawn.unique) u.super_unique_id = objectiveBossId(level_id, spawn.class_id);
             if (self.aiScript(spawn.class_id) != .passive) {
                 if (!placeMonster(ls, &u)) {
                     // Keep unique encounters even if their preset is
@@ -1160,7 +1262,10 @@ pub const GameInstance = struct {
         }
 
         for (pop.spawns, leaders, 0..) |spawn, guid, index| {
-            if (guid != 0) self.populatePack(ls, spawn, guid, index);
+            if (guid == 0) continue;
+            if (level_id == 74 and spawn.preset and spawn.class_id == 250) {
+                self.armNamed(ls, guid, 18);
+            } else self.populatePack(ls, spawn, guid, index);
         }
 
         // Instantiate outgoing warps at their exact DS1 UNIT_TILE preset tile when present,
@@ -1230,6 +1335,7 @@ pub const GameInstance = struct {
         }
 
         try self.ensureObjectives(ls);
+        self.populateNamed(ls);
         // The terrain entry was resolved before the population. A monster
         // footprint may now cover it, especially in narrow preset rooms.
         if (ls.freeNear(ls.entry_x, ls.entry_y, PLAYER_MASK, 32)) |entry| {
@@ -2541,23 +2647,6 @@ pub const GameInstance = struct {
         }
     }
 
-    // SuperUniques.hcIdx identifies the encounter, not every monster
-    // sharing that class. Only use this for preset and quest spawns.
-    fn objectiveBossId(area: u16, cls: i32) ?u16 {
-        return switch (cls) {
-            45 => if (area == 25) 6 else null,
-            229 => if (area == 49) 10 else null,
-            250 => if (area == 74) 18 else null,
-            345 => if (area == 83) 26 else null,
-            346 => switch (area) { 83 => 27, 102 => 30, else => null },
-            347 => if (area == 102) 28 else null,
-            409 => if (area == 107) 41 else null,
-            479 => if (area == 110) 42 else null,
-            526 => if (area == 124) 60 else null,
-            else => null,
-        };
-    }
-
     // Switch 1.0.35.0 reads seven type bits before the optional boss
     // index. Keep this body opaque to the gateway's header translation.
     fn assignmentBody(self: *GameInstance, buf: *[16]u8, guid: u32, u: *const sim.Unit, hire: ?*Client) []const u8 {
@@ -3436,8 +3525,8 @@ pub const GameInstance = struct {
         if (ls.seals & bit != 0) return false;
         if (@mod(o.class_id, 2) == 0) {
             const index: usize = @intCast(@divExact(o.class_id - 392, 2));
-            const pack = &online.sealPacks[index];
-            const cls = ([_]i32{ 362, 312, 306 })[index];
+            const pack = &online.namedPacks[36 + index];
+            const cls = pack.class_id;
             const follower: i32 = if (index == 1) 310 else cls;
             const x = o.x + ([_]i32{ -12, -39, 32 })[index];
             const y = o.y + ([_]i32{ -52, 33, 16 })[index];
@@ -3446,7 +3535,8 @@ pub const GameInstance = struct {
             const leader = self.spawnHostileMonster(ls, 108, cls, pt.x, pt.y);
             const boss = ls.units.getPtr(leader) orelse return false;
             self.promoteMonster(boss, .unique);
-            self.applyUniqueMods(boss, pack.mods, cls);
+            const mods = self.namedModifiers(boss, pack);
+            self.applyUniqueMods(boss, mods, cls);
             if (index == 1) boss.monster_aura = 122;
             boss.super_unique_id = @intCast(36 + index);
             ls.seal_bosses[index] = leader;
@@ -3464,7 +3554,7 @@ pub const GameInstance = struct {
                 };
                 spawned[n] = id;
                 self.promoteMonster(mob, .minion);
-                self.applyUniqueMods(mob, pack.mods, follower);
+                self.applyUniqueMods(mob, mods, follower);
             }
         }
         ls.seals |= bit;
@@ -6887,10 +6977,6 @@ pub const GameInstance = struct {
             u.set(.mindamage, 1);
             u.set(.maxdamage, 3);
         }
-        if (class_id == 409 or (unique and level_id == 102 and class_id == 347)) {
-            u.monster_aura = self.pickMonsterAura(&u);
-            u.unique_mods[0] = Mod.aura;
-        }
         self.grantMonsterProperties(&u);
         // The 6 MonStats elemental/physical resists (ResistProfile.fromUnit reads them for the
         // elemental damage path). 100 = immune, negatives amplify.
@@ -7289,7 +7375,7 @@ pub const GameInstance = struct {
                 const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
                 var seed = sim.Seed.fromValue(self.seed ^ leader);
                 const row = self.mon_combat.?.combat(@intCast(cls)) orelse return;
-                const mods = self.uniqueRoll(&seed, cls, row, online.waveMods[n]);
+                const mods = self.uniqueRoll(&seed, cls, row, online.namedPacks[61 + n].mods[0]);
                 if (ls.units.getPtr(leader)) |mob| {
                     self.promoteMonster(mob, .unique);
                     self.applyUniqueMods(mob, mods, cls);
@@ -7297,7 +7383,7 @@ pub const GameInstance = struct {
                 } else return;
                 const minions = [_][]const u8{ "fallen5", "skeletonmage2", "baalhighpriest", "venomlord", "baalminion1" };
                 const follower = sim.skill.monClassByName(self.gpa, minions[n]) orelse cls;
-                for (0..online.waveSizes[n]) |i| {
+                for (0..online.namedPacks[61 + n].count) |i| {
                     const pt = objectivePoint(ls, i, MONSTER_MASK);
                     const member = self.spawnHostileMonster(ls, ls.level_id, @intCast(follower), pt.x, pt.y);
                     if (ls.units.getPtr(member)) |mob| {
@@ -7503,7 +7589,7 @@ pub const GameInstance = struct {
         return result;
     }
 
-    const Bonuses = [3]sim.missile.MonsterBonus;
+    const Bonuses = [5]sim.missile.MonsterBonus;
 
     fn rollBonuses(self: *GameInstance, m: *const sim.Unit) Bonuses {
         var result: Bonuses = @splat(.{});
@@ -7673,7 +7759,7 @@ pub const GameInstance = struct {
     }
 
     fn hasUniqueMod(m: *const sim.Unit, id: u8) bool {
-        return m.pack_rank == .unique and sim.select.isHostileMonster(m) and std.mem.indexOfScalar(u8, &m.unique_mods, id) != null;
+        return (m.pack_rank == .unique or m.super_unique_id != null) and sim.select.isHostileMonster(m) and std.mem.indexOfScalar(u8, &m.unique_mods, id) != null;
     }
 
     // One attack animation launches the whole volley. Keep each missile's
@@ -9301,7 +9387,7 @@ pub const GameInstance = struct {
             if (u.pending_strikes > 0) {
                 const hits = u.pending_strikes;
                 u.pending_strikes = 0;
-                if (u.pack_rank == .unique and !u.isPet() and u.conversion == null and std.mem.indexOfScalar(u8, &u.unique_mods, Mod.lightning) != null) {
+                if ((u.pack_rank == .unique or u.super_unique_id != null) and !u.isPet() and u.conversion == null and std.mem.indexOfScalar(u8, &u.unique_mods, Mod.lightning) != null) {
                     for (0..hits) |_| self.enchantedRing(ls, u, false);
                 }
             }
@@ -9349,7 +9435,7 @@ pub const GameInstance = struct {
                         }
                     }
                     const seal_clear = ls.diablo_due != null and !ls.diablo_spawned and u.last_attacker == 0;
-                    if (!seal_clear and u.pack_rank == .unique and u.conversion == null) {
+                    if (!seal_clear and (u.pack_rank == .unique or u.super_unique_id != null) and u.conversion == null) {
                         if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.fire) != null) self.fireEnchanted(ls, u);
                         if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.cold) != null) self.enchantedRing(ls, u, true);
                     }
@@ -9368,7 +9454,7 @@ pub const GameInstance = struct {
                     const confused = if (u.influence) |fx| fx.skill == 81 else false;
                     if (!seal_clear and !u.raised_by_monster and u.conversion == null and !confused) {
                         if (self.on_monster_death) |cb| {
-                            cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, u.quest_unique, self.killExperience(u));
+                            cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, questKill(ls.level_id, u), self.killExperience(u));
                         }
                     }
                 }
@@ -9436,9 +9522,7 @@ pub const GameInstance = struct {
         }
         self.ensureItemTables() catch return;
         const mlvl = @max(1, m.get(.level));
-        const tc = for (ls.seal_bosses, 0..) |guid, i| {
-            if (guid != 0 and m.unit_id == guid) break std.mem.sliceTo(&online.sealPacks[i].tc[@backingInt(self.difficulty)], 0);
-        } else online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), if (m.pack_rank.isChampion()) .champion else if (m.quest_unique) .unique else .normal);
+        const tc = if (m.super_unique_id) |id| online.namedTreasure(id, @backingInt(self.difficulty)) else online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), if (m.pack_rank.isChampion()) .champion else if (m.quest_unique) .unique else .normal);
         if (tc.len == 0) return;
         if (self.item_tables != null and self.tc_set != null) {
             if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{ .magic_find = mf })) |drops| {
@@ -15900,6 +15984,7 @@ test "hostile Hellforge guardian and forge stay on the playable map when the act
     @import("d2-drlg").ds1_data.bytes = @import("d2-data").blob("ds1_blob.bin");
     @import("d2-formats").dt1_data.bytes = @import("d2-data").blob("dt1_blob.bin");
     const gpa = std.testing.allocator;
+    try online.init(gpa);
     var gi = GameInstance.init(gpa, 1, 3689921436, 0, .normal);
     defer gi.deinit();
     const ls = try gi.ensureLevel(107);
@@ -15912,6 +15997,7 @@ test "hostile Hellforge guardian and forge stay on the playable map when the act
     var it = ls.units.valueIterator();
     while (it.next()) |m| {
         if (m.class_id != 409) continue;
+        try std.testing.expectEqual(41, m.super_unique_id.?);
         try std.testing.expect(inRange(ls.entry_x, ls.entry_y, m.x, m.y));
         break;
     } else return error.MissingGuardian;
@@ -20228,7 +20314,7 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     try online.init(gpa);
-    try std.testing.expectEqualSlices(u8, &.{ 9, 23, 17, 6, 27 }, &online.waveMods);
+    for ([_]u8{ 9, 23, 17, 6, 27 }, 61..) |mod, id| try std.testing.expectEqual(mod, online.namedPacks[id].mods[0]);
     const Mod = GameInstance.Mod;
     var seen: [43]bool = @splat(false);
     for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |diff, d| {
@@ -20252,7 +20338,7 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
         leader.pack_rank = .unique;
         var minion = leader;
         minion.pack_rank = .minion;
-        const mods = [3]u8{ Mod.strong, Mod.fast, Mod.fire };
+        const mods = [5]u8{ Mod.strong, Mod.fast, Mod.fire, 0, 0 };
         for (0..2) |_| {
             gi.applyUniqueMods(&leader, mods, 9);
             gi.applyUniqueMods(&minion, mods, 9);
@@ -20268,7 +20354,7 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
         tough.pack_rank = .unique;
         tough.set(.armorclass, 90);
         for ([_]sim.Stat{ .coldresist, .fireresist, .lightresist, .damageresist }) |stat| tough.set(stat, 50);
-        gi.applyUniqueMods(&tough, .{ Mod.spectral, Mod.resistant, Mod.stone }, 9);
+        gi.applyUniqueMods(&tough, .{ Mod.spectral, Mod.resistant, Mod.stone, 0, 0 }, 9);
         try std.testing.expectEqual(110, tough.get(.coldresist));
         try std.testing.expectEqual(110, tough.get(.fireresist));
         try std.testing.expectEqual(70, tough.get(.lightresist));
@@ -20305,7 +20391,7 @@ test "unique attacks apply mana burn, curse, and persistent projectile bonuses" 
     player.set(.maxmana, 1000);
     player.set(.mana, 1000);
     const Mod = GameInstance.Mod;
-    source.unique_mods = .{ Mod.mana, Mod.cursed, Mod.cold };
+    source.unique_mods = .{ Mod.mana, Mod.cursed, Mod.cold, 0, 0 };
     const dm = gi.mon_combat.?.lvlRow(80).?.dm[2];
     const lo = @divTrunc(dm * 66, 100);
     try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, true));
@@ -20316,7 +20402,7 @@ test "unique attacks apply mana burn, curse, and persistent projectile bonuses" 
     try std.testing.expectEqual(gi.tick_count + 500, ls.chilled.get(1).?);
     for (0..20) |_| gi.curseOnHit(&ls, player, gi.rollBonuses(source));
     try std.testing.expectEqual(17, ls.curses.getPtr(1).?.activeLevel(66));
-    source.unique_mods = .{ Mod.lightning, Mod.fire, Mod.mana };
+    source.unique_mods = .{ Mod.lightning, Mod.fire, Mod.mana, 0, 0 };
     try std.testing.expect(gi.fireBasicShot(&ls, source, player));
     const flight = &ls.missiles.items[0].flight.?;
     flight.attack.?.max_damage = 0;
@@ -20344,7 +20430,7 @@ test "monster velocity and strike rates change once per viewer and recover after
     defer c.known_states.deinit(gpa);
     var m = testMonster(2, 1, 1, 100);
     m.pack_rank = .unique;
-    gi.applyUniqueMods(&m, .{ GameInstance.Mod.fast, 0, 0 }, 9);
+    gi.applyUniqueMods(&m, .{ GameInstance.Mod.fast, 0, 0, 0, 0 }, 9);
     var bytes: [128]u8 = undefined;
     var pw = sc.PacketWriter.init(&bytes);
     gi.diffStates(&c, &ls, &pw, &m);
@@ -20543,7 +20629,7 @@ test "Aura Enchanted picks by level, refreshes the strongest ally aura and remov
         try std.testing.expect(gi.pickMonsterAura(&mob) != 118);
         mob.set(.level, 80);
         mob.pack_rank = .unique;
-        gi.applyUniqueMods(&mob, .{ GameInstance.Mod.aura, 0, 0 }, 9);
+        gi.applyUniqueMods(&mob, .{ GameInstance.Mod.aura, 0, 0, 0, 0 }, 9);
         try std.testing.expectEqual(gi.pickMonsterAura(&mob), mob.monster_aura);
         seen[mob.monster_aura] = true;
     }
@@ -20777,7 +20863,7 @@ test "Lightning Enchanted queues eight independent bolts per strike without recu
     defer ls.deinit(gpa);
     var mob = testMonster(100, 30, 30, 10);
     mob.pack_rank = .unique;
-    mob.unique_mods = .{ GameInstance.Mod.lightning, GameInstance.Mod.multishot, GameInstance.Mod.cold };
+    mob.unique_mods = .{ GameInstance.Mod.lightning, GameInstance.Mod.multishot, GameInstance.Mod.cold, 0, 0 };
     mob.set(.level, 80);
     try ls.units.put(gpa, 100, mob);
     const source = ls.units.getPtr(100).?;
@@ -20905,7 +20991,7 @@ test "Switch elite assignments preserve type bits, sparse modifiers and named bo
         try std.testing.expectEqual(0, reader.read(4));
     }
     mob.super_unique_id = 37;
-    mob.unique_mods = .{ 5, 0, 30 };
+    mob.unique_mods = .{ 5, 0, 30, 0, 0 };
     var buf: [128]u8 = undefined;
     var pw = sc.PacketWriter.init(&buf);
     gi.emitCreate(&pw, 100, &mob);
@@ -20921,4 +21007,71 @@ test "Switch elite assignments preserve type bits, sparse modifiers and named bo
     try std.testing.expectEqual(0, bits.read(8));
     try std.testing.expectEqual(123 ^ (@as(u32, 100) *% 0x9e3779b9 & 0xffff), bits.read(16));
     try std.testing.expectEqual(0, bits.read(4));
+}
+
+test "named map markers resolve outdoor and indoor packs without duplicating quest bosses" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const areas = [_]u16{ 3, 4, 5, 8, 25, 38, 39, 49, 74, 83, 102, 107, 110, 124 };
+    const expected = [_][]const u16{ &.{0}, &.{3}, &.{4}, &.{40}, &.{6}, &.{5}, &.{39}, &.{10}, &.{18}, &.{ 26, 27, 29 }, &.{ 28, 30, 31 }, &.{41}, &.{42}, &.{60} };
+    for (areas, expected) |area, ids| {
+        const ls = try gi.ensureLevel(area);
+        var found: [66]u8 = @splat(0);
+        const before = ls.units.count();
+        gi.populateNamed(ls);
+        try std.testing.expectEqual(before, ls.units.count());
+        var it = ls.units.valueIterator();
+        while (it.next()) |mob| {
+            const id = mob.super_unique_id orelse continue;
+            found[id] += 1;
+            const pack = &online.namedPacks[id];
+            try std.testing.expectEqual(@as(u32, @intCast(pack.class_id)), mob.class_id);
+            try std.testing.expectEqualSlices(u8, &pack.mods, mob.unique_mods[0..3]);
+            try std.testing.expect(ls.ai.contains(mob.unit_id));
+            try std.testing.expect(GameInstance.questKill(area, mob));
+            try std.testing.expect(online.namedTreasure(id, 0).len != 0);
+            if (id == 0) {
+                var minions: usize = 0;
+                var others = ls.units.valueIterator();
+                while (others.next()) |other| {
+                    if (other.class_id == 19 and other.pack_rank == .minion and sim.select.dist2(mob.x, mob.y, other.x, other.y) <= 144) minions += 1;
+                }
+                try std.testing.expect(minions >= 2);
+            }
+        }
+        for (ids) |id| {
+            if (found[id] != 1) std.debug.print("area {d} expected named monster {d}, saw {d}\n", .{ area, id, found[id] });
+            try std.testing.expectEqual(1, found[id]);
+        }
+    }
+    var unrelated = testMonster(1, 1, 1, 20);
+    unrelated.quest_unique = true;
+    unrelated.class_id = 45;
+    try std.testing.expect(!GameInstance.questKill(25, &unrelated));
+    unrelated.class_id = 345;
+    try std.testing.expect(!GameInstance.questKill(83, &unrelated));
+    try std.testing.expectEqualStrings("Countess (H)", online.namedTreasure(6, 2));
+    try std.testing.expect(!std.mem.eql(u8, "Countess (H)", online.treasureClass(25, 45, 2, .unique)));
+}
+
+test "named leaders retain fixed modifiers and roll two distinct Hell bonuses" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 5, 0, .hell);
+    defer gi.deinit();
+    _ = try gi.ensureWorld();
+    try gi.ensureMonCombat();
+    for (&online.namedPacks, 0..) |*pack, i| {
+        const mob = testMonster(@intCast(i + 1), 0, 0, 100);
+        const mods = gi.namedModifiers(&mob, pack);
+        const fixed = std.mem.indexOfScalar(u8, &pack.mods, 0) orelse 3;
+        try std.testing.expectEqualSlices(u8, pack.mods[0..fixed], mods[0..fixed]);
+        for (mods[0 .. fixed + 2], 0..) |mod, j| {
+            try std.testing.expect(mod != 0 and std.mem.indexOfScalar(u8, mods[0..j], mod) == null);
+        }
+    }
 }
