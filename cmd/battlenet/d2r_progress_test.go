@@ -1389,6 +1389,65 @@ func TestMonsterControl(t *testing.T) {
 	}
 }
 
+func TestTerrorRetreat(t *testing.T) {
+	for seed := uint32(1); seed <= 24; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Control", Class: 2, Level: 40, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{77: 1}}, seed)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 4)
+			var target uint32
+			var x, y int
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				x, y = int(binary.LittleEndian.Uint16(b[7:]))+1, int(binary.LittleEndian.Uint16(b[9:]))
+				engineClientPos(555, 1, uint16(x), uint16(y))
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing enemy")
+			}
+			engineClientCmd(555, 1, []byte{0x3c, 77, 0, 0, 0, 255, 255, 255, 255})
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+			distance := func(pos []byte) int {
+				dx, dy := int(binary.LittleEndian.Uint16(pos))-x, int(binary.LittleEndian.Uint16(pos[2:]))-y
+				return dx*dx + dy*dy
+			}
+			// These three Stony Field layouts put a unique monster
+			// first in the visible roster. Terror must leave it alone.
+			unique := seed == 6 || seed == 13 || seed == 22
+			afraid := false
+			walks := 0
+			for range 100 {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xa7 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == target && b[6] == 56 {
+						if unique {
+							t.Fatal("unique monster affected by Terror")
+						}
+						afraid = true
+					}
+					if !afraid || b[0] != 0x67 || binary.LittleEndian.Uint32(b[1:]) != target {
+						continue
+					}
+					checkBloodMoorWalk(t, b)
+					if distance(b[6:]) <= distance(b[10:]) {
+						t.Fatalf("fear walk toward caster %x", b)
+					}
+					walks++
+					if walks == 3 {
+						return
+					}
+				}
+			}
+			if !unique {
+				t.Fatalf("fear applied=%v, walks=%d", afraid, walks)
+			}
+		})
+	}
+}
+
 func TestPsychicHammer(t *testing.T) {
 	for _, aim := range []string{"unit", "ground"} {
 		t.Run(aim, func(t *testing.T) {

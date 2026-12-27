@@ -1951,6 +1951,30 @@ The console panel transitions still need a client trace.
   Exact roll order and retail prices remain unverified. See also
   [vendor discounts](https://theamazonbasin.com/wiki/index.php/Reduces_All_Vendor_Prices).
 
+### Close-range retreats in v0.18.93
+
+The four-subtile chase stop previously cancelled an escape from a
+threat within four subtiles. Fallen near a corpse and wounded monsters
+using the coward script then spent every decision on a zero-length move.
+
+For these scripts and fear effects, consider
+the eight adjacent cells with the moving unit lifted from occupancy.
+Reject blocked cells, diagonals through blocked sides and steps toward
+the threat. Rank the rest by projection away from the source, weighting
+diagonals by 0.71. A perpendicular step can increase separation along
+a wall. Restore occupancy even when no step succeeds. Record movement
+and the velocity and chill delay through the same path as a chase.
+A cornered Fallen or wounded monster can reach the normal attack
+decision. A feared monster remains subject to its control effect.
+
+The regression uses real MonStats rows at four subtiles on an open map,
+against a wall, in a dead end and with another monster blocking the exit.
+TestTerrorRetreat checks 24 Stony Field layouts. On 21 ordinary targets
+the first three 0x67 walks after state 56 must each increase distance
+from the caster. Three unique targets must stay immune.
+The direction ranking is a server approximation. Exact retail retreat
+angles and probabilities remain unverified.
+
 ### Movement and attacks in v0.18.10
 
 Resolve hostile spawns against terrain and occupied cells before sending

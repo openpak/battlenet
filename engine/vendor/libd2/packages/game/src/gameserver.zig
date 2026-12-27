@@ -7127,6 +7127,34 @@ pub const GameInstance = struct {
         }
     }
 
+    // A chase stops short of its target. A retreat must actually increase
+    // separation, even when the threat is already in melee range.
+    fn retreatStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32) bool {
+        const x = m.x;
+        const y = m.y;
+        const mask = m.collision.path_mask;
+        var best: i32 = -1;
+        var goal: [2]i32 = undefined;
+        ls.unsettle(m.unit_id);
+        defer ls.settle(m.unit_id, m);
+        // Rank by projection away from the threat. A perpendicular
+        // sidestep also opens space when the direct exit is blocked.
+        for ([_][2]i32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 }, .{ 1, 1 }, .{ 1, -1 }, .{ -1, 1 }, .{ -1, -1 } }) |dir| {
+            const dx, const dy = dir;
+            const diagonal = dx != 0 and dy != 0;
+            const score = ((x - from_x) * dx + (y - from_y) * dy) * @as(i32, if (diagonal) 71 else 100);
+            if (score <= best or !ls.passable(x + dx, y + dy, mask)) continue;
+            if (diagonal and (!ls.passable(x + dx, y, mask) or !ls.passable(x, y + dy, mask))) continue;
+            best = score;
+            goal = .{ x + dx, y + dy };
+        }
+        if (best < 0) return false;
+        m.x = goal[0];
+        m.y = goal[1];
+        self.recordStep(ls, m, m.unit_id, x, y, self.walkVelocity(m));
+        return true;
+    }
+
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive()) return;
@@ -7149,12 +7177,7 @@ pub const GameInstance = struct {
         if (control == 77 and m.conversion == null) {
             if (ls.units.getPtr(m.influence.?.caster)) |source| {
                 const origin = m.influence.?.origin orelse [2]i32{ source.x, source.y };
-                const dx = m.x - origin[0];
-                const dy = m.y - origin[1];
-                const x = m.x;
-                const y = m.y;
-                _ = self.advanceUnit(ls, m, guid, m.x + @as(i32, if (dx == 0 and dy == 0) 1 else std.math.sign(dx)) * 8, m.y + @as(i32, std.math.sign(dy)) * 8, AI_CONFIG.monster_step, false, 0);
-                if (x != m.x or y != m.y) {
+                if (self.retreatStep(ls, m, origin[0], origin[1])) {
                     m.influence.?.retreat -= 1;
                     if (m.influence.?.retreat <= 0) ls.clearCurse(m);
                 }
@@ -7223,8 +7246,7 @@ pub const GameInstance = struct {
                 if (sim.monai.fallenShouldFlee(self.monsterCorpseWithin(ls, m.x, m.y, sim.monai.FALLEN_CORPSE_FLEE_RANGE))) {
                     var pit = ls.units.valueIterator();
                     if (sim.select.nearestMatching(&pit, m.x, m.y, sim.select.isLivePlayer)) |p| {
-                        _ = self.moveUnitToward(ls, m, guid, m.x + (m.x - p.x), m.y + (m.y - p.y), AI_CONFIG.monster_step, false);
-                        return;
+                        if (self.retreatStep(ls, m, p.x, p.y)) return;
                     }
                 }
             },
@@ -7354,8 +7376,7 @@ pub const GameInstance = struct {
                 // Vampire / Panther Woman: run from the target while badly wounded, else fight normally.
                 if (sim.monai.cowardFlees(m.life(), m.get(.maxhp), tgt != null, COWARD_HP_PCT)) {
                     const t = tgt.?;
-                    _ = self.moveUnitToward(ls, m, guid, m.x + (m.x - t.x), m.y + (m.y - t.y), AI_CONFIG.monster_step, false);
-                    return;
+                    if (self.retreatStep(ls, m, t.x, t.y)) return;
                 }
             },
             .ally_support => {
@@ -8128,10 +8149,7 @@ pub const GameInstance = struct {
         }
         // A walking monster advances one cell, then waits for that move to
         // finish before choosing another action. Never bank time while idle.
-        const velocity = if (!is_player and !u.isPet() and self.mon_combat != null) blk: {
-            const row = self.mon_combat.?.combat(@intCast(u.class_id)) orelse break :blk 0;
-            break :blk row.velocity;
-        } else 0;
+        const velocity = if (is_player) 0 else self.walkVelocity(u);
         const old_x = u.x;
         const old_y = u.y;
         if (velocity > 0) step = 1;
@@ -8145,7 +8163,25 @@ pub const GameInstance = struct {
             u.y = dest.y;
             break :checked u.x == goal_x and u.y == goal_y;
         } else u.stepToward(goal_x, goal_y, step);
-        if (velocity > 0 and (old_x != u.x or old_y != u.y)) {
+        if (old_x != u.x or old_y != u.y) {
+            self.recordStep(ls, u, guid, old_x, old_y, velocity);
+            ls.settle(guid, u);
+        }
+        return reached;
+    }
+
+    fn walkVelocity(self: *GameInstance, u: *const sim.Unit) i32 {
+        if (u.isPet()) return 0;
+        const tables = if (self.mon_combat) |*t| t else return 0;
+        const row = tables.combat(@intCast(u.class_id)) orelse return 0;
+        return row.velocity;
+    }
+
+    fn recordStep(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, old_x: i32, old_y: i32, velocity: i32) void {
+        if (ls.chilled.get(guid)) |end| {
+            if (self.tick_count >= end) _ = ls.chilled.remove(guid);
+        }
+        if (velocity > 0) {
             if (ls.ai.getPtr(guid)) |state| {
                 // At 25 Hz a diagonal subtile costs one yard, an axial
                 // subtile about 0.707 yards. Chill doubles travel time.
@@ -8155,9 +8191,7 @@ pub const GameInstance = struct {
                 state.walk_until = self.tick_count + @max(1, (cost + rate / 2) / rate);
             }
         }
-        ls.settle(guid, u);
         ls.moved.put(self.gpa, guid, {}) catch {};
-        return reached;
     }
 
     // --- death + loot -------------------------------------------------------
@@ -17805,4 +17839,60 @@ test "a nearby pickup supersedes an earlier walk before the next step" {
     gi.dispatchAllTimers(&ls);
     try std.testing.expectEqual(10, ls.units.get(c.player_guid).?.x);
     try std.testing.expectEqual(far, ls.ground_items.items[0].guid);
+}
+
+test "Fallen and wounded monsters retreat at melee range or fight when cornered" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    for ([_]sim.monai.Script{ .fallen, .coward }) |script| {
+        const cls = firstClassForScript(&gi, script) orelse return error.MissingMonster;
+        for (0..4) |walls| {
+            gi.tick_count = 0;
+            var lv = try bareLevel(gpa, 40, 40);
+            defer lv.deinit();
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level = &lv;
+            if (walls == 1 or walls == 2) for (0..40) |y| {
+                lv.cells[19 + y * 40] = pf.Colbit.wall;
+            };
+            if (walls == 2) for (0..40) |x| {
+                lv.cells[19 * 40 + x] = pf.Colbit.wall;
+                lv.cells[21 * 40 + x] = pf.Colbit.wall;
+            };
+            if (walls == 3) try ls.units.put(gpa, 4, testMonster(4, 19, 20, 100));
+            try ls.units.put(gpa, 1, testPlayer(1, 24, 20, 100));
+            var m = testMonster(2, 20, 20, 100);
+            m.class_id = @intCast(cls);
+            if (script == .coward) m.setLife(10);
+            try ls.units.put(gpa, 2, m);
+            try ls.ai.put(gpa, 2, .{});
+            if (script == .fallen) {
+                var body = testMonster(3, 26, 20, 100);
+                body.setLife(0);
+                try ls.units.put(gpa, 3, body);
+                try ls.corpses.put(gpa, 3, 500);
+            }
+            ls.syncOccupancy(gpa);
+            const enemy = ls.units.getPtr(2).?;
+            gi.aiThinkMonster(&ls, 2);
+            const state = ls.ai.get(2).?;
+            if (walls == 2) {
+                try std.testing.expect(state.next_attack_tick > 0);
+                try std.testing.expect(!ls.moved.contains(2));
+                continue;
+            }
+            try std.testing.expectEqual(if (walls == 0) @as(i32, 19) else 20, enemy.x);
+            try std.testing.expectEqual(@as(u32, @intFromBool(walls != 0)), @abs(enemy.y - 20));
+            try std.testing.expect(ls.moved.contains(2) and state.walk_until > 0);
+            const pos = [2]i32{ enemy.x, enemy.y };
+            gi.tick_count = state.walk_until - 1;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(pos, [2]i32{ enemy.x, enemy.y });
+        }
+    }
 }
