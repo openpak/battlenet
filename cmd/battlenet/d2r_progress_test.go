@@ -2070,3 +2070,33 @@ func TestEnergyShield(t *testing.T) {
 		}
 	}
 }
+
+func TestMonsterRateUpdates(t *testing.T) {
+	startProgressMode(t, d2rCharacter{Name: "Runner", Class: 1, Level: 80, HP: 9000, MaxHP: 9000}, 0x01403123, 2, 0)
+	engineTickAll(555)
+	for _, area := range []uint16{3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+		engineClientWarp(555, 1, area)
+		assigned := map[uint32]bool{}
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				assigned[binary.LittleEndian.Uint32(b[1:])] = true
+			case 0x9f:
+				if b[1] != statVelocityPercent {
+					continue
+				}
+				id := binary.LittleEndian.Uint32(b[2:])
+				speed := binary.LittleEndian.Uint16(b[6:])
+				up := translateS2C114dToUPD(b, 0, false)
+				if !assigned[id] || len(up) != 9 || up[0] != 0x9f || binary.LittleEndian.Uint16(up[1:]) != statVelocityPercent || binary.LittleEndian.Uint32(up[3:]) != id || binary.LittleEndian.Uint16(up[7:]) != speed {
+					t.Fatalf("area %d unassigned or invalid rate %x -> %x", area, b, up)
+				}
+				t.Logf("area %d monster %d movement %d", area, id, speed)
+				if speed == 200 {
+					return
+				}
+			}
+		}
+	}
+	t.Fatal("no double-speed monster rate after assignment")
+}

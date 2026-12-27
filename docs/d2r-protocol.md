@@ -907,6 +907,35 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Unique attacks and monster movement in v0.18.108
+
+Random Unique leaders roll one, two or three different bonuses in
+Normal, Nightmare or Hell. Selection uses difficulty-specific MonUMod
+weights from the implemented pool and a copy of the pack seed.
+Baal waves reserve the first slot for SuperUniques Mod1. The supported
+rolls are Extra Strong, Extra Fast, Cursed, Magic Resistant, Fire
+Enchanted, Lightning Enchanted, Cold Enchanted, Mana Burn, Spectral Hit
+and Stone Skin. Achmel has a fixed poison bonus.
+
+[Extra Strong](https://theamazonbasin.com/wiki/index.php/Extra_Strong)
+and Extra Fast affect followers. Elemental and mana bonuses transfer
+in Nightmare and Hell. Basic projectiles retain rolls after the shooter
+dies. Cursed checks for Amplify Damage after a hit. Mana Burn uses
+MonLvl DM and difficulty penalties without a critical multiplier.
+Resistance increases apply in roll order and cannot grant a third
+immunity. See [Magic Resistant](https://www.theamazonbasin.com/wiki/index.php/Magic_Resistant)
+and [Spectral Hit](https://theamazonbasin.com/wiki/index.php/Spectral_Hit).
+
+After 0xAC, 0x9F updates monster velocity (67) and attack rate (68)
+when they differ from the gateway defaults of 100 or the last value
+sent to that viewer. The gateway widens the stat ID to 16 bits.
+Chill expiry restores the effective rates before subsequent walks.
+
+The pool excludes Aura Enchanted, Teleportation and Multiple Shots.
+Elemental death effects, lightning retaliation, spell-specific bonus
+handling, elite name flags and exact retail roll order remain open.
+The packet tests verify rates and state changes, not rendering.
+
 ### Energy Shield in v0.18.107
 
 Skill 58 snapshots Skills.txt calc1, calc2 and auralencalc on cast.

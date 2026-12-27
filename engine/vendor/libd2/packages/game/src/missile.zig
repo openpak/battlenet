@@ -222,6 +222,15 @@ pub const LaunchStats = struct {
     }
 };
 
+// Rolled at launch so a missile retains its bonuses after the source despawns.
+pub const MonsterBonus = struct {
+    element: spell.Element = .none,
+    amount: i32 = 0,
+    frames: i32 = 0,
+    mana: i32 = 0,
+    curse_rank: i32 = 0,
+};
+
 /// Fixed-point movement for basic ranged attacks. Keep the fractional
 /// part across ticks so slow quills and diagonal shots stay on course.
 /// Monster attacks retain their launch stats even when the shooter dies.
@@ -256,6 +265,7 @@ pub const WeaponFlight = struct {
     element: spell.Element = .none,
     elem_damage: i32 = 0,
     ghostly_cold: i32 = 0,
+    bonuses: [3]MonsterBonus = @splat(.{}),
     duration: i32 = 0,
     frac_x: i32 = 0,
     frac_y: i32 = 0,

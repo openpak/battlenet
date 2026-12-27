@@ -200,6 +200,7 @@ const DeathGold = struct {
 /// outbound scratch buffer. `pending_loadact` flags a just-warped client so the next diff
 /// leads with a fresh LoadAct before re-populating its new surroundings.
 pub const Client = struct {
+    const VisibleState = struct { flags: u64 = 0, velocity: u16 = 100, attack: u16 = 100 };
     const stock_limit = 48;
     const Remedy = struct {
         frames: u32 = 0,
@@ -348,7 +349,7 @@ pub const Client = struct {
     /// which the summon column identifies, so revives need their own tally.
     revives: std.ArrayListUnmanaged(u32) = .empty,
     known: std.AutoHashMapUnmanaged(u32, [2]u16) = .empty,
-    known_states: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+    known_states: std.AutoHashMapUnmanaged(u32, VisibleState) = .empty,
     known_items: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_missiles: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_warps: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -943,6 +944,96 @@ pub const GameInstance = struct {
         }
     }
 
+    // MonUMod IDs. Selection and application are separate so each companion
+    // inherits its leader's roll without retaining a pointer across map growth.
+    const Mod = struct {
+        const strong = 5;
+        const fast = 6;
+        const cursed = 7;
+        const resistant = 8;
+        const fire = 9;
+        const lightning = 17;
+        const cold = 18;
+        const poison = 23;
+        const mana = 25;
+        const spectral = 27;
+        const stone = 28;
+    };
+
+    fn uniqueRoll(self: *GameInstance, seed: *sim.Seed, base: i32, moving: bool, fixed: u8) [3]u8 {
+        const d: usize = @intCast(@backingInt(self.difficulty));
+        var mods: [3]u8 = .{ fixed, 0, 0 };
+        for (@as(usize, @intFromBool(fixed != 0))..d + 1) |slot| {
+            var total: u32 = 0;
+            for (sim.monster_umods.rows()) |row| {
+                if (!row.enabled or row.champion or std.mem.indexOfScalar(u8, &mods, row.id) != null) continue;
+                switch (row.id) {
+                    Mod.fast => if (!moving) continue,
+                    Mod.lightning => if (base == 78) continue, // sandleaper
+                    Mod.strong, Mod.cursed, Mod.resistant, Mod.fire, Mod.cold, Mod.mana, Mod.spectral, Mod.stone => {},
+                    else => continue,
+                }
+                const weights = [_]u16{ row.upick, row.upick_n, row.upick_h };
+                const weight = weights[d];
+                if (weight == 0) continue;
+                total += weight;
+                if (seed.pick(total) < weight) mods[slot] = row.id;
+            }
+        }
+        return mods;
+    }
+
+    fn addUniqueResist(u: *sim.Unit, stat: sim.Stat, amount: i32) void {
+        if (u.get(stat) + amount >= 100) {
+            var immune: usize = 0;
+            for ([_]sim.Stat{ .damageresist, .magicresist, .fireresist, .lightresist, .coldresist, .poisonresist }) |res| {
+                if (u.get(res) >= 100) immune += 1;
+            }
+            if (immune >= 2) return;
+        }
+        u.stats.add(stat, amount);
+    }
+
+    fn applyUniqueMods(self: *GameInstance, u: *sim.Unit, mods: [3]u8, base: i32) void {
+        const minion = u.pack_rank == .minion;
+        const d = @backingInt(self.difficulty);
+        for (mods, 0..) |id, i| {
+            if (id == 0 or u.unique_mods[i] != 0) continue;
+            if (minion) switch (id) {
+                Mod.strong, Mod.fast => {},
+                Mod.fire, Mod.lightning, Mod.cold, Mod.poison, Mod.mana => if (d == 0) continue,
+                else => continue,
+            };
+            u.unique_mods[i] = id;
+            switch (id) {
+                Mod.strong => {
+                    const bonus = online.championDamage[d];
+                    const rating = if (minion) modConstant(12, 50) else modConstant(13, 100);
+                    const damage = if (minion) modConstant(14, 75) else modConstant(15, 150);
+                    u.stats.add(.item_tohit_percent, sim.combat.applyPercent(bonus, rating, 100));
+                    u.stats.add(.damagepercent, sim.combat.applyPercent(bonus, damage, if (base == 118) 200 else 100));
+                },
+                Mod.fast => u.stats.add(.velocitypercent, 100),
+                Mod.stone => {
+                    u.set(.armorclass, u.get(.armorclass) *| 2);
+                    addUniqueResist(u, .damageresist, 50);
+                },
+                Mod.resistant, Mod.spectral => {
+                    for ([_]sim.Stat{ .coldresist, .fireresist, .lightresist }) |res| {
+                        if (id == Mod.resistant and u.get(res) < 100) addUniqueResist(u, res, 40);
+                        if (id == Mod.spectral and u.get(res) < 75) addUniqueResist(u, res, 20);
+                    }
+                },
+                Mod.fire => if (!minion) addUniqueResist(u, .fireresist, 75),
+                Mod.lightning => if (!minion) addUniqueResist(u, .lightresist, 75),
+                Mod.cold => if (!minion) addUniqueResist(u, .coldresist, 75),
+                Mod.poison => if (!minion) addUniqueResist(u, .poisonresist, 75),
+                Mod.mana => if (!minion) addUniqueResist(u, .magicresist, 20),
+                else => {},
+            }
+        }
+    }
+
     fn killExperience(self: *GameInstance, u: *const sim.Unit) u64 {
         const base = online.experience(u.class_id, u.level() - u.pack_rank.levelBonus(), @backingInt(self.difficulty));
         return @as(u64, base) * u.pack_rank.xpMultiplier();
@@ -964,11 +1055,15 @@ pub const GameInstance = struct {
         const champions = spawn.unique and seed.pick(100) < @as(u32, @intCast(std.math.clamp(modConstant(0, 20), 0, 100)));
         const size = if (champions) seed.rollRange(2, 5) else if (spawn.unique) seed.rollRange(4, 8) else if (single) 1 else seed.rollRange(spawn.count, stats.max_grp + 1);
         const party = if (spawn.unique or row.minion[0] < 0) 0 else seed.rollRange(row.party_min, row.party_max + 1);
+        var mods: [3]u8 = @splat(0);
         if (champions) {
             const variants = [_]PackRank{ .champion, .berserker, .fanatic, .ghostly, .possessed };
             self.promoteMonster(leader, variants[seed.pick(variants.len)]);
         } else if (spawn.unique) {
             self.promoteMonster(leader, .unique);
+            var mod_seed = seed;
+            mods = self.uniqueRoll(&mod_seed, stats.base_id, row.velocity > 0, 0);
+            self.applyUniqueMods(leader, mods, stats.base_id);
         }
         var i: i32 = 1;
         while (i < size + party) : (i += 1) {
@@ -989,7 +1084,10 @@ pub const GameInstance = struct {
             const at = @import("d2-world").ringSearch(query, x, y, 8, search.accept) orelse continue;
             const member = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
             if (spawn.unique) {
-                if (ls.units.getPtr(member)) |u| self.promoteMonster(u, if (champions) .champion else .minion);
+                if (ls.units.getPtr(member)) |u| {
+                    self.promoteMonster(u, if (champions) .champion else .minion);
+                    if (!champions) self.applyUniqueMods(u, mods, stats.base_id);
+                }
             }
         }
     }
@@ -2015,8 +2113,27 @@ pub const GameInstance = struct {
                 break;
             }
         } else if (u.get(.fade) > 0) active |= 1 << 9;
-        const previous = c.known_states.get(guid) orelse 0;
-        if (active == previous) return;
+        const seen = c.known_states.get(guid) orelse Client.VisibleState{};
+        var current = Client.VisibleState{ .flags = active };
+        // The gateway initializes monster animation rates to 100 on assignment.
+        // Match the movement and strike clocks before the next walk, including
+        // restoring the default as slows expire and resending on re-entry.
+        if (sim.select.isHostileMonster(u)) {
+            const chill = self.chillEffect(ls, u);
+            current.velocity = @intCast(std.math.clamp(100 + u.get(.velocitypercent) + chill, 25, 300));
+            current.attack = @intCast(std.math.clamp(100 + u.get(.item_fasterattackrate) + u.get(.attackrate) + chill, 15, 1000));
+        }
+        if (std.meta.eql(current, seen)) return;
+        for ([_]sim.Stat{ .velocitypercent, .attackrate }, [_]u16{ seen.velocity, seen.attack }, [_]u16{ current.velocity, current.attack }) |stat, before, after| {
+            if (before == after) continue;
+            var rate: [8]u8 = undefined;
+            rate[0] = 0x9f;
+            rate[1] = @intCast(@backingInt(stat));
+            std.mem.writeInt(u32, rate[2..6], guid, .little);
+            std.mem.writeInt(u16, rate[6..8], after, .little);
+            pw.appendBytes(&rate);
+        }
+        const previous = seen.flags;
         var packet: [7]u8 = undefined;
         packet[1] = @backingInt(u.unit_type);
         std.mem.writeInt(u32, packet[2..6], guid, .little);
@@ -2028,9 +2145,9 @@ pub const GameInstance = struct {
                 pw.appendBytes(&packet);
             }
         }
-        if (active == 0) {
+        if (std.meta.eql(current, Client.VisibleState{})) {
             _ = c.known_states.remove(guid);
-        } else c.known_states.put(self.gpa, guid, active) catch {};
+        } else c.known_states.put(self.gpa, guid, current) catch {};
     }
 
     fn diffClient(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter) void {
@@ -6151,15 +6268,18 @@ pub const GameInstance = struct {
                         }
                     }
                     if (self.ls.units.getPtr(m.owner_id)) |source| self.gi.trigger(self.ls, victim, source, .struck, 0);
-                    const effects = self.gi.monsterElements(self.ls, victim, m.credit(), flight.element, flight.elem_damage, flight.duration, flight.ghostly_cold, critical);
+                    var effects = self.gi.monsterElements(self.ls, victim, m.credit(), flight.element, flight.elem_damage, flight.duration, flight.ghostly_cold, critical);
+                    const burn = self.gi.applyBonuses(self.ls, victim, m.credit(), flight.bonuses, critical, &effects);
                     damage += effects.damage;
+                    damageToMana(victim, damage);
+                    drainMana(self.ls.units.getPtr(m.owner_id), victim, burn);
                     if (damage > 0) {
                         victim.last_attacker = m.credit();
-                        damageToMana(victim, damage);
                         sim.combat.applyToLife(victim, damage);
                         if (effects.chill > 0) self.gi.applyColdTimer(self.ls, victim, effects.chill, false);
                         if (flight.knockback) self.gi.knockPlayerBack(self.ls, victim, m.vx, m.vy);
                     }
+                    self.gi.curseOnHit(self.ls, victim, flight.bonuses);
                     return;
                 }
             }
@@ -7019,13 +7139,21 @@ pub const GameInstance = struct {
             .spawn_wave => |n| {
                 const cls = sim.skill.monClassByName(self.gpa, BAAL_WAVE_CLASSES[n]) orelse return;
                 const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
-                if (ls.units.getPtr(leader)) |mob| self.promoteMonster(mob, .unique) else return;
+                var seed = sim.Seed.fromValue(self.seed ^ leader);
+                const mods = self.uniqueRoll(&seed, cls, true, online.waveMods[n]);
+                if (ls.units.getPtr(leader)) |mob| {
+                    self.promoteMonster(mob, .unique);
+                    self.applyUniqueMods(mob, mods, cls);
+                } else return;
                 const minions = [_][]const u8{ "fallen5", "skeletonmage2", "baalhighpriest", "venomlord", "baalminion1" };
                 const follower = sim.skill.monClassByName(self.gpa, minions[n]) orelse cls;
                 for (0..online.waveSizes[n]) |i| {
                     const pt = objectivePoint(ls, i, MONSTER_MASK);
                     const member = self.spawnHostileMonster(ls, ls.level_id, @intCast(follower), pt.x, pt.y);
-                    if (ls.units.getPtr(member)) |mob| self.promoteMonster(mob, .minion);
+                    if (ls.units.getPtr(member)) |mob| {
+                        self.promoteMonster(mob, .minion);
+                        self.applyUniqueMods(mob, mods, follower);
+                    }
                 }
                 ls.baal_wave = n + 1;
             },
@@ -7225,6 +7353,79 @@ pub const GameInstance = struct {
         return result;
     }
 
+    const Bonuses = [3]sim.missile.MonsterBonus;
+
+    fn rollBonuses(self: *GameInstance, m: *const sim.Unit) Bonuses {
+        var result: Bonuses = @splat(.{});
+        const d: u8 = @intCast(@backingInt(self.difficulty));
+        const start: u8 = if (m.pack_rank == .minion) 16 else 28;
+        for (m.unique_mods, 0..) |id, i| {
+            const bonus = &result[i];
+            switch (id) {
+                Mod.cursed => {
+                    bonus.curse_rank = 1 + @divTrunc(m.level(), 5);
+                    continue;
+                },
+                Mod.fire => bonus.element = .fire,
+                Mod.lightning => bonus.element = .lightning,
+                Mod.cold => bonus.element = .cold,
+                Mod.poison => bonus.element = .poison,
+                Mod.mana => {},
+                Mod.spectral => {
+                    const elements = [_]sim.spell.Element{ .magic, .fire, .lightning, .cold, .poison };
+                    bonus.element = elements[self.combat_seed.pick(elements.len)];
+                },
+                else => continue,
+            }
+            const tables = if (self.mon_combat) |*t| t else continue;
+            const dm = (tables.lvlRow(m.level()) orelse continue).dm[d];
+            const lo = sim.combat.applyPercent(dm, modConstant(start + d, 0), 100);
+            const hi = sim.combat.applyPercent(dm, modConstant(start + 3 + d, 0), 100);
+            const amount = sim.combat.rollInclusive(&self.combat_seed, lo, hi);
+            if (id == Mod.mana) {
+                bonus.mana = amount;
+                continue;
+            }
+            bonus.frames = switch (bonus.element) {
+                .cold => if (id == Mod.spectral) 40 else m.level() * 5 + 100,
+                .poison => if (id == Mod.spectral) 40 else m.level() * 10 + 300,
+                else => 0,
+            };
+            bonus.amount = if (bonus.element == .poison) sim.combat.applyPercent(amount, bonus.frames, 256) else amount;
+        }
+        return result;
+    }
+
+    fn applyBonuses(self: *GameInstance, ls: *LevelState, target: *sim.Unit, owner: u32, bonuses: Bonuses, critical: bool, effects: *MonsterElements) i32 {
+        var mana: i32 = 0;
+        for (bonuses) |bonus| {
+            if (bonus.mana > 0) mana += self.resourceDamage(target, null, bonus.mana);
+            if (bonus.amount == 0) continue;
+            const hit = self.monsterElements(ls, target, owner, bonus.element, bonus.amount, bonus.frames, 0, critical);
+            effects.damage += hit.damage;
+            effects.chill += hit.chill;
+        }
+        return mana;
+    }
+
+    fn curseOnHit(self: *GameInstance, ls: *LevelState, target: *sim.Unit, bonuses: Bonuses) void {
+        if (self.skills == null or !target.isAlive()) return;
+        for (bonuses) |bonus| {
+            if (bonus.curse_rank > 0 and self.combat_seed.pick(100) < 75) {
+                _ = self.monsterCurse(ls, target, 66, bonus.curse_rank);
+            }
+        }
+    }
+
+    fn drainMana(m: ?*sim.Unit, t: *sim.Unit, amount: i32) void {
+        if (amount <= 0) return;
+        const loss = @min(amount, @max(0, t.get(.mana)));
+        t.set(.mana, t.get(.mana) - loss);
+        if (m) |source| {
+            if (loss > 0 and source.isAlive()) source.setLife(@min(source.get(.maxhp), source.life() +| loss));
+        }
+    }
+
     fn damageToMana(target: *sim.Unit, damage: i32) void {
         const rate = target.get(.item_damagetomana);
         if (rate <= 0 or damage <= 0 or target.unit_type != .player) return;
@@ -7234,15 +7435,16 @@ pub const GameInstance = struct {
 
     // Mana and stamina damage are separate from life damage. Critical
     // hits do not multiply them. Only mana actually lost heals the attacker.
-    fn resourceDamage(self: *GameInstance, t: *sim.Unit, row: *const sim.montable.MonCombat, amount: i32) i32 {
-        if (row.resource == .none or t.unit_type != .player or amount <= 0) return 0;
+    fn resourceDamage(self: *GameInstance, t: *sim.Unit, row: ?*const sim.montable.MonCombat, amount: i32) i32 {
+        // A null row denotes Mana Burn, which is independent of party size.
+        if ((row != null and row.?.resource == .none) or t.unit_type != .player or amount <= 0) return 0;
         for (self.clients.items) |owner| {
             if (owner.player_guid != t.unit_id) continue;
             const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
             const penalty = sim.resistPenalty(diff);
-            const extra = if (owner.ladder and self.difficulty != .normal) @min(7, self.clients.items.len - 1) else 0;
+            const extra = if (row != null and owner.ladder and self.difficulty != .normal) @min(7, self.clients.items.len - 1) else 0;
             const scaled = sim.combat.applyPercent(amount, 16 + @as(i32, @intCast(extra)), 16);
-            if (row.resource != .mana) {
+            if (row != null and row.?.resource != .mana) {
                 if (owner.remedies[2].frames != 0) return 0;
                 if (owner.shrine) |active| {
                     if (active.effect == .stamina) return 0;
@@ -7272,22 +7474,20 @@ pub const GameInstance = struct {
         const element = if (row) |r| r.melee_element else .none;
         const amount = if (row != null and (element != .none or row.?.resource != .none)) self.rollMonsterElement(m, row.?) orelse 0 else 0;
         const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
-        const effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
+        const bonuses = self.rollBonuses(m);
+        var effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
+        const burn = self.applyBonuses(ls, t, m.attackOwner(), bonuses, critical, &effects);
         const drain = if (row) |r| self.resourceDamage(t, r, amount) else 0;
         damageToMana(t, damage + effects.damage);
+        drainMana(m, t, burn);
         if (drain > 0) {
-            if (row.?.resource == .mana) {
-                const loss = @min(drain, @max(0, t.get(.mana)));
-                t.set(.mana, t.get(.mana) - loss);
-                if (loss > 0 and m.isAlive()) m.setLife(@min(m.get(.maxhp), m.life() +| loss));
-            } else {
-                t.set(.stamina, @max(0, t.get(.stamina) - drain));
-            }
+            if (row.?.resource == .mana) drainMana(m, t, drain) else t.set(.stamina, @max(0, t.get(.stamina) - drain));
         }
         extra += effects.damage;
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
         if (effects.chill > 0) self.applyColdTimer(ls, t, effects.chill, false);
+        self.curseOnHit(ls, t, bonuses);
         var reflected = sim.combat.thornsReturn(t, damage);
         if (ls.curses.getPtr(m.unit_id)) |curse| {
             const rank = curse.activeLevel(76);
@@ -7363,6 +7563,7 @@ pub const GameInstance = struct {
         }
         if (flight.attack) |atk| {
             flight.ghostly_cold = self.ghostlyCold(m);
+            flight.bonuses = self.rollBonuses(m);
             if (atk.max_damage <= 0 and flight.elem_damage <= 0 and flight.ghostly_cold <= 0) return false;
         }
         var shot = sim.Missile.launch(data, m, t, flight);
@@ -17820,7 +18021,9 @@ test "weapon combat hireling specialties affect enemies and living allies" {
     gi.tickAuras();
     try std.testing.expect(foe.get(.velocitypercent) < 0);
     gi.diffStates(&c, &ls, &writer, foe);
-    try std.testing.expectEqual(44, writer.bytes()[13]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 3, 0, 0, 0 }, writer.bytes()[7..13]);
+    try std.testing.expect(std.mem.readInt(u16, writer.bytes()[13..15], .little) < 100);
+    try std.testing.expect(std.mem.indexOf(u8, writer.bytes()[15..], &.{ 0xa7, 1, 3, 0, 0, 0, 44 }) != null);
     c.merc_profile = 12;
     gi.tickAuras();
     try std.testing.expect(owner.get(.damagepercent) > 0 and merc.get(.damagepercent) > 0);
@@ -19488,6 +19691,7 @@ test "random elite packs contain a unique with followers or a company of champio
         }
         if (elites == 1) {
             saw_unique = true;
+            try std.testing.expect(ls.units.getPtr(id).?.unique_mods[0] != 0);
             try std.testing.expect(count >= 4 and count <= 7);
         } else {
             saw_champions = true;
@@ -19603,4 +19807,139 @@ test "Energy Shield uses cast rank and hard Telekinesis points before resistance
     try std.testing.expect(u.energy_shield != null);
     u.setLife(0);
     try std.testing.expect(u.energy_shield == null);
+}
+
+test "unique bonuses roll without replacement, transfer selectively and respect immunity order" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    try std.testing.expectEqualSlices(u8, &.{ 9, 23, 17, 6, 27 }, &online.waveMods);
+    const Mod = GameInstance.Mod;
+    var seen: [43]bool = @splat(false);
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |diff, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, diff);
+        defer gi.deinit();
+        var seed = sim.Seed.fromValue(135);
+        for (0..256) |_| {
+            const mods = gi.uniqueRoll(&seed, 9, true, 0);
+            for (mods, 0..) |id, i| {
+                try std.testing.expectEqual(i <= d, id != 0);
+                if (id == 0) continue;
+                try std.testing.expect(std.mem.indexOfScalar(u8, mods[0..i], id) == null);
+                if (d == 0) try std.testing.expect(id != Mod.resistant);
+                seen[id] = true;
+            }
+            const fixed = gi.uniqueRoll(&seed, 78, false, Mod.fire);
+            try std.testing.expectEqual(Mod.fire, fixed[0]);
+            for (fixed) |id| try std.testing.expect(id != Mod.lightning and id != Mod.fast);
+        }
+        var leader = testMonster(2, 1, 1, 500);
+        leader.pack_rank = .unique;
+        var minion = leader;
+        minion.pack_rank = .minion;
+        const mods = [3]u8{ Mod.strong, Mod.fast, Mod.fire };
+        for (0..2) |_| {
+            gi.applyUniqueMods(&leader, mods, 9);
+            gi.applyUniqueMods(&minion, mods, 9);
+        }
+        try std.testing.expectEqual(([_]i32{ 135, 112, 99 })[d], leader.get(.damagepercent));
+        try std.testing.expectEqual(([_]i32{ 67, 56, 49 })[d], minion.get(.damagepercent));
+        try std.testing.expectEqual(([_]i32{ 45, 37, 33 })[d], minion.get(.item_tohit_percent));
+        try std.testing.expectEqual(100, minion.get(.velocitypercent));
+        try std.testing.expectEqual(75, leader.get(.fireresist));
+        try std.testing.expectEqual(0, minion.get(.fireresist));
+        try std.testing.expectEqual(d != 0, minion.unique_mods[2] == Mod.fire);
+        var tough = testMonster(3, 1, 1, 500);
+        tough.pack_rank = .unique;
+        tough.set(.armorclass, 90);
+        for ([_]sim.Stat{ .coldresist, .fireresist, .lightresist, .damageresist }) |stat| tough.set(stat, 50);
+        gi.applyUniqueMods(&tough, .{ Mod.spectral, Mod.resistant, Mod.stone }, 9);
+        try std.testing.expectEqual(110, tough.get(.coldresist));
+        try std.testing.expectEqual(110, tough.get(.fireresist));
+        try std.testing.expectEqual(70, tough.get(.lightresist));
+        try std.testing.expectEqual(50, tough.get(.damageresist));
+        try std.testing.expectEqual(180, tough.get(.armorclass));
+    }
+    for ([_]u8{ 5, 6, 7, 8, 9, 17, 18, 25, 27, 28 }) |id| try std.testing.expect(seen[id]);
+}
+
+test "unique attacks apply mana burn, curse, and persistent projectile bonuses" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .hell);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .expansion = true };
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    var monster = testMonster(2, 5, 20, 2000);
+    monster.class_id = sim.skill.monClassByName(gpa, "trap-firebolt") orelse return error.MissingTrap;
+    monster.set(.level, 80);
+    monster.pack_rank = .unique;
+    monster.setLife(100);
+    try ls.units.put(gpa, 2, monster);
+    try ls.units.put(gpa, 1, testPlayer(1, 18, 20, 10000));
+    const player = ls.units.getPtr(1).?;
+    const source = ls.units.getPtr(2).?;
+    player.set(.maxmana, 1000);
+    player.set(.mana, 1000);
+    const Mod = GameInstance.Mod;
+    source.unique_mods = .{ Mod.mana, Mod.cursed, Mod.cold };
+    const dm = gi.mon_combat.?.lvlRow(80).?.dm[2];
+    const lo = @divTrunc(dm * 66, 100);
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, true));
+    const lost = 1000 - player.get(.mana);
+    try std.testing.expect(lost >= lo * 2 and lost <= dm * 2);
+    try std.testing.expectEqual(100 + lost, source.life());
+    try std.testing.expect(10000 - player.life() >= lo * 2 and 10000 - player.life() <= dm * 2);
+    try std.testing.expectEqual(gi.tick_count + 500, ls.chilled.get(1).?);
+    for (0..20) |_| gi.curseOnHit(&ls, player, gi.rollBonuses(source));
+    try std.testing.expectEqual(17, ls.curses.getPtr(1).?.activeLevel(66));
+    source.unique_mods = .{ Mod.lightning, Mod.fire, Mod.mana };
+    try std.testing.expect(gi.fireBasicShot(&ls, source, player));
+    const flight = &ls.missiles.items[0].flight.?;
+    flight.attack.?.max_damage = 0;
+    flight.elem_damage = 0;
+    flight.attack.?.critical = 0;
+    flight.check_accuracy = false;
+    const expected = flight.bonuses[0].amount + flight.bonuses[1].amount;
+    try std.testing.expect(expected >= lo * 2);
+    const burn = flight.bonuses[2].mana;
+    const life = player.life();
+    const mana = player.get(.mana);
+    _ = ls.units.remove(2);
+    for (0..20) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(life - expected, player.life());
+    try std.testing.expectEqual(mana - burn * 2, player.get(.mana));
+}
+
+test "monster velocity and strike rates change once per viewer and recover after chill" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{} };
+    defer c.known_states.deinit(gpa);
+    var m = testMonster(2, 1, 1, 100);
+    m.pack_rank = .unique;
+    gi.applyUniqueMods(&m, .{ GameInstance.Mod.fast, 0, 0 }, 9);
+    var bytes: [128]u8 = undefined;
+    var pw = sc.PacketWriter.init(&bytes);
+    gi.diffStates(&c, &ls, &pw, &m);
+    gi.diffStates(&c, &ls, &pw, &m);
+    try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0, 200, 0 }, pw.bytes());
+    try ls.chilled.put(gpa, 2, 1);
+    gi.diffStates(&c, &ls, &pw, &m);
+    try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0, 150, 0, 0x9f, 68, 2, 0, 0, 0, 50, 0 }, pw.bytes()[8..24]);
+    gi.tick_count = 1;
+    gi.diffStates(&c, &ls, &pw, &m);
+    try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0, 200, 0, 0x9f, 68, 2, 0, 0, 0, 100, 0 }, pw.bytes()[31..47]);
+    try std.testing.expectEqual(0xa9, pw.bytes()[47]);
 }

@@ -127,6 +127,7 @@ pub var gambleTierRates: [3][2]i32 = @splat(.{ 90, 33 });
 pub var gambleOdds: [3][3]u32 = @splat(.{ 50, 100, 10000 });
 pub var championDamage: [3]i32 = .{ 90, 75, 66 };
 pub var waveSizes: [5]u8 = @splat(0);
+pub var waveMods: [5]u8 = @splat(0);
 pub var beltSlots: [7]u8 = @splat(4);
 pub fn init(gpa: std.mem.Allocator) !void {
     var diffTbl = try data.open(gpa, "DifficultyLevels");
@@ -143,6 +144,7 @@ pub fn init(gpa: std.mem.Allocator) !void {
     for ([_][]const u8{ "Baal Subject 1", "Baal Subject 2", "Baal Subject 3", "Baal Subject 4", "Baal Subject 5" }, 0..) |name, i| {
         const row = uniques.findRow("Superunique", name) orelse continue;
         waveSizes[i] = uniques.getInt(u8, row, "MinGrp") orelse 0;
+        waveMods[i] = uniques.getInt(u8, row, "Mod1") orelse 0;
     }
     var belts = try data.open(gpa, "Belts");
     defer belts.deinit();

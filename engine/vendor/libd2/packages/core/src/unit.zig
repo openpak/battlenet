@@ -271,6 +271,7 @@ pub const Unit = struct {
     heal_blocked_until: u64 = 0,
     wound: ?struct { owner: u32, hand: u8, rate: i32, expires: u64, fraction: i32 = 0 } = null,
     pack_rank: PackRank = .ordinary,
+    unique_mods: [3]u8 = @splat(0),
     quest_unique: bool = false,
     /// Hostile resurrection preserves the original death's reward consumption.
     raised_by_monster: bool = false,
