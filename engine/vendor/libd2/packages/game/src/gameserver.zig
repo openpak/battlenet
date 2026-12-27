@@ -8407,6 +8407,17 @@ pub const GameInstance = struct {
         return book;
     }
 
+    fn monsterReach(self: *GameInstance, attacker: *const sim.Unit, target: *const sim.Unit) i32 {
+        const tables = if (self.mon_combat) |*t| t else return AI_CONFIG.melee_range;
+        const row = tables.combat(@intCast(attacker.class_id)) orelse return AI_CONFIG.melee_range;
+        // Pets add the target's size. Hostile monsters use their own.
+        const sized = if (attacker.isPet() and target.unit_type == .monster)
+            tables.combat(@intCast(target.class_id)) orelse row
+        else
+            row;
+        return row.melee_rng + (if (sized.size_x > 0) sized.size_x else 2);
+    }
+
     fn nextJab(self: *GameInstance, c: *Client, ls: *LevelState) void {
         const jab = c.jab orelse return;
         const merc = ls.units.getPtr(c.merc_guid) orelse {
@@ -8418,7 +8429,7 @@ pub const GameInstance = struct {
             return;
         };
         if (!merc.isAlive() or self.hireOwner(merc) != c or self.tick_count < merc.stunned_until or
-            self.tick_count < (ls.frozen.get(merc.unit_id) orelse 0) or !canStrike(ls, merc, target, AI_CONFIG.melee_range))
+            self.tick_count < (ls.frozen.get(merc.unit_id) orelse 0) or !canStrike(ls, merc, target, self.monsterReach(merc, target)))
         {
             c.jab = null;
             return;
@@ -8580,7 +8591,6 @@ pub const GameInstance = struct {
                 if (tables.combat(@intCast(m.class_id))) |row| {
                     const delay = row.ai_delay[@intCast(@backingInt(self.difficulty))];
                     if (delay > 0) pace.attack_interval = @intCast(delay);
-                    if (row.velocity > 0) pace.melee_range = 4;
                 }
             }
         }
@@ -8598,6 +8608,7 @@ pub const GameInstance = struct {
             visibleEnemy(ls, m, null, MONSTER_CAST_RANGE * MONSTER_CAST_RANGE)
         else
             monsterTarget(ls, m);
+        if (tgt) |t| pace.melee_range = self.monsterReach(m, t);
         const redirected = m.conversion != null or m.attacksBothSides() or (if (tgt) |t| t.attacksBothSides() and !is_pet else false);
 
         if (blind) {
@@ -8695,7 +8706,7 @@ pub const GameInstance = struct {
                     return;
                 }
                 if (!visible or (plan.approach and !close)) {
-                    _ = self.moveUnitToward(ls, m, guid, t.x, t.y, pace.monster_step, false);
+                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, pace.monster_step, false, pace.melee_range);
                     return;
                 }
                 if (!close) {
@@ -8863,7 +8874,7 @@ pub const GameInstance = struct {
         // target before committing to an attack or spending its cooldown.
         if (tgt) |t| {
             if (@abs(t.x - m.x) <= pace.melee_range and @abs(t.y - m.y) <= pace.melee_range and !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
-                _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
+                _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, pace.melee_range);
                 return;
             }
         }
@@ -8879,7 +8890,7 @@ pub const GameInstance = struct {
         }
         switch (sim.ai.decideMonster(m, tgt, config, self.tick_count, st)) {
             .idle => {},
-            .approach => |a| _ = self.moveUnitToward(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false),
+            .approach => |a| _ = self.advanceUnit(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false, pace.melee_range),
             .attack => if (tgt) |t| {
                 st.close_after_retreat = false;
                 if (hire) |c| {
@@ -8899,12 +8910,12 @@ pub const GameInstance = struct {
                 const speed = if (casting) m.get(.item_fastercastrate) else m.get(.item_fasterattackrate) + m.get(.attackrate) + chill;
                 if (hire != null) {
                     st.next_attack_tick = self.tick_count + self.hireInterval(ls, m, pace.attack_interval, launched and !shot);
-                } else if (speed != 0 and (!is_pet or chill != 0)) {
+                } else if (speed != 0) {
                     const scale: u64 = @intCast(std.math.clamp(100 + speed, 15, 1000));
                     st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + scale / 2) / scale);
                 }
                 if (!launched and config.melee_range > pace.melee_range) {
-                    _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
+                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, pace.melee_range);
                     return;
                 }
                 if (shot or !launched) self.emitMonsterAttack(ls, m, t, shot);
@@ -8995,7 +9006,10 @@ pub const GameInstance = struct {
         m.x = x;
         m.y = y;
         ls.settle(guid, m);
-        if (ls.ai.getPtr(guid)) |state| state.last_teleport = self.tick_count;
+        if (ls.ai.getPtr(guid)) |state| {
+            state.last_teleport = self.tick_count;
+            state.walk_rate = 0;
+        }
         ls.moved.put(self.gpa, guid, {}) catch {};
     }
 
@@ -9775,7 +9789,6 @@ pub const GameInstance = struct {
     }
 
     fn walkVelocity(self: *GameInstance, u: *const sim.Unit) i32 {
-        if (u.isPet()) return 0;
         const tables = if (self.mon_combat) |*t| t else return 0;
         const row = tables.combat(@intCast(u.class_id)) orelse return 0;
         return row.velocity;
@@ -9789,9 +9802,9 @@ pub const GameInstance = struct {
             if (ls.ai.getPtr(guid)) |state| {
                 // At 25 Hz a diagonal subtile costs one yard, an axial
                 // subtile about 0.707 yards. Sum movement modifiers before capping.
-                const dist: u64 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
-                const rate: u64 = @as(u64, @intCast(velocity)) * @as(u64, @intCast(std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300)));
-                state.walk_until = self.tick_count + @max(1, (dist + rate / 2) / rate);
+                const dist: i32 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
+                const rate = velocity * std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+                state.scheduleStep(self.tick_count, dist, rate);
             }
         }
         ls.moved.put(self.gpa, guid, {}) catch {};
@@ -17462,7 +17475,7 @@ test "weapon combat zombie must finish walking before melee and respects difficu
     try gi.ensureMonCombat();
     var ls = testLevelState();
     defer ls.deinit(gpa);
-    try ls.units.put(gpa, 1, testPlayer(1, 9, 11, 100));
+    try ls.units.put(gpa, 1, testPlayer(1, 7, 11, 100));
     var m = testMonster(2, 5, 10, 100);
     m.class_id = 5;
     try ls.units.put(gpa, 2, m);
@@ -17493,7 +17506,7 @@ test "weapon combat zombie must finish walking before melee and respects difficu
     // Hell zombie1 has -25 chill effectiveness. A one-yard/s walker
     // needs round(1768 / 75) frames for an axial step.
     try std.testing.expectEqual(95, st.walk_until);
-    ls.units.getPtr(1).?.x = 10;
+    ls.units.getPtr(1).?.x = 9;
     gi.tick_count = 95;
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expectEqual(112, st.next_attack_tick);
@@ -20017,7 +20030,7 @@ test "Fallen and wounded monsters retreat at melee range or fight when cornered"
                 lv.cells[21 * 40 + x] = pf.Colbit.wall;
             };
             if (walls == 3) try ls.units.put(gpa, 4, testMonster(4, 19, 20, 100));
-            try ls.units.put(gpa, 1, testPlayer(1, 24, 20, 100));
+            try ls.units.put(gpa, 1, testPlayer(1, 22, 20, 100));
             var m = testMonster(2, 20, 20, 100);
             m.class_id = @intCast(cls);
             if (script == .coward) m.setLife(10);
@@ -20362,7 +20375,7 @@ test "Fallen Shaman retreats up close and approaches outside bolt range" {
     try gi.ensureMonCombat();
     const reach = gi.aip(58, 5);
     try std.testing.expectEqual(15, reach);
-    for ([_]i32{ 3, reach }) |distance| {
+    for ([_]i32{ 2, reach }) |distance| {
         var lv = try bareLevel(gpa, 48, 48);
         defer lv.deinit();
         var ls = testLevelState();
@@ -20376,7 +20389,7 @@ test "Fallen Shaman retreats up close and approaches outside bolt range" {
         ls.syncOccupancy(gpa);
         gi.aiThinkMonster(&ls, 2);
         const x = ls.units.getPtr(2).?.x;
-        try std.testing.expect(if (distance == 3) x < 20 else x > 20);
+        try std.testing.expect(if (distance == 2) x < 20 else x > 20);
         try std.testing.expectEqual(0, ls.missiles.items.len);
     }
 }
@@ -22343,4 +22356,108 @@ test "blast rings use ordinary life and only fire reaches the outer edge" {
     try std.testing.expect(full >= @divTrunc(base * 70, 100) and full <= @divTrunc(base * 120, 100));
     try std.testing.expectEqual(@divTrunc(full, 2), 100000 - ls.units.getPtr(4).?.life());
     try std.testing.expectEqual(100000, ls.units.getPtr(5).?.life());
+}
+
+test "companion walks honor class speed, Revive and idle periods" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 60, 10, 100));
+    var pet = testMonster(2, 10, 10, 100);
+    pet.owner_id = 1;
+    pet.class_id = sim.skill.monClassByName(gpa, "roguehire").?;
+    try ls.units.put(gpa, 2, pet);
+    try ls.ai.put(gpa, 2, .{});
+    const follower = ls.units.getPtr(2).?;
+    const state = ls.ai.getPtr(2).?;
+    for (0..11) |i| {
+        gi.tick_count = state.walk_until;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(@as(i32, @intCast(11 + i)), follower.x);
+        gi.tick_count = state.walk_until - 1;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(@as(i32, @intCast(11 + i)), follower.x);
+    }
+    // Eleven axial steps take round(11 * 1768 / 700) frames.
+    try std.testing.expectEqual(28, state.walk_until);
+    gi.tick_count = 500;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(503, state.walk_until);
+    follower.class_id = 19;
+    follower.set(.velocitypercent, 50);
+    gi.tick_count = 503;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(505, state.walk_until);
+    try std.testing.expectEqual(23, follower.x);
+}
+
+test "continuous monster walks preserve diagonal and axial timing across a chase" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.ai.put(gpa, 2, .{});
+    const state = ls.ai.getPtr(2).?;
+    var mob = testMonster(2, 0, 0, 100);
+    for (0..20) |i| {
+        const y = mob.y;
+        mob.x += 1;
+        if (i % 2 == 0) mob.y += 1;
+        gi.recordStep(&ls, &mob, 2, mob.x - 1, y, 5);
+        gi.tick_count = state.walk_until;
+    }
+    try std.testing.expectEqual(85, state.walk_until);
+    mob.set(.velocitypercent, 200);
+    for (0..10) |_| {
+        mob.x += 1;
+        gi.recordStep(&ls, &mob, 2, mob.x - 1, mob.y, 13);
+        try std.testing.expectEqual(gi.tick_count + 1, state.walk_until);
+        gi.tick_count += 1;
+    }
+}
+
+test "monster melee reach drives pursuit and pet reach uses target size" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    try ls.units.put(gpa, 1, testPlayer(1, 20, 20, 999));
+    var monster = testMonster(2, 16, 20, 100);
+    monster.class_id = 5;
+    monster.collision = gi.world.?.monCollision(5, false);
+    try ls.units.put(gpa, 2, monster);
+    try ls.ai.put(gpa, 2, .{});
+    ls.syncOccupancy(gpa);
+    const mob = ls.units.getPtr(2).?;
+    const state = ls.ai.getPtr(2).?;
+    try std.testing.expectEqual(2, gi.monsterReach(mob, ls.units.getPtr(1).?));
+    for (17..19) |x| {
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(@as(i32, @intCast(x)), mob.x);
+        try std.testing.expectEqual(0, state.next_attack_tick);
+        gi.tick_count = state.walk_until;
+    }
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(state.next_attack_tick > gi.tick_count);
+    var pet = testMonster(3, 10, 20, 100);
+    pet.owner_id = 1;
+    pet.class_id = sim.skill.monClassByName(gpa, "act2hire").?;
+    try std.testing.expectEqual(4, gi.monsterReach(&pet, mob));
+    mob.class_id = sim.skill.monClassByName(gpa, "bighead1").?;
+    try std.testing.expectEqual(5, gi.monsterReach(&pet, mob));
+    pet.class_id = sim.skill.monClassByName(gpa, "necroskeleton").?;
+    try std.testing.expectEqual(3, gi.monsterReach(&pet, mob));
+    try std.testing.expectEqual(3, gi.monsterReach(mob, &pet));
 }

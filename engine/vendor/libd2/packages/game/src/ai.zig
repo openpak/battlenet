@@ -34,8 +34,22 @@ pub const MonsterAI = struct {
     spawned: i32 = 0,
     close_after_retreat: bool = false,
     walk_until: u64 = 0,
+    walk_rate: i32 = 0,
+    walk_remainder: i32 = 0,
+
     last_teleport: ?u64 = null,
     next_escape_check: u64 = 0,
+
+    /// Keep sub-frame rounding error only while walking continuously at
+    /// the same speed. Never accumulate credit while idle or above 25 cells/s.
+    pub fn scheduleStep(self: *MonsterAI, now: u64, distance: i32, rate: i32) void {
+        const carry = if (self.walk_until == now and self.walk_rate == rate) self.walk_remainder else 0;
+        const cost = @max(rate, distance) + carry;
+        const frames = @divTrunc(cost + @divTrunc(rate, 2), rate);
+        self.walk_until = now + @as(u64, @intCast(frames));
+        self.walk_rate = rate;
+        self.walk_remainder = cost - frames * rate;
+    }
 };
 
 /// What the host should do with this monster this tick.

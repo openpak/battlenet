@@ -907,6 +907,26 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Monster pursuit and companion movement in v0.18.123
+
+Mobile summons and mercenaries use MonStats.Velocity, including chill
+and movement bonuses. A walk advances one path cell at most. Preserve
+fractional timing between consecutive steps at the same speed. Idle
+frames, teleportation and speed changes clear the rounding error. For
+example, eleven axial Rogue steps at velocity 7 take 28 frames. A
+mixed ten-axial and ten-diagonal walk at velocity 5 takes 85 frames.
+The one-cell-per-tick limit still applies at high speeds.
+
+The [melee range rules](https://theamazonbasin.com/wiki/index.php/Melee)
+use MonStatsEx to look up MonStats2.MeleeRng and SizeX. Hostile units
+add their own size to MeleeRng. Companions add their target's size.
+The same reach now controls pursuit, blind awareness, the melee
+decision and a mercenary's follow-up Jab. A zombie closes from four
+subtiles to two before swinging. Ranged skills retain their own range.
+The server still uses a circular distance check. Exact diagonal
+boundaries, walk versus run selection and animation hit frames remain
+unverified. Player weapon reach is separate.
+
 ### Corpse skills and blast damage in v0.18.122
 
 Raise Skeleton, Raise Skeletal Mage, Corpse Explosion, Poison Explosion,
@@ -1881,7 +1901,7 @@ the estimate uses one yard for a diagonal and 0.707 for an axial step,
 following the [walk distance convention](https://www.theamazonbasin.com/wiki/index.php/Walk/run_speed).
 Chill now uses the class and difficulty modifier described in v0.18.104.
 Idle time cannot accumulate into a burst.
-Melee reach uses the four-subtile stopping distance. Round the distance
+Before v0.18.123, melee reach used a four-subtile stopping distance. Round the distance
 up when projecting a stop point so a monster at offset (4,1) keeps
 approaching. Pets retain their separate follow behavior.
 
@@ -2654,7 +2674,7 @@ and the velocity and chill delay through the same path as a chase.
 A cornered Fallen or wounded monster can reach the normal attack
 decision. A feared monster remains subject to its control effect.
 
-The regression uses real MonStats rows at four subtiles on an open map,
+The regression uses real MonStats rows at two subtiles on an open map,
 against a wall, in a dead end and with another monster blocking the exit.
 TestTerrorRetreat checks 24 Stony Field layouts. On 21 ordinary targets
 the first three 0x67 walks after state 56 must each increase distance

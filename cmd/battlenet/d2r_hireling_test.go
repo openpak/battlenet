@@ -363,3 +363,45 @@ func TestHirelingPartyPrayer(t *testing.T) {
 	engineParty(555, 3, 1)
 	check(2)
 }
+
+func TestHirelingWalk(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Captain", Class: 3, Level: 60, StarterReceived: true})
+	merc := &d2rMerc{Kind: 271, Level: 60, HireID: 3411, NameID: 3411, Seed: 123, Alive: true}
+	if !engineLoadState(555, 1, nil, merc) {
+		t.Fatal("load")
+	}
+	var id uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		switch b[0] {
+		case 0x81:
+			id = binary.LittleEndian.Uint32(b[8:])
+		case 0xac:
+			if binary.LittleEndian.Uint16(b[5:]) == merc.Kind {
+				x = binary.LittleEndian.Uint16(b[7:])
+				y = binary.LittleEndian.Uint16(b[9:])
+			}
+		}
+	}
+	if id == 0 || x == 0 || y == 0 {
+		t.Fatalf("missing Rogue assignment %d at %d,%d", id, x, y)
+	}
+	engineClientPos(555, 1, x+18, y)
+	last, walks := -10, 0
+	for tick := 0; tick < 45; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x67 || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			checkBloodMoorWalk(t, b)
+			if tick-last < 2 {
+				t.Fatalf("Rogue walked on consecutive frames %d and %d", last, tick)
+			}
+			last = tick
+			walks++
+		}
+	}
+	if walks < 3 {
+		t.Fatalf("only %d Rogue steps", walks)
+	}
+}
