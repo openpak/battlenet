@@ -70,6 +70,8 @@ pub const MissileData = struct {
     srv_do_func: i32 = 0,
     hit_func: i32 = 0,
     hit_param1: i32 = 0,
+    damage_param1: i32 = 0,
+    damage_param2: i32 = 0,
     param1: i32 = 0,
     param2: i32 = 0,
     param3: i32 = 0,
@@ -104,6 +106,8 @@ pub const Missiles = struct {
             .id = @intCast(t.getInt(i32, row, "Id") orelse 0),
             .no_multishot = (t.getInt(i32, row, "NoMultiShot") orelse 0) != 0,
             .to_hit = (t.getInt(i32, row, "ToHit") orelse 0) != 0,
+            .damage_param1 = t.getInt(i32, row, "dParam1") orelse 0,
+            .damage_param2 = t.getInt(i32, row, "dParam2") orelse 0,
             .elem_len_per_level = t.getInt(i32, row, "ELevLen1") orelse 0,
             .activate = t.getInt(i32, row, "Activate") orelse 0,
             .elem_len = t.getInt(i32, row, "ELen") orelse 0,
@@ -237,6 +241,62 @@ pub const MonsterBonus = struct {
     curse_rank: i32 = 0,
 };
 
+// A hammer follows the same 77 distinct waypoints at every rank. Build
+// the offset path once, starting at the center of the casting cell.
+const HammerPath = struct {
+    const Point = struct { x: i32 = 0, y: i32 = 0 };
+    const points = blk: {
+        @setEvalBranchQuota(10000);
+        var path: [78]Point = @splat(.{});
+        var n = 1;
+        var sample = 1;
+        while (n < path.len) : (sample += 1) {
+            const angle = @as(f64, @floatFromInt(sample % 32)) * std.math.pi / 16.0;
+            const radius: f32 = @floatFromInt(sample * 9600);
+            const next = Point{
+                .x = (32768 + @as(i32, @intFromFloat(radius * @as(f32, @floatCast(@cos(angle)))))) >> 16,
+                .y = (32768 + @as(i32, @intFromFloat(radius * @as(f32, @floatCast(@sin(angle)))))) >> 16,
+            };
+            if (next.x == path[n - 1].x and next.y == path[n - 1].y) continue;
+            path[n] = next;
+            n += 1;
+        }
+        break :blk path;
+    };
+
+    // Subdivide long outer segments so intermediate cells are visited
+    // as the hammer reaches them, even on a frame ending between turns.
+    const Step = struct { dx: i32, dy: i32, cost: i32 };
+    const steps = blk: {
+        @setEvalBranchQuota(10000);
+        var path: [points.len * 4]Step = undefined;
+        var n = 0;
+        for (points[1..], points[0 .. points.len - 1]) |b, a| {
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const count: i32 = @intCast(@max(@abs(dx), @abs(dy)));
+            const length = @sqrt(@as(f64, @floatFromInt(dx * dx + dy * dy)));
+            const cost: i32 = @intFromFloat(@round(length * 65536 / @as(f64, @floatFromInt(count))));
+            var prev = a;
+            var i: i32 = 1;
+            while (i <= count) : (i += 1) {
+                const x = a.x + @divTrunc(dx * i + @divTrunc(count, 2) * std.math.sign(dx), count);
+                const y = a.y + @divTrunc(dy * i + @divTrunc(count, 2) * std.math.sign(dy), count);
+                path[n] = .{ .dx = x - prev.x, .dy = y - prev.y, .cost = cost };
+                prev = .{ .x = x, .y = y };
+                n += 1;
+            }
+        }
+        break :blk path[0..n].*;
+    };
+
+    index: u8 = 0,
+    speed: i32,
+    distance: i32 = 0,
+    undead: i32,
+    demon: i32,
+};
+
 /// Fixed-point movement for basic ranged attacks. Keep the fractional
 /// part across ticks so slow quills and diagonal shots stay on course.
 /// Monster attacks retain their launch stats even when the shooter dies.
@@ -250,6 +310,7 @@ pub const WeaponFlight = struct {
     // outlive the shooter. Only the emitted shards collide during travel.
     pattern: union(enum) {
         ordinary,
+        hammer: HammerPath,
         orb: struct { child: u16, interval: i32, rotate: i32, burst_step: i32, age: i32 = 0 },
         storm: struct { child: u16, interval: i32, radius: i32, age: i32 = 0 },
         shard,
@@ -412,16 +473,43 @@ pub const Missile = struct {
         return cells;
     }
 
+    fn advanceHammer(self: *Missile, ctx: anytype, path: *HammerPath) bool {
+        // Accumulate travel in 16.16 subtiles. Carry unused distance
+        // through a turn instead of skipping a waypoint at high speed.
+        path.distance += path.speed;
+        path.speed = @min(self.max_vel * 4096, path.speed + self.accel);
+        while (path.index < HammerPath.steps.len) {
+            const next = HammerPath.steps[path.index];
+            if (path.distance < next.cost) break;
+            path.distance -= next.cost;
+            path.index += 1;
+            if (!self.traceFlight(ctx, next.dx, next.dy, false)) return false;
+        }
+        self.range_left -= 1;
+        return path.index < HammerPath.steps.len and !self.expired();
+    }
+
     // Model 16 velocity units per subtile. Sample every crossed cell,
     // stopping at the first obstruction or unit in travel order.
     fn advanceFlight(self: *Missile, ctx: anytype) bool {
         const f = &self.flight.?;
+        if (f.pattern == .hammer) return self.advanceHammer(ctx, &f.pattern.hammer);
         if (@hasDecl(@TypeOf(ctx), "emit") and f.pattern != .ordinary) ctx.emit(self);
         const inactive = f.inactive_frames > 0;
         if (inactive) f.inactive_frames -= 1;
         const diagonal = (self.vx != 0 or self.residual_x != 0) and (self.vy != 0 or self.residual_y != 0);
         const dx = flightStep(&f.frac_x, self.vx, self.residual_x, diagonal);
         const dy = flightStep(&f.frac_y, self.vy, self.residual_y, diagonal);
+        if (!self.traceFlight(ctx, dx, dy, inactive)) return false;
+        self.range_left -= 1;
+        if (@hasDecl(@TypeOf(ctx), "burst")) {
+            if (self.expired()) ctx.burst(self);
+        }
+        return !self.expired();
+    }
+
+    fn traceFlight(self: *Missile, ctx: anytype, dx: i32, dy: i32, inactive: bool) bool {
+        const f = &self.flight.?;
         const steps: i32 = @intCast(@max(@abs(dx), @abs(dy)));
         const sx = self.x;
         const sy = self.y;
@@ -459,11 +547,7 @@ pub const Missile = struct {
                 self.pierce = false;
             }
         }
-        self.range_left -= 1;
-        if (@hasDecl(@TypeOf(ctx), "burst")) {
-            if (self.expired()) ctx.burst(self);
-        }
-        return !self.expired();
+        return true;
     }
 
     /// Advance one tick: ramp speed (Accel toward MaxVel), translate by velocity, spend the budget.
@@ -540,8 +624,13 @@ pub fn find(missiles: []Missile, guid: u32) ?*Missile {
 pub const MissileHit = struct { element: spell.Element, applied: i32, e_len: i32 };
 
 pub fn elementalHitVs(m: *const Missile, victim: *Unit, seed: *Seed) ?MissileHit {
+    return elementalHitWithBonus(m, victim, seed, 0);
+}
+
+pub fn elementalHitWithBonus(m: *const Missile, victim: *Unit, seed: *Seed, bonus: i32) ?MissileHit {
     const cast = m.elem_cast orelse return null;
-    const raw = combat.redirectWhole(victim, cast.roll(seed), cast.dmg.etype);
+    const rolled = cast.roll(seed);
+    const raw = combat.redirectWhole(victim, if (bonus == 0) rolled else combat.applyPercent(rolled, 100 + bonus, 100), cast.dmg.etype);
     const target_resist = spell.ResistProfile.fromUnit(victim, cast.dmg.etype).percent;
     const applied = spell.applyResist(raw, target_resist - cast.pierce_percent);
     return .{ .element = cast.dmg.etype, .applied = applied, .e_len = cast.e_len };
@@ -831,7 +920,7 @@ test "HitSubMissile: a missile spawns its child missiles at the impact point" {
 test "missile delivery fields (MaxVel/Accel/Pierce) load + the speed ramp works" {
     var m = try Missiles.load(testing.allocator);
     defer m.deinit();
-    // Blessed Hammer accelerates: Vel=18, MaxVel=30, Accel=250 (clamped to MaxVel in one tick).
+    // The spiral consumes these raw values separately from linear step().
     const bh = m.byName("blessedhammer").?;
     try testing.expectEqual(@as(i32, 18), bh.vel);
     try testing.expectEqual(@as(i32, 30), bh.max_vel);
@@ -991,4 +1080,21 @@ test "aimed flight reaches stationary targets across all octants and respects co
     m.reaim(victim.x, victim.y);
     while (m.advanceFlight(trace)) {}
     try testing.expect(hit);
+}
+
+test "Blessed Hammer waypoint order matches the centered 1.0.35.0 path" {
+    var checksum: i32 = 0;
+    for (HammerPath.points[1..], 1..) |point, i| {
+        checksum += @as(i32, @intCast(i)) * (31 * point.x + point.y);
+    }
+    try testing.expectEqual(-35014, checksum);
+    var x: i32 = 0;
+    var y: i32 = 0;
+    for (HammerPath.steps) |step| {
+        try testing.expect(@max(@abs(step.dx), @abs(step.dy)) == 1);
+        x += step.dx;
+        y += step.dy;
+    }
+    try testing.expectEqual(13, x);
+    try testing.expectEqual(-5, y);
 }

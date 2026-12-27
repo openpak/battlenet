@@ -139,11 +139,11 @@ pub fn resolve(
         buf[0] = .{ .teleport = .{ .x = target_x, .y = target_y, .guid = target_guid } };
         return buf[0..1];
     }
-    // Missile spawns: Blessed Hammer's spiral grid + the bow/bolt fans (Multiple Shot/Charged Bolt/
+    // Missile spawns: Blessed Hammer's spiral + the bow/bolt fans (Multiple Shot/Charged Bolt/
     // Guided Arrow). resolve() picks count/homing/pattern; applyEffect builds + spawns via the missiles.
     if (sd.doFunc() == .blessed_hammer) {
         const lvl = book.get(skill_id);
-        buf[0] = .{ .spawn_missiles = .{ .skill_id = skill_id, .level = lvl, .x = caster_x, .y = caster_y, .tx = target_x, .ty = target_y, .count = 0, .homing = false, .kind = .spiral } };
+        buf[0] = .{ .spawn_missiles = .{ .skill_id = skill_id, .level = lvl, .x = caster_x, .y = caster_y, .tx = target_x, .ty = target_y, .count = 1, .homing = false, .kind = .spiral } };
         return buf[0..1];
     }
     if (sd.doFunc() == .multi_shot or sd.doFunc() == .charged_bolt or sd.doFunc() == .guided_arrow_launch) {

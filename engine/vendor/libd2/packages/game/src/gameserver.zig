@@ -4179,13 +4179,19 @@ pub const GameInstance = struct {
                 const cst = sim.skill.castElemental(sk, book, sm.skill_id, sm.level, &syn);
                 switch (sm.kind) {
                     .spiral => {
-                        var hammers: [128]sim.Missile = undefined;
-                        const n = sim.skill.castBlessedHammer(sk, md, c.player_guid, sm.skill_id, sm.x, sm.y, sm.level, cst, &hammers);
-                        for (hammers[0..n]) |m| {
-                            var mm = m;
-                            mm.guid = self.allocGuid();
-                            ls.missiles.append(self.gpa, mm) catch {};
+                        self.ensureMonCombat() catch return;
+                        var cast = cst;
+                        const rank = c.buffs.activeLevel(113);
+                        if (rank > 0) {
+                            const damage = sk.evalCalc(book, 0, 113, rank, "aurastatcalc1");
+                            cast.mastery_percent += @divTrunc(damage * sk.param(sm.skill_id, 1), 8);
                         }
+                        var hammer = sim.skill.castBlessedHammer(sk, md, c.player_guid, sm.skill_id, sm.x, sm.y, cast) orelse return;
+                        hammer.guid = self.allocGuid();
+                        hammer.wave_id = hammer.guid;
+                        ls.missiles.ensureUnusedCapacity(self.gpa, 1) catch return;
+                        ls.waves.append(self.gpa, .{ .id = hammer.wave_id, .remaining = hammer.range_left }) catch return;
+                        ls.missiles.appendAssumeCapacity(hammer);
                     },
                     .spread => {
                         const shooter = ls.units.getPtr(c.player_guid) orelse return;
@@ -6125,16 +6131,16 @@ pub const GameInstance = struct {
             }
         }
 
-        // Blessed Hammer (srvdofunc 73): a magic hammer spiralling out from the paladin — modeled as a
-        // magic AoE around the caster dealing the skill's staged magic damage (EType=mag, EMin=12) to
-        // hostile monsters within reach. The exact spiral path is bespoke geometry; the magic damage +
-        // reach resolve here (reach = the documented GROUND_EFFECT_RADIUS).
         // Blessed Hammer: resolve() emits a spawn_missiles(.spiral) intent.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 if (sdd.doFunc() == .blessed_hammer and self.missile_data != null) {
                     var ebuf: [4]sim.effect.Effect = undefined;
-                    for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
+                    var book = c.skillBook(sk);
+                    // Standalone clients use a cold build without a character
+                    // skill sheet. Online clients passed the learned-rank gate.
+                    if (c.learned == null and book.get(skill_id) == 0) book.set(skill_id, 1);
+                    for (sim.skill.resolve(sk, book, skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
                     return;
                 }
             }
@@ -6809,7 +6815,15 @@ pub const GameInstance = struct {
             // A POISON missile (Poison Nova's ring, poison bolts) does NOT deal its damage instantly:
             // it registers a damage-over-time spread across the skill's ELen, refreshing rather than
             // stacking, ticked off by tickPoison. Every other element applies instantly on hit.
-            if (sim.missile.elementalHitVs(m, victim, &self.gi.combat_seed)) |h| {
+            var bonus: i32 = 0;
+            if (m.flight != null and m.flight.?.pattern == .hammer and victim.unit_type == .monster) {
+                const hammer = m.flight.?.pattern.hammer;
+                if (self.gi.mon_combat.?.combat(@intCast(victim.class_id))) |row| {
+                    if (row.lesser_undead or row.greater_undead) bonus = hammer.undead;
+                    if (row.demon) bonus = hammer.demon;
+                }
+            }
+            if (sim.missile.elementalHitWithBonus(m, victim, &self.gi.combat_seed, bonus)) |h| {
                 if (h.element == .poison and h.e_len > 1) {
                     self.ls.poisonSink(self.gi.gpa).apply(victim, m.credit(), h.applied, h.e_len, false);
                 } else if (h.applied > 0) {
@@ -22777,4 +22791,104 @@ test "indirect kill credit keeps a Desert Guard distinct from an ordinary summon
         try std.testing.expect(gi.castMonsterSkill(&ls, caster, &enemy, 56, 5, book));
         for (ls.missiles.items[first..]) |shot| try std.testing.expectEqual(if (caster == &guard) @as(u32, 2) else 1, shot.credit());
     }
+}
+
+test "Blessed Hammer casts one spiral, hits once per enemy and stops at cover" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    for ([_]i16{ 1, 20 }) |rank| {
+        var lv = try bareLevel(gpa, 80, 80);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        ls.level_id = 2;
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+        try ls.units.put(gpa, 1, testPlayer(1, 40, 40, 500));
+        const wall = rank == 20;
+        if (wall) lv.cells[41 * 80 + 40] = pf.Colbit.wall;
+        for ([_]u16{ 15, 0, 10, 15, 15 }, 2..) |class, id| {
+            const pos = if (id == 5) [2]i32{ 41, 36 } else [2]i32{ 40, 41 };
+            var u = testMonster(@intCast(id), pos[0], pos[1], 5000);
+            u.class_id = class;
+            if (id == 6) u.set(.magicresist, 100);
+            try ls.units.put(gpa, @intCast(id), u);
+        }
+        const player = ls.units.getPtr(1).?;
+        player.set(.mana, 500);
+        gi.castSkill(&c, &ls, 112, .{});
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expectEqual(500, player.get(.mana));
+        c.learned.?.set(112, rank);
+        gi.castSkill(&c, &ls, 112, .{ .x = 50, .y = 40 });
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        try std.testing.expectEqual(92, ls.missiles.items[0].id);
+        try std.testing.expectEqual(5000, ls.units.getPtr(2).?.life());
+        player.x += 20;
+        gi.stepMissiles(&ls);
+        if (wall) {
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+            try std.testing.expectEqual(5000, ls.units.getPtr(2).?.life());
+            continue;
+        }
+        try std.testing.expectEqual(40, ls.missiles.items[0].x);
+        try std.testing.expectEqual(41, ls.missiles.items[0].y);
+        try std.testing.expectEqual(5000, ls.units.getPtr(5).?.life());
+        for (0..120) |_| gi.stepMissiles(&ls);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expectEqual(0, ls.waves.items.len);
+        for (2..6) |id| {
+            const u = ls.units.getPtr(@intCast(id)).?;
+            const loss = 5000 - u.life();
+            if (id == 3 or id == 4) {
+                try std.testing.expect(loss >= 18 and loss <= 24);
+            } else try std.testing.expect(loss >= 12 and loss <= 16);
+            try std.testing.expectEqual(1, u.last_attacker);
+        }
+        try std.testing.expectEqual(5000, ls.units.getPtr(6).?.life());
+    }
+}
+
+test "Blessed Hammer snapshots Concentration and hard point synergies per cast" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 40, 40, 500));
+    var enemy = testMonster(2, 40, 41, 500);
+    enemy.class_id = 15;
+    try ls.units.put(gpa, 2, enemy);
+    const player = ls.units.getPtr(1).?;
+    player.set(.mana, 500);
+    c.learned.?.set(112, 1);
+    c.learned.?.setByName(&gi.skills.?, "Vigor", 2);
+    c.learned.?.setByName(&gi.skills.?, "Blessed Aim", 1);
+    c.learned.?.equipment[115] = 4;
+    c.buffs.refreshAura(player, &gi.skills.?, &gi.buff_ctx.?.isc, 113, 1, false);
+    gi.castSkill(&c, &ls, 112, .{});
+    c.buffs.remove(player, 113);
+    gi.tick_count = c.next_cast[112];
+    gi.castSkill(&c, &ls, 112, .{});
+    try std.testing.expectEqual(2, ls.missiles.items.len);
+    const first = ls.missiles.items[0].elem_cast.?.damage();
+    const second = ls.missiles.items[1].elem_cast.?.damage();
+    try std.testing.expectEqual(22, first.min);
+    try std.testing.expectEqual(28, first.max);
+    try std.testing.expectEqual(17, second.min);
+    try std.testing.expectEqual(22, second.max);
+    gi.stepMissiles(&ls);
+    const loss = 500 - ls.units.getPtr(2).?.life();
+    try std.testing.expect(loss >= 39 and loss <= 50);
 }

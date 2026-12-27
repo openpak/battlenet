@@ -2722,6 +2722,38 @@ The console panel transitions still need a client trace.
   Exact roll order and retail prices remain unverified. See also
   [vendor discounts](https://theamazonbasin.com/wiki/index.php/Reduces_All_Vendor_Prices).
 
+### Blessed Hammer in v0.18.132
+
+Skill 112 emits one projectile (Missiles 92) at every rank. Each cast
+owns a hit set, so stacked enemies can take damage from the same
+hammer, each at most once. Movement after launch does not recenter
+the spiral. The server checks walls before contact and retires the
+hammer at the end of its path or its frame limit. The internal 0x51
+count is a simulation check only. The Switch gateway still filters
+missile units out of object assignments.
+
+Switch main 7e0f7c70e61b at 0x59fbe8 (09b08452) and 0x59fbf0
+(08128052) initializes the radius increment and phase. At 0x59fc28
+(08410011 ad01090b 1f340171) the loop increments phase and radius
+and compares the output count to 77. The mask at 0x59fc3c (10111c12)
+and quarter-turn subtraction at 0x59fc48 (11010251) select paired
+directions. The duplicate-cell checks at 0x59fc68 (5f424e6b) and
+0x59fc74 (21020f4a 3f404071) skip repeated points. The resulting
+path is consistent with Blessed Hammer. For a centered origin it
+starts at offset (0,1) and ends at (13,-5). The time between points
+is an estimate using Vel and MaxVel in sixteenths of a subtile per
+frame and Accel in 16.16 units. Exact impact frames and Switch
+playback remain unverified.
+
+Vigor and Blessed Aim use learned ranks. The active Concentration
+bonus uses Skills Param1 in eighths of the aura damage percentage.
+Missiles dParam1 and dParam2 increase magic damage against undead
+and demons before resistance. See the Basin references for
+[Blessed Hammer](https://www.theamazonbasin.com/wiki/index.php/Blessed_Hammer)
+and [Concentration](https://www.theamazonbasin.com/wiki/index.php/Concentration).
+TestBlessedHammer covers ground and unit commands, mana, kill credit
+and a single emitted hammer at rank 20.
+
 ### Paladin shield skills in v0.18.97
 
 Smite (97) and Holy Shield (117) require an intact shield in the active

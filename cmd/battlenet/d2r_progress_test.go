@@ -2657,3 +2657,43 @@ func TestMovingTargetReach(t *testing.T) {
 	}
 	t.Fatal("Fallen never approached")
 }
+
+func TestBlessedHammer(t *testing.T) {
+	for _, aim := range []string{"ground", "enemy"} {
+		t.Run(aim, func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Spiral", Class: 3, Level: 45, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{112: 20}}, 3)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			rat := encounterTarget{63, 5029, 4718}
+			var target uint32
+			for _, b := range collectGamePackets(t) {
+				if rat.matches(b) {
+					target = binary.LittleEndian.Uint32(b[1:])
+					break
+				}
+			}
+			if target == 0 {
+				t.Fatal("missing quill rat")
+			}
+			engineClientPos(555, 1, 5029, 4716)
+			engineClientCmd(555, 1, []byte{0x3c, 112, 0, 0, 0, 255, 255, 255, 255})
+			cmd := goldRequest(0x0d, 1, target)
+			if aim == "ground" {
+				cmd = goldRequest(0x0c, 5034|4716<<16, 0)
+			}
+			engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
+			count := 0
+			for frame := 0; frame < 12; frame++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x51 && b[1] == 3 && binary.LittleEndian.Uint16(b[6:]) == 92 {
+						count++
+					}
+				}
+			}
+			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || count != 1 || s.Mana >= 500 || s.XP == 0 {
+				t.Fatalf("cast snapshot %v, hammers %d, mana %d, XP %d", ok, count, s.Mana, s.XP)
+			}
+		})
+	}
+}
