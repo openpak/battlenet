@@ -217,7 +217,10 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 		writes[group].data.Items = append(writes[group].data.Items, it)
 	}
 	if !commitCharacterState(p.subject, p.charID, snap, progress, &private, merc, p.world.difficulty, quests, writes) {
-		p.pending = &pendingInventory{snap: snap, items: private, merc: merc, progress: progress, difficulty: p.world.difficulty, quests: quests, writes: writes, stash: p.stash}
+		p.pending = &pendingInventory{
+			Snap: snap, Items: private, Merc: merc, Progress: progress,
+			Difficulty: p.world.difficulty, Quests: quests, writes: writes, stash: p.stash,
+		}
 		return false
 	}
 	p.pending = nil

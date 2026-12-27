@@ -2020,6 +2020,36 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Restart recovery in v0.18.85
+
+A failed final inventory checkpoint now writes a private recovery file
+beside the character store, including when PostgreSQL is the primary store.
+Keep the directory writable on persistent storage. The default directory
+is `/var/lib/battlenet/characters.json.pending`. The gateway writes a
+0600 temporary file, syncs it, renames it to `<character ID>.json` and
+syncs the directory. The file contains gameplay data. Restrict access
+and include it in account data handling. Account deletion removes the file.
+
+Before opening listeners the gateway verifies the payload checksum,
+original character and owner fingerprint, and original tab versions.
+It restores the original mode leases even after a season or trial change.
+A successful retry or a superseded save removes the file. The checksum
+detects accidental corruption. Invalid records are logged and skipped.
+An unreadable journal directory or file stops startup. Local file mode
+also refuses to replace a missing roster while recovery files remain.
+
+A failure before the journal is written, loss of the volume or simultaneous
+primary and journal write failures can still lose progress. Look for
+`inventory retry memory only` before restarting. This mechanism covers
+failed final saves, not active games or items left on the ground.
+
+TestFinalInventoryRestart checks two fresh processes per scenario,
+including replay after a completed write, changed owner, changed tab,
+newer character data, deletion, truncation and altered valid JSON.
+Set CHECK_GATEWAY to an absolute gateway executable path to exercise
+production startup against temporary local rosters on loopback.
+TestFinalInventoryPostgres checks lease restoration during an outage.
+
 ### Recovering a failed final inventory save in v0.18.84
 
 Failed full inventory writes retain the most recent snapshot, including
@@ -2032,8 +2062,8 @@ keeps the character and stash leases until the write succeeds or the
 account is erased. A separate worker checks once per second and retries
 after 2, 4, 8, 16, 32 and then 60 seconds between failures. Shared saves
 retain the original version checks. Review repeated checkpoint errors
-before restarting the service. Pending snapshots live in gateway memory
-and cannot survive process loss. Persistent storage or version conflicts
+before restarting the service. In v0.18.84 pending snapshots lived only in
+gateway memory. See restart recovery above for v0.18.85 and later. Persistent storage or version conflicts
 can keep a character unavailable.
 
 TestMultiplayerDropSave exercises a failed pickup and failed re-drop

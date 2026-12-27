@@ -71,6 +71,22 @@ func TestFinalInventoryPostgres(t *testing.T) {
 	if tmp, ok := findCharacter("owner", hero.ID); !ok || len(tmp.Items) != 0 || s.version != 0 {
 		t.Fatal("partial transaction")
 	}
+	// Lose all volatile ownership and retry state, leaving only the
+	// rolled-back database and the recovery directory.
+	s.release()
+	playingCharacters.Delete(key)
+	restoreFinalInventories()
+	v, ok := playingCharacters.Load(key)
+	if !ok {
+		t.Fatal("failed to restore blocked checkpoint")
+	}
+	restored := v.(*pendingInventory)
+	defer restored.stash.release()
+	if next := acquireStash("owner", other); next != nil {
+		next.release()
+		t.Fatal("unlocked after restart")
+	}
+	now = restored.next.Add(-2 * time.Second)
 	exec(clear)
 	retryInventories(now.Add(time.Second))
 	if _, ok := playingCharacters.Load(key); !ok {
@@ -106,10 +122,19 @@ func TestFinalInventoryErasure(t *testing.T) {
 	}
 	defer s.release()
 	key := characterKey{"owner", hero.ID}
-	playingCharacters.Store(key, &pendingInventory{snap: &charSnapshot{Level: 2, Gold: 80}, stash: s})
+	playingCharacters.Store(key, struct{}{})
+	if !holdFinalInventory(key, &pendingInventory{Snap: &charSnapshot{Level: 2, Gold: 80}, stash: s}) {
+		t.Fatal("hold")
+	}
+	if _, err := os.Stat(inventoryFile(key.id)); err != nil {
+		t.Fatal(err)
+	}
 	defer playingCharacters.Delete(key)
 	if _, err := eraseAccount(context.Background(), fakeLinks{eraseA: {nil, {"owner"}}}, eraseA); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(inventoryFile(key.id)); !os.IsNotExist(err) {
+		t.Fatal("journal survived account erasure")
 	}
 	retryInventories(time.Now())
 	if _, ok := playingCharacters.Load(key); ok {

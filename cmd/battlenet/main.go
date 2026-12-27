@@ -139,7 +139,11 @@ func main() {
 	// The D2R roster outlives the process: a deploy used to cost the player
 	// their character.
 	openStores(context.Background())
-	loadCharacters()
+	if !loadCharacters() {
+		log.Fatal("CHARACTERS: cannot safely load roster")
+	}
+	restoreFinalInventories()
+	go retryFinalInventories(listeners.ctx)
 
 	addr := env("BATTLENET_HTTP_ADDR", ":21500")
 

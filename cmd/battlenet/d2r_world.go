@@ -385,7 +385,7 @@ func (p *gsPlayer) leave() {
 		key := characterKey{p.subject, p.charID}
 		// Hand off only a live session's reservation. Neither a stale rejoin
 		// nor a second character can spend these items while storage is down.
-		if p.pending != nil && playingCharacters.CompareAndSwap(key, struct{}{}, p.pending) {
+		if p.pending != nil && holdFinalInventory(key, p.pending) {
 			log.Printf("D2GS: holding final inventory for retry character=%d", key.id)
 			return
 		}

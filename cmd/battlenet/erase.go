@@ -69,6 +69,12 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 	// Rosters. Delete the rows first
 	// and only then memory, under the roster lock.
 	charMu.Lock()
+	var erasedIDs []uint64
+	for _, subject := range bn {
+		for _, hero := range charRosters[subject] {
+			erasedIDs = append(erasedIDs, hero.ID)
+		}
+	}
 	if rewardsDB != nil && len(bn) > 0 {
 		var deleted int
 		err := rewardsDB.pool.QueryRow(ctx, `WITH stash AS (DELETE FROM d2r_shared_stash WHERE subject = ANY($1) RETURNING 1), memberships AS (
@@ -103,6 +109,10 @@ func eraseAccount(ctx context.Context, lister linkLister, accountID string) (int
 	}
 	for _, s := range bn {
 		delete(subjectNSAIDs, s)
+	}
+	// A failed logout can also leave a private recovery record.
+	for _, id := range erasedIDs {
+		removeInventoryFile(id)
 	}
 	charMu.Unlock()
 

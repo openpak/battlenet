@@ -302,7 +302,7 @@ type charStore struct {
 
 // loadCharacters restores the rosters at startup. A missing file is the normal
 // first run, not an error.
-func loadCharacters() {
+func loadCharacters() bool {
 	path := charStorePath()
 	if rewardsDB != nil {
 		charMu.Lock()
@@ -312,27 +312,30 @@ func loadCharacters() {
 		}
 		charRosterLegacyOwnerLocked()
 		log.Printf("CHARACTERS: restored %d account roster(s), %d character(s) from Postgres", len(charRosters), countCharactersLocked())
-		return
+		return true
 	}
 	blob, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("CHARACTERS: reading %s: %v", path, err)
-			return
+			return false
 		}
 		// First run. Write the empty store now rather than at the first
 		// character creation: the volume was once mounted unwritable by the
 		// container user and the only sign was one line in the log at create
 		// time, by which point the player had already lost the character.
+		if entries, e := os.ReadDir(inventoryDir()); len(entries) > 0 || (e != nil && !os.IsNotExist(e)) {
+			log.Printf("CHARACTERS: missing roster with pending inventory directory %s", inventoryDir())
+			return false
+		}
 		charMu.Lock()
-		saveCharactersLocked()
-		charMu.Unlock()
-		return
+		defer charMu.Unlock()
+		return saveCharactersLocked()
 	}
 	var st charStore
 	if err := json.Unmarshal(blob, &st); err != nil {
 		log.Printf("CHARACTERS: parsing %s: %v", path, err)
-		return
+		return false
 	}
 
 	charMu.Lock()
@@ -352,6 +355,7 @@ func loadCharacters() {
 	}
 	charRosterLegacyOwnerLocked()
 	log.Printf("CHARACTERS: restored %d account roster(s), %d character(s) from %s", len(charRosters), countCharactersLocked(), path)
+	return true
 }
 
 // charRosterLegacyOwnerLocked hands unowned legacy characters to BATTLENET_CHARACTER_LEGACY_OWNER.

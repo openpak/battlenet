@@ -10,12 +10,12 @@ import (
 // Before logout the next successful full checkpoint supersedes this one.
 // After logout the retry worker is the sole writer.
 type pendingInventory struct {
-	snap       *charSnapshot
-	items      []d2rSavedItem
-	merc       *d2rMerc
-	progress   uint64
-	difficulty byte
-	quests     *[96]byte
+	Snap       *charSnapshot
+	Items      []d2rSavedItem
+	Merc       *d2rMerc
+	Progress   uint64
+	Difficulty byte
+	Quests     *[96]byte
 	writes     []stashWrite
 	stash      *stashLease
 	next       time.Time
@@ -42,7 +42,7 @@ func retryInventories(now time.Time) {
 			return true
 		}
 		key := k.(characterKey)
-		saved := commitCharacterState(key.subject, key.id, pending.snap, pending.progress, &pending.items, pending.merc, pending.difficulty, pending.quests, pending.writes)
+		saved := commitCharacterState(key.subject, key.id, pending.Snap, pending.Progress, &pending.Items, pending.Merc, pending.Difficulty, pending.Quests, pending.writes)
 		if !saved {
 			// Account erasure is final. Checkpoints never recreate deleted rows.
 			if _, exists := findCharacter(key.subject, key.id); exists {
@@ -51,6 +51,7 @@ func retryInventories(now time.Time) {
 				return true
 			}
 		}
+		removeInventoryFile(key.id)
 		pending.stash.release()
 		playingCharacters.CompareAndDelete(key, pending)
 		log.Printf("D2GS: final inventory retry finished character=%d saved=%t", key.id, saved)
