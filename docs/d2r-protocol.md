@@ -907,6 +907,29 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Monster healing and Council Hydras in v0.18.121
+
+Priests and overseers select visible wounded allies on their decision
+interval. Successful support actions use a separate cooldown. ZakarumHeal
+uses Skills.txt calc1 and calc2 for the percentage of maximum life to
+restore. MonAI assigns the priest timer and range to aip5 and aip6.
+Council Members share aip3 between heals and Hydra, with aip8 as range.
+Overseers use Healing Vortex as a travelling ally-only missile. Its
+MinDam and MaxDam values supply the healing roll. Nihlathak no longer
+passively heals nearby units. Overseer Whip on a Minion rolls for timed
+Bloodlust (state 141) or replaces it with the skill's suicide minion.
+
+A Council Hydra creates three hostile units with a shared expiry time.
+Each head fires HydraMissile using the summoning skill's rank and fire
+damage. Temporary heads grant no kill rewards and do not hold up the
+next throne wave. The Travincal integration test looks for three class
+351 assignments and an attack by a visible head.
+
+The exact support priorities, Overseer targeting distance and timer,
+and Oblivion Knight use of Bestow remain approximations. The checks
+cover server behavior and outgoing actions. They do not establish
+client animation or retail timing parity.
+
 ### Monster summons and support in v0.18.120
 
 Blood Raven uses the archer retreat logic and can use Nest without

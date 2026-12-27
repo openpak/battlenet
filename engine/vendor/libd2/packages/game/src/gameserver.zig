@@ -712,6 +712,8 @@ pub const GameInstance = struct {
     mon_combat: ?sim.MonCombatTables = null,
     /// Cached class id of "baalclone" (Baal's summoned copy); -2 = not yet resolved, -1 = not found.
     baal_clone_class: i32 = -2,
+    hydra_class: ?u16 = null,
+    suicide_class: ?u16 = null,
     /// Cache of each monster CLASS's resolved castable skills (MonStats Skill1..8 -> Skills ids +
     /// levels), built lazily on first cast attempt. Keyed by class id (the MonStats row index).
     monster_casters: std.AutoHashMapUnmanaged(u16, sim.skill.MonsterCaster) = .empty,
@@ -2338,7 +2340,7 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
@@ -2361,6 +2363,7 @@ pub const GameInstance = struct {
         if (sim.select.isHostileMonster(u)) active |= auraSourceState(u.monster_aura);
         const aura_skills = [_]u16{ 8, 40, 98, 99, 103, 104, 108, 114 };
         if (ls.aura_debuffs.getPtr(guid)) |list| {
+            if (list.isActive(295)) active |= 1 << 46;
             if (list.isActive(122)) active |= auraSourceState(122);
             if (list.isActive(123)) active |= auraSourceState(123);
             for (aura_skills, 17..) |skill, index| {
@@ -4410,6 +4413,7 @@ pub const GameInstance = struct {
                         if (self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch null) |g| {
                             if (std.ascii.eqlIgnoreCase(s.monster, "druidhawk")) self.setupRaven(c, ls, g);
                             if (s.kind == .trap or s.kind == .hydra_head) {
+                                if (s.kind == .hydra_head) ls.ai.getPtr(g).?.hydra_rank = @max(1, c.skillBook(&self.skills.?).get(62));
                                 const end = if (s.kind == .hydra_head) self.tick_count + @as(u64, @intCast(@max(1, self.skills.?.param(62, 1)))) else 0;
                                 ls.stationary.put(self.gpa, g, end) catch removePet(ls, g);
                             }
@@ -6386,6 +6390,9 @@ pub const GameInstance = struct {
 
         fn enemy(self: HitCtx, m: *const sim.Missile, u: *const sim.Unit) bool {
             if (u.unit_id == m.owner_id) return false;
+            if (m.flight != null and m.flight.?.skill == 291) {
+                return m.allegiance != null and u.unit_id == m.allegiance.?.target and sim.select.isHostileMonster(u) and !u.attacksBothSides();
+            }
             if (m.allegiance) |fx| return switch (fx.side) {
                 .converted => sim.select.isHostileMonster(u),
                 .confused => sim.select.isMonsterEnemy(u) or sim.select.isHostileMonster(u),
@@ -6675,6 +6682,10 @@ pub const GameInstance = struct {
         }
 
         fn hitOne(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) void {
+            if (m.flight != null and m.flight.?.skill == 291) {
+                healBy(victim, m.rollDamage(&self.gi.combat_seed));
+                return;
+            }
             if (self.gi.evades(self.ls, victim, true)) return;
             if (m.flight) |*f| {
                 if ((f.pattern == .shard or (f.skill == 249 and f.pattern == .meteor)) and m.dmg_max > 0) {
@@ -7642,7 +7653,7 @@ pub const GameInstance = struct {
         var alive = false;
         var it = ls.units.valueIterator();
         while (it.next()) |u| {
-            if (u.isAlive() and sim.select.isHostileMonster(u)) {
+            if (u.isAlive() and sim.select.isHostileMonster(u) and !ls.stationary.contains(u.unit_id)) {
                 alive = true;
                 break;
             }
@@ -7710,32 +7721,184 @@ pub const GameInstance = struct {
     }
 
     fn healMonster(u: *sim.Unit) void {
-        const heal = @max(1, @divTrunc(u.get(.maxhp), ALLY_HEAL_DIV));
-        u.setLife(@min(u.get(.maxhp), u.life() + heal));
+        healBy(u, @divTrunc(u.get(.maxhp), ALLY_HEAL_DIV));
     }
 
-    /// Heal the nearest wounded fellow monster within ALLY_SUPPORT_RANGE of `(sx,sy)` by a slice of its
-    /// max life — the server model of an ally-support caster's heal (Overseer/ZakarumPriest/Nihlathak).
-    /// Only touches stat values, never ls.units membership, so callers' `*Unit`s stay valid.
-    fn supportHealAlly(self: *GameInstance, ls: *LevelState, self_guid: u32, sx: i32, sy: i32) void {
-        _ = self;
-        const r2: i64 = @as(i64, ALLY_SUPPORT_RANGE) * ALLY_SUPPORT_RANGE;
+    fn woundedAlly(ls: *LevelState, caster: *const sim.Unit, radius: i32) ?*sim.Unit {
+        if (radius <= 0) return null;
+        var limit = @as(i64, radius) * radius;
         var best: ?*sim.Unit = null;
-        var best_d2: i64 = std.math.maxInt(i64);
-        var it = ls.units.iterator();
-        while (it.next()) |e| {
-            if (e.key_ptr.* == self_guid) continue;
-            const u = e.value_ptr;
-            if (!sim.select.isHostileMonster(u)) continue; // a fellow (un-owned, live) monster
-            if (u.life() >= u.get(.maxhp)) continue; // already full
-            const dx: i64 = u.x - sx;
-            const dy: i64 = u.y - sy;
-            const d2 = dx * dx + dy * dy;
-            if (d2 > r2 or d2 >= best_d2) continue;
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| {
+            if (u == caster or !sim.select.isHostileMonster(u) or u.attacksBothSides()) continue;
+            if (ls.npcs.contains(u.unit_id) or ls.stationary.contains(u.unit_id) or u.life() >= u.get(.maxhp)) continue;
+            const d2 = sim.select.dist2(caster.x, caster.y, u.x, u.y);
+            if (d2 > limit or !ls.hasLineOfSight(caster.x, caster.y, u.x, u.y)) continue;
+            if (best) |prev| if (d2 == limit and u.unit_id > prev.unit_id) continue;
             best = u;
-            best_d2 = d2;
+            limit = d2;
         }
-        if (best) |u| healMonster(u);
+        return best;
+    }
+
+    fn healBy(u: *sim.Unit, amount: i32) void {
+        u.setLife(@min(u.get(.maxhp), u.life() +| @max(1, amount)));
+    }
+
+    // The high priest shares one timer between Hydra and ZakarumHeal.
+    // Allocate all map capacity before adding heads, since insertion may
+    // move both the caster and its target.
+    fn councilHydra(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, target: *sim.Unit, rank: i32, action: u8) !bool {
+        const sk = &self.skills.?;
+        if (self.hydra_class == null) self.hydra_class = sim.skill.monClassByName(self.gpa, sk.summonInfo(62, rank).monster) orelse return false;
+        const cls = self.hydra_class.?;
+        const duration: u64 = @intCast(@max(1, sk.param(62, 1) + (rank - 1) * sk.param(62, 2)));
+        const caster_id = caster.unit_id;
+        const target_id = target.unit_id;
+        const x = target.x;
+        const y = target.y;
+        const mask = self.world.?.monCollision(cls, false).path_mask | pf.Colbit.monster;
+        var points: [3]drlg.Point = undefined;
+        for (&points, 0..) |*pt, i| {
+            // The target often occupies the centre tile. Pick three
+            // distinct open spots even beside a doorway.
+            for ([_]i32{ 0, 1, -1, 2, -2, 3, -3 }) |offset| {
+                const candidate = ls.freeNear(x + @as(i32, @intCast(i)) - 1, y + offset, mask, 2) orelse continue;
+                if (!ls.hasLineOfSight(caster.x, caster.y, candidate.x, candidate.y)) continue;
+                const used = for (points[0..i]) |prev| {
+                    if (prev.x == candidate.x and prev.y == candidate.y) break true;
+                } else false;
+                if (used) continue;
+                pt.* = candidate;
+                break;
+            } else return false;
+        }
+        try ls.stationary.ensureUnusedCapacity(self.gpa, 3);
+        try ls.ai.ensureUnusedCapacity(self.gpa, 3);
+        const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+        try timers.ensureUnusedCapacity(self.gpa, 6);
+        try ls.units.ensureUnusedCapacity(self.gpa, 3);
+        for (points) |pt| {
+            const id = self.allocGuid();
+            const head = self.buildMonsterUnit(id, cls, pt.x, pt.y, ls.level_id, false);
+            ls.units.putAssumeCapacity(id, head);
+            ls.settle(id, &head);
+            ls.ai.putAssumeCapacity(id, .{ .hydra_rank = rank });
+            ls.stationary.putAssumeCapacity(id, self.tick_count + duration);
+            ls.timers.trigger(self.gpa, id, @backingInt(sim.UnitType.monster), .aithink) catch unreachable;
+            ls.timers.trigger(self.gpa, id, @backingInt(sim.UnitType.monster), .statregen) catch unreachable;
+        }
+        self.emitMonsterAction(ls, ls.units.getPtr(caster_id).?, ls.units.getPtr(target_id).?, action);
+        return true;
+    }
+
+    // Whip targets a living Minion. Bloodlust changes its existing stats,
+    // while the alternate summon replaces it without a death or a loot roll.
+    fn whipMinion(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, mc: *const sim.skill.MonsterCaster, radius: i32, chance: i32, interval: u64) bool {
+        const sk = &self.skills.?;
+        const ctx = if (self.buff_ctx) |*b| b else return false;
+        const rank = mc.book.get(295);
+        if (rank == 0 or radius <= 0) return false;
+        var limit = @as(i64, radius) * radius;
+        var best: ?*sim.Unit = null;
+        var units = ls.units.valueIterator();
+        while (units.next()) |u| {
+            if (!sim.select.isHostileMonster(u) or u.attacksBothSides() or u.quest_unique or u.super_unique_id != null or u.pack_rank != .ordinary) continue;
+            if (!std.ascii.eqlIgnoreCase(self.mon_combat.?.aiName(@intCast(u.class_id)), "Minion")) continue;
+            if (ls.aura_debuffs.getPtr(u.unit_id)) |list| if (list.isActive(295)) continue;
+            const d2 = sim.select.dist2(caster.x, caster.y, u.x, u.y);
+            if (d2 > limit or !ls.hasLineOfSight(caster.x, caster.y, u.x, u.y)) continue;
+            if (best) |prev| if (d2 == limit and u.unit_id > prev.unit_id) continue;
+            limit = d2;
+            best = u;
+        }
+        const target = best orelse return false;
+        if (!sim.monai.rollPasses(&self.combat_seed, chance)) return false;
+        const slot = std.mem.indexOfScalar(u16, mc.ids[0..mc.count], 295) orelse return false;
+        const id = caster.unit_id;
+        const victim = target.unit_id;
+        const action = mc.actions[slot];
+        if (sim.monai.rollPasses(&self.combat_seed, sk.evalCalc(mc.book, caster.level(), 295, rank, "calc1"))) {
+            const entry = ls.aura_debuffs.getOrPut(self.gpa, victim) catch return false;
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            entry.value_ptr.applySkill(target, sk, &ctx.isc, mc.book, 295, rank);
+            self.emitMonsterAction(ls, caster, target, action);
+        } else {
+            if (self.suicide_class == null) self.suicide_class = sim.skill.monClassByName(self.gpa, sk.summonInfo(295, rank).monster) orelse return false;
+            const new = self.spawnHostileMonster(ls, ls.level_id, self.suicide_class.?, target.x, target.y);
+            if (new == 0) return false;
+            self.emitMonsterAction(ls, ls.units.getPtr(id).?, ls.units.getPtr(victim).?, action);
+            removeUnit(ls, victim);
+        }
+        ls.ai.getPtr(id).?.next_attack_tick = self.tick_count + interval;
+        return true;
+    }
+
+    fn monsterSupport(self: *GameInstance, ls: *LevelState, m: *sim.Unit, interval: u64) bool {
+        const sk = if (self.skills) |*s| s else return false;
+        const id = m.unit_id;
+        const st = ls.ai.getPtr(id) orelse return false;
+        if (self.tick_count < st.next_attack_tick or self.tick_count < st.next_support_tick) return false;
+        st.next_support_tick = self.tick_count + interval;
+        const cls: i32 = @intCast(m.class_id);
+        const mc = self.monsterCaster(@intCast(cls));
+        if (mc.book.get(295) != 0 and mc.book.get(291) == 0) {
+            return self.whipMinion(ls, m, &mc, ALLY_SUPPORT_RANGE, self.aip(cls, 5), interval);
+        }
+        const council = mc.book.get(62) != 0;
+        const priest = mc.book.get(179) != 0;
+        const vortex = mc.book.get(291) != 0;
+        const radius = if (council) self.aip(cls, 8) else if (priest) self.aip(cls, 6) else if (vortex) self.aip(cls, 4) + self.aip(cls, 5) else ALLY_SUPPORT_RANGE;
+        const timer: u8 = if (vortex) 1 else if (priest and !council) 5 else 3;
+        const delay: u64 = @intCast(@max(1, self.aip(cls, timer)));
+        const chance = if (council or vortex) self.aip(cls, 2) else self.aip(cls, 4);
+        const ally = woundedAlly(ls, m, radius);
+        if (ally != null and sim.monai.rollPasses(&self.combat_seed, chance)) {
+            const u = ally.?;
+            for (mc.ids[0..mc.count], 0..) |skill, slot| {
+                const rank = mc.levels[slot];
+                switch (skill) {
+                    179 => {
+                        const lo = sk.evalCalc(mc.book, m.level(), skill, rank, "calc1");
+                        const hi = sk.evalCalc(mc.book, m.level(), skill, rank, "calc2");
+                        const pct = sim.combat.rollInclusive(&self.combat_seed, lo, @max(lo, hi));
+                        healBy(u, sim.combat.applyPercent(u.get(.maxhp), pct, 100));
+                    },
+                    182 => healMonster(u),
+                    291 => {
+                        const md = self.missile_data.?.byName(sk.byId(skill).?.serverMissile()) orelse return false;
+                        const dmg = physicalSkillDamage(sk, sk.rowById(skill) orelse return false);
+                        var bolt = sim.Missile.launch(md, m, u, .{ .skill = skill, .spell_hostile = true });
+                        bolt.guid = self.allocGuid();
+                        bolt.dmg_min = dmg.minAt(rank);
+                        bolt.dmg_max = dmg.maxAt(rank);
+                        bolt.setAllegiance(m, u);
+                        ls.missiles.append(self.gpa, bolt) catch return false;
+                    },
+                    else => continue,
+                }
+                self.emitMonsterAction(ls, m, u, mc.actions[slot]);
+                st.next_support_tick = self.tick_count + delay;
+                st.next_attack_tick = self.tick_count + interval;
+                return true;
+            }
+        }
+        if (vortex) return self.whipMinion(ls, m, &mc, radius, self.aip(cls, 3), interval);
+        if (!council or radius <= 0) return false;
+        const enemy = visibleEnemy(ls, m, null, @as(i64, radius) * radius) orelse return false;
+        if (!sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 4))) return false;
+        for (mc.ids[0..mc.count], 0..) |skill, slot| {
+            if (skill != 62) continue;
+            // A failed reserve can already have moved the AI map. End
+            // this decision and retry after the ordinary support delay.
+            const summoned = self.councilHydra(ls, m, enemy, mc.levels[slot], mc.actions[slot]) catch return true;
+            if (!summoned) return false;
+            const state = ls.ai.getPtr(id).?;
+            state.next_support_tick = self.tick_count + delay;
+            state.next_attack_tick = self.tick_count + interval;
+            return true;
+        }
+        return false;
     }
 
     /// Nihlathak's corpse explosion (AI_Function1_Nihlathak @0x5ee5d0 -> Skill3, srvdofunc 127
@@ -7771,8 +7934,8 @@ pub const GameInstance = struct {
             if (fire + phys > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, fire + phys);
         }
-        _ = ls.units.remove(corpse_guid);
-        _ = ls.corpses.remove(corpse_guid);
+        self.emitMonsterAction(ls, m, corpse, 10);
+        removeUnit(ls, corpse_guid);
         return true;
     }
 
@@ -8675,17 +8838,15 @@ pub const GameInstance = struct {
                 }
             },
             .ally_support => {
-                // Overseer / ZakarumPriest / OblivionKnight / HighPriest: mend a wounded ally each
-                // think, then fight through the generic loop. Only stat values change (m/tgt valid).
-                self.supportHealAlly(ls, guid, m.x, m.y);
+                if (self.monsterSupport(ls, m, pace.attack_interval)) return;
             },
             .nihlathak => {
-                // AI_Function1_Nihlathak @0x5ee5d0 step 3: detonate a nearby monster corpse (Skill3 /
-                // srvdofunc 127) at his enemies, gated by roll < aip3. A corpse-explode consumes the
-                // corpse (ls.units mutated -> end the turn). Otherwise he mends a wounded ally like the
-                // other supporters, then drops to the generic cast/melee loop.
-                if (self.nihlathakCorpseExplode(ls, m)) return;
-                self.supportHealAlly(ls, guid, m.x, m.y);
+                // Nihlathak has Overseer Whip, not a healing skill.
+                if (self.tick_count >= st.next_attack_tick and self.nihlathakCorpseExplode(ls, m)) {
+                    st.next_attack_tick = self.tick_count + pace.attack_interval;
+                    return;
+                }
+                if (self.monsterSupport(ls, m, pace.attack_interval)) return;
             },
             .suicide_rush => {
                 // Charge the target; detonate on contact (damages the blast area, then dies).
@@ -8819,8 +8980,7 @@ pub const GameInstance = struct {
 
     /// A `coward` monster (Vampire / Panther Woman) flees while its life is under this percent.
     const COWARD_HP_PCT: i32 = 33;
-    /// Reach (subtiles) of an `ally_support` monster's heal, and how much of a wounded ally's max life it
-    /// restores per think (a gradual heal aura — the exact per-skill heal lives in Skills.txt hpadd).
+    // Fallback range and magnitude for Bestow, which has no heal formulas.
     const ALLY_SUPPORT_RANGE: i32 = 16;
     const ALLY_HEAL_DIV: i32 = 32;
     /// Reach (subtiles) within which Nihlathak looks for a corpse to detonate. Mirrors the codebase's
@@ -9058,7 +9218,11 @@ pub const GameInstance = struct {
         }
 
         var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
-        const cast = monsterSpell(m, sim.skill.castElemental(&self.skills.?, book, cast_id, lvl, &syn));
+        // HydraMissile supplies the projectile but the parent Hydra skill
+        // supplies its fire damage. The head keeps the rank at summon time.
+        const damage_id = if (cast_id == 337) @as(u16, 62) else cast_id;
+        const damage_rank = if (cast_id == 337) @max(lvl, (ls.ai.get(m.unit_id) orelse sim.MonsterAI{}).hydra_rank) else lvl;
+        const cast = monsterSpell(m, sim.skill.castElemental(&self.skills.?, book, damage_id, damage_rank, &syn));
         const out = sim.skill.cast(&self.skills.?, &self.missile_data.?, m, cast_id, .{ .unit = t }, cast);
         if (out != .missile) return false;
         var bolt = out.missile;
@@ -9740,6 +9904,10 @@ pub const GameInstance = struct {
                 }
             }
             if (ls.units.getPtr(guid)) |u| {
+                if (!u.isPet() and ls.stationary.contains(guid)) {
+                    removePet(ls, guid);
+                    continue;
+                }
                 if (!was_merc and !u.isPet()) {
                     if (u.killing_hand != 0) if (ls.units.getPtr(u.last_attacker)) |killer| self.trigger(ls, killer, u, .kill, u.killing_hand);
                     if (ls.level_id == 120 and u.class_id >= 540 and u.class_id <= 542 and ls.summit_guardians[u.class_id - 540] == guid) {
@@ -14055,13 +14223,14 @@ test "behavior: ally support heals the nearest wounded fellow monster only" {
     var far = testMonster(4, 40, 0, 100); // wounded but out of range
     far.setLife(50);
     try ls.units.put(gpa, 4, far);
-    gi.supportHealAlly(&ls, 1, 0, 0);
-    try std.testing.expectEqual(@as(i32, 53), ls.units.getPtr(2).?.life()); // +maxhp/32 = +3
-    try std.testing.expectEqual(@as(i32, 100), ls.units.getPtr(3).?.life()); // full, skipped
-    try std.testing.expectEqual(@as(i32, 50), ls.units.getPtr(4).?.life()); // out of range
-    // A healer at full health among only-full allies heals nobody (no wounded target).
-    gi.supportHealAlly(&ls, 1, 0, 0); // heals unit 2 again (still the nearest wounded)
-    try std.testing.expectEqual(@as(i32, 56), ls.units.getPtr(2).?.life());
+    const target = GameInstance.woundedAlly(&ls, ls.units.getPtr(1).?, 16).?;
+    try std.testing.expectEqual(2, target.unit_id);
+    GameInstance.healMonster(target);
+    try std.testing.expectEqual(53, target.life());
+    try std.testing.expectEqual(100, ls.units.getPtr(3).?.life());
+    try std.testing.expectEqual(50, ls.units.getPtr(4).?.life());
+    target.setLife(100);
+    try std.testing.expect(GameInstance.woundedAlly(&ls, ls.units.getPtr(1).?, 16) == null);
 }
 
 test "behavior: teleport lands the boss BOSS_TELEPORT_LANDING subtiles from the target" {
@@ -21885,4 +22054,171 @@ test "Greater Mummy uses its raise range and heals a wounded lesser undead on a 
     gi.aiThinkMonster(&ls, caster);
     try std.testing.expectEqual(20, ls.units.getPtr(skeleton).?.life());
     try std.testing.expect(ls.corpses.contains(id));
+}
+
+test "Zakarum heal requires sight, uses rank and cannot repeat every frame" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 21, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 83;
+    const healer = gi.spawnHostileMonster(&ls, 83, 240, 20, 20);
+    const id = gi.allocGuid();
+    var ally = testMonster(id, 32, 20, 1000);
+    ally.class_id = 235;
+    ally.setLife(100);
+    try ls.units.put(gpa, id, ally);
+    lv.cells[26 + 20 * 80] = pf.Colbit.wall;
+    for (0..100) |tick| {
+        gi.tick_count = tick;
+        gi.aiThinkMonster(&ls, healer);
+    }
+    try std.testing.expectEqual(100, ls.units.getPtr(id).?.life());
+    lv.cells[26 + 20 * 80] = 0;
+    for (100..1000) |tick| {
+        gi.tick_count = tick;
+        gi.aiThinkMonster(&ls, healer);
+        if (ls.units.getPtr(id).?.life() > 100) break;
+    }
+    const hp = ls.units.getPtr(id).?.life();
+    try std.testing.expect(hp >= 400 and hp <= 600);
+    const frame = gi.tick_count;
+    while (gi.tick_count < frame + 120) : (gi.tick_count += 1) gi.aiThinkMonster(&ls, healer);
+    try std.testing.expectEqual(hp, ls.units.getPtr(id).?.life());
+}
+
+test "Council Hydra appears in threes, fires damaging bolts and expires without rewards" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 21, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 83;
+    const caster = gi.spawnHostileMonster(&ls, 83, 345, 20, 20);
+    const player = gi.allocGuid();
+    try ls.units.put(gpa, player, testPlayer(player, 40, 20, 1000));
+    ls.syncOccupancy(gpa);
+    for (0..500) |tick| {
+        gi.tick_count = tick;
+        gi.aiThinkMonster(&ls, caster);
+        if (ls.stationary.count() != 0) break;
+    }
+    try std.testing.expectEqual(3, ls.stationary.count());
+    const frame = gi.tick_count;
+    var heads = ls.stationary.keyIterator();
+    const head = heads.next().?.*;
+    try std.testing.expectEqual(351, ls.units.getPtr(head).?.class_id);
+    try std.testing.expectEqual(frame + 250, ls.stationary.get(head).?);
+    ls.units.getPtr(player).?.x = 48;
+    gi.aiThinkMonster(&ls, head);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    for (0..30) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(ls.units.getPtr(player).?.life() < 1000);
+    ls.units.getPtr(head).?.setLife(0);
+    gi.sweepDeaths(&ls);
+    try std.testing.expect(!ls.corpses.contains(head));
+    try std.testing.expectEqual(0, ls.ground_items.items.len);
+    gi.tick_count = frame + 250;
+    gi.expireSummons(&ls);
+    try std.testing.expectEqual(0, ls.stationary.count());
+    try std.testing.expectEqual(2, ls.units.count());
+}
+
+test "Healing Vortex travels to the wounded ally without striking a player in its path" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 21, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 111;
+    const caster = gi.spawnHostileMonster(&ls, 111, 479, 20, 20);
+    const ally = gi.allocGuid();
+    var unit = testMonster(ally, 35, 20, 100);
+    unit.setLife(10);
+    try ls.units.put(gpa, ally, unit);
+    for (0..100) |tick| {
+        gi.tick_count = tick;
+        gi.aiThinkMonster(&ls, caster);
+        if (ls.missiles.items.len != 0) break;
+    }
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    try std.testing.expectEqual(10, ls.units.getPtr(ally).?.life());
+    const player = gi.allocGuid();
+    try ls.units.put(gpa, player, testPlayer(player, 26, 20, 100));
+    for (0..30) |_| gi.stepMissiles(&ls);
+    const hp = ls.units.getPtr(ally).?.life();
+    try std.testing.expect(hp >= 20 and hp <= 30);
+    try std.testing.expectEqual(100, ls.units.getPtr(player).?.life());
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    const mc = gi.monsterCaster(479);
+    try std.testing.expect(mc.nextCastSlot(&gi.skills.?, 0) == null);
+}
+
+test "Overseer Whip gives Bloodlust or replaces a Minion without healing, corpses or rewards" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 21, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 124;
+    const caster = gi.spawnHostileMonster(&ls, 124, 526, 20, 20);
+    const mc = gi.monsterCaster(526);
+    var buff = false;
+    var changed = false;
+    for (0..30) |_| {
+        const id = gi.allocGuid();
+        var minion = testMonster(id, 24, 20, 100);
+        minion.class_id = 453;
+        minion.setLife(10);
+        try ls.units.put(gpa, id, minion);
+        const next = gi.next_guid;
+        try std.testing.expect(gi.whipMinion(&ls, ls.units.getPtr(caster).?, &mc, 16, 100, 15));
+        if (ls.units.getPtr(id)) |u| {
+            try std.testing.expectEqual(10, u.life());
+            try std.testing.expectEqual(80, u.get(.attackrate));
+            try std.testing.expectEqual(100, u.get(.damagepercent));
+            const list = ls.aura_debuffs.getPtr(id).?;
+            list.tick(u, 249);
+            try std.testing.expect(list.isActive(295));
+            list.tick(u, 1);
+            try std.testing.expectEqual(0, u.get(.attackrate));
+            GameInstance.removeUnit(&ls, id);
+            buff = true;
+        } else {
+            try std.testing.expectEqual(461, ls.units.getPtr(next).?.class_id);
+            try std.testing.expect(ls.ai.contains(next));
+            GameInstance.removeUnit(&ls, next);
+            changed = true;
+        }
+        if (buff and changed) break;
+    }
+    try std.testing.expect(buff and changed);
+    try std.testing.expectEqual(0, ls.corpses.count());
+    try std.testing.expectEqual(0, ls.ground_items.items.len);
 }

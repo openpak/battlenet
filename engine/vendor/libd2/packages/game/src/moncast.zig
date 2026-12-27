@@ -29,6 +29,7 @@ pub const MonsterCaster = struct {
     /// only non-damaging skills (summon/aura/heal) and should fall back to a melee attack.
     pub fn pickCastable(self: MonsterCaster, skills: *const Skills) ?u16 {
         for (self.ids[0..self.count]) |id| {
+            if (id == 291) continue; // Healing Vortex is ally-only.
             const k = (skills.byId(id) orelse continue).kind();
             if (k == .missile or k == .direct) return id;
         }
@@ -45,6 +46,7 @@ pub const MonsterCaster = struct {
                 66, 72, 87, 91, 309, 310 => return slot, // offensive curses
                 else => {},
             }
+            if (id == 291) continue; // Healing Vortex is ally-only.
             const k = (skills.byId(id) orelse continue).kind();
             if (k == .missile or k == .direct) return slot;
         }

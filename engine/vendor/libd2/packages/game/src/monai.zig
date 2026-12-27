@@ -60,14 +60,9 @@ pub const Script = enum {
     /// Coward: flees from the target while its life is below a threshold, otherwise fights normally.
     /// Vampire @0x5f4a70 (flee <33% life) and PantherWoman @0x5f22b0 (pack-flee) sit here.
     coward,
-    /// Ally support: heals the nearest wounded fellow monster in range each think, then fights via the
-    /// generic loop. Overseer @0x5e27a0 (whip-heal), ZakarumPriest @0x5f72d0, OblivionKnight @0x5faf00
-    /// (buff/curse) and HighPriest @0x5e0490 all keep their allies up.
+    /// Priests, knights and overseers select support skills on a separate timer.
     ally_support,
-    /// Nihlathak @0x5ee5d0 — his signature is CORPSE EXPLOSION: he casts Skill3 (srvdofunc 127) on a
-    /// nearby monster corpse to blast the player, gated by a roll < aip3, BEFORE falling back to the
-    /// ally-support heal (Skill2, roll < aip5) and the generic cast/melee loop. The decision order in
-    /// the binary is Skill1-cast, gap-close, corpse-explode, close-range nova (Skill4), heal/spawn.
+    /// Nihlathak can detonate a corpse or use Overseer Whip on a minion.
     nihlathak,
     /// Suicide rusher: charges the target and DETONATES on contact — a blast that damages everything
     /// nearby and kills the rusher (SuicideMinion @0x5e1d30 arms a fuse then fires skill 0 = death-burst).
@@ -101,8 +96,6 @@ pub const Script = enum {
         if (inAny(name, &.{ "SandRaider", "FrogDemon" })) return .burrower;
         // Low-life / pack fleers.
         if (inAny(name, &.{ "Vampire", "PantherWoman", "Arach" })) return .coward;
-        // Nihlathak's signature corpse explosion (falls back to the ally heal) is distinct enough to
-        // carve out from the plain supporters below.
         if (eq(name, "Nihlathak")) return .nihlathak;
         // Ally supporters (heal/buff/rez fellow monsters).
         if (inAny(name, &.{ "Overseer", "ZakarumPriest", "OblivionKnight", "HighPriest" })) return .ally_support;
