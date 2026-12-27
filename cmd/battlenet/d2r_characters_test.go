@@ -424,7 +424,31 @@ func TestCharactersPostgresRestart(t *testing.T) {
 
 }
 
+func TestDefaultStarterGrant(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	resetCharacters()
+	defer resetCharacters()
+	s := &gatewaySession{subject: "starter"}
+	body := append(pbBytes(1, []byte("Hero")), pbVarint(2, 4)...)
+	handleCharacterRPC(s, d2rHeader{service: characterHash, method: charCreate, body: append(body, pbVarint(4, 2)...)})
+	roster := accountCharacters(s.subject)
+	if len(roster) != 1 || roster[0].StarterReceived || len(roster[0].Items) != 0 {
+		t.Fatal("experimental kit enabled by default")
+	}
+	startProgressGame(t, roster[0])
+	if !engineLoadState(555, 1, nil, nil) {
+		t.Fatal("load")
+	}
+	engineTickAll(555)
+	got, _, ok := engineQueryState(555, 1)
+	if !ok || len(got) != 1 || got[0].Code != "tbk" {
+		t.Fatal("missing portal tome")
+	}
+}
+
 func TestStartingItems(t *testing.T) {
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "1")
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
 	defer resetCharacters()

@@ -2020,6 +2020,17 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Starter compatibility in v0.18.72
+
+New online heroes again use the engine's one-time portal tome grant.
+Keep `BATTLENET_D2_STARTING_EQUIPMENT` unset. The v0.18.70 class kit is
+available only with an explicit value of `1` on an isolated test server.
+Repeated Switch 1.0.35.0 private joins with the eight-item Barbarian kit
+exited just after the join burst. Moving the weapon and buckler into
+the backpack alone did not resolve the exit. A successful engine inventory
+query does not establish that the Switch client can load those records.
+The setting affects only creation. Never clear a player's save to retry.
+
 ### Shared deposit cursor in v0.18.71
 
 On v0.18.69, a Switch 1.0.35.0 expansion hero in a private game saw

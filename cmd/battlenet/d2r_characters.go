@@ -1097,11 +1097,13 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			log.Printf("D2RSVC %s: CreateCharacter refused: session has no account", s.remote)
 			return []byte{}, true
 		}
-		c.Items = classStartingItems(c.Class)
-		if c.Items == nil {
+		if c.Class >= uint64(len(classStartingTable)) {
 			return []byte{}, true
 		}
-		c.StarterReceived = true
+		if os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT") == "1" {
+			c.Items = classStartingItems(c.Class)
+			c.StarterReceived = true
+		}
 		c, count := addCharacter(s.subject, c)
 		if c.ID == 0 {
 			return []byte{}, true
