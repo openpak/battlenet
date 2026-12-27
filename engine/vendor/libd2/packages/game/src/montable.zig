@@ -31,6 +31,9 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 /// One monster's raw MonStats.txt combat columns (per difficulty [Normal,NM,Hell]).
 pub const MonCombat = struct {
     no_ratio: bool = false,
+    critical: i32 = 0,
+    cold_effect: [3]i32 = @splat(0),
+    melee_element: @import("spell.zig").Element = .none,
     velocity: i32 = 0,
     switch_ai: bool = false,
     boss: bool = false,
@@ -188,6 +191,9 @@ pub const Tables = struct {
                 @memcpy(projectile[0..name.len], name);
                 const mode = if (secondary) "A2" else "A1";
                 mon[out_i] = .{
+                    .critical = @intCast(mt.int(r, "Crit")),
+                    .cold_effect = triple(&mt, r, "coldeffect"),
+                    .melee_element = if (std.mem.eql(u8, mt.str(r, "El1Mode"), "A1")) @import("spell.zig").Element.parse(mt.str(r, "El1Type")) else .none,
                     .property = property,
                     .projectile = projectile,
                     .secondary = secondary,

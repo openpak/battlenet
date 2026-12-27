@@ -4190,17 +4190,25 @@ pub const GameInstance = struct {
         }
     }
 
+    fn chillEffect(self: *GameInstance, ls: *LevelState, unit: *const sim.Unit) i32 {
+        if (self.tick_count >= (ls.chilled.get(unit.unit_id) orelse 0)) return 0;
+        if (unit.unit_type == .player) return -50;
+        const tables = if (self.mon_combat) |*t| t else return -50;
+        const row = tables.combat(@intCast(unit.class_id)) orelse return -50;
+        return row.cold_effect[@backingInt(self.difficulty)];
+    }
+
     // The host runs at 25 frames/sec. Scale the follow-up interval with the
     // character's attack rate and diminishing equipment speed bonus.
-    fn strikeSpacing(caster: *const sim.Unit) u64 {
+    fn strikeSpacing(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit) u64 {
         const ias = std.math.clamp(caster.get(.item_fasterattackrate), 0, 1000);
-        const speed = std.math.clamp(100 + caster.get(.attackrate) + @divTrunc(120 * ias, 120 + ias), 25, 250);
+        const speed = std.math.clamp(100 + caster.get(.attackrate) + self.chillEffect(ls, caster) + @divTrunc(120 * ias, 120 + ias), 15, 250);
         return @intCast(@divTrunc(500 + speed - 1, speed));
     }
 
     fn beginStrikes(self: *GameInstance, c: *Client, ls: *LevelState, caster: *const sim.Unit, first: *const sim.Unit, id: u16, ed: i32, hits: i32) void {
         const reach = self.strikeReach(c, id) orelse return;
-        const spacing = strikeSpacing(caster);
+        const spacing = self.strikeSpacing(ls, caster);
         var seq = StrikeSequence{ .skill = id, .ed = ed, .due = self.tick_count + spacing, .spacing = spacing, .hands = StrikeSequence.weapons(self, c), .limit = @intCast(std.math.clamp(hits, 1, 12)) };
         seq.targets[0] = first.unit_id;
         seq.count = 1;
@@ -4406,7 +4414,7 @@ pub const GameInstance = struct {
     }
 
     fn fireThrow(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, plan: ThrowPlan) void {
-        c.next_cast[0] = self.tick_count + strikeSpacing(player);
+        c.next_cast[0] = self.tick_count + self.strikeSpacing(ls, player);
         for (0..plan.count) |i| {
             var shot = plan.rounds[i];
             const slot = plan.slots[i];
@@ -5244,7 +5252,7 @@ pub const GameInstance = struct {
         }
 
         if (shoot) {
-            c.next_cast[0] = self.tick_count + strikeSpacing(caster);
+            c.next_cast[0] = self.tick_count + self.strikeSpacing(ls, caster);
             if (skill_id != 26) return self.fireBow(c, ls, caster, ls.units.getPtr(target.guid).?, bow.?, skill_id, .{}, true);
         }
 
@@ -6043,33 +6051,26 @@ pub const GameInstance = struct {
                 if (flight.attack == null and flight.spell_hostile == null) return self.arrowHit(m, victim);
                 if (flight.attack) |attack| {
                     var damage: i32 = 0;
+                    var critical = false;
                     if (flight.check_accuracy) {
                         const result = sim.combat.resolveMonsterAttack(attack, victim, &self.gi.combat_seed, self.gi.blockFactor(victim));
                         if (!result.hit or result.blocked) return;
+                        critical = result.monster_critical;
                         if (attack.max_damage > 0) damage = result.damage;
-                    } else if (attack.max_damage > 0) {
-                        const roll = attack.min_damage + @as(i32, @intCast(self.gi.combat_seed.pick(@intCast(@max(0, attack.max_damage - attack.min_damage) + 1))));
-                        damage = sim.combat.applyDamageComponent(roll, .none, victim).applied;
+                    } else {
+                        critical = attack.rollCritical(&self.gi.combat_seed);
+                        if (attack.max_damage > 0) {
+                            const roll = attack.min_damage + @as(i32, @intCast(self.gi.combat_seed.pick(@intCast(@max(0, attack.max_damage - attack.min_damage) + 1))));
+                            damage = sim.combat.applyDamageComponent(if (critical) roll * 2 else roll, .none, victim).applied;
+                        }
                     }
                     if (self.ls.units.getPtr(m.owner_id)) |source| self.gi.trigger(self.ls, victim, source, .struck, 0);
-                    // Preserve fire, poison and other payloads alongside the rank bonus.
-                    var raw_cold = flight.ghostly_cold;
-                    var frames: i32 = if (raw_cold > 0) ghostly_frames else 0;
-                    if (flight.element == .cold and flight.elem_damage > 0) {
-                        raw_cold += flight.elem_damage;
-                        frames += flight.duration;
-                    } else if (flight.elem_damage > 0) {
-                        const extra = sim.combat.applyDamageComponent(flight.elem_damage, flight.element, victim).applied;
-                        if (flight.element == .poison and flight.duration > 1) {
-                            self.ls.poisonSink(self.gi.gpa).apply(victim, m.credit(), extra, flight.duration, false);
-                        } else damage += extra;
-                    }
-                    const cold = sim.combat.applyDamageComponent(raw_cold, .cold, victim).applied;
-                    damage += cold;
+                    const effects = self.gi.monsterElements(self.ls, victim, m.credit(), flight.element, flight.elem_damage, flight.duration, flight.ghostly_cold, critical);
+                    damage += effects.damage;
                     if (damage > 0) {
                         victim.last_attacker = m.credit();
                         sim.combat.applyToLife(victim, damage);
-                        if (cold > 0) self.gi.applyColdTimer(self.ls, victim, frames, false);
+                        if (effects.chill > 0) self.gi.applyColdTimer(self.ls, victim, effects.chill, false);
                         if (flight.knockback) self.gi.knockPlayerBack(self.ls, victim, m.vx, m.vy);
                     }
                     return;
@@ -7101,7 +7102,43 @@ pub const GameInstance = struct {
         if (until > (timers.get(target.unit_id) orelse 0)) timers.put(self.gpa, target.unit_id, until) catch {};
     }
 
-    fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32) bool {
+    fn rollMonsterElement(self: *GameInstance, m: *const sim.Unit, row: *const sim.montable.MonCombat) ?i32 {
+        const d = @backingInt(self.difficulty);
+        if (row.chance[d] <= 0 or self.combat_seed.pick(100) >= row.chance[d]) return null;
+        const mult = if (row.no_ratio) 100 else (self.mon_combat.?.lvlRow(m.level()) orelse return null).dm[d];
+        const lo = sim.combat.applyPercent(mult, row.elem_min[d], 100);
+        const hi = sim.combat.applyPercent(mult, row.elem_max[d], 100);
+        return sim.combat.rollInclusive(&self.combat_seed, lo, hi);
+    }
+
+    const MonsterElements = struct {
+        damage: i32 = 0,
+        chill: i32 = 0,
+    };
+
+    fn monsterElements(self: *GameInstance, ls: *LevelState, target: *sim.Unit, owner: u32, element: sim.spell.Element, amount: i32, frames: i32, ghost: i32, critical: bool) MonsterElements {
+        var result = MonsterElements{};
+        const scale: i32 = if (critical) 2 else 1;
+        var raw_cold = ghost;
+        var duration: i32 = if (ghost > 0) ghostly_frames else 0;
+        if (element == .cold and amount > 0) {
+            raw_cold += amount;
+            duration += frames;
+        } else if (amount > 0 and element != .none) {
+            const extra = sim.combat.applyDamageComponent(amount * scale, element, target).applied;
+            if (element == .poison and frames > 1) {
+                ls.poisonSink(self.gpa).apply(target, owner, extra, frames, false);
+            } else result.damage = extra;
+        }
+        if (raw_cold > 0) {
+            const cold = sim.combat.applyDamageComponent(raw_cold * scale, .cold, target).applied;
+            result.damage += cold;
+            if (cold > 0) result.chill = duration;
+        }
+        return result;
+    }
+
+    fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32, critical: bool) bool {
         if (self.evades(ls, t, false)) return false;
         self.trigger(ls, t, m, .struck, 0);
         const crush = m.get(.item_crushingblow);
@@ -7115,11 +7152,15 @@ pub const GameInstance = struct {
             const resist = std.math.clamp(t.get(.damageresist), 0, 100);
             extra = sim.combat.applyPercent(@divTrunc(t.life(), divisor), 100 - resist, 100);
         }
-        const cold = sim.combat.applyDamageComponent(self.ghostlyCold(m), .cold, t).applied;
-        extra += cold;
+        const row = if (self.mon_combat) |*tables| tables.combat(@intCast(m.class_id)) else null;
+        const element = if (row) |r| r.melee_element else .none;
+        const amount = if (element != .none) self.rollMonsterElement(m, row.?) orelse 0 else 0;
+        const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
+        const effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
+        extra += effects.damage;
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
-        if (cold > 0) self.applyColdTimer(ls, t, ghostly_frames, false);
+        if (effects.chill > 0) self.applyColdTimer(ls, t, effects.chill, false);
         var reflected = sim.combat.thornsReturn(t, damage);
         if (ls.curses.getPtr(m.unit_id)) |curse| {
             const rank = curse.activeLevel(76);
@@ -7168,6 +7209,7 @@ pub const GameInstance = struct {
             }
             atk.min_damage = @divTrunc(atk.min_damage * data.source_damage, 128) + data.min_damage;
             atk.max_damage = @divTrunc(atk.max_damage * data.source_damage, 128) + data.max_damage;
+            atk.critical = row.critical;
             flight.attack = atk;
             flight.check_accuracy = data.to_hit;
             flight.knockback = m.get(.item_knockback) > 0 and self.combat_seed.pick(2) == 0;
@@ -7183,14 +7225,13 @@ pub const GameInstance = struct {
                     flight.elem_damage = low + @as(i32, @intCast(self.combat_seed.pick(@intCast(@max(0, high - low) + 1))));
                 }
             }
-            if (row.element != .none and row.chance[d] > 0 and self.combat_seed.pick(100) < row.chance[d]) {
-                const mult = if (row.no_ratio) 100 else (tables.lvlRow(m.level()) orelse return false).dm[d];
-                const lo = @divTrunc(mult * row.elem_min[d], 100);
-                const hi = @max(lo, @divTrunc(mult * row.elem_max[d], 100));
-                if (flight.element != row.element) flight.elem_damage = 0;
-                flight.element = row.element;
-                flight.elem_damage += lo + @as(i32, @intCast(self.combat_seed.pick(@intCast(hi - lo + 1))));
-                flight.duration = row.elem_len[d];
+            if (row.element != .none) {
+                if (self.rollMonsterElement(m, row)) |amount| {
+                    if (flight.element != row.element) flight.elem_damage = 0;
+                    flight.element = row.element;
+                    flight.elem_damage += amount;
+                    flight.duration = row.elem_len[d];
+                }
             }
         }
         if (flight.attack) |atk| {
@@ -7322,10 +7363,10 @@ pub const GameInstance = struct {
         self.applyWeaponHit(ls, merc, target, hit, .{});
     }
 
-    fn hireInterval(m: *const sim.Unit, base: u64, spell: bool) u64 {
+    fn hireInterval(self: *GameInstance, ls: *LevelState, m: *const sim.Unit, base: u64, spell: bool) u64 {
         const bonus = std.math.clamp(m.get(if (spell) .item_fastercastrate else .item_fasterattackrate), 0, 1000);
-        const rate: i64 = if (spell) 0 else m.get(.attackrate);
-        const speed: u64 = @intCast(std.math.clamp(100 + rate + @divTrunc(120 * bonus, 120 + bonus), 25, 250));
+        const rate: i64 = if (spell) 0 else m.get(.attackrate) + self.chillEffect(ls, m);
+        const speed: u64 = @intCast(std.math.clamp(100 + rate + @divTrunc(120 * bonus, 120 + bonus), 15, 250));
         return @max(1, (base * 100 + speed - 1) / speed);
     }
 
@@ -7394,7 +7435,7 @@ pub const GameInstance = struct {
                 self.applyWeaponHit(ls, m, t, hit, .{});
                 if (!t.isAlive() or !m.isAlive()) return true;
                 if (id == 10) {
-                    c.jab = .{ .due = self.tick_count + strikeSpacing(m), .target = t.unit_id, .ed = ed, .ar = ar };
+                    c.jab = .{ .due = self.tick_count + self.strikeSpacing(ls, m), .target = t.unit_id, .ed = ed, .ar = ar };
                 } else if (hit.hit and !hit.blocked and !t.quest_unique and !self.isBoss(t)) {
                     if (id == 139) {
                         const frames: u64 = @intCast(std.math.clamp(sk.param(id, 1) + (rank - 1) * sk.param(id, 2), 1, 250));
@@ -7759,7 +7800,7 @@ pub const GameInstance = struct {
                     const skill = if (blind) null else self.hireAction(c, ls, m, t, sim.select.dist2(m.x, m.y, t.x, t.y) <= pace.melee_range * pace.melee_range);
                     if (skill) |id| {
                         const spell = id == 8 or c.merc_kind == 359;
-                        st.next_attack_tick = self.tick_count + hireInterval(m, pace.attack_interval, spell);
+                        st.next_attack_tick = self.tick_count + self.hireInterval(ls, m, pace.attack_interval, spell);
                         if (c.jab) |jab| st.next_attack_tick = @max(st.next_attack_tick, jab.due + 1);
                         self.emitMonsterAttack(ls, m, t, m.class_id == 271);
                         return;
@@ -7767,10 +7808,12 @@ pub const GameInstance = struct {
                 }
                 const shot = !blind and !taunted and self.fireBasicShot(ls, m, t);
                 const launched = shot or (!blind and !taunted and self.tryMonsterCast(ls, m, t));
-                const speed = m.get(if (launched and !shot) .item_fastercastrate else .item_fasterattackrate) + m.get(.attackrate);
+                const casting = launched and !shot;
+                const chill = if (casting) 0 else self.chillEffect(ls, m);
+                const speed = if (casting) m.get(.item_fastercastrate) else m.get(.item_fasterattackrate) + m.get(.attackrate) + chill;
                 if (hire != null) {
-                    st.next_attack_tick = self.tick_count + hireInterval(m, pace.attack_interval, launched and !shot);
-                } else if (speed != 0 and !is_pet) {
+                    st.next_attack_tick = self.tick_count + self.hireInterval(ls, m, pace.attack_interval, launched and !shot);
+                } else if (speed != 0 and (!is_pet or chill != 0)) {
                     const scale: u64 = @intCast(std.math.clamp(100 + speed, 15, 1000));
                     st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + scale / 2) / scale);
                 }
@@ -7788,9 +7831,12 @@ pub const GameInstance = struct {
                     const r = sim.combat.resolveAttack(m, t, &self.combat_seed, .{});
                     self.applyWeaponHit(ls, m, t, r, .{});
                 } else {
-                    const atk = sim.combat.monsterAttackFrom(m);
+                    var atk = sim.combat.monsterAttackFrom(m);
+                    if (self.mon_combat) |*tables| {
+                        if (tables.combat(@intCast(m.class_id))) |row| atk.critical = row.critical;
+                    }
                     const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
-                    if (res.hit and !res.blocked and self.monsterMelee(ls, m, t, res.damage)) {
+                    if (res.hit and !res.blocked and self.monsterMelee(ls, m, t, res.damage, res.monster_critical)) {
                         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
                             for (self.clients.items) |victim| {
                                 if (victim.player_guid != t.unit_id) continue;
@@ -8445,10 +8491,10 @@ pub const GameInstance = struct {
     }
 
     fn advanceUnit(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32) bool {
-        // A CHILLED unit (Duriel Holy-Freeze aura) crawls at half step until its chill lapses.
+        // Walking monsters use the same modifier in recordStep instead.
         var step = step_in;
         if (ls.chilled.get(guid)) |end| {
-            if (self.tick_count < end) step = @max(1, @divTrunc(step_in, 2)) else _ = ls.chilled.remove(guid);
+            if (self.tick_count < end) step = @max(1, sim.combat.applyPercent(step_in, @max(25, 100 + self.chillEffect(ls, u)), 100)) else _ = ls.chilled.remove(guid);
         }
         // Keep chasing monsters at their attack distance instead of snapping onto the
         // target's exact subtile, which traps the client inside the monster's COLLIDE_MONSTER box.
@@ -8504,11 +8550,10 @@ pub const GameInstance = struct {
         if (velocity > 0) {
             if (ls.ai.getPtr(guid)) |state| {
                 // At 25 Hz a diagonal subtile costs one yard, an axial
-                // subtile about 0.707 yards. Chill doubles travel time.
+                // subtile about 0.707 yards. Sum movement modifiers before capping.
                 const dist: u64 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
-                const rate: u64 = @as(u64, @intCast(velocity)) * @as(u64, @intCast(std.math.clamp(100 + u.get(.velocitypercent), 15, 300)));
-                const cost = if (ls.chilled.contains(guid)) dist * 2 else dist;
-                state.walk_until = self.tick_count + @max(1, (cost + rate / 2) / rate);
+                const rate: u64 = @as(u64, @intCast(velocity)) * @as(u64, @intCast(std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300)));
+                state.walk_until = self.tick_count + @max(1, (dist + rate / 2) / rate);
             }
         }
         ls.moved.put(self.gpa, guid, {}) catch {};
@@ -15346,14 +15391,14 @@ test "weapon combat separates evasion, thorns, critical and elemental damage" {
     var m = testMonster(2, 1, 0, 100);
     u.set(.thorns_percent, 200);
     u.set(.passive_dodge, 100);
-    try std.testing.expect(!gi.monsterMelee(&ls, &m, &u, 10));
+    try std.testing.expect(!gi.monsterMelee(&ls, &m, &u, 10, false));
     try std.testing.expect(!gi.evades(&ls, &u, true));
     u.set(.passive_avoid, 100);
     try std.testing.expect(gi.evades(&ls, &u, true));
     try ls.targets.put(gpa, 1, .{ .x = 10, .y = 1 });
     try std.testing.expect(!gi.evades(&ls, &u, true));
     m.set(.damageresist, 50);
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10, false));
     try std.testing.expectEqual(@as(i32, 90), m.life());
     try std.testing.expectEqual(u.unit_id, m.last_attacker);
     try std.testing.expectEqual(@as(i32, 90), u.life());
@@ -15427,11 +15472,11 @@ test "weapon combat scales drain by monster and difficulty, expires curses and l
     try std.testing.expectEqual(@as(i32, 60), u.life());
     curses.apply(&m, sk, &gi.buff_ctx.?.isc, 76, 1, 1);
     const hp = m.life();
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10, false));
     try std.testing.expect(m.life() < hp);
     curses.tick(&m, 1);
     const after = m.life();
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10, false));
     try std.testing.expectEqual(after, m.life());
     gi.difficulty = .normal;
     m.class_id = 5;
@@ -16084,7 +16129,16 @@ test "weapon combat zombie must finish walking before melee and respects difficu
     gi.tick_count = 71;
     try ls.chilled.put(gpa, 2, 150);
     gi.aiThinkMonster(&ls, 2);
-    try std.testing.expectEqual(106, st.walk_until);
+    // Hell zombie1 has -25 chill effectiveness. A one-yard/s walker
+    // needs round(1768 / 75) frames for an axial step.
+    try std.testing.expectEqual(95, st.walk_until);
+    ls.units.getPtr(1).?.x = 10;
+    gi.tick_count = 95;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(112, st.next_attack_tick);
+    gi.tick_count = 150;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(163, st.next_attack_tick);
 }
 
 test "weapon combat visible quill attack announces secondary mode without raw sound indexes" {
@@ -16133,6 +16187,63 @@ test "weapon combat piercing cannot hit an earlier victim again in a crowd" {
     try std.testing.expectEqual(@as(u32, 12), ctx.target(&shot).?.unit_id);
 }
 
+test "monster native melee damage, critical hits and difficulty-specific chill timing" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var m = testMonster(2, 5, 5, 1000);
+    var t = testPlayer(1, 6, 5, 1000);
+    m.class_id = sim.skill.monClassByName(gpa, "zombie4") orelse return error.MissingZombie;
+    m.set(.level, 80);
+    const row = &gi.mon_combat.?.mon[m.class_id];
+    try std.testing.expectEqual(75, row.chance[0]);
+    row.chance[0] = 100;
+    row.elem_min[0] = 20;
+    row.elem_max[0] = 20;
+    row.no_ratio = true;
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 10, false));
+    try std.testing.expectEqual(970, t.life());
+    try std.testing.expectEqual(gi.tick_count + 25, ls.chilled.get(1).?);
+    try std.testing.expectEqual(10, gi.strikeSpacing(&ls, &t));
+    gi.tick_count += 25;
+    try std.testing.expectEqual(5, gi.strikeSpacing(&ls, &t));
+    try std.testing.expectEqual(5, row.critical);
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 20, true));
+    try std.testing.expectEqual(910, t.life());
+    t.set(.normal_damage_reduction, 3);
+    var attack = sim.combat.MonsterAttack{ .min_damage = 10, .max_damage = 10, .attack_rating = 10000, .monster_level = 80, .critical = 100 };
+    for (0..32) |_| {
+        const hit = sim.combat.resolveMonsterAttack(attack, &t, &gi.combat_seed, null);
+        if (!hit.hit) continue;
+        try std.testing.expect(hit.monster_critical);
+        try std.testing.expect(hit.damage == 17 or hit.damage == 18);
+        break;
+    } else return error.NoHit;
+    row.melee_element = .poison;
+    row.elem_len[0] = 50;
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 0, true));
+    try std.testing.expectEqual(910, t.life());
+    const poison = ls.poison_dots.get(1).?;
+    try std.testing.expectEqual(40, poison.total);
+    try std.testing.expectEqual(50, poison.frames);
+    try std.testing.expectEqual(2, poison.owner);
+    attack.critical = 0;
+    try std.testing.expect(!attack.rollCritical(&gi.combat_seed));
+    m.class_id = sim.skill.monClassByName(gpa, "zombie1") orelse return error.MissingZombie;
+    try ls.ai.put(gpa, 2, .{});
+    try ls.chilled.put(gpa, 2, gi.tick_count + 40);
+    gi.difficulty = .hell;
+    try std.testing.expectEqual(-25, gi.chillEffect(&ls, &m));
+    gi.recordStep(&ls, &m, 2, 4, 5, 2);
+    try std.testing.expectEqual(gi.tick_count + 12, ls.ai.get(2).?.walk_until);
+    m.class_id = sim.skill.monClassByName(gpa, "andariel") orelse return error.MissingBoss;
+    try std.testing.expectEqual(0, gi.chillEffect(&ls, &m));
+}
+
 test "Ghostly melee and missiles chill on hit and report cold expiry" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -16152,10 +16263,10 @@ test "Ghostly melee and missiles chill on hit and report cold expiry" {
     try ls.units.put(gpa, 1, testPlayer(1, 18, 20, 1000));
     const player = ls.units.getPtr(1).?;
     const source = ls.units.getPtr(2).?;
-    try std.testing.expect(gi.monsterMelee(&ls, source, player, 5));
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 5, false));
     try std.testing.expectEqual(995, player.life());
     source.pack_rank = .ghostly;
-    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0));
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, false));
     const dm = gi.mon_combat.?.lvlRow(80).?.dm[0];
     const dealt = 995 - player.life();
     try std.testing.expect(dealt >= @divTrunc(dm * 33, 100) and dealt <= @divTrunc(dm * 50, 100));
@@ -16167,7 +16278,7 @@ test "Ghostly melee and missiles chill on hit and report cold expiry" {
     gi.diffStates(&c, &ls, &writer, player);
     player.set(.coldresist, 50);
     player.set(.item_halffreezeduration, 1);
-    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0));
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, false));
     gi.tick_count += 149;
     gi.diffStates(&c, &ls, &writer, player);
     try std.testing.expectEqualSlices(u8, &.{ 0xa7, 0, 1, 0, 0, 0, 11 }, writer.bytes());
@@ -16185,17 +16296,18 @@ test "Ghostly melee and missiles chill on hit and report cold expiry" {
     flight.elem_damage = 80;
     flight.duration = 80;
     flight.attack.?.max_damage = 0;
+    flight.attack.?.critical = 100;
     flight.check_accuracy = false;
     const prior = player.life();
     for (0..20) |_| gi.stepMissiles(&ls);
-    try std.testing.expectEqual(prior - 20, player.life());
+    try std.testing.expectEqual(prior - 40, player.life());
     try std.testing.expectEqual(gi.tick_count + 10, ls.chilled.get(1).?);
     ls.chilled.clearRetainingCapacity();
     source.pack_rank = .ghostly;
     player.set(.coldresist, 50);
     player.set(.item_cannotbefrozen, 1);
     const before = player.life();
-    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0));
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, false));
     try std.testing.expect(player.life() < before and !ls.chilled.contains(1));
     player.set(.item_cannotbefrozen, 0);
     try std.testing.expect(gi.fireBasicShot(&ls, source, player));
@@ -16270,7 +16382,7 @@ test "weapon combat grants difficulty properties and separates melee from ranged
     brute.set(.item_crushingblow, 100);
     player.setLife(100);
     player.set(.damageresist, 50);
-    try std.testing.expect(gi.monsterMelee(&ls, &brute, &player, 10));
+    try std.testing.expect(gi.monsterMelee(&ls, &brute, &player, 10, false));
     try std.testing.expectEqual(85, player.life());
     var boss = testMonster(4, 2, 1, 100);
     boss.class_id = sim.skill.monClassByName(gpa, "mephisto") orelse return error.MissingBoss;
@@ -16888,7 +17000,7 @@ test "Conversion requires a landed strike and reverses temporary allegiance and 
     try std.testing.expect(!a.isPet() and !sim.select.isHostileMonster(a) and sim.select.isMonsterEnemy(a));
     try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a).?);
     try std.testing.expectEqual(a, GameInstance.monsterTarget(&ls, b).?);
-    try std.testing.expect(gi.monsterMelee(&ls, a, b, 10));
+    try std.testing.expect(gi.monsterMelee(&ls, a, b, 10, false));
     try std.testing.expectEqual(1, b.last_attacker);
     var shot = sim.Missile{ .owner_id = 2, .collide_type = 1, .collide_radius = 1, .x = p.x, .y = p.y, .flight = .{ .attack = .{ .attack_rating = 100, .min_damage = 20, .max_damage = 20, .monster_level = 1 }, .check_accuracy = false } };
     shot.setAllegiance(a, b);
@@ -17839,7 +17951,7 @@ test "equipment trigger events combine matching levels and respect hands, mana a
     try std.testing.expectEqual(3, ls.curses.getPtr(2).?.activeLevel(66));
     chances.count = 0;
     chances.merge(.{ .event = .struck, .skill = 267, .rank = 4, .percent = 100, .hand = 0 });
-    try std.testing.expect(gi.monsterMelee(&ls, victim, player, 1));
+    try std.testing.expect(gi.monsterMelee(&ls, victim, player, 1, false));
     gi.drainTriggers();
     try std.testing.expectEqual(4, c.buffs.activeLevel(267));
     c.merc_sets.chances.merge(.{ .event = .strike, .skill = 87, .rank = 2, .percent = 100, .hand = 0 });
@@ -18264,8 +18376,8 @@ test "hireling weapon and casting rates, delayed Jab, and Charged Bolt ownership
     merc.weapon = .{ .min_damage = 20, .max_damage = 20 };
     foe.set(.level, 1);
     merc.set(.item_fasterattackrate, 120);
-    try std.testing.expectEqual(5, GameInstance.hireInterval(merc, 8, false));
-    try std.testing.expectEqual(8, GameInstance.hireInterval(merc, 8, true));
+    try std.testing.expectEqual(5, gi.hireInterval(&ls, merc, 8, false));
+    try std.testing.expectEqual(8, gi.hireInterval(&ls, merc, 8, true));
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expectEqual(5, ls.ai.get(2).?.next_attack_tick);
     c.jab = null;
@@ -18292,7 +18404,7 @@ test "hireling weapon and casting rates, delayed Jab, and Charged Bolt ownership
     c.merc_profile = 18;
     merc.set(.item_fasterattackrate, 0);
     merc.set(.item_fastercastrate, 120);
-    try std.testing.expectEqual(8, GameInstance.hireInterval(merc, 8, false));
+    try std.testing.expectEqual(8, gi.hireInterval(&ls, merc, 8, false));
     foe.x = 18;
     const wolf = GameInstance.hireBook(online.hireStats(18, 45).?);
     const count = std.math.clamp(gi.skills.?.evalCalc(wolf, 0, 38, wolf.get(38), "calc1"), 1, 24);

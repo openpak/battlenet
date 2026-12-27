@@ -356,6 +356,7 @@ pub const AttackResult = struct {
     poison_total: i32 = 0,
     poison_frames: i32 = 0,
     mastery_critical: bool = false,
+    monster_critical: bool = false,
     hit: bool,
     blocked: bool = false, // defender blocked the (landed) hit -> no damage
     chance: i32, // clamped hit chance used
@@ -539,6 +540,11 @@ pub const MonsterAttack = struct {
     min_damage: i32,
     max_damage: i32,
     monster_level: i32,
+    critical: i32 = 0,
+
+    pub fn rollCritical(self: MonsterAttack, seed: *Seed) bool {
+        return self.critical > 0 and seed.pick(100) < self.critical;
+    }
 };
 
 /// Write a monster's MonLvl-scaled COMBAT stats onto its Unit's stat list (MONSTER_InitStats path,
@@ -604,14 +610,18 @@ pub fn resolveMonsterAttack(atk: MonsterAttack, defender: *const Unit, seed: *Se
     if (max256 <= min256) max256 = min256 + 256;
     const range = max256 - min256;
     const rolled = if (range > 0) min256 + @as(i32, @bitCast(seed.pick(@bitCast(range)))) else min256;
-    const applied = applyPhysicalFor(rolled, defender) >> 8;
+    // A single critical applies to all attack components before mitigation.
+    const critical = atk.rollCritical(seed);
+    const raw = if (critical) rolled *| 2 else rolled;
+    const applied = applyPhysicalFor(raw, defender) >> 8;
     return .{
         .hit = true,
         .blocked = false,
         .chance = chance,
         .ar = atk.attack_rating,
         .def = def,
-        .raw_damage = rolled >> 8,
+        .monster_critical = critical,
+        .raw_damage = raw >> 8,
         .damage = applied,
     };
 }

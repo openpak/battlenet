@@ -907,6 +907,31 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Basic monster damage and chill timing in v0.18.104
+
+The host reads MonStats Crit and coldeffect for each class. After
+accuracy and block checks, one critical roll doubles physical and
+elemental attack damage before mitigation. A basic missile retains the
+chance when launched. Critical hits do not double Crushing Blow or
+extend poison and cold durations.
+
+El1Mode A1 now selects the melee element independently of MissA1
+and MissA2. Fire, lightning, magic, cold and poison use the difficulty's
+El1Pct and damage columns with MonLvl DM unless noRatio is set.
+Poison uses the existing timed damage path. The elemental roll and
+Ghostly bonus share the attack's critical result.
+
+[Chill effectiveness](https://theamazonbasin.com/wiki/index.php/Chill_effectiveness)
+modifies monster walking speed and ordinary attack rate. For example,
+zombie1 on Hell loses 25 percent. Its axial step at velocity 1 takes
+24 frames instead of 18, and an attack interval of 13 becomes 17.
+Player bow, throw and sequence spacing uses a 50 percent penalty.
+Hireling weapon attacks also slow. Spell casting uses its own rate.
+
+These changes do not cover every secondary attack, special AI timer,
+pet critical, resource drain or player animation breakpoint. The
+protocol and database schema are unchanged.
+
 ### Cold attacks and state changes in v0.18.103
 
 Ghostly Champions roll additional cold damage from the promoted level's
@@ -924,8 +949,8 @@ expiry while standing still. The gateway widens each state to 16 bits.
 
 See the [Ghostly bonuses](https://www.theamazonbasin.com/wiki/index.php/Ghostly)
 and [cold damage mechanics](https://theamazonbasin.com/wiki/index.php/Cold_Damage).
-Monster critical hits, exact attack speed penalties and the presentation
-of these states on the Switch remain unverified. No schema changes.
+Basic monster criticals and chill timing are covered in v0.18.104.
+Switch presentation remains unverified. No schema changes.
 
 ### Random Unique and Champion packs in v0.18.102
 
@@ -1431,7 +1456,8 @@ path cell per walk action (0x67, selector 1). Wait for the step to
 finish before another AI action, including an attack (0x6C). At 25 Hz
 the estimate uses one yard for a diagonal and 0.707 for an axial step,
 following the [walk distance convention](https://www.theamazonbasin.com/wiki/index.php/Walk/run_speed).
-Chill doubles the step time. Idle time cannot accumulate into a burst.
+Chill now uses the class and difficulty modifier described in v0.18.104.
+Idle time cannot accumulate into a burst.
 Melee reach uses the four-subtile stopping distance. Round the distance
 up when projecting a stop point so a monster at offset (4,1) keeps
 approaching. Pets retain their separate follow behavior.
