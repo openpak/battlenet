@@ -18,6 +18,7 @@ pub const stream_version: u32 = 0x60;
 
 pub const flag = struct {
     pub const IDENTIFIED: u32 = 0x10;
+    pub const BROKEN: u32 = 0x100;
     pub const SOCKETED: u32 = 0x800;
     pub const NEW: u32 = 0x2000;
     pub const BODYPART: u32 = 0x10000; // ear

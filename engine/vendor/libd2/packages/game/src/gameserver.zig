@@ -1355,7 +1355,10 @@ pub const GameInstance = struct {
             // Player units have no monster timer registration. Apply gear
             // regeneration once per living player, including after warps.
             self.statRegen(zone, player);
-            if (player.isAlive()) self.replenishThrows(c);
+            if (player.isAlive()) {
+                self.replenishThrows(c);
+                self.repairArmorOverTime(c);
+            }
             if (c.learned != null and player.get(.mana) < player.get(.maxmana)) {
                 c.mana_fraction += @as(i64, @max(0, player.get(.maxmana))) * std.math.clamp(100 + player.get(.manarecoverybonus), 0, 10000);
                 const gain: i32 = @intCast(@divTrunc(c.mana_fraction, 300000));
@@ -4913,7 +4916,7 @@ pub const GameInstance = struct {
         var gear = c.equipped.iterator();
         while (gear.next()) |entry| {
             const si = entry.value_ptr;
-            if (entry.key_ptr.* > 10 or si.guid != source) continue;
+            if (entry.key_ptr.* > 10 or si.guid != source or self.brokenArmor(si)) continue;
             return self.resolveCharge(si, entry.key_ptr.*, skill);
         }
         const ls = self.levels.get(c.level_id) orelse return null;
@@ -6835,6 +6838,7 @@ pub const GameInstance = struct {
                 const gear = c.equipped.getPtr(slot) orelse continue;
                 const ref = tables.itemRef(std.mem.sliceTo(&gear.code, 0)) orelse continue;
                 if (ref.table != .armor) continue;
+                if (self.brokenArmor(gear)) continue;
                 const base: i32 = @intCast(tables.itemTable(.armor).int(ref.row, "block"));
                 return base + sim.derive.charStats(@fromBackingInt(@intCast(@as(u8, @intCast(target.class_id))))).block_factor;
             }
@@ -7470,14 +7474,8 @@ pub const GameInstance = struct {
                         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
                             for (self.clients.items) |victim| {
                                 if (victim.player_guid != t.unit_id) continue;
-                                if (victim.equipped.getPtr(3)) |chest| {
-                                    if (self.item_tables) |*tables| {
-                                        if (tables.itemRef(std.mem.sliceTo(&chest.code, 0))) |ref| {
-                                            const dur = tables.itemTable(ref.table).int(ref.row, "durability");
-                                            if (dur > 1 and @as(i32, chest.wear) + 1 < dur and !self.indestructible(chest)) chest.wear +|= 1;
-                                        }
-                                    }
-                                }
+                                self.wearArmor(victim, t);
+                                break;
                             }
                         }
                     }
@@ -8422,10 +8420,10 @@ pub const GameInstance = struct {
                     const ac: i32 = if (hi > lo) lo + @as(i32, @intCast(seed.pick(@intCast(hi - lo + 1)))) else lo;
                     if (mode == .modifiers) return ac;
                     out.append(self.gpa, .{ .stat = 31, .value = ac, .base = true }) catch {};
-                    self.appendDurability(out, tbl, ref.row, si.wear);
+                    self.appendDurability(out, tbl, ref.row, si, start, si.drop.ethereal);
                     return ac;
                 },
-                .weapons => if (mode == .full) self.appendDurability(out, tbl, ref.row, si.wear),
+                .weapons => if (mode == .full) self.appendDurability(out, tbl, ref.row, si, start, false),
                 .misc => {},
             }
         }
@@ -8467,11 +8465,69 @@ pub const GameInstance = struct {
         }
     }
 
-    fn appendDurability(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), tbl: *const items.txt.Table, row: usize, wear: u8) void {
-        const dur: i32 = @intCast(tbl.int(row, "durability"));
-        if (dur <= 0) return; // indestructible base (e.g. rings/amulets don't reach here)
-        out.append(self.gpa, .{ .stat = 73, .value = dur }) catch {}; // maxdurability
-        out.append(self.gpa, .{ .stat = 72, .value = @max(1, dur - wear) }) catch {}; // current durability
+    fn appendDurability(self: *GameInstance, out: *std.ArrayListUnmanaged(items.properties.RolledStat), tbl: *const items.txt.Table, row: usize, si: *const StoredItem, start: usize, ethereal: bool) void {
+        const base: i32 = @intCast(tbl.int(row, "durability"));
+        if (base <= 0 or tbl.int(row, "nodurability") != 0) return;
+        const dur = if (ethereal) @divTrunc(base, 2) + 1 else base;
+        var percent: i32 = 0;
+        for (out.items[start..]) |stat| {
+            if (stat.stat == 75 and stat.list == 0) percent += stat.value;
+        }
+        const maximum = std.math.clamp(dur + @divTrunc(dur * percent, 100), 1, 255);
+        out.append(self.gpa, .{ .stat = 73, .value = dur }) catch {};
+        out.append(self.gpa, .{ .stat = 72, .value = @max(0, maximum - si.wear) }) catch {};
+    }
+
+    // Remaining life is derived from the same seeded stats as the item
+    // stream. Null means this item does not participate in armor wear.
+    fn armorLife(self: *GameInstance, si: *const StoredItem) ?i32 {
+        self.ensureItemTables() catch return null;
+        const tables = &self.item_tables.?;
+        const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return null;
+        if (ref.table != .armor) return null;
+        var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
+        defer stats.deinit(self.gpa);
+        self.rolledItemStats(&stats, si);
+        var life: ?i32 = null;
+        for (stats.items) |stat| {
+            if (stat.list != 0) continue;
+            if (stat.stat == 152 and stat.value > 0) return null;
+            if (stat.stat == 72) life = stat.value;
+        }
+        return life;
+    }
+
+    fn brokenArmor(self: *GameInstance, si: *const StoredItem) bool {
+        return si.wear != 0 and self.armorLife(si) == 0;
+    }
+
+    // Called after the successful melee hit's one-in-ten wear roll.
+    fn wearArmor(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        if (c.corpse_id != 0) return;
+        const slots = [_]u8{ 1, 3, 4, 5, 8, 9, 10 };
+        const weights = [_]u8{ 2, 3, 2, 2, 1, 1, 1 };
+        var remaining: [slots.len]i32 = @splat(0);
+        var total: u32 = 0;
+        for (slots, weights, 0..) |slot, weight, i| {
+            const si = c.equipped.getPtr(slot) orelse continue;
+            remaining[i] = self.armorLife(si) orelse continue;
+            if (remaining[i] > 0) total += weight;
+        }
+        if (total == 0) return;
+        var roll = self.combat_seed.pick(total);
+        for (slots, weights, remaining) |slot, weight, life| {
+            if (life == 0) continue;
+            if (roll >= weight) {
+                roll -= weight;
+                continue;
+            }
+            const si = c.equipped.getPtr(slot).?;
+            if (life == 1) self.applyItemMods(player, si, false);
+            si.wear += 1;
+            if (life == 1) self.refreshEquipmentSkills(c, player);
+            self.emitOwnedItem(c, 6, si, 1, slot, 0);
+            return;
+        }
     }
 
     const ActiveGear = [11]?*const StoredItem;
@@ -8501,6 +8557,7 @@ pub const GameInstance = struct {
         values: [512]i32 = @splat(0),
         states: u32 = 0,
         masks: [11]u8 = @splat(0),
+        repair_rate: [11]i32 = @splat(0),
 
         fn add(self: *SetEffects, rs: items.properties.RolledStat, level: i32, conditional: bool) void {
             if (rs.stat < 0 or rs.stat >= 512 or rs.stat == 204) return;
@@ -8528,7 +8585,13 @@ pub const GameInstance = struct {
 
     // Membership is by SetItems row, not item GUID. A duplicate ring can
     // receive its own active bonus but cannot advance the set threshold.
-    fn gearEffects(self: *GameInstance, gear: ActiveGear, player: *const sim.Unit, skills: ?*online.EquipmentSkills) SetEffects {
+    fn gearEffects(self: *GameInstance, equipped: ActiveGear, player: *const sim.Unit, skills: ?*online.EquipmentSkills) SetEffects {
+        var gear = equipped;
+        for (&gear) |*slot| {
+            if (slot.*) |it| if (self.brokenArmor(it)) {
+                slot.* = null;
+            };
+        }
         var result = SetEffects{};
         const tables = if (self.item_tables) |*t| t else return result;
         const st = &tables.set_items;
@@ -8588,6 +8651,7 @@ pub const GameInstance = struct {
                 if (!listActive(result.masks[index], rs.list)) continue;
                 result.add(rs, level, rs.list != 0);
                 result.chances.include(rs, hand);
+                if (rs.stat == 252 and hand == 0) result.repair_rate[index] += rs.value;
                 if (hand != 0) switch (rs.stat) {
                     117 => result.prevent[hand - 4] += rs.value,
                     135 => result.wound[hand - 4] += rs.value,
@@ -8667,12 +8731,13 @@ pub const GameInstance = struct {
     /// Deterministic: the same item_seed reproduces the same stats, so an unequip exactly reverses the
     /// equip. Stat ids are ItemStatCost ids applied straight into the unit's StatList (bounds-checked).
     fn applyItemMods(self: *GameInstance, player: *sim.Unit, si: *const StoredItem, add: bool) void {
+        if (self.brokenArmor(si)) return;
         var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
         defer stats.deinit(self.gpa);
         self.rolledItemStats(&stats, si);
         const sign: i32 = if (add) 1 else -1;
         for (stats.items) |rs| {
-            if (rs.list != 0 or rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue; // ISC ids fit the 512-slot StatList
+            if (rs.list != 0 or rs.stat == 72 or rs.stat == 73 or rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue; // ISC ids fit the 512-slot StatList
             player.stats.add(@fromBackingInt(@as(u16, @intCast(rs.stat))), rs.value * sign);
         }
     }
@@ -8742,6 +8807,7 @@ pub const GameInstance = struct {
     }
 
     fn canWear(self: *GameInstance, c: *Client, player: *const sim.Unit, si: StoredItem, slot: u8, both: bool) bool {
+        if (self.brokenArmor(&si)) return false;
         if (std.mem.eql(u8, si.code[0..3], "box")) return false;
         if (c.learned != null) {
             self.ensureItemTables() catch return false;
@@ -9009,6 +9075,7 @@ pub const GameInstance = struct {
             it.owner = si.drop.personalized;
         }
         if (si.drop.ethereal) it.flags |= items.wire.flag.ETHEREAL;
+        if (self.brokenArmor(si)) it.flags |= items.wire.flag.BROKEN;
         if (si.drop.sockets > 0) {
             it.flags |= items.wire.flag.SOCKETED;
             it.sockets = si.drop.sockets;
@@ -10151,6 +10218,22 @@ pub const GameInstance = struct {
         return info;
     }
 
+    // Each point takes 100/rate seconds at 25 Hz. Breaking the item
+    // removes its rate from active gear, including on a later join.
+    fn repairArmorOverTime(self: *GameInstance, c: *Client) void {
+        if (c.corpse_id != 0) return;
+        for (c.set_effects.repair_rate, 0..) |rate, slot| {
+            if (rate <= 0) continue;
+            const si = c.equipped.getPtr(@intCast(slot)) orelse continue;
+            if (si.wear == 0) continue;
+            si.refill_progress += rate;
+            if (si.refill_progress < 2500) continue;
+            si.wear -= 1;
+            si.refill_progress = if (si.wear == 0) 0 else si.refill_progress - 2500;
+            self.emitOwnedItem(c, 6, si, 1, @intCast(slot), 0);
+        }
+    }
+
     fn replenishThrows(self: *GameInstance, c: *Client) void {
         if (c.corpse_id != 0 or self.item_tables == null) return;
         for ([_]u8{ 4, 5, 11, 12 }) |slot| {
@@ -10759,6 +10842,7 @@ pub const GameInstance = struct {
     }
 
     fn hireCanWear(self: *GameInstance, c: *Client, merc: *const sim.Unit, slot: u8, it: StoredItem) bool {
+        if (self.brokenArmor(&it)) return false;
         const t = &self.item_tables.?;
         const code = std.mem.sliceTo(&it.code, 0);
         const ref = t.itemRef(code) orelse return false;
@@ -11041,7 +11125,10 @@ pub const GameInstance = struct {
         if (count == 0 or total > std.math.maxInt(i32) or !self.spendGold(c, ls, @intCast(total))) return false;
         for (targets.items[0..count]) |target| {
             const si = target.item;
+            const restored = self.brokenArmor(si);
             si.wear = 0;
+            si.refill_progress = 0;
+            if (restored and (target.slot orelse 255) <= 10) self.applyItemMods(p, si, true);
             if (target.recharge) {
                 si.drop.recharged = true;
                 si.drop.charge_uses = @splat(0);
@@ -11049,7 +11136,6 @@ pub const GameInstance = struct {
             if (target.refill > 0) {
                 si.quantity = target.refill;
                 si.drop.quantity = si.quantity;
-                si.refill_progress = 0;
             }
             if (target.slot) |slot| {
                 self.emitOwnedItem(c, 0x06, si, 1, slot, 0);
@@ -11057,6 +11143,7 @@ pub const GameInstance = struct {
                 self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 1);
             }
         }
+        self.refreshEquipmentSkills(c, p);
         return true;
     }
 
@@ -11687,7 +11774,7 @@ pub const GameInstance = struct {
         const stack = if (ref.table == .weapons) self.throwStats(si) else ThrowStats{};
         var repair = value.purchase;
         if (stack.capacity == 0) {
-            const dur = tbl.int(ref.row, "durability");
+            const dur = if (self.armorLife(si)) |life| @as(i64, life) + si.wear else tbl.int(ref.row, "durability");
             repair = if (dur > 0) @divTrunc(value.purchase * @min(dur, si.wear), dur) else 0;
         }
         var purchase = npcScale(value.purchase, vendor.sell);
@@ -11708,7 +11795,7 @@ pub const GameInstance = struct {
         }
         return .{
             .purchase = discountedPrice(player, @max(1, purchase)),
-            .resale = @intCast(std.math.clamp(resale, 1, vendor.cap[@backingInt(self.difficulty)])),
+            .resale = if (si.drop.ethereal and self.brokenArmor(si)) 1 else @intCast(std.math.clamp(resale, 1, vendor.cap[@backingInt(self.difficulty)])),
             .base_repair = repair,
         };
     }
@@ -17895,4 +17982,125 @@ test "Fallen and wounded monsters retreat at melee range or fight when cornered"
             try std.testing.expectEqual(pos, [2]i32{ enemy.x, enemy.y });
         }
     }
+}
+
+test "weapon combat armor wear disables defense and block until a paid repair" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const core = @import("d2-core");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try core.itemstatcost.install(arena.allocator());
+    defer core.itemstatcost.uninstall();
+    try core.itemtypes.install(arena.allocator());
+    defer core.itemtypes.uninstall();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 1;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .active_npc = 2, .outbuf = &.{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+    var smith = testMonster(2, 10, 11, 100);
+    smith.class_id = 154;
+    try ls.units.put(gpa, 2, smith);
+    try ls.npcs.put(gpa, 2, {});
+    const player = ls.units.getPtr(1).?;
+    const code = "buc".* ++ [_]u8{0};
+    try c.equipped.put(gpa, 5, .{ .guid = 3, .code = code, .x = 0, .y = 0, .w = 2, .h = 2, .wear = 11, .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } });
+    const shield = c.equipped.getPtr(5).?;
+    gi.applyItemMods(player, shield, true);
+    const defense = player.get(.armorclass);
+    try std.testing.expect(defense > 0 and gi.blockFactor(player) != null);
+    gi.wearArmor(&c, player);
+    try std.testing.expectEqual(12, shield.wear);
+    try std.testing.expectEqual(0, player.get(.armorclass));
+    try std.testing.expectEqual(0, gi.withoutEquipment(&c, player).get(.armorclass));
+    try std.testing.expect(gi.blockFactor(player) == null);
+    const n = c.pending.items.len;
+    var r = items.WireBitReader.init(c.pending.items[13..]);
+    const got = items.wire.parseV105(&r);
+    try std.testing.expect(got.flags & items.wire.flag.BROKEN != 0);
+    for (got.stats[0..got.n_stats]) |st| {
+        if (st.id == 72 and st.value == 0) break;
+    } else return error.MissingZeroDurability;
+    gi.wearArmor(&c, player);
+    try std.testing.expectEqual(n, c.pending.items.len);
+    try std.testing.expect(!gi.repairGear(&c, &ls, player, 2, 3));
+    try std.testing.expectEqual(12, shield.wear);
+    player.set(.gold, 10000);
+    try std.testing.expect(gi.repairGear(&c, &ls, player, 2, 3));
+    try std.testing.expectEqual(0, shield.wear);
+    try std.testing.expectEqual(defense, player.get(.armorclass));
+    try std.testing.expect(gi.blockFactor(player) != null);
+    try std.testing.expect(!gi.repairGear(&c, &ls, player, 2, 3));
+    try std.testing.expectEqual(defense, player.get(.armorclass));
+}
+
+test "weapon combat ethereal self-repair stops at breakage" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    var player = testPlayer(1, 0, 0, 100);
+    const code = "qui".* ++ [_]u8{0};
+    const suffix = gi.item_tables.?.magic_suffix.findByStr("Name", "of Self-Repair") orelse return error.MissingSuffix;
+    try c.equipped.put(gpa, 3, .{ .guid = 2, .code = code, .x = 0, .y = 0, .w = 2, .h = 3, .wear = 1, .drop = .{ .kind = .item, .quality = .magic, .item_code = code, .item_level = 15, .suffix_id = @intCast(suffix + 1), .ethereal = true } });
+    const chest = c.equipped.getPtr(3).?;
+    gi.applyItemMods(&player, chest, true);
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(10, gi.armorLife(chest).?);
+    try std.testing.expectEqual(3, c.set_effects.repair_rate[3]);
+    for (0..833) |_| gi.repairArmorOverTime(&c);
+    try std.testing.expectEqual(1, chest.wear);
+    gi.repairArmorOverTime(&c);
+    try std.testing.expectEqual(0, chest.wear);
+    for (0..11) |_| gi.wearArmor(&c, &player);
+    for (0..900) |_| gi.repairArmorOverTime(&c);
+    try std.testing.expectEqual(11, chest.wear);
+    try std.testing.expectEqual(0, player.get(.armorclass));
+}
+
+test "weapon combat armor wear excludes weapons, swapped gear and Zod" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    var player = testPlayer(1, 0, 0, 100);
+    const slots = [_]u8{ 1, 3, 4, 5, 8, 9, 10, 12 };
+    for (slots, [_]*const [3]u8{ "cap", "qui", "axe", "buc", "lbl", "lbt", "lgl", "buc" }) |slot, base| {
+        const code = base.* ++ [_]u8{0};
+        var it = StoredItem{ .guid = slot + 10, .code = code, .x = 0, .y = 0, .w = 2, .h = 2, .drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 } };
+        if (slot == 1) {
+            it.drop.sockets = 1;
+            it.drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = "r33".* ++ [_]u8{0}, .item_level = 69 });
+        }
+        try c.equipped.put(gpa, slot, it);
+        if (slot <= 10) gi.applyItemMods(&player, &it, true);
+    }
+    const capacity = gi.beltCapacity(&c);
+    // Wear out all five eligible pieces. Once broken, no further
+    // durability update should be produced for any slot.
+    for (0..68) |_| gi.wearArmor(&c, &player);
+    const n = c.pending.items.len;
+    gi.wearArmor(&c, &player);
+    try std.testing.expectEqual(n, c.pending.items.len);
+    for (slots, [_]u8{ 0, 20, 0, 12, 12, 12, 12, 0 }) |slot, expected| {
+        try std.testing.expectEqual(expected, c.equipped.get(slot).?.wear);
+    }
+    try std.testing.expectEqual(capacity, gi.beltCapacity(&c));
 }

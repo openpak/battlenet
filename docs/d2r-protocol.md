@@ -1951,6 +1951,31 @@ The console panel transitions still need a client trace.
   Exact roll order and retail prices remain unverified. See also
   [vendor discounts](https://theamazonbasin.com/wiki/index.php/Reduces_All_Vendor_Prices).
 
+### Armor wear in v0.18.94
+
+After an unblocked monster melee hit that passes evasion, roll once
+for the 10% [armor wear chance](https://theamazonbasin.com/wiki/index.php/Durability).
+Pick one eligible slot with weight 3 for torso, 2 for head or shield,
+and 1 for belt, boots or gloves. Exclude weapons, indestructible gear,
+broken pieces and inactive hands. Missile hits do not enter this path.
+
+The saved wear byte at offset 26 counts points lost. The item stream
+carries base maximum durability (73), current durability (72) and
+flag 0x100 at zero. Use Armor.txt durability, halve and add one for
+ethereal armor, and include rolled percentage bonuses in current life.
+Remove the last active modifiers before increasing wear to the limit.
+Rebuild set membership, skill bonuses and triggers. Skip broken armor
+when deriving block, resolving charges or subtracting gear on save.
+Keep belt contents accessible while worn. A successful paid repair
+restores equipped modifiers once. Ethereal items skip smith repairs.
+
+[Self-repair](https://www.theamazonbasin.com/wiki/index.php/Repairs_Durability)
+uses stat 252 per active piece, accumulating 2500 units per point at
+25 Hz. No offline progress or automatic recovery from zero. The timer
+fraction is session-local. Weapon wear is a separate path. Tests cover
+a broken shield on the wire, repair payment, mixed ethereal gear,
+self-repair and socketed Zod protection.
+
 ### Close-range retreats in v0.18.93
 
 The four-subtile chase stop previously cancelled an escape from a

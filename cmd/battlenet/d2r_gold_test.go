@@ -765,3 +765,57 @@ func TestPartyGold(t *testing.T) {
 		})
 	}
 }
+
+func TestBrokenArmorRepair(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Armorer", Level: 10, Gold: 1000, StarterReceived: true})
+	var smith uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 154 {
+			smith = binary.LittleEndian.Uint32(b[1:])
+			x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+		}
+	}
+	gear := []d2rSavedItem{
+		{Code: "qui", Quality: 2, ItemLevel: 1, Container: 1, BodyLoc: 3, Wear: 20},
+		{Code: "buc", Quality: 2, ItemLevel: 1, Container: 1, BodyLoc: 5, Wear: 7, Ethereal: true},
+	}
+	if smith == 0 || !engineLoadState(555, 1, gear, nil) {
+		t.Fatal("setup")
+	}
+	check := func(broken bool, want int) {
+		t.Helper()
+		count := 0
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x9d || b[1] != 6 {
+				continue
+			}
+			flags := binary.LittleEndian.Uint32(b[13:])
+			if (flags&0x100 != 0) != broken || (!broken && flags&0x400000 != 0) {
+				t.Fatalf("unexpected armor flags %x", flags)
+			}
+			count++
+		}
+		if count != want {
+			t.Fatalf("got %d updates, want %d", count, want)
+		}
+	}
+	check(true, 2)
+	engineClientPos(555, 1, x+1, y)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, smith)))
+	req := make([]byte, 16)
+	req[0] = 0x35
+	binary.LittleEndian.PutUint32(req[4:], smith)
+	binary.LittleEndian.PutUint32(req[12:], 0xffffffff)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(req))
+	check(false, 1)
+	items, _, ok := engineQueryState(555, 1)
+	if !ok || len(items) != 2 {
+		t.Fatal("snapshot")
+	}
+	for _, it := range items {
+		if it.Ethereal && it.Wear != 7 || !it.Ethereal && it.Wear != 0 {
+			t.Fatal(it)
+		}
+	}
+}
