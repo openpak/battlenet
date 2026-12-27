@@ -2807,7 +2807,15 @@ after admission. The opening heartbeat still lacks a verified account ID.
 
 Controller pickup (0x43 or 0x13 targeting type 4) and 0x16 normalize to
 PickUpItem. A request outside the pickup radius can start a walk. Its
-initial checkpoint still describes the inventory before arrival. A successful
+initial checkpoint still describes the inventory before arrival. In
+v0.18.92 a direct selection in reach and in sight clears both the
+previous pickup target and its path before inventory processing. The
+armed movement timer checks for a path before stepping. Ordinary
+movement with no pending pickup is unaffected. Only starting a walk
+from a direct request sets the 125-tick deadline. A stale GUID or an
+automatic retry cannot extend it.
+
+A successful
 walk pickup or Telekinesis pickup now sets a per-client completion flag when
 the engine removes the ground pile. The next hosted tick emits internal
 event 7 once for that client, including gold and scrolls merged into a tome.

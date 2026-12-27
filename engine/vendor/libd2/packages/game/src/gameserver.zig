@@ -2475,7 +2475,6 @@ pub const GameInstance = struct {
             },
             .pick_up_item => {
                 const cmd = cs.PickUpItem.decode(buf) catch return n;
-                c.pickup_until = self.tick_count + 125;
                 self.pickUpItem(c, ls, cmd);
             },
             .to_cursor => {
@@ -2858,12 +2857,18 @@ pub const GameInstance = struct {
             if (reach != PICKUP_RANGE) return;
             if (dist < 51 * 51 and ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) {
                 self.setPath(ls, c.player_guid, gi.x, gi.y) catch return;
+                if (!notify) c.pickup_until = self.tick_count + 125;
                 c.pickup_target = gi.guid;
             }
             return;
         }
         if (dist > 0 and !ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) return;
-        if (c.pickup_target == cmd.guid) c.pickup_target = 0;
+        // A direct selection in reach supersedes the queued walk. Leave
+        // unrelated movement and remote skill pickups alone.
+        if (!notify and c.pickup_target != 0) {
+            c.pickup_target = 0;
+            _ = ls.targets.remove(c.player_guid);
+        }
 
         if (gi.is_gold) {
             if (!self.shareGold(c, ls, player, @max(1, gi.quantity))) return;
@@ -17773,4 +17778,31 @@ test "death losses use the current level interval and personal wealth only" {
     gi.playerDeath(&c, &u);
     try std.testing.expectEqual(online.threshold(98), c.experience);
     try std.testing.expectEqual(0, c.bodies[2].id);
+}
+
+test "a nearby pickup supersedes an earlier walk before the next step" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = gi.allocGuid(), .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.pending.deinit(gpa);
+    defer c.inventory.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, c.player_guid, testPlayer(c.player_guid, 10, 10, 100));
+    gi.spawnGold(&ls, 40, 10, 25);
+    gi.spawnItem(&ls, 10, 10, .{ 'c', 'a', 'p', 0 });
+    const far = ls.ground_items.items[0].guid;
+    const near = ls.ground_items.items[1].guid;
+    gi.pickUpItem(&c, &ls, .{ .unit_type = 4, .guid = far });
+    try std.testing.expectEqual(far, c.pickup_target);
+    try std.testing.expect(ls.targets.contains(c.player_guid));
+    gi.pickUpItem(&c, &ls, .{ .unit_type = 4, .guid = near });
+    try std.testing.expectEqual(near, c.inventory.items[0].guid);
+    try std.testing.expectEqual(0, c.pickup_target);
+    gi.dispatchAllTimers(&ls);
+    try std.testing.expectEqual(10, ls.units.get(c.player_guid).?.x);
+    try std.testing.expectEqual(far, ls.ground_items.items[0].guid);
 }

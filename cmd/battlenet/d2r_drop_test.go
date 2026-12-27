@@ -379,3 +379,43 @@ func TestBeltGroundPickupFullBag(t *testing.T) {
 		t.Fatal("rejected gem lost")
 	}
 }
+
+func TestWalkPickupRetarget(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Gather", StarterReceived: true}, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "cap", Quality: 2, ItemLevel: 1},
+		{Code: "gcg", Quality: 2, ItemLevel: 1, X: 3},
+	}, nil) {
+		t.Fatal("load")
+	}
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatal("source items", ids)
+	}
+	engineClientCmd(555, 1, selectItemDrop(ids[0]))
+	engineTickAll(555)
+	engineClientPos(555, 1, j.X-13, j.Y)
+	engineClientCmd(555, 1, selectItemDrop(ids[1]))
+	engineTickAll(555)
+	// Same west approach as TestWalkPickupCheckpoint. Change targets
+	// before the first movement timer has a chance to fire.
+	for _, id := range ids {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x43, 4, id)))
+	}
+	for range 6 {
+		_, _, events := engineTickAll(555)
+		for _, ev := range events {
+			if ev.Kind == engEventPickup {
+				t.Fatal("superseded walk completed")
+			}
+		}
+	}
+	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 1 || items[0].Code != "gcg" {
+		t.Fatalf("expected only the nearby gem, got %+v", items)
+	}
+}
