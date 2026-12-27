@@ -3032,6 +3032,28 @@ TestMultiplayerDropSave covers accepted and failed saves with a second
 player and a store reload. TestMultiplayerDropVisibility checks early pickup
 by GUID, publication replay and two competing pickups before the next tick.
 
+### Private cursor drops in v0.18.128
+
+A held backpack, Cube or personal stash item can use the same C2S
+0x5C page 255 and position 0 form as a held shared item. The Switch
+1.0.35.0 sender loads the body slot at 0x3b9cd8 (15514139) or packs
+the cell at 0x3b9cb8 (553d1033). It loads the page at 0x3b9e10
+(08554139) or takes the 255 fallback at 0x3b9e18 (e81f8052).
+The cursor interpretation is inferred from the existing shared path.
+No new client capture establishes which menus send this combination.
+
+After translation to 0x17, require a matching cursor reservation for
+slot zero. Resolve the saved page and cell by GUID, accepting the
+local player or an unset source (0 or 0xffffffff). Explicit private
+grid requests still require the original page and packed cell.
+Shared items keep their tab owner and proximity checks. Equipment
+still requires slots 1 through 12. A nonempty Cube cannot be dropped.
+
+TestControllerCursorDrop checks rejection, replay, local placement
+before removal, ground publication and stack quantity after pickup.
+TestMultiplayerDropSave also exercises the staged cursor release,
+owner save failure, pickup failure and a second drop during an outage.
+
 ### Cursor drops in v0.18.82
 
 On v0.18.81 the Switch client displayed the dropped scroll on the

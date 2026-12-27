@@ -12068,17 +12068,12 @@ pub const GameInstance = struct {
         if (packet.len != 5 and packet.len != 17) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
         if (c.cursor != null and c.cursor != id) return;
-        // The controller sends the source page and packed position. The
-        // short command may use storage only for the reserved cursor item.
-        var page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
-        if (packet.len == 5 and c.cursor == id) {
-            for (c.cube.items) |it| {
-                if (it.guid == id) page = 3;
-            }
-            for (c.stash.items) |it| {
-                if (it.guid == id) page = 4;
-            }
-        }
+        const page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
+        const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
+        const source = if (packet.len == 17) std.mem.readInt(u32, packet[5..9], .little) else 0;
+        // A held item has no equipment slot. Its original grid cell is
+        // still reserved, even when the controller no longer sends it.
+        const held = c.cursor == id and (packet.len == 5 or (page == 255 and pos == 0));
         // A shared item remains in its owner's grid while the player
         // holds it. Never interpret a private grid or equipment slot as
         // a tab, and keep the original reservation on rejected drops.
@@ -12088,14 +12083,8 @@ pub const GameInstance = struct {
                 for (tab.items, 0..) |si, i| {
                     if (si.guid != id) continue;
                     if (!nearStash(ls, player)) return;
-                    if (packet.len == 17) {
-                        const source = std.mem.readInt(u32, packet[5..9], .little);
-                        const cell = std.mem.readInt(u32, packet[13..17], .little);
-                        if (source != owner and source != 0xffffffff and source != 0) return;
-                        if (page == 4) {
-                            if (cell != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
-                        } else if (page != 255 or c.cursor != id or cell != 0) return;
-                    }
+                    if (source != owner and source != 0xffffffff and source != 0) return;
+                    if (!held and (page != 4 or pos != (@as(u32, si.x) | (@as(u32, si.y) << 16)))) return;
                     if (!self.publishDrop(c, ls, player, si)) return;
                     _ = tab.orderedRemove(i);
                     if (c.cursor == id) self.closeLocalCursor(c, &si, @intCast(container));
@@ -12104,39 +12093,34 @@ pub const GameInstance = struct {
                 }
             }
         }
-        if (page != 255 and c.cursor != id and !c.canAccessGrid(ls, page)) return;
-        const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
-        const grid = switch (page) {
-            0 => &c.inventory,
-            3 => &c.cube,
-            4 => &c.stash,
-            255 => {
-                if (pos == 0 or pos > 12 or c.corpse_id != 0) return;
-                const slot: u8 = @intCast(pos);
-                const si = c.equipped.get(slot) orelse return;
-                if (si.guid != id) return;
-                if (slot == 8 and !self.reserveOverflow(c, 4, null)) return;
-                if (!self.publishDrop(c, ls, player, si)) return;
-                if (slot == 8) self.unloadOverflow(c, 4);
-                _ = c.equipped.remove(slot);
-                if (slot <= 10) self.applyItemMods(player, &si, false);
-                self.refreshEquipmentSkills(c, player);
-                self.retireOwnedItem(c, id);
-                return;
-            },
-            else => return,
-        };
-        for (grid.items, 0..) |si, i| {
-            if (si.guid != id) continue;
-            if (packet.len == 17 and pos != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
-            if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
+        if (page == 255 and !held) {
+            if (pos == 0 or pos > 12 or c.corpse_id != 0) return;
+            const slot: u8 = @intCast(pos);
+            const si = c.equipped.get(slot) orelse return;
+            if (si.guid != id) return;
+            if (slot == 8 and !self.reserveOverflow(c, 4, null)) return;
             if (!self.publishDrop(c, ls, player, si)) return;
-            _ = grid.orderedRemove(i);
-            if (c.cursor == id) self.closeLocalCursor(c, &si, @intCast(page));
+            if (slot == 8) self.unloadOverflow(c, 4);
+            _ = c.equipped.remove(slot);
+            if (slot <= 10) self.applyItemMods(player, &si, false);
+            self.refreshEquipmentSkills(c, player);
             self.retireOwnedItem(c, id);
-            if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
             return;
         }
+        const src = c.gridSource(ls, id) orelse return;
+        const si = src.grid.items[src.index];
+        if (held) {
+            if (source != 0 and source != 0xffffffff and source != c.player_guid) return;
+        } else {
+            if (page != src.page) return;
+            if (packet.len == 17 and pos != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
+        }
+        if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
+        if (!self.publishDrop(c, ls, player, si)) return;
+        _ = src.grid.orderedRemove(src.index);
+        if (c.cursor == id) self.closeLocalCursor(c, &si, src.page);
+        self.retireOwnedItem(c, id);
+        if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
     }
 
     fn publishDrop(self: *GameInstance, c: *Client, ls: *LevelState, player: *const sim.Unit, si: StoredItem) bool {

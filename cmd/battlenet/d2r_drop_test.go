@@ -7,7 +7,7 @@ import (
 )
 
 func TestMultiplayerDropSave(t *testing.T) {
-	for _, kind := range []string{"item", "gold", "belt"} {
+	for _, kind := range []string{"item", "cursor", "gold", "belt"} {
 		for _, mode := range []string{"saved", "rejected", "pickup-outage", "redrop-outage"} {
 			name := kind + "/" + mode
 			fail := mode == "rejected"
@@ -16,7 +16,7 @@ func TestMultiplayerDropSave(t *testing.T) {
 				seedJoinRoster(t)
 				defer resetCharacters()
 				t.Setenv("BATTLENET_D2_SHARED_STASH", "0")
-				if kind == "item" {
+				if kind == "item" || kind == "cursor" {
 					t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
 				}
 				it := d2rSavedItem{Code: "hp1", Quality: 2, Quantity: 1}
@@ -52,6 +52,9 @@ func TestMultiplayerDropSave(t *testing.T) {
 				collectGamePackets(t)
 				raw := selectItemDrop(id)
 				switch kind {
+				case "cursor":
+					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, id, 0, 0, 0)))
+					raw = translateC2SUPDTo114d(goldRequest(0x5c, id, 0xffffffff, 255, 0))
 				case "gold":
 					raw = goldRequest(0x47, 125, 75)
 				case "belt":
@@ -417,5 +420,72 @@ func TestWalkPickupRetarget(t *testing.T) {
 	}
 	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 1 || items[0].Code != "gcg" {
 		t.Fatalf("expected only the nearby gem, got %+v", items)
+	}
+}
+
+func TestControllerCursorDrop(t *testing.T) {
+	for name, page := range map[string]uint8{"backpack": 0, "cube": 3, "personal": 4} {
+		t.Run(name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Cursor", Level: 30, StarterReceived: true})
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+			}
+			items := []d2rSavedItem{{Code: "key", Quality: 2, ItemLevel: 1, Quantity: 3, Container: page, X: 2, Y: 1}}
+			if page == 3 {
+				items = append(items, d2rSavedItem{Code: "box", Quality: 2, ItemLevel: 1})
+			}
+			if x == 0 || !engineLoadState(555, 1, items, nil) {
+				t.Fatal("load at stash")
+			}
+			var id uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 && readBitsLE(b[13:], 49, 4) == 2 {
+					id = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if id == 0 {
+				t.Fatal("missing keys")
+			}
+			engineClientPos(555, 1, x+1, y)
+			send := func(op byte, words ...uint32) {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(op, words...)))
+			}
+			send(0x5c, id, 0xffffffff, 255, 0)
+			checkDropSequence(t, id, "")
+			send(0x19, id, 2, 1, uint32(page))
+			held := false
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == id {
+					held = true
+				}
+			}
+			if !held {
+				t.Fatal("cursor pickup failed")
+			}
+			send(0x5c, id, 0xffffffff, 255, 1)
+			send(0x5c, id, 0xffffffff, uint32(page), 0)
+			send(0x5c, id, 99999, 255, 0)
+			checkDropSequence(t, id, "")
+			send(0x5c, id, 0xffffffff, 255, 0)
+			send(0x5c, id, 0xffffffff, 255, 0)
+			checkDropSequence(t, id, "place remove ground ")
+			if saved, _, ok := engineQueryState(555, 1); !ok || len(saved) != len(items)-1 {
+				t.Fatalf("unexpected state after drop %+v", saved)
+			}
+			send(0x16, 4, id, 0, 0)
+			saved, _, ok := engineQueryState(555, 1)
+			if !ok || len(saved) != len(items) {
+				t.Fatal("pickup failed")
+			}
+			for _, it := range saved {
+				if it.Code == "key" && it.Container == 0 && it.Quantity == 3 {
+					return
+				}
+			}
+			t.Fatal("missing key stack after pickup")
+		})
 	}
 }
