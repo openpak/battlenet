@@ -138,7 +138,7 @@ func s2cPacketLen114d(buf []byte) int {
 		}
 		return int(buf[6])
 	case 0xAC:
-		if len(buf) < 13 {
+		if len(buf) < 13 || buf[12] < 13 {
 			return 0
 		}
 		return int(buf[12])

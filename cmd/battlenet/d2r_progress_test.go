@@ -2148,3 +2148,76 @@ func TestMonsterAuras(t *testing.T) {
 	}
 	t.Fatal("no Uber Mephisto assignment")
 }
+
+func TestMonsterAssignmentDetails(t *testing.T) {
+	hero := d2rCharacter{Name: "Guard", Level: 80, HP: 9000, MaxHP: 9000, StarterReceived: true, Flags: 0x20}
+	join := startProgressMode(t, hero, 0x01403123, 2, 0)
+	if !engineLoadState(555, 1, nil, &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 7, Level: 45, Alive: true}) {
+		t.Fatal("load guard")
+	}
+	var hire, elite, follower bool
+	for _, area := range []uint16{0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+		if area != 0 {
+			engineClientWarp(555, 1, area)
+		}
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0xac || len(b) == 13 {
+				continue
+			}
+			body := b[13:]
+			if readBitsLE(body, 0, 6) != 0x21 || int(b[12]) != len(b) {
+				t.Fatalf("assignment header %x", b)
+			}
+			flags := readBitsLE(body, 6, 7)
+			pos := 13
+			if flags&4 != 0 {
+				pos += 16
+			}
+			var mods []uint32
+			for {
+				mod := readBitsLE(body, pos, 8)
+				pos += 8
+				if mod == 0 {
+					break
+				}
+				mods = append(mods, mod)
+			}
+			seed := readBitsLE(body, pos, 16)
+			pos += 16
+			owner := readBitsLE(body, pos, 1)
+			pos++
+			if owner != 0 {
+				if flags != 0 || seed != 7 || readBitsLE(body, pos, 32) != join.PlayerGUID || binary.LittleEndian.Uint16(b[5:]) != 338 {
+					t.Fatalf("hireling %x", b)
+				}
+				pos += 32
+				hire = true
+			}
+			if flags == 2 && len(mods) == 3 {
+				elite = true
+			}
+			follower = follower || flags == 8
+			if (pos+3+7)/8 != len(body) || readBitsLE(body, pos, 3) != 0 {
+				t.Fatalf("assignment tail %x at bit %d", b, pos)
+			}
+			wire := translateS2C114dToUPD(b, join.PlayerGUID, false)
+			if len(wire) != len(b)+27 || !bytes.Equal(wire[:len(b)], b) || wire[len(b)] != 0x9f {
+				t.Fatalf("assignment lost before rate updates %x -> %x", b, wire)
+			}
+		}
+		if hire && elite && follower {
+			return
+		}
+	}
+	t.Fatalf("hireling=%t unique=%t minion=%t", hire, elite, follower)
+}
+
+func TestShortMonsterAssignment(t *testing.T) {
+	for n := byte(1); n < 13; n++ {
+		b := make([]byte, 13)
+		b[0], b[12] = 0xac, n
+		if s2cPacketLen114d(b) != 0 || len(translateS2C114dToUPD(b, 0, false)) != 0 {
+			t.Fatalf("accepted %d-byte assignment", n)
+		}
+	}
+}

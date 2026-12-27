@@ -882,7 +882,10 @@ pub const GameInstance = struct {
             if (count > if (id == 434) i else @as(usize, 0)) continue;
             const pt = objectivePoint(ls, i + 3, MONSTER_MASK);
             const guid = self.spawnHostileMonster(ls, ls.level_id, id, pt.x, pt.y);
-            if (ls.units.getPtr(guid)) |mob| mob.quest_unique = id != 434 and id != 391;
+            if (ls.units.getPtr(guid)) |mob| {
+                mob.quest_unique = id != 434 and id != 391;
+                if (mob.quest_unique) mob.super_unique_id = objectiveBossId(ls.level_id, id);
+            }
         }
     }
 
@@ -1129,6 +1132,7 @@ pub const GameInstance = struct {
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
             const guid = self.allocGuid();
             var u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
+            if (spawn.preset and spawn.unique) u.super_unique_id = objectiveBossId(level_id, spawn.class_id);
             if (self.aiScript(spawn.class_id) != .passive) {
                 if (!placeMonster(ls, &u)) {
                     // Keep unique encounters even if their preset is
@@ -2537,6 +2541,61 @@ pub const GameInstance = struct {
         }
     }
 
+    // SuperUniques.hcIdx identifies the encounter, not every monster
+    // sharing that class. Only use this for preset and quest spawns.
+    fn objectiveBossId(area: u16, cls: i32) ?u16 {
+        return switch (cls) {
+            45 => if (area == 25) 6 else null,
+            229 => if (area == 49) 10 else null,
+            250 => if (area == 74) 18 else null,
+            345 => if (area == 83) 26 else null,
+            346 => switch (area) { 83 => 27, 102 => 30, else => null },
+            347 => if (area == 102) 28 else null,
+            409 => if (area == 107) 41 else null,
+            479 => if (area == 110) 42 else null,
+            526 => if (area == 124) 60 else null,
+            else => null,
+        };
+    }
+
+    // Switch 1.0.35.0 reads seven type bits before the optional boss
+    // index. Keep this body opaque to the gateway's header translation.
+    fn assignmentBody(self: *GameInstance, buf: *[16]u8, guid: u32, u: *const sim.Unit, hire: ?*Client) []const u8 {
+        const rank = u.pack_rank;
+        if (rank == .ordinary and u.super_unique_id == null and hire == null and std.mem.allEqual(u8, &u.unique_mods, 0)) return "";
+        @memset(buf, 0);
+        var bits = sim.net.BitWriter.init(buf);
+        bits.write(1, 4); // neutral
+        bits.write(0, 1); // default components
+        bits.write(1, 1); // type block
+        bits.write(@intFromBool(rank.isChampion()), 1);
+        bits.write(@intFromBool(rank == .unique or u.super_unique_id != null), 1);
+        bits.write(@intFromBool(u.super_unique_id != null), 1);
+        bits.write(@intFromBool(rank == .minion), 1);
+        bits.write(@intFromBool(rank == .ghostly), 1);
+        bits.write(0, 2);
+        if (u.super_unique_id) |id| bits.write(id, 16);
+        const variant: u8 = switch (rank) {
+            .champion => 16,
+            .ghostly => 36,
+            .fanatic => 37,
+            .possessed => 38,
+            .berserker => 39,
+            else => 0,
+        };
+        if (variant != 0) bits.write(variant, 8);
+        for (u.unique_mods) |mod| {
+            if (mod != 0) bits.write(mod, 8);
+        }
+        bits.write(0, 8); // end of modifier list
+        // Do not advance the simulation RNG when a viewer enters range.
+        bits.write(if (hire) |cl| cl.merc_seed else self.seed ^ (guid *% 0x9e3779b9), 16);
+        bits.write(@intFromBool(hire != null), 1);
+        if (hire) |cl| bits.write(cl.player_guid, 32);
+        bits.write(0, 3); // no extra appearance, state or stat payloads
+        return buf[0..bits.byteLen()];
+    }
+
     fn emitCreate(self: *GameInstance, pw: *sc.PacketWriter, guid: u32, u: *const sim.Unit) void {
         switch (u.unit_type) {
             .player => {
@@ -2557,26 +2616,28 @@ pub const GameInstance = struct {
                 pw.add(cp);
             },
             .monster => {
+                const hire: ?*Client = for (self.clients.items) |cl| {
+                    if (cl.merc_guid == guid and cl.merc_alive and cl.merc_kind != 0) break cl;
+                } else null;
+                var body: [16]u8 = undefined;
                 pw.add(sc.AssignMonster{
                     .guid = guid,
                     .monster_class = @intCast(@as(u16, @truncate(@as(u32, @bitCast(u.class_id))))),
                     .x = clampU16(u.x),
                     .y = clampU16(u.y),
                     .hp_pct = monsterHealth(u),
+                    .body = self.assignmentBody(&body, guid, u, hire),
                 });
-                for (self.clients.items) |cl| {
-                    if (cl.merc_guid == guid and cl.merc_alive and cl.merc_kind != 0) {
-                        pw.add(sc.AssignMerc{
-                            .subtype = 7, // PETTYPE_HIRELING (0x2e2940 -> 0x4a4a50)
-                            .merc_kind = cl.merc_kind,
-                            .owner_id = cl.player_guid,
-                            .merc_guid = guid,
-                            // The Switch translator separates the descriptor and 16-bit name.
-                            .name_id = cl.merc_name_id | (@as(u32, (cl.hireProfile() - 1) % 30 + 1) << 16),
-                            .seed = cl.merc_seed,
-                        });
-                        break;
-                    }
+                if (hire) |cl| {
+                    pw.add(sc.AssignMerc{
+                        .subtype = 7, // PETTYPE_HIRELING (0x2e2940 -> 0x4a4a50)
+                        .merc_kind = cl.merc_kind,
+                        .owner_id = cl.player_guid,
+                        .merc_guid = guid,
+                        // The Switch translator separates the descriptor and 16-bit name.
+                        .name_id = cl.merc_name_id | (@as(u32, (cl.hireProfile() - 1) % 30 + 1) << 16),
+                        .seed = cl.merc_seed,
+                    });
                 }
             },
             else => {
@@ -3387,6 +3448,7 @@ pub const GameInstance = struct {
             self.promoteMonster(boss, .unique);
             self.applyUniqueMods(boss, pack.mods, cls);
             if (index == 1) boss.monster_aura = 122;
+            boss.super_unique_id = @intCast(36 + index);
             ls.seal_bosses[index] = leader;
             const count = @as(usize, pack.count) + @backingInt(self.difficulty);
             var spawned: [12]u32 = undefined;
@@ -7191,6 +7253,7 @@ pub const GameInstance = struct {
             if (id == 0) return self.resetSummit(ls);
             ls.summit_guardians[i] = id;
             ls.units.getPtr(id).?.quest_unique = true;
+            ls.units.getPtr(id).?.super_unique_id = @intCast(43 + i);
         }
         // Removing the portal can invalidate the original altar pointer.
         for (self.clients.items) |member| {
@@ -7230,6 +7293,7 @@ pub const GameInstance = struct {
                 if (ls.units.getPtr(leader)) |mob| {
                     self.promoteMonster(mob, .unique);
                     self.applyUniqueMods(mob, mods, cls);
+                    mob.super_unique_id = @intCast(61 + n);
                 } else return;
                 const minions = [_][]const u8{ "fallen5", "skeletonmage2", "baalhighpriest", "venomlord", "baalminion1" };
                 const follower = sim.skill.monClassByName(self.gpa, minions[n]) orelse cls;
@@ -8649,7 +8713,7 @@ pub const GameInstance = struct {
 
     fn monsterAuraRank(self: *GameInstance, m: *const sim.Unit) i32 {
         if (m.class_id == 704 and m.monster_aura == 123) return 20;
-        if (m.class_id == 312 and m.unique_mods[2] == 24 and m.monster_aura == 122)
+        if (m.super_unique_id == 37 and m.monster_aura == 122)
             return ([_]i32{ 4, 7, 11 })[@backingInt(self.difficulty)];
         const divisor: i32 = switch (m.monster_aura) {
             98, 102 => 6,
@@ -20820,4 +20884,41 @@ test "Fire Enchanted blast uses ordinary life, affects only players and respects
         try std.testing.expectEqual(taken, 100000 - ls.units.getPtr(200).?.life());
         for ([_]u32{ 201, 202, 203 }) |id| try std.testing.expectEqual(100000, ls.units.getPtr(id).?.life());
     }
+}
+
+test "Switch elite assignments preserve type bits, sparse modifiers and named bosses across reentry" {
+    var gi = GameInstance.init(std.testing.allocator, 1, 123, 0, .normal);
+    defer gi.deinit();
+    var mob = testMonster(100, 30, 30, 10);
+    var body: [16]u8 = undefined;
+    try std.testing.expectEqual(0, gi.assignmentBody(&body, 100, &mob, null).len);
+    const ranks = [_]GameInstance.PackRank{ .champion, .ghostly, .fanatic, .possessed, .berserker, .minion, .unique };
+    for (ranks, [_]u8{ 1, 17, 1, 1, 1, 8, 2 }, [_]u8{ 16, 36, 37, 38, 39, 0, 0 }) |rank, flags, mod| {
+        mob.pack_rank = rank;
+        var reader = sim.net.BitReader.init(gi.assignmentBody(&body, 100, &mob, null));
+        try std.testing.expectEqual(0x21, reader.read(6));
+        try std.testing.expectEqual(flags, reader.read(7));
+        if (mod != 0) try std.testing.expectEqual(mod, reader.read(8));
+        try std.testing.expectEqual(0, reader.read(8));
+        _ = reader.read(16);
+        try std.testing.expect(reader.bitsLeft() >= 4);
+        try std.testing.expectEqual(0, reader.read(4));
+    }
+    mob.super_unique_id = 37;
+    mob.unique_mods = .{ 5, 0, 30 };
+    var buf: [128]u8 = undefined;
+    var pw = sc.PacketWriter.init(&buf);
+    gi.emitCreate(&pw, 100, &mob);
+    const first = try sc.AssignMonster.decode(pw.bytes());
+    gi.emitCreate(&pw, 100, &mob);
+    const second = try sc.AssignMonster.decode(pw.bytes()[first.wireLen()..]);
+    try std.testing.expectEqualSlices(u8, first.body, second.body);
+    var bits = sim.net.BitReader.init(first.body);
+    try std.testing.expectEqual(0x1a1, bits.read(13));
+    try std.testing.expectEqual(37, bits.read(16));
+    try std.testing.expectEqual(5, bits.read(8));
+    try std.testing.expectEqual(30, bits.read(8));
+    try std.testing.expectEqual(0, bits.read(8));
+    try std.testing.expectEqual(123 ^ (@as(u32, 100) *% 0x9e3779b9 & 0xffff), bits.read(16));
+    try std.testing.expectEqual(0, bits.read(4));
 }

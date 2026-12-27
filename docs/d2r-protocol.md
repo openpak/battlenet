@@ -907,6 +907,37 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Elite and hireling assignments in v0.18.113
+
+S2C 0xAC keeps the 13-byte header. Byte 12 counts the entire record.
+The gateway rejects lengths below 13. For ordinary units without extra
+data it still appends 0x01 for neutral mode. For extended records the
+engine writes the Switch body directly. The gateway preserves it before
+appending three 0x9F rate updates.
+
+The Switch 1.0.35.0 handler loads length at 0x2efe18 (08304039),
+starts at +13 at 0x2efe2c (1c340091) and masks the low nibble at
+0x2efe3c (080d0012). The branches at 0x2eff28 (e9030034) and
+0x2f003c (69040034) skip the optional component and type blocks.
+The inferred LSB-first body for an elite or hireling is
+
+- Mode 1 in four bits, components absent, type block present.
+- Champion, Unique, SuperUnique, Minion, Ghostly and two zero bits.
+  The last two flags map to 0x200 and 0x400 at 0x2f03e4 (0a408052)
+  and 0x2f0480 (09808052). Their gameplay meaning is unconfirmed.
+- Optional SuperUniques.hcIdx (16 bits), nonzero MonUMod bytes,
+  a zero terminator, then a stable 16-bit name seed. See 0x2f04c0
+  (0b028052), 0x2f05e8 (ec692d38) and 0x2f06a4 (0b028052).
+- Owner bit and, for hirelings, the 32-bit player GUID at 0x2f07cc
+  (0b048052). Three remaining optional blocks are absent.
+
+The name seed derives from game seed and GUID so returning viewers
+do not change combat or loot rolls. Fixed identities cover seal leaders,
+Baal waves, the Ancients and selected quest encounters. Random name
+generation, component variations and the remaining preset mappings
+are incomplete. Packet tests verify framing and decoded fields.
+Rendering, client effects and gameplay sound remain unverified.
+
 ### Elemental Unique reactions in v0.18.112
 
 [Lightning Enchanted](https://d2runewizard.com/articles/mechanics/monster-modifiers/lightning-enchanted)
@@ -1030,7 +1061,8 @@ Chill expiry restores the effective rates before subsequent walks.
 
 Versions 0.18.109 and 0.18.110 add Multiple Shots, Teleportation and Aura Enchanted.
 Version 0.18.112 adds elemental death effects and lightning retaliation.
-Spell-specific bonuses, elite name flags and exact retail roll order remain open.
+Version 0.18.113 adds elite assignments. Spell-specific bonuses and exact
+retail roll order remain open.
 The packet tests verify rates and state changes, not rendering.
 
 ### Energy Shield in v0.18.107
@@ -1174,8 +1206,8 @@ Champion loot uses TreasureClass2. Ordinary minions keep TreasureClass1.
 See the [Unique](https://theamazonbasin.com/wiki/index.php/Unique_%28monster%29)
 and [Champion](https://www.theamazonbasin.com/wiki/index.php/Champion)
 mechanics tables. The pack seed and nearby placement are approximations.
-This does not implement every random or fixed boss modifier
-or the client's elite name and appearance flags. No new
+Some random and fixed boss modifiers remain incomplete. See v0.18.113
+for elite names and appearance limitations. No new
 data files, configuration or database migration are required.
 
 ### Monster groups and targets behind cover in v0.18.101
