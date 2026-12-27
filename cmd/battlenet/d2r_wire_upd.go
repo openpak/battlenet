@@ -451,7 +451,13 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				if pkt[8] != 0 || binary.LittleEndian.Uint32(pkt[9:]) != localUnitID || len(pkt) < 23 {
 					continue
 				}
-				out = append(out, 0x9c, pkt[1], byte(len(pkt)-5))
+				action := pkt[1]
+				// Engine belt put/remove are 14/15. Switch uses 13/14.
+				// Its action 15 swaps two existing belt items.
+				if action == 14 || action == 15 {
+					action--
+				}
+				out = append(out, 0x9c, action, byte(len(pkt)-5))
 				out = append(out, pkt[3:8]...)
 				out = append(out, pkt[13:]...)
 			default:

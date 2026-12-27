@@ -488,7 +488,7 @@ func TestStartingItems(t *testing.T) {
 				if b[0] == 0x9d && b[1] == 14 {
 					owner := binary.LittleEndian.Uint32(b[9:])
 					got := translateS2C114dToUPD(b, owner, false)
-					if len(got) != len(b)-5 || got[0] != 0x9c || got[1] != 14 || int(got[2]) != len(got) || !bytes.Equal(got[8:], b[13:]) {
+					if len(got) != len(b)-5 || got[0] != 0x9c || got[1] != 13 || int(got[2]) != len(got) || !bytes.Equal(got[8:], b[13:]) {
 						t.Fatal("bad belt put")
 					}
 					puts++
@@ -523,9 +523,9 @@ func TestStartingItems(t *testing.T) {
 }
 
 func TestBeltWire(t *testing.T) {
-	for _, action := range []byte{10, 11, 12, 13, 14, 15, 17} {
+	for action, wire := range map[byte]byte{10: 10, 11: 11, 12: 12, 13: 13, 14: 13, 15: 14, 17: 17} {
 		pkt := []byte{0x9d, action, 24, 16, 42, 0, 0, 0, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
-		want := []byte{0x9c, action, 19, 16, 42, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+		want := []byte{0x9c, wire, 19, 16, 42, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 		following := bytes.Clone(pkt)
 		following[1] = 4
 		if got := translateS2C114dToUPD(append(pkt, following...), 7, false); !bytes.Equal(got, append(want, following...)) {

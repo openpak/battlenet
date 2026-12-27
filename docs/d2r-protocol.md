@@ -2020,6 +2020,18 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Belt action numbers in v0.18.74
+
+After the v0.18.73 header change, the character with two saved belt
+items could enter town again but the slots looked empty. The short
+header is necessary. It also needs the Switch action numbers.
+
+Map the engine's put (14) and remove (15) to 0x9C actions 13 and 14.
+The call at 0x2ee8c8 (`42050694`) reaches 0x46fdd0, which can create
+a missing item and insert it into the belt. The handler at 0x470220
+requires an existing item and removes it. Action 15 uses the swap path.
+Preserve slot and item bits and leave other actions unchanged.
+
 ### Belt updates in v0.18.73
 
 The same eight items that closed the game at join loaded with all
