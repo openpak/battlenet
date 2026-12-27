@@ -1409,7 +1409,7 @@ func TestMonsterControl(t *testing.T) {
 func TestTerrorRetreat(t *testing.T) {
 	leader := [...]encounterTarget{
 		{160, 5305, 5373}, {6, 5263, 5373}, {0, 5357, 5333}, {6, 5228, 5336},
-		{15, 5303, 5285}, {53, 5262, 5335}, {15, 5307, 5393}, {0, 5339, 5373},
+		{15, 5303, 5285}, {53, 5262, 5335}, {15, 5307, 5392}, {0, 5339, 5373},
 		{0, 5330, 5373}, {0, 5339, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
 		{0, 5278, 5342}, {6, 5227, 5328}, {15, 5381, 5299}, {6, 5331, 5373},
 		{53, 5270, 5333}, {0, 5267, 5315}, {0, 5295, 5355}, {53, 5316, 5324},
@@ -2588,4 +2588,35 @@ func TestWeaponReach(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaggotPursuit(t *testing.T) {
+	_, x, y := startMonsterEncounter(t, 43, 68, 68)
+	engineClientPos(555, 1, x-10, y)
+	var larva uint32
+	egg := false
+	for tick := 0; tick < 900; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				switch binary.LittleEndian.Uint16(b[5:]) {
+				case 190:
+					egg = true
+				case 180:
+					if larva == 0 && egg {
+						larva = binary.LittleEndian.Uint32(b[1:])
+					}
+				}
+			case 0x67:
+				if larva != 0 && binary.LittleEndian.Uint32(b[1:]) == larva {
+					checkBloodMoorWalk(t, b)
+					if binary.LittleEndian.Uint32(b[6:]) == binary.LittleEndian.Uint32(b[10:]) {
+						t.Fatal("empty larva walk")
+					}
+					return
+				}
+			}
+		}
+	}
+	t.Fatalf("no first larva walk in Far Oasis, egg=%t larva=%d", egg, larva)
 }

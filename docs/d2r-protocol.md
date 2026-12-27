@@ -907,6 +907,21 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Pursuit in crowded areas in v0.18.125
+
+A Far Oasis hatchling repeatedly spent its entire 2,000-node search
+budget trying to reach a player 13 subtiles away. Each failure discarded
+the path, so the player saw no movement even though the monster kept
+choosing a target.
+
+Monster path requests can now use a partial route after reaching the
+node limit or exhausting a search blocked by live occupants. Choose
+the visited cell with the lowest remaining distance estimate, breaking
+ties by path cost. Require an improvement over the start. Disconnected
+terrain still fails the component check. Player path requests still
+require a full route. Tests cover a blocked lane, its reopening, and
+the first larva's 0x67 walk in a generated area 43 encounter.
+
 ### Melee contact in v0.18.124
 
 Melee reach now uses the primary working weapon's Weapons.txt rangeadder

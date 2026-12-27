@@ -9743,6 +9743,7 @@ pub const GameInstance = struct {
             .snap_radius = 1,
             .goal_snap_radius = 8,
             .max_nodes = if (is_player) PLAYER_PATH_NODES else MONSTER_PATH_NODES,
+            .allow_partial = !is_player,
             .compress = false,
             .max_step = null,
         }, &self.path_buf) catch return null;
@@ -22573,4 +22574,31 @@ test "weapon reach tests each target, doors, broken weapons and tentacles" {
     try std.testing.expect(gi.playerCanStrike(&ls, player, small, fists));
     small.x = 18;
     try std.testing.expect(!gi.playerCanStrike(&ls, player, small, fists));
+}
+
+test "crowded pursuit uses reachable steps without crossing an occupied lane" {
+    const gpa = std.testing.allocator;
+    for ([_]i32{ 24, 96 }) |width| {
+        var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+        defer gi.deinit();
+        var lv = try bareLevel(gpa, width, width);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        var mob = testMonster(2, 4, 10, 100);
+        mob.collision.path_mask = pf.Colmask.monster_path;
+        // A live obstruction splits otherwise connected terrain. The larger
+        // map exhausts the node budget, the smaller exhausts the frontier.
+        try lv.units.place(3, .{ .x = width - 8, .y = @divTrunc(width, 2) }, .{ .box = .{ .w = 1, .h = width } }, pf.Colbit.nopath);
+        const goal = width - 4;
+        try std.testing.expect(gi.pathStep(&ls, &mob, 2, goal, 10, true, 1) == null);
+        const first = gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) orelse return error.NoPursuit;
+        try std.testing.expectEqual(5, first.x);
+        mob.x = width - 9;
+        try std.testing.expect(gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) == null);
+        lv.units.lift(3);
+        const next = gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) orelse return error.StillBlocked;
+        try std.testing.expectEqual(width - 8, next.x);
+    }
 }

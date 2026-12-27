@@ -50,6 +50,9 @@ pub const Options = struct {
     /// Safety valve for pathological queries. A whole 1000x1000 level is 1M subtiles, so the
     /// default lets a search cover any real level and still terminate on a broken grid.
     max_nodes: u32 = 4_000_000,
+    /// For incremental pursuit only. If live occupancy or the search
+    /// budget prevents arrival, allow a path to a strictly closer cell.
+    allow_partial: bool = false,
     /// Collapse runs of identical direction into single waypoints. This is what a mover wants
     /// (walk to the corner, then the next corner); turn it off to get every subtile.
     compress: bool = true,
@@ -190,7 +193,7 @@ pub const Pather = struct {
 
     /// Shortest walk from (sx,sy) to (gx,gy) over `pm`, appended to `out` as world-of-this-level
     /// subtile waypoints. `out` starts with the (possibly snapped) start and ends with the
-    /// (possibly snapped) goal.
+    /// (possibly snapped) goal, or a closer reachable cell with allow_partial.
     pub fn find(
         self: *Pather,
         pm: *grid.PassMap,
@@ -223,7 +226,9 @@ pub const Pather = struct {
 
         self.touch(si);
         self.g[si] = 0;
-        try self.push(grid.heuristic(start.x, start.y, goal.x, goal.y), @intCast(si));
+        var best = si;
+        var remaining = grid.heuristic(start.x, start.y, goal.x, goal.y);
+        try self.push(remaining, @intCast(si));
 
         var expanded: u32 = 0;
         while (self.pop()) |entry| {
@@ -234,11 +239,21 @@ pub const Pather = struct {
             if (cur == gi) return self.reconstruct(pm, si, gi, opts, out);
 
             expanded += 1;
-            if (expanded > opts.max_nodes) return error.NodeLimit;
+            if (expanded > opts.max_nodes) {
+                if (best != si) break;
+                return error.NodeLimit;
+            }
 
             const cx: i32 = @intCast(@as(u32, @intCast(cur)) % @as(u32, @intCast(pm.w)));
             const cy: i32 = @intCast(@as(u32, @intCast(cur)) / @as(u32, @intCast(pm.w)));
             const gc = self.g[cur];
+            if (opts.allow_partial) {
+                const h = grid.heuristic(cx, cy, goal.x, goal.y);
+                if (h < remaining or (h == remaining and gc < self.g[best])) {
+                    best = cur;
+                    remaining = h;
+                }
+            }
 
             for (grid.NEIGHBOURS) |d| {
                 const nx = cx + d[0];
@@ -257,6 +272,7 @@ pub const Pather = struct {
                 try self.push(tentative + grid.heuristic(nx, ny, goal.x, goal.y), @intCast(ni));
             }
         }
+        if (best != si) return self.reconstruct(pm, si, best, opts, out);
         // The component pre-check rules out terrain sealing the goal off, so an exhausted heap
         // means the LIVE world did: units standing shoulder to shoulder across the only corridor.
         // The labels are terrain-only on purpose (see grid.zig), which is what makes them a cheap
