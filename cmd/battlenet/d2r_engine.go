@@ -45,6 +45,8 @@ const (
 	engOpLoadState    = 0x0D
 	engOpQueryState   = 0x0E
 	engOpParty        = 0x0F
+	engOpStageDrop    = 0x10
+	engOpPublishDrop  = 0x11
 
 	engRepGameCreated  = 0x81
 	engRepOK           = 0x82
@@ -657,6 +659,27 @@ func (p *d2EngineProc) snapshotLocked(gameID, connID uint32, opCode byte) (*char
 		return nil, false
 	}
 	return snap, true
+}
+
+// A drop is private to the engine connection until the owner checkpoint
+// commits. A replay or a rejected command needs neither a save nor publication.
+func (p *d2EngineProc) dropCommand(op byte, gameID, connID uint32, raw []byte) (changed, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.alive {
+		return false, false
+	}
+	body := binary.LittleEndian.AppendUint32(nil, gameID)
+	body = binary.LittleEndian.AppendUint32(body, connID)
+	body = append(body, raw...)
+	if err := p.writeFrameLocked(op, body); err != nil {
+		return false, false
+	}
+	reply, data, err := p.responseLocked()
+	if err != nil || reply != engRepOK || len(data) != 9 || !bytes.Equal(data[:8], body[:8]) {
+		return false, false
+	}
+	return data[8] == 1, data[8] == 1 || (op == engOpStageDrop && data[8] == 2)
 }
 
 func engineClientCmd(gameID, connID uint32, raw114d []byte) {

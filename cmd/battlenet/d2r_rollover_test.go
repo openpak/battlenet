@@ -146,7 +146,7 @@ func TestPastStashEngine(t *testing.T) {
 	send := func(op byte, words ...uint32) {
 		t.Helper()
 		raw := translateC2SUPDTo114d(goldRequest(op, words...))
-		if raw == nil || !p.transferShared(raw) {
+		if raw == nil || !p.transferInventory(raw) {
 			t.Fatal("shared move")
 		}
 	}

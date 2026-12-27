@@ -2020,6 +2020,28 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Multiplayer drop visibility in v0.18.83
+
+The gateway stages item drops (0x17, including translated 0x5C), carried
+gold (0x47) and quick belt drops (33-byte 0x5E with page 255) regardless
+of shared stash access. STAGE_DROP (0x10) takes little-endian u32 game
+and connection IDs followed by the command. The engine validates the move
+and removes the new ground entry from the level in the same dispatch.
+It holds the entry privately with its original level until PUBLISH_DROP
+(0x11, both IDs only). Both operations reply with OK (0x82), the same
+IDs and a byte indicating success (1), a stage with no change (2) or
+failure (0). Deploy the gateway and engine together.
+
+The gateway serializes the character save, including attached shared tabs,
+before publishing once. Other worlds can tick during the write. A failed
+save disconnects the owner and discards the private entry and unsaved
+session state. Ground items remain transient. A process failure after
+commit can still lose the drop, and pickup persistence is a separate save.
+
+TestMultiplayerDropSave covers accepted and failed saves with a second
+player and a store reload. TestMultiplayerDropVisibility checks early pickup
+by GUID, publication replay and two competing pickups before the next tick.
+
 ### Cursor drops in v0.18.82
 
 On v0.18.81 the Switch client displayed the dropped scroll on the

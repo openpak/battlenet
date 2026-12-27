@@ -212,7 +212,7 @@ func TestSharedStashEngine(t *testing.T) {
 	}
 	send := func(owner, source, dest, cell, dir uint32) {
 		cmd := translateC2SUPDTo114d(goldRequest(0x55, item, owner, source, 0, dest, cell, dir))
-		if cmd == nil || !p.transferShared(cmd) {
+		if cmd == nil || !p.transferInventory(cmd) {
 			t.Fatal("transfer")
 		}
 	}
@@ -277,7 +277,7 @@ func TestSharedStashEngine(t *testing.T) {
 			t.Fatalf("framing %x", op)
 		}
 		raw := translateC2SUPDTo114d(wire)
-		if raw == nil || !p.transferShared(raw) {
+		if raw == nil || !p.transferInventory(raw) {
 			t.Fatalf("manual move %x", op)
 		}
 	}
@@ -510,7 +510,7 @@ func TestSharedGoldTransfers(t *testing.T) {
 	send := func(id, bank, carried uint32, encoded int32) bool {
 		t.Helper()
 		raw := translateC2SUPDTo114d(goldRequest(0x27, id, bank, carried, uint32(encoded)))
-		return len(raw) == 17 && p.transferShared(raw)
+		return len(raw) == 17 && p.transferInventory(raw)
 	}
 	check := func(carried, personal uint32, gold tabGold) {
 		t.Helper()

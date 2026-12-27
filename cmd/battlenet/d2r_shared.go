@@ -342,21 +342,51 @@ func saveStashesDB(subject string, c d2rCharacter, writes []stashWrite) error {
 	return tx.Commit(ctx)
 }
 
-// Do not process a subsequent command or flush the movement packets before
-// both halves of a shared move have been saved. Leave retries a failed save.
-func (p *gsPlayer) transferShared(raw []byte) bool {
+func isGroundDrop(raw []byte) bool {
+	return len(raw) > 0 && (raw[0] == 0x17 || raw[0] == 0x47 || (raw[0] == 0x5e && len(raw) == 33 && raw[13] == 255))
+}
+
+// The socket stops on false. Keep character writes serialized, but do not
+// block other games' ticks while storage holds up a private drop.
+func (p *gsPlayer) transferInventory(raw []byte) bool {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
-	if p.retired || p.stash == nil || d2Engine == nil {
+	drop := isGroundDrop(raw)
+	if p.retired || d2Engine == nil || (!drop && p.stash == nil) {
 		return false
 	}
-	d2Engine.tickGate.RLock()
-	defer d2Engine.tickGate.RUnlock()
-	engineClientCmd(p.world.gameID, p.connID, raw)
-	snap, items, merc, ok := d2Engine.checkpoint(p.world.gameID, p.connID, false)
+	game, id := p.world.gameID, p.connID
+	if drop {
+		changed, ok := d2Engine.dropCommand(engOpStageDrop, game, id, raw)
+		if !ok {
+			engineRemoveClient(game, id)
+			return false
+		}
+		if !changed {
+			return true
+		}
+	} else {
+		// A tab move updates both halves of a single inventory.
+		d2Engine.tickGate.RLock()
+		defer d2Engine.tickGate.RUnlock()
+		engineClientCmd(game, id, raw)
+	}
+	snap, items, merc, ok := d2Engine.checkpoint(game, id, false)
 	if !ok || !p.saveInventory(snap, items, merc, 0, nil) {
+		if drop {
+			// Discard the private pile and the unsaved owner state together.
+			// A later disconnect checkpoint must not spend that item again.
+			engineRemoveClient(game, id)
+			log.Printf("D2GS: discarded uncommitted drop game=%d connection=%d", game, id)
+		}
 		return false
 	}
 	p.applySnapshot(snap)
+	if drop {
+		if _, ok := d2Engine.dropCommand(engOpPublishDrop, game, id, nil); !ok {
+			log.Printf("D2GS: failed to publish saved drop game=%d connection=%d", game, id)
+			return false
+		}
+	}
 	return true
 }

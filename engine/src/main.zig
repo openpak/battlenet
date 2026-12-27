@@ -27,6 +27,8 @@
 //!                        optional merc, u16 count, item records, optional 3 or 6 u32 balances
 //!   0x0B PING          : (no payload) -> replies 0x8B PONG
 //!
+//!   0x10 STAGE_DROP    : game and client, validated drop command (0x17, 0x47, 0x5E)
+//!   0x11 PUBLISH_DROP  : game and client. Both return OK with both IDs and a status byte.
 //! Responses / Events (d2engine -> Go):
 //!   0x81 GAME_CREATED  : u32 game_id, u8 ok
 //!   0x82 OK            : u32 game_id
@@ -88,6 +90,8 @@ const OP_CLIENT_HEAL: u8 = 0x0C;
 const OP_LOAD_STATE: u8 = 0x0D;
 const OP_QUERY_STATE: u8 = 0x0E;
 const OP_PARTY: u8 = 0x0F;
+const OP_STAGE_DROP: u8 = 0x10;
+const OP_PUBLISH_DROP: u8 = 0x11;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
@@ -235,6 +239,7 @@ fn actBossAct(class_id: i32) ?u8 {
 }
 
 const HostedClient = struct {
+    staged: ?struct { level: u16, item: d2game.GroundItem } = null,
     conn_id: u32,
     client: *gs.Client,
     party: u16 = 0xffff,
@@ -945,6 +950,47 @@ pub fn main() !void {
                         hc.client.party = hc.party;
                     }
                 }
+            },
+            OP_STAGE_DROP, OP_PUBLISH_DROP => {
+                var reply: [9]u8 = @splat(0);
+                defer writeFrame(REP_OK, &reply);
+                if (body.len < 8) continue;
+                @memcpy(reply[0..8], body[0..8]);
+                const hg = games.get(std.mem.readInt(u32, body[0..4], .little)) orelse continue;
+                const hc = hg.clients.getPtr(std.mem.readInt(u32, body[4..8], .little)) orelse continue;
+                if (op == OP_PUBLISH_DROP) {
+                    const drop = hc.staged orelse continue;
+                    const ls = hg.gi.levels.get(drop.level) orelse continue;
+                    ls.ground_items.append(gpa, drop.item) catch continue;
+                    hc.staged = null;
+                    reply[8] = 1;
+                    continue;
+                }
+                if (hc.staged != null or body.len < 9) continue;
+                const cmd = body[8..];
+                const level = hc.client.level_id;
+                const ls = hg.gi.levels.get(level) orelse continue;
+                const before = ls.ground_items.items.len;
+                // The command and pop run in one dispatch. No tick, pickup or
+                // other client command can observe the uncommitted pile.
+                switch (cmd[0]) {
+                    0x17 => {
+                        if (cmd.len != 5 and cmd.len != 17) continue;
+                        _ = hg.gi.handleCommand(hc.client, cmd);
+                    },
+                    0x47 => hg.gi.goldCommand(hc.client, cmd),
+                    0x5e => {
+                        if (cmd.len != 33 or cmd[13] != 255) continue;
+                        hg.gi.controllerBatch(hc.client, cmd);
+                    },
+                    else => continue,
+                }
+                if (ls.ground_items.items.len == before) {
+                    reply[8] = 2; // Rejected or replayed request.
+                    continue;
+                }
+                hc.staged = .{ .level = level, .item = ls.ground_items.pop().? };
+                reply[8] = 1;
             },
             OP_CLIENT_CMD => {
                 if (body.len < 9) continue;
