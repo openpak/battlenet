@@ -322,8 +322,11 @@ func (p *gsPlayer) send(b []byte) {
 	select {
 	case p.out <- b:
 	default:
+		// Callers may hold worldsMu. A TLS close can block on network I/O.
+		// Stop accepting sends before scheduling exactly one disconnect.
+		p.closed = true
+		go p.conn.Close()
 		log.Printf("D2GS player %d: send queue full, closing", p.id)
-		p.conn.Close()
 	}
 }
 

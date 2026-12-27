@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -129,9 +131,16 @@ func TestTwoPlayersShareTown(t *testing.T) {
 	readN(t, a, 0x61+71+12)
 	readN(t, b, 0x61+71+12)
 
-	// B leaves: A and C drop unit 2 (0A) and roster entry (5C).
-	b.Close()
+	// Even when the leave arrives in the same read as the last movement,
+	// both peers must receive the movement before unit and roster removal.
+	if _, err := b.Write(append(move, 0x69)); err != nil {
+		t.Fatal(err)
+	}
 	for _, peer := range []net.Conn{a, c} {
+		last := readN(t, peer, 13)
+		if last[0] != 0x24 || binary.LittleEndian.Uint32(last[2:6]) != 2 {
+			t.Fatalf("last movement = %x", last)
+		}
 		gone := readN(t, peer, 6)
 		if gone[0] != 0x0A || binary.LittleEndian.Uint32(gone[2:6]) != 2 {
 			t.Fatalf("removal = %x", gone)
@@ -284,5 +293,100 @@ func TestOutdoorPeerTransition(t *testing.T) {
 	dispatchEngineLevelRooms(dest)
 	if len(old.out)+len(next.out)+len(mover.out)+len(loading.out) != 0 {
 		t.Fatal("duplicate peer changes")
+	}
+}
+
+// A complete ping behind a gameplay command must be answered while the
+// command waits for world state. The gameplay commands still execute FIFO.
+func TestGameplayHeartbeatDuringWorldWait(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t)
+	client := joinTestGame(t, 743, "Delay")
+	ping := make([]byte, 13)
+	ping[0] = 0x6d
+	binary.LittleEndian.PutUint32(ping[1:], 12345)
+	func() {
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		batch := append([]byte{0x2f, 1, 1, 0, 0, 0x2f, 2, 1, 0, 0}, ping...)
+		if _, err := client.Write(batch); err != nil {
+			t.Fatal(err)
+		}
+		if got := readN(t, client, 33); !bytes.Equal(got, pong(ping)) {
+			t.Fatalf("wrong pong %x", got)
+		}
+	}()
+	for _, id := range []byte{1, 2} {
+		b := readN(t, client, 143)
+		if b[0] != 0x27 || b[2] != id {
+			t.Fatalf("dialog order %x", b[:8])
+		}
+		if id == 1 {
+			// The dialog is followed by the character stats.
+			worldsMu.Lock()
+			stats := buildCharacterStats(worlds[743].players[1].char)
+			worldsMu.Unlock()
+			readN(t, client, len(stats))
+		}
+	}
+}
+
+type delayedCloseConn struct {
+	net.Conn
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *delayedCloseConn) Close() error {
+	if c.calls.Add(1) == 1 {
+		close(c.started)
+	}
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestSlowClientCloseDoesNotBlockWorld(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	conn := &delayedCloseConn{Conn: server, started: make(chan struct{}), release: make(chan struct{})}
+
+	defer close(conn.release)
+	p := &gsPlayer{conn: conn, out: make(chan []byte, 1)}
+	p.send([]byte{1})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		p.send([]byte{2})
+		p.send([]byte{3})
+	}()
+	select {
+	case <-conn.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("full queue did not disconnect")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("transport close stalled world")
+	}
+
+	if conn.calls.Load() != 1 {
+		t.Error("duplicate shutdown")
+	}
+}
+
+func TestFailedDropStopsQueuedCommands(t *testing.T) {
+	// A retired session cannot complete another drop. Leave the following
+	// quest request unread even if the socket reader has already queued it.
+	p := &gsPlayer{retired: true, out: make(chan []byte, 1)}
+	commands := make(chan []byte, 2)
+	commands <- []byte{0x17, 1, 0, 0, 0}
+	commands <- []byte{0x3e}
+	close(commands)
+	if p.runCommands(commands, true, "test") || len(commands) != 1 || len(p.out) != 0 {
+		t.Fatal("continued after failed drop")
 	}
 }

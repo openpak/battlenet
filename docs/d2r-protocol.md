@@ -907,6 +907,26 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Live heartbeat handling in v0.18.99
+
+After the join burst the socket reader can answer 0x6D while gameplay
+waits for the world lock, a save or an engine reply. It queues up to 32
+commands for a single worker per player. Gameplay stays in order. A full
+command queue applies backpressure to the reader, and pongs still share
+the ordered outbound stream. Either queue can therefore delay a pong.
+
+On EOF or 0x69 the worker finishes accepted commands before the final
+checkpoint. A failed transactional inventory command stops the worker
+and closes the connection without applying later commands. If the
+outbound queue fills, further sends stop immediately and transport
+shutdown runs outside the world lock.
+
+The pipe tests hold the world lock across two NPC requests and a ping,
+verify delivery of the last movement before peer removal, and hold a
+slow connection open during outbound queue overflow. These tests cover
+specific server stalls. They cannot establish why the earlier Harbor
+session disconnected.
+
 ### Harbor encounter check on 2026-12-27
 
 Tested v0.18.98 with Harbor 507422b057 on Linux, firmware 23.0.1 and

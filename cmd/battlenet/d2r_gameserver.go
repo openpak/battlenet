@@ -93,7 +93,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	}
 
 	// Keep probes and incomplete connections out of the pending character queue.
-	// Leave the opening packets buffered so the normal parser starts the load.
+	// Peek the entire opening before claiming the reservation.
 	r := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(pendingJoinTTL))
 	first, err := r.Peek(1)
@@ -152,7 +152,38 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	log.Printf("D2GS %s: join timings accept_to_ping_ms=%d ping_to_reply_ms=%d world_ms=%d",
 		remote, heartbeatAt.Sub(accepted).Milliseconds(), setupAt.Sub(heartbeatAt).Milliseconds(), time.Since(setupAt).Milliseconds())
 
-	burstSent := false
+	// Consume exactly the optional logon and the heartbeat already echoed.
+	// Keep any following packets buffered for the live reader.
+	if _, err := r.Discard(len(opening)); err != nil {
+		return
+	}
+	if engJoin != nil {
+		join.load.sendBurst(player, engJoin.initialUPD)
+		engJoin.initialUPD = nil
+		player.enterTown()
+		log.Printf("D2GS %s: engine join burst sent (player %d, class %d, edition %d, game %d, seed %#x, act %d, area %d, rooms %d)",
+			remote, player.id, join.class, join.edition, join.gameID, engJoin.Seed, engJoin.Act, engJoin.LevelID, len(engJoin.Rooms))
+	} else {
+		join.load.sendBurst(player, append(joinBurst(player.id, join.class, player.name, player.char, join.flags()), assignNPCs()...))
+		player.enterTown()
+		log.Printf("D2GS %s: join burst sent (player %d, class %d, edition %d, game %d, seed %#x, area %d)",
+			remote, player.id, join.class, join.edition, join.gameID, townSeed, townArea)
+	}
+
+	// The socket reader owns control traffic. Keep game mutations serial,
+	// with bounded read-ahead while a save or engine command is waiting.
+	commands := make(chan []byte, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if !player.runCommands(commands, engJoin != nil, remote) {
+			_ = conn.Close()
+		}
+	}()
+	defer func() {
+		close(commands)
+		<-done // finish accepted commands before the final checkpoint
+	}()
 	waitingForActivity := true
 
 	for {
@@ -187,40 +218,14 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			log.Printf("D2GS %s: short packet %#x: %s", remote, id, redact.Err(err))
 			return
 		}
-		// The initial ping and optional logon are already buffered. Neither
-		// shows the client has continued beyond the opening handshake.
-		if waitingForActivity && burstSent && (id == 0x6B || id == 0x6D) {
+		if waitingForActivity && (id == 0x6B || id == 0x6D) {
 			join.load.progress(false)
 			waitingForActivity = false
 		}
-		worldsMu.Lock()
-		dead := player.dead
-		hardcore := player.char.Flags&4 != 0
-		worldsMu.Unlock()
-		if dead && id != 0x6d && id != 0x69 && id != 0x3f && id != 0x6b {
-			continue
-		}
 		switch id {
 		case 0x6D:
+			player.send(pong(pkt))
 			log.Printf("D2GS %s: ping tick=%d", remote, binary.LittleEndian.Uint32(pkt[1:5]))
-			if burstSent {
-				player.send(pong(pkt))
-			} else {
-				// The opening heartbeat was answered before joinWorld.
-				burstSent = true
-				if engJoin != nil {
-					join.load.sendBurst(player, engJoin.initialUPD)
-					engJoin.initialUPD = nil
-					player.enterTown()
-					log.Printf("D2GS %s: engine join burst sent (player %d, class %d, edition %d, game %d, seed %#x, act %d, area %d, rooms %d)",
-						remote, player.id, join.class, join.edition, join.gameID, engJoin.Seed, engJoin.Act, engJoin.LevelID, len(engJoin.Rooms))
-				} else {
-					join.load.sendBurst(player, append(joinBurst(player.id, join.class, player.name, player.char, join.flags()), assignNPCs()...))
-					player.enterTown()
-					log.Printf("D2GS %s: join burst sent (player %d, class %d, edition %d, game %d, seed %#x, area %d)",
-						remote, player.id, join.class, join.edition, join.gameID, townSeed, townArea)
-				}
-			}
 		case 0x68:
 			log.Printf("D2GS %s: received optional logon", remote)
 		case 0x6B:
@@ -228,37 +233,54 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		case 0x69:
 			log.Printf("D2GS %s: client left the game", remote)
 			return
+		default:
+			select {
+			case commands <- pkt:
+			case <-done:
+				return
+			}
+		}
+	}
+}
+
+// A failed inventory transfer ends the session without executing any
+// subsequent commands against a character that could not be saved.
+func (player *gsPlayer) runCommands(commands <-chan []byte, engineBacked bool, remote string) bool {
+	for pkt := range commands {
+		id := pkt[0]
+		worldsMu.Lock()
+		dead := player.dead
+		hardcore := player.char.Flags&4 != 0
+		worldsMu.Unlock()
+		if dead && id != 0x3f {
+			continue
+		}
+		switch id {
 		case 0x2F: // reached an NPC: open its dialog and heal in town
 			npc := binary.LittleEndian.Uint32(pkt[1:5])
 			log.Printf("D2GS %s: talk to npc %d", remote, npc)
-			if burstSent {
-				worldsMu.Lock()
-				c := player.char
-				worldsMu.Unlock()
-				if engJoin != nil {
-					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
-						engineClientCmd(player.world.gameID, player.connID, raw)
-					}
-				} else {
-					player.send(npcDialog(npc, c.clientQuests()))
-					player.send(buildCharacterStats(c))
+			worldsMu.Lock()
+			c := player.char
+			worldsMu.Unlock()
+			if engineBacked {
+				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
+					engineClientCmd(player.world.gameID, player.connID, raw)
 				}
+			} else {
+				player.send(npcDialog(npc, c.clientQuests()))
+				player.send(buildCharacterStats(c))
 			}
 		case 0x42:
-			if burstSent {
-				player.analogMove(pkt)
-			}
+			player.analogMove(pkt)
 		case 0x01, 0x03:
-			if burstSent {
-				player.walkTo(pkt)
-			}
+			player.walkTo(pkt)
 		case 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
 			0x1b, 0x1e, 0x5a, 0x4e, 0x50, 0x51, 0x5b, 0x5d, 0x5e, 0x13, 0x43, 0x19, 0x1d, 0x57, 0x16, 0x17, 0x5C, 0x18, 0x1A, 0x1C, 0x20, 0x23, 0x24, 0x25, 0x53, 0x26, 0x27, 0x47, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x30, 0x32, 0x33, 0x35, 0x36, 0x37, 0x38, 0x40, 0x54, 0x56, 0x58, 0x62:
-			if burstSent && engJoin != nil {
+			if engineBacked {
 				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 					if isGroundDrop(raw) || (player.stash != nil && (raw[0] == 0x27 || raw[0] == 0x18)) {
 						if !player.transferInventory(raw) {
-							return
+							return false
 						}
 						break
 					}
@@ -270,44 +292,40 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 				}
 			}
 		case 0x45, 0x46, 0x55:
-			if burstSent && engJoin != nil && player.stash != nil {
+			if engineBacked && player.stash != nil {
 				if raw := translateC2SUPDTo114d(pkt); raw != nil && !player.transferInventory(raw) {
-					return
+					return false
 				}
 			}
 		case 0x4B:
-			if burstSent && engJoin != nil {
+			if engineBacked {
 				dest := binary.LittleEndian.Uint32(pkt[1:5])
 				if dest <= 136 && player.takeWaypoint(uint16(dest)) {
 					engineClientWarp(player.world.gameID, player.connID, uint16(dest))
 				}
 			}
 		case 0x41: // operate object (waypoint, stash, shrine, chest, door)
-			if burstSent {
-				objID := binary.LittleEndian.Uint32(pkt[1:5])
-				if engJoin != nil {
-					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
-						engineClientCmd(player.world.gameID, player.connID, raw)
-					}
-				} else {
-					player.send(buildWaypointMenu63(objID, player.char.Waypoints))
+			objID := binary.LittleEndian.Uint32(pkt[1:5])
+			if engineBacked {
+				if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
+					engineClientCmd(player.world.gameID, player.connID, raw)
 				}
+			} else {
+				player.send(buildWaypointMenu63(objID, player.char.Waypoints))
 			}
 		case 0x3A: // allocate stat point
-			if burstSent {
-				player.handleStatAlloc(pkt)
-			}
+			player.handleStatAlloc(pkt)
 		case 0x3B: // allocate skill point (3B | u16 skillId | u16 pad)
-			if burstSent && len(pkt) >= 3 {
+			if len(pkt) >= 3 {
 				skillID := binary.LittleEndian.Uint16(pkt[1:3])
-				player.learnSkill(skillID, engJoin != nil)
+				player.learnSkill(skillID, engineBacked)
 			}
 		case 0x3C: // select active skill
-			if burstSent && len(pkt) >= 9 {
+			if len(pkt) >= 9 {
 				skillID := binary.LittleEndian.Uint16(pkt[1:3])
 				hand := pkt[4]
 				// The engine validates both learned ranks and item-owned skills.
-				if engJoin != nil {
+				if engineBacked {
 					if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 						engineClientCmd(player.world.gameID, player.connID, raw)
 					}
@@ -321,24 +339,18 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 				}
 			}
 		case 0x3D: // emote wheel shout
-			if burstSent {
-				player.handleShout(pkt)
-			}
+			player.handleShout(pkt)
 		case 0x3E: // quest log opened
-			if burstSent {
-				worldsMu.Lock()
-				q := player.char.clientQuests()
-				worldsMu.Unlock()
-				player.send(buildQuestUpdate28(q))
-			}
+			worldsMu.Lock()
+			q := player.char.clientQuests()
+			worldsMu.Unlock()
+			player.send(buildQuestUpdate28(q))
 		case 0x3F: // resurrect
-			if burstSent && dead && !hardcore {
+			if dead && !hardcore {
 				player.returnAfterDeath()
 			}
 		case 0x4F: // party action (invite/cancel/accept/leave)
-			if burstSent {
-				player.handlePartyAction(pkt)
-			}
+			player.handlePartyAction(pkt)
 		case 0x49, 0x4A, 0x4C, 0x4D, 0x6F:
 			// Run toggle, unit release/request-entity-info, quest log view, NPC target, frame marker: no reply required.
 		default:
@@ -349,6 +361,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 			}
 		}
 	}
+	return true
 }
 
 // clientPacketSizes: lengths including the id byte, for the UPDATE build
