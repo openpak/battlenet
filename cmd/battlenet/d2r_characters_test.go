@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"testing"
@@ -482,7 +483,20 @@ func TestStartingItems(t *testing.T) {
 			if !engineLoadState(555, 1, hero.Items, nil) {
 				t.Fatal("load kit")
 			}
-			engineTickAll(555)
+			puts := 0
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 14 {
+					owner := binary.LittleEndian.Uint32(b[9:])
+					got := translateS2C114dToUPD(b, owner, false)
+					if len(got) != len(b)-5 || got[0] != 0x9c || got[1] != 14 || int(got[2]) != len(got) || !bytes.Equal(got[8:], b[13:]) {
+						t.Fatal("bad belt put")
+					}
+					puts++
+				}
+			}
+			if puts != 4 {
+				t.Fatalf("belt puts: %d", puts)
+			}
 			got, _, ok := engineQueryState(555, 1)
 			if !ok || len(got) != len(hero.Items) {
 				t.Fatalf("saved %d items, created %d", len(got), len(hero.Items))
@@ -505,5 +519,24 @@ func TestStartingItems(t *testing.T) {
 				t.Errorf("missing %v", want)
 			}
 		})
+	}
+}
+
+func TestBeltWire(t *testing.T) {
+	for _, action := range []byte{10, 11, 12, 13, 14, 15, 17} {
+		pkt := []byte{0x9d, action, 24, 16, 42, 0, 0, 0, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+		want := []byte{0x9c, action, 19, 16, 42, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+		following := bytes.Clone(pkt)
+		following[1] = 4
+		if got := translateS2C114dToUPD(append(pkt, following...), 7, false); !bytes.Equal(got, append(want, following...)) {
+			t.Fatalf("action %x: %x", action, got)
+		}
+		if got := translateS2C114dToUPD(pkt, 8, false); len(got) != 0 {
+			t.Fatal("remote owner mapped onto local belt")
+		}
+		pkt[8] = 1
+		if got := translateS2C114dToUPD(pkt, 7, false); len(got) != 0 {
+			t.Fatal("mercenary mapped onto local belt")
+		}
 	}
 }

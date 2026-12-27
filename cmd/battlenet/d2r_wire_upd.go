@@ -440,7 +440,21 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				out = append(out, pkt...)
 			}
 		case 0x9D: // ItemAction (owned): 13-byte header + bitstream (0x2ee94c checks len >= 13)
-			if len(pkt) >= 13 && len(pkt) <= 0xFC {
+			if len(pkt) < 13 || len(pkt) > 0xFC {
+				continue
+			}
+			switch pkt[1] {
+			case 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x11:
+				// Switch dispatches these actions (including belt put and
+				// remove) only through 0x9C. With 0x9D it exits the game.
+				// The short header targets the local hero implicitly.
+				if pkt[8] != 0 || binary.LittleEndian.Uint32(pkt[9:]) != localUnitID || len(pkt) < 23 {
+					continue
+				}
+				out = append(out, 0x9c, pkt[1], byte(len(pkt)-5))
+				out = append(out, pkt[3:8]...)
+				out = append(out, pkt[13:]...)
+			default:
 				out = append(out, pkt...)
 			}
 		default:

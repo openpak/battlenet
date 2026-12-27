@@ -2020,6 +2020,23 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Belt updates in v0.18.73
+
+The same eight items that closed the game at join loaded with all
+potions in the backpack. Holding the right stick to fill the belt then
+closed the client. Two potions had reached the belt in the saved snapshot.
+
+Switch 1.0.35.0 dispatches 0x9C actions 14 and 15 at 0x2ee8d4
+(`53060694`, call 0x470220) and 0x2ee8e0 (`48070694`, call 0x470600).
+The 0x9D action switch after 0x2ee97c (`1f650071`) routes actions
+10 through 15 and 17 to the fatal path at 0x2eea64 instead.
+Convert those local player actions to 0x9C at the Switch boundary.
+Remove the five owner bytes and adjust the length while retaining
+the action, component, GUID and item bits. Reject foreign owners and
+truncated records. The engine's internal 0x9D events remain unchanged.
+No database conversion is needed. The same translation covers initial
+inventory restore, belt refills and belt removal.
+
 ### Starter compatibility in v0.18.72
 
 New online heroes again use the engine's one-time portal tome grant.
