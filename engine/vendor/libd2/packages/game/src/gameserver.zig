@@ -3046,6 +3046,49 @@ pub const GameInstance = struct {
         return n;
     }
 
+    // Stick input reports the current subtile. Check terrain, including
+    // updated doors, independently of moving units and our own footprint.
+    // A coordinate outside this room graph can only enter a real seam
+    // neighbor. Never move the source unit before a successful transition.
+    pub fn analogPosition(self: *GameInstance, c: *Client, x: i32, y: i32) bool {
+        const ls = self.levels.get(c.level_id) orelse return false;
+        const u = ls.units.getPtr(c.player_guid) orelse return false;
+        if (!u.isAlive()) return false;
+        if (ls.level) |level| {
+            const pt = level.fromWorld(.{ .x = x, .y = y });
+            const cell = level.at(pt.x, pt.y);
+            if (cell == 0xffff) {
+                for (level.exits) |ex| {
+                    if (ex.kind != .seam or ex.to_level <= 0 or ex.to_level == c.level_id) continue;
+                    const dest: u16 = @intCast(ex.to_level);
+                    // An idle neighbor can have its terrain compressed.
+                    // Check its bounds before restoring the live grid.
+                    const map = self.world.?.map.level(dest) orelse continue;
+                    const local = map.fromWorld(.{ .x = x, .y = y });
+                    if (!map.inBounds(local.x, local.y)) continue;
+                    const dst = self.ensureLevel(dest) catch continue;
+                    if (dst.level == null or !map.passable(local.x, local.y, PLAYER_MASK)) continue;
+                    self.warpClientTo(c, dest, x, y);
+                    if (c.level_id != dest) return false;
+                    dst.units.getPtr(c.player_guid).?.analog_move_frame = self.tick_count + 1;
+                    return true;
+                }
+                return false;
+            }
+            if (cell & PLAYER_MASK != 0) return false;
+        }
+        if (u.x != x or u.y != y) u.analog_move_frame = self.tick_count + 1;
+        u.x = x;
+        u.y = y;
+        c.pickup_target = 0;
+        _ = ls.targets.remove(c.player_guid);
+        c.x = x;
+        c.y = y;
+        ls.settle(c.player_guid, u);
+        return true;
+    }
+
+
     /// Transition `c`'s player to `dest_level`: generate the target if needed, move the
     /// player unit into it at its entry point, and flag the client for a fresh LoadAct so
     /// the next diff re-populates its surroundings (and drops the old level's visibility).
@@ -21356,4 +21399,54 @@ test "sand maggot egg limit uses aip3 and hatching consumes the egg without a ki
     try std.testing.expectEqual(180, ls.units.getPtr(larva).?.class_id);
     try std.testing.expect(ls.ai.contains(larva));
     try std.testing.expectEqual(0, ls.ground_items.items.len);
+}
+
+test "analog position rejects walls and void and restores idle outdoor neighbors" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    gi.setLevel(1);
+    defer gi.deinit();
+    _ = try gi.generateLevel();
+    const c = try gi.addClient(-1, "", "");
+    const src = gi.levels.get(1).?;
+    const dst = try gi.ensureLevel(2);
+    const lv = src.level.?;
+    const next = dst.level.?;
+    const origin = lv.fromWorld(.{ .x = c.x, .y = c.y });
+    const sx = c.x;
+    const sy = c.y;
+    const index: usize = @intCast(origin.y * lv.w + origin.x + 1);
+    const saved = lv.cells[index];
+    c.pickup_target = 77;
+    try src.targets.put(gpa, c.player_guid, .{ .x = sx + 3, .y = sy });
+    for ([_]u16{ pf.Colbit.wall, pf.Colbit.door, 0xffff }) |block| {
+        lv.cells[index] = block;
+        try std.testing.expect(!gi.analogPosition(c, sx + 1, sy));
+        try std.testing.expectEqual(sx, src.units.getPtr(c.player_guid).?.x);
+        try std.testing.expectEqual(sx, c.x);
+        try std.testing.expectEqual(77, c.pickup_target);
+        try std.testing.expect(src.targets.contains(c.player_guid));
+    }
+    lv.cells[index] = saved;
+    try std.testing.expect(!gi.analogPosition(c, 65535, 65535));
+    try std.testing.expect(gi.analogPosition(c, sx, sy));
+    try std.testing.expectEqual(0, c.pickup_target);
+    try std.testing.expect(!src.targets.contains(c.player_guid));
+    const landing = dst.freeNear(dst.entry_x, dst.entry_y, pf.Colmask.player_path, 32) orelse return error.NoLanding;
+    const local = next.fromWorld(landing);
+    try std.testing.expect(next.passable(local.x, local.y, pf.Colmask.player_path));
+    gi.tick_count = 1;
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+    gi.freeDungeons();
+    try std.testing.expect(!gi.levels.contains(2));
+    try std.testing.expect(gi.analogPosition(c, landing.x, landing.y));
+    try std.testing.expectEqual(2, c.level_id);
+    try std.testing.expect(!src.units.contains(c.player_guid));
+    const moved = gi.levels.get(2).?.units.getPtr(c.player_guid).?;
+    try std.testing.expectEqual(landing.x, moved.x);
+    try std.testing.expectEqual(landing.y, moved.y);
+    try std.testing.expectEqual(gi.tick_count + 1, moved.analog_move_frame);
 }

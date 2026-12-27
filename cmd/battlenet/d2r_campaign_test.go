@@ -583,7 +583,7 @@ func TestSummitEncounter(t *testing.T) {
 				t.Fatalf("before encounter altar=%v door=%v guardians=%v scroll=%d", altar, door, guardians, scroll)
 			}
 			use := func(o point) {
-				engineClientPos(555, 1, o.x, o.y)
+				standNear(t, 555, 1, 120, o.x, o.y, 5)
 				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x41, o.guid, 0, 0)))
 			}
 			use(door)

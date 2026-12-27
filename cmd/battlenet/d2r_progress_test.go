@@ -597,7 +597,7 @@ func TestNearbyPartyKillCredit(t *testing.T) {
 				if p.ConnID == 1 && target == 0 && b[0] == 0xac {
 					target = binary.LittleEndian.Uint32(b[1:])
 					for id := uint32(1); id <= 3; id++ {
-						engineClientPos(555, id, uint16(readBitsLE(b, 56, 16))+uint16(id), uint16(readBitsLE(b, 72, 16)))
+						standNear(t, 555, id, 2, uint16(readBitsLE(b, 56, 16))+uint16(id), uint16(readBitsLE(b, 72, 16)), 2)
 					}
 					break
 				}
@@ -1033,7 +1033,8 @@ func (e encounterTarget) matches(b []byte) bool {
 }
 
 func TestZealSequence(t *testing.T) {
-	startProgressGame(t, d2rCharacter{Name: "Knight", Class: 3, Level: 30, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 45, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{106: 4}})
+	// From the open tile west of this Fallen, 55 strength requires a follow-up strike.
+	startProgressGame(t, d2rCharacter{Name: "Knight", Class: 3, Level: 30, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 55, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{106: 4}})
 	engineTickAll(555)
 	engineClientWarp(555, 1, 2)
 	var target uint32
@@ -1042,7 +1043,7 @@ func TestZealSequence(t *testing.T) {
 			continue
 		}
 		target = binary.LittleEndian.Uint32(b[1:])
-		engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+		standNear(t, 555, 1, 2, binary.LittleEndian.Uint16(b[7:])-1, binary.LittleEndian.Uint16(b[9:]), 2)
 		break
 	}
 	if target == 0 {
@@ -1427,7 +1428,14 @@ func TestTerrorRetreat(t *testing.T) {
 				}
 				target = binary.LittleEndian.Uint32(b[1:])
 				x, y = int(binary.LittleEndian.Uint16(b[7:]))+1, int(binary.LittleEndian.Uint16(b[9:]))
-				engineClientPos(555, 1, uint16(x), uint16(y))
+				// These two flying enemies start over terrain the caster cannot enter.
+				switch seed {
+				case 7:
+					x, y = 5289, 5374
+				case 15:
+					x, y = 5374, 5291
+				}
+				x, y = standNear(t, 555, 1, 4, uint16(x), uint16(y), 0)
 			}
 			delete(archers, target)
 			if seed == 22 && len(archers) != 4 {
@@ -2324,4 +2332,78 @@ func TestStonyFieldCampAssignments(t *testing.T) {
 	if len(fallen) != 7 || len(shamans) != 4 {
 		t.Fatalf("camp assignments: %d Fallen and %d shamans", len(fallen), len(shamans))
 	}
+}
+
+// On this seed the eastern point is a solid wall in the Far Oasis. The
+// western point is open ground with a clear line of sight to a sand maggot.
+func TestAnalogTerrainCorrection(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 43)
+	if _, _, ok := engineAnalogPosition(555, 1, 1, 4788, 4717); ok {
+		t.Fatal("old level accepted after warp")
+	}
+	_, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 || rooms[0].LevelID != 43 {
+		t.Fatal("lost room event before position reply")
+	}
+	w := &gsWorld{gameID: 555, engineBacked: true, players: map[uint32]*gsPlayer{}}
+	p := &gsPlayer{world: w, id: 44, connID: 1, ready: true, levelID: 43, out: make(chan []byte, 16), knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+	peer := &gsPlayer{world: w, id: 45, connID: 2, ready: true, levelID: 43, out: make(chan []byte, 16)}
+	w.players[p.id], w.players[peer.id] = p, peer
+	p.selectInitialRooms(rooms[0].Rooms, 4788, 4717)
+	move := func(x, y uint16) {
+		pkt := binary.LittleEndian.AppendUint16([]byte{0x42}, 7)
+		pkt = binary.LittleEndian.AppendUint16(pkt, x)
+		p.analogMove(binary.LittleEndian.AppendUint16(pkt, y))
+	}
+	move(4788, 4717)
+	if len(peer.out) != 1 || p.x != 4788 || p.y != 4717 {
+		t.Fatalf("open ground rejected: %d,%d", p.x, p.y)
+	}
+	if b := <-peer.out; len(b) != 13 || b[0] != 0x24 || binary.LittleEndian.Uint16(b[9:]) != 4788 {
+		t.Fatalf("peer move %x", b)
+	}
+	for len(p.out) > 0 {
+		<-p.out
+	}
+	for _, pt := range [][2]uint16{{4806, 4717}, {65535, 65535}, {0, 0}} {
+		move(pt[0], pt[1])
+		if len(peer.out) != 0 || len(p.out) != 1 || p.x != 4788 || p.y != 4717 {
+			t.Fatalf("incorrect position after %v: %d,%d peer=%d local=%d", pt, p.x, p.y, len(peer.out), len(p.out))
+		}
+		if b := <-p.out; !bytes.Equal(b, playerReassign(p.id, 4788, 4717)) {
+			t.Fatalf("bad correction %x", b)
+		}
+	}
+	move(4788, 4717)
+	if len(peer.out) != 1 || len(p.out) != 0 {
+		t.Fatal("did not resume after correction")
+	}
+}
+
+// Encounter and NPC anchors may be on scenery. Require an acknowledged
+// position on the same level before testing range or direction from it.
+func standNear(t *testing.T, game, conn uint32, level, x, y uint16, radius int) (int, int) {
+	t.Helper()
+	for r := 0; r <= radius; r++ {
+		for dy := -r; dy <= r; dy++ {
+			for dx := -r; dx <= r; dx++ {
+				if dx != -r && dx != r && dy != -r && dy != r {
+					continue
+				}
+				tx, ty := uint16(int(x)+dx), uint16(int(y)+dy)
+				ax, ay, ok := engineAnalogPosition(game, conn, level, tx, ty)
+				if !ok {
+					t.Fatalf("missing position reply for level %d at %d,%d", level, tx, ty)
+				}
+				if ax == tx && ay == ty {
+
+					return int(ax), int(ay)
+				}
+			}
+		}
+	}
+	t.Fatalf("no standing position on level %d within %d of %d,%d", level, radius, x, y)
+	return 0, 0
 }

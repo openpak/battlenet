@@ -18,7 +18,7 @@
 //!                        u8 flags, quests[96], stages[48], optional u32 stash_gold (flag 128), (u16 skill, u8 rank)[]
 //!   0x04 REMOVE_CLIENT : u32 game_id, u32 conn_id
 //!   0x05 CLIENT_CMD    : u32 game_id, u32 conn_id, raw 1.14d C2S bytes[]
-//!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y
+//!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y [,u16 expected_level -> OK(ids, level, x, y)]
 //!   0x07 CLIENT_STAT   : u32 game_id, u32 conn_id, u16 stat_id, u16 count
 //!   0x08 CLIENT_WARP   : u32 game_id, u32 conn_id, u16 dest_level
 //!   0x09 TICK_ALL      : u32 game_id (0 = all active games)
@@ -768,7 +768,7 @@ pub fn main() !void {
         switch (op) {
             OP_PING => {
                 var p: [4]u8 = undefined;
-                std.mem.writeInt(u32, &p, 1, .little);
+                std.mem.writeInt(u32, &p, 2, .little);
                 writeFrame(REP_PONG, &p);
             },
             OP_CREATE_GAME => {
@@ -1057,79 +1057,27 @@ pub fn main() !void {
                 }
             },
             OP_CLIENT_POS => {
-                if (body.len < 12) continue;
-                const game_id = std.mem.readInt(u32, body[0..4], .little);
-                const conn_id = std.mem.readInt(u32, body[4..8], .little);
+                // Older callers send a 12-byte fire-and-forget command.
+                // Live movement requests the confirmed level and position.
+                var reply: [14]u8 = @splat(0);
+                defer if (body.len == 14) writeFrame(REP_OK, &reply);
+                if (body.len != 12 and body.len != 14) continue;
+                @memcpy(reply[0..8], body[0..8]);
+                const hg = games.get(std.mem.readInt(u32, body[0..4], .little)) orelse continue;
+                const hc = hg.clients.getPtr(std.mem.readInt(u32, body[4..8], .little)) orelse continue;
+                const c = hc.client;
+                const old = c.level_id;
+                if (body.len == 14 and std.mem.readInt(u16, body[12..14], .little) != old) continue;
                 const x = std.mem.readInt(u16, body[8..10], .little);
                 const y = std.mem.readInt(u16, body[10..12], .little);
-                if (games.get(game_id)) |hg| {
-                    if (hg.clients.getPtr(conn_id)) |hc| {
-                        if (hg.gi.levels.get(hc.client.level_id)) |ls| {
-                            if (ls.units.getPtr(hc.client.player_guid)) |u| {
-                                if (!u.isAlive()) continue;
-                                if (u.x != x or u.y != y) u.analog_move_frame = hg.gi.tick_count + 1;
-                                u.x = x;
-                                u.y = y;
-                                // Stick movement supersedes any previous walk or pickup.
-                                hc.client.pickup_target = 0;
-                                _ = ls.targets.remove(hc.client.player_guid);
-                                hc.client.x = x;
-                                hc.client.y = y;
-                                ls.settle(hc.client.player_guid, u);
-                            }
-                            // Check if player walked across an outdoor level seam into an adjacent level.
-                            if (ls.level) |lvl| {
-                                const lx: i32 = @as(i32, x) - lvl.origin_x * 5;
-                                const ly: i32 = @as(i32, y) - lvl.origin_y * 5;
-                                const w_sub: i32 = lvl.w;
-                                const h_sub: i32 = lvl.h;
-                                if (lx < 0 or ly < 0 or lx >= w_sub or ly >= h_sub) {
-                                    var matched_dest: u16 = 0;
-                                    // Prefer exact world bounding-box containment on any seam neighbor.
-                                    for (lvl.exits) |ex| {
-                                        if (ex.kind != .seam or ex.to_level <= 0) continue;
-                                        const dest: u16 = @intCast(ex.to_level);
-                                        if (hg.gi.levels.get(dest)) |dls| {
-                                            if (dls.level) |dlvl| {
-                                                const dlx: i32 = @as(i32, x) - dlvl.origin_x * 5;
-                                                const dly: i32 = @as(i32, y) - dlvl.origin_y * 5;
-                                                if (dlx >= 0 and dly >= 0 and dlx < dlvl.w and dly < dlvl.h) {
-                                                    matched_dest = dest;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (matched_dest == 0) {
-                                        for (lvl.exits) |ex| {
-                                            if (ex.kind != .seam or ex.to_level <= 0) continue;
-                                            const dx = lx - ex.x;
-                                            const dy = ly - ex.y;
-                                            if (dx * dx + dy * dy <= 60 * 60) {
-                                                matched_dest = @intCast(ex.to_level);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if (matched_dest != 0) {
-                                        hg.gi.warpClient(hc.client, matched_dest);
-                                        if (hc.client.level_id != matched_dest) continue;
-                                        if (hg.gi.levels.get(matched_dest)) |dls| {
-                                            if (dls.units.getPtr(hc.client.player_guid)) |du| {
-                                                du.x = x;
-                                                du.y = y;
-                                                hc.client.x = x;
-                                                hc.client.y = y;
-                                                dls.settle(hc.client.player_guid, du);
-                                            }
-                                        }
-                                        emitLevelRooms(gpa, hg, hc);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                _ = hg.gi.analogPosition(c, x, y);
+                if (c.level_id != old) emitLevelRooms(gpa, hg, hc);
+                const ls = hg.gi.levels.get(c.level_id) orelse continue;
+                const u = ls.units.getPtr(c.player_guid) orelse continue;
+                if (!u.isAlive()) continue;
+                std.mem.writeInt(u16, reply[8..10], c.level_id, .little);
+                std.mem.writeInt(u16, reply[10..12], @intCast(std.math.clamp(u.x, 0, 65535)), .little);
+                std.mem.writeInt(u16, reply[12..14], @intCast(std.math.clamp(u.y, 0, 65535)), .little);
             },
             OP_CLIENT_STAT => {
                 if (body.len < 12) {

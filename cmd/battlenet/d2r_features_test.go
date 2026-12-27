@@ -636,7 +636,7 @@ func TestD2EngineCatacombsWarpOffsets(t *testing.T) {
 
 	warps := map[byte][2]uint16{}
 	for _, pos := range [][2]uint16{{22655, 6715}, {22835, 6650}} {
-		engineClientPos(gid, 1, pos[0], pos[1])
+		standNear(t, gid, 1, 35, pos[0], pos[1], 12)
 		pkts, _, _ := engineTickAll(gid)
 		for _, p := range pkts {
 			raw := p.Raw114d

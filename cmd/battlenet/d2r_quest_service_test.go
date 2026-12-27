@@ -94,17 +94,17 @@ func TestQuestService(t *testing.T) {
 			}
 			submit := func(id uint32) { send(0x2e, tc.service, npc, id, 0, 0) }
 			submit(ids[0])
-			engineClientPos(555, 1, x+1, y)
+			standNear(t, 555, 1, join.LevelID, x+1, y, 8)
 			send(0x2f, npc)
 			send(0x2e, tc.service+1, npc, ids[0], 0, 0)
 			send(0x2e, tc.service, npc, ids[0], 1, 65535)
 			submit(ids[0] + 300)
-			engineClientPos(555, 1, x+30, y)
+			standAwayFromNPC(t, join.LevelID, x, y)
 			submit(ids[0])
 			if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.Stages[tc.slot]&128 != 0 {
 				t.Fatal("invalid service spent reward")
 			}
-			engineClientPos(555, 1, x+1, y)
+			standNear(t, 555, 1, join.LevelID, x+1, y, 8)
 			if tc.service == 1 {
 				send(0x2e, tc.service, npc, ids[0], 1, 6)
 			} else {
@@ -220,15 +220,15 @@ func TestNPCTravel(t *testing.T) {
 			}
 			trip := func() { send(0x37, id, uint32(tc.dest)) }
 			talk := func() { send(0x2f, id); send(0x30, id) }
-			engineClientPos(555, 1, x+1, y)
+			standNear(t, 555, 1, join.LevelID, x+1, y, 8)
 			trip()
 			talk()
 			send(0x37, id, uint32(tc.dest)+65536)
 			trip()
 			talk()
-			engineClientPos(555, 1, x+30, y)
+			standAwayFromNPC(t, join.LevelID, x, y)
 			trip()
-			engineClientPos(555, 1, x+1, y)
+			standNear(t, 555, 1, join.LevelID, x+1, y, 8)
 			if _, lr, _ := engineTickAll(555); len(lr) != 0 {
 				t.Fatal("invalid route or remote transit")
 			}
@@ -355,4 +355,20 @@ func TestTownRewards(t *testing.T) {
 			}
 		})
 	}
+}
+
+func standAwayFromNPC(t *testing.T, level, x, y uint16) {
+	t.Helper()
+	for d := uint16(30); d <= 60; d++ {
+		for _, pt := range [][2]uint16{{x + d, y}, {x - d, y}, {x, y + d}, {x, y - d}} {
+			ax, ay, ok := engineAnalogPosition(555, 1, level, pt[0], pt[1])
+			if !ok {
+				t.Fatalf("level changed while positioning on %d", level)
+			}
+			if ax == pt[0] && ay == pt[1] {
+				return
+			}
+		}
+	}
+	t.Fatalf("no distant ground around %d,%d", x, y)
 }

@@ -907,6 +907,31 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Controller position confirmation in v0.18.117
+
+The gateway requires engine PONG version 2. C2S 0x42 sends CLIENT_POS
+(0x06) with game and connection IDs (u32), X, Y and expected level
+(u16). The 14-byte OK reply contains the two IDs followed by the
+actual level, X and Y. Level zero indicates no live matching player
+or a stale request. Legacy 12-byte input still checks terrain and
+has no reply. A room event before OK stays queued for the next tick.
+
+The engine checks the destination against the level's static player
+path mask (0x1c09). Moving units do not invalidate a reported position.
+A blocked report preserves the last position, occupancy, path and
+pending pickup. Only accepted reports reach peers as 0x24. A rejected
+report can send the local player 0x15 with flag 1 after ensuring the
+room is loaded. A level change uses the room event instead. Void
+coordinates must land on a walkable cell in a connected outdoor
+neighbor. Restore its terrain after idle eviction before testing
+the landing. Travel uses the requested position for moving companions.
+
+The regression uses Far Oasis seed 0x01403123, open ground (4788,4717)
+and a wall at (4806,4717). It also checks stale level input, extreme
+coordinates, peer delivery and recovery. This checks the reported
+endpoint only. It does not reconstruct the path between samples or
+prove that every generated collision grid matches the Switch.
+
 ### Mobile enemies and nest behavior in v0.18.116
 
 MonAI.txt lists approach and attack decisions for Wraith, MaggotLarva

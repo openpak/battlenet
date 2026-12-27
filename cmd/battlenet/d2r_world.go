@@ -507,6 +507,10 @@ func (p *gsPlayer) leave() {
 func (p *gsPlayer) broadcastLevel(b []byte) {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
+	p.broadcastLevelLocked(b)
+}
+
+func (p *gsPlayer) broadcastLevelLocked(b []byte) {
 	for _, o := range p.world.players {
 		if o != p && o.ready && o.levelID == p.levelID {
 			o.send(b)
@@ -537,17 +541,37 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	dir := binary.LittleEndian.Uint16(pkt[1:3])
 	x, y := binary.LittleEndian.Uint16(pkt[3:5]), binary.LittleEndian.Uint16(pkt[5:7])
 	worldsMu.Lock()
-	eng := p.world.engineBacked
+	eng, level := p.world.engineBacked, p.levelID
+	allowed := p.canMoveLocked(x, y)
 	worldsMu.Unlock()
-	if !eng && !inTown(x, y) {
+	if !allowed || (!eng && !inTown(x, y)) {
 		return
 	}
-	if !p.acceptMove(x, y, x, y) {
-		return
-	}
+	// Never hold the world lock over IPC. The engine may reject a stale
+	// report or transfer the player before the next room event arrives.
+	ax, ay := x, y
 	if eng {
-		engineClientPos(p.world.gameID, p.connID, x, y)
-		p.syncRoomWindow(x, y)
+		var ok bool
+		ax, ay, ok = engineAnalogPosition(p.world.gameID, p.connID, level, x, y)
+		if !ok {
+			return
+		}
+	}
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	if p.levelID != level || !p.canMoveLocked(x, y) {
+		return
+	}
+	if ax != x || ay != y {
+		p.x, p.y = ax, ay
+		if add, ok := p.ensureRoomForSubtileLocked(ax, ay); ok {
+			p.sendOrQueueEngineLocked(append(add, playerReassign(p.id, ax, ay)...))
+		}
+		return
+	}
+	p.commitMoveLocked(ax, ay)
+	if eng {
+		p.sendOrQueueEngineLocked(p.syncRoomWindowLocked(ax, ay))
 	}
 	out := make([]byte, 13)
 	out[0] = 0x24
@@ -555,7 +579,7 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	binary.LittleEndian.PutUint16(out[6:8], dir)
 	binary.LittleEndian.PutUint16(out[9:11], x)
 	binary.LittleEndian.PutUint16(out[11:13], y)
-	p.broadcastLevel(out)
+	p.broadcastLevelLocked(out)
 }
 
 // walkTo handles c2s 01 (walk) / 03 (run): target @1, current position @5.
@@ -827,6 +851,14 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 func (p *gsPlayer) acceptMove(cx, cy, x, y uint16) bool {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
+	if !p.canMoveLocked(cx, cy) {
+		return false
+	}
+	p.commitMoveLocked(x, y)
+	return true
+}
+
+func (p *gsPlayer) canMoveLocked(cx, cy uint16) bool {
 	if p.dead || p.returning {
 		return false
 	}
@@ -838,11 +870,14 @@ func (p *gsPlayer) acceptMove(cx, cy, x, y uint16) bool {
 			}
 			return false
 		}
-		p.awaitingSpawn = false
-		p.spawnRetry = time.Time{}
 	}
-	p.x, p.y = x, y
 	return true
+}
+
+func (p *gsPlayer) commitMoveLocked(x, y uint16) {
+	p.awaitingSpawn = false
+	p.spawnRetry = time.Time{}
+	p.x, p.y = x, y
 }
 
 func playerReassign(id uint32, x, y uint16) []byte {
