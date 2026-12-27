@@ -907,6 +907,22 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Energy Shield in v0.18.107
+
+Skill 58 snapshots Skills.txt calc1, calc2 and auralencalc on cast.
+The shield uses state 30 in 0xA7 and 0xA9. Recasting refreshes the
+duration. Death, expiry and zero mana remove it. Only purchased ranks
+of Telekinesis reduce the cost per absorbed point.
+
+Monster strikes and projectiles redirect damage after hit checks and
+before resistance. Poison bypasses the shield. Resource damage uses the
+shield before difficulty penalties and Damage Taken Goes to Mana.
+Mana charges accumulate in 1/4096 units. Physical monster strikes
+carry fractional life damage between shielded hits. Whole-point
+elemental and resource inputs still round per component. Mixed damage
+consumes available mana in component order. Exact retail rounding and
+ordering on simultaneous damage remain unverified.
+
 ### Resource damage and shrine bonuses in v0.18.106
 
 MonStats El1Mode A1 now distinguishes mana and stamina damage from

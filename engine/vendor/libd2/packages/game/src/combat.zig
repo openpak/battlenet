@@ -36,6 +36,48 @@ pub fn applyPercent(v: i32, p: i32, d: i32) i32 {
     return @intCast(@divTrunc(prod, @as(i64, d)));
 }
 
+// Commit only after accuracy, block and avoidance. Redirect before mitigation.
+// One unit of cost16 per 1/256 damage is 1/4096 of a mana point.
+fn redirect(target: *Unit, raw: i32, scale: i32) i32 {
+    const shield = target.energy_shield orelse return raw;
+    if (raw <= 0) return raw;
+    const pool = @as(i64, target.get(.mana)) * 4096;
+    const price = shield.cost16 * scale;
+    const wanted = applyPercent(raw, shield.percent, 100);
+    const affordable = @divTrunc(@as(i64, @max(0, pool - shield.owed)), price);
+    const absorbed: i32 = @intCast(@min(wanted, affordable));
+    const bill = @as(i64, absorbed) * price + shield.owed;
+    if (absorbed < wanted or bill >= pool) {
+        target.set(.mana, 0);
+    } else {
+        target.energy_shield.?.owed = @intCast(@mod(bill, 4096));
+        target.set(.mana, target.get(.mana) - @as(i32, @intCast(@divTrunc(bill, 4096))));
+    }
+    return raw - absorbed;
+}
+
+pub fn redirect256(target: *Unit, raw: i32) i32 {
+    return redirect(target, raw, 1);
+}
+
+// A stream of low damage attacks must still take life through a high level shield.
+pub fn incomingPhysical(raw256: i32, target: *Unit) i32 {
+    const shielded = target.energy_shield != null;
+    const applied = applyPhysicalFor(redirect256(target, raw256), target);
+    if (!shielded) return applied >> 8;
+    const total = applied +| target.physical_fraction;
+    target.physical_fraction = @intCast(total & 255);
+    return total >> 8;
+}
+
+pub fn redirectWhole(target: *Unit, raw: i32, element: Element) i32 {
+    return if (element == .poison) raw else redirect(target, raw, 256);
+}
+
+pub fn incomingDamage(raw: i32, element: Element, target: *Unit) i32 {
+    return applyDamageComponent(redirectWhole(target, raw, element), element, target).applied;
+}
+
 /// Combat tables specify both endpoints. Seed.rollBetween instead
 /// takes an offset and a count, so passing a maximum there overshoots.
 pub fn rollInclusive(seed: *Seed, low: i32, high: i32) i32 {
@@ -362,6 +404,7 @@ pub const AttackResult = struct {
     chance: i32, // clamped hit chance used
     ar: i32,
     def: i32,
+    raw_damage256: i32 = 0,
     raw_damage: i32, // pre-mitigation physical, whole
     damage: i32, // post-mitigation total (physical + elemental), whole
     /// Elemental component of the hit after resist (0 when a pure physical attack).
@@ -621,6 +664,7 @@ pub fn resolveMonsterAttack(atk: MonsterAttack, defender: *const Unit, seed: *Se
         .ar = atk.attack_rating,
         .def = def,
         .monster_critical = critical,
+        .raw_damage256 = raw,
         .raw_damage = raw >> 8,
         .damage = applied,
     };

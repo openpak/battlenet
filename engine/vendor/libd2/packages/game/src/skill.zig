@@ -681,7 +681,11 @@ pub fn resolveElementalVsUnit(sp_cast: spell.Cast, target: *const Unit, seed: *S
 
 /// Subtract an elemental hit's applied damage from the target's life (floored at 0).
 pub fn applyElementalHit(hit: ElementalHit, target: *Unit) void {
-    if (hit.applied > 0) combat.applyToLife(target, hit.applied);
+    const damage = if (target.energy_shield != null)
+        spell.applyResist(combat.redirectWhole(target, hit.raw, hit.element), hit.resist)
+    else
+        hit.applied;
+    if (damage > 0) combat.applyToLife(target, damage);
 }
 
 /// A poison damage-over-time: the resisted total spread across `frames`, dealt `per_frame` each

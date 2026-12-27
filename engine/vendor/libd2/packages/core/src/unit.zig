@@ -259,6 +259,9 @@ pub const Unit = struct {
     analog_move_frame: ?u64 = null,
     release_group: u32 = 0,
     release_until: u64 = 0,
+    // Cast-time values. Mana is stored in whole points, so retain sub-point charges.
+    energy_shield: ?struct { percent: i32, cost16: i32, frames: i32, owed: i32 = 0 } = null,
+    physical_fraction: u8 = 0,
     fire_fraction: u8 = 0,
     x: i32 = 0,
     y: i32 = 0,
@@ -322,6 +325,7 @@ pub const Unit = struct {
     }
 
     pub fn set(self: *Unit, s: stat.Stat, v: i32) void {
+        if (s == .mana and v <= 0) self.energy_shield = null;
         self.stats.set(s, v);
     }
 
@@ -339,6 +343,8 @@ pub const Unit = struct {
         if (v > 0) {
             self.killing_hand = 0;
         } else {
+            self.energy_shield = null;
+            self.physical_fraction = 0;
             self.wound = null;
             self.heal_blocked_until = 0;
         }

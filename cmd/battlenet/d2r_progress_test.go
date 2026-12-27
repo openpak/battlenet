@@ -2044,3 +2044,29 @@ func TestSmite(t *testing.T) {
 		})
 	}
 }
+
+func TestEnergyShield(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Field4: 2, Level: 60, HP: 900, MaxHP: 900, Mana: 10, MaxMana: 10, StarterReceived: true, Skills: map[uint16]uint8{58: 20, 43: 20}}, 1, 0, 0)
+	collectGamePackets(t)
+	engineClientCmd(555, 1, []byte{0x3c, 58, 0, 0, 0, 255, 255, 255, 255})
+	cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, j.X)
+	for i, op := range []byte{0xa7, 0xa9} {
+		engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, j.Y))
+		if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || int(s.Mana) != 5-5*i {
+			t.Fatalf("cast %d mana %d", i, s.Mana)
+		}
+		count := 0
+		for _, b := range collectGamePackets(t) {
+			if (b[0] == 0xa7 || b[0] == 0xa9) && b[1] == 0 && b[6] == 30 {
+				up := translateS2C114dToUPD(b, 0, false)
+				if len(up) != 8 || up[0] != op || binary.LittleEndian.Uint16(up[2:]) != 30 || binary.LittleEndian.Uint32(up[4:]) != binary.LittleEndian.Uint32(b[2:]) {
+					t.Fatalf("bad shield transition %x -> %x", b, up)
+				}
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("cast %d got %d shield transitions", i, count)
+		}
+	}
+}

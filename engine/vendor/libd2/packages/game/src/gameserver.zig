@@ -1957,7 +1957,7 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
@@ -1996,6 +1996,7 @@ pub const GameInstance = struct {
                 if (owner.player_guid != guid) continue;
                 if (u.isAlive()) {
                     active |= owner.set_effects.states;
+                    if (u.energy_shield != null) active |= 1 << 41;
                     if (owner.remedies[2].frames > 0) active |= 1 << 40;
                     if (owner.shrine) |row| {
                         const states = [_]sim.shrines.Effect{ .armor, .combat, .lightning, .fire, .cold, .poison, .skills, .recharge, .stamina, .experience };
@@ -3651,8 +3652,8 @@ pub const GameInstance = struct {
                             const dx: i64 = u.x - cx;
                             const dy: i64 = u.y - cy;
                             if (dx * dx + dy * dy > r2) continue;
-                            const fire = sim.combat.applyDamageComponent(half, .fire, u).applied;
-                            const phys = sim.combat.applyDamageComponent(hit.rolled - half, .none, u).applied;
+                            const fire = sim.combat.incomingDamage(half, .fire, u);
+                            const phys = sim.combat.incomingDamage(hit.rolled - half, .none, u);
                             if (fire + phys > 0) u.last_attacker = c.player_guid;
                             sim.combat.applyToLife(u, fire + phys);
                         }
@@ -5316,6 +5317,19 @@ pub const GameInstance = struct {
                 if (charge != null and skill.kind() == .teleport) return;
             }
         }
+        if (skill_id == 58) {
+            if (!caster.isAlive() or caster.get(.mana) <= 0) return;
+            const sk = &self.skills.?;
+            const book = c.skillBook(sk);
+            const rank = book.get(skill_id);
+            const percent = sk.evalCalc(book, caster.level(), skill_id, rank, "calc1");
+            const cost = sk.evalCalc(book, caster.level(), skill_id, rank, "calc2");
+            const frames = sim.buff.buffDuration(sk, book, skill_id, rank);
+            if (percent > 0 and cost > 0 and frames > 0) {
+                caster.energy_shield = .{ .percent = percent, .cost16 = cost, .frames = frames };
+            }
+            return;
+        }
         if (hammer_target) |enemy| return self.psychicHammer(ls, caster, enemy, c.skillBook(&self.skills.?));
         if (throwing) |plan| return self.fireThrow(c, ls, caster, plan);
         if (self.utilitySkill(c, ls, skill_id, target)) return;
@@ -5948,7 +5962,7 @@ pub const GameInstance = struct {
                 if (!self.enemy(m, u) or sim.select.dist2(m.x, m.y, u.x, u.y) > radius * radius) continue;
                 if (!self.ls.hasLineOfSight(m.x, m.y, u.x, u.y)) continue;
                 if (rate) |fire| {
-                    const damage = sim.spell.applyResist(fire, u.get(.fireresist)) + u.fire_fraction;
+                    const damage = sim.spell.applyResist(sim.combat.redirect256(u, fire), u.get(.fireresist)) + u.fire_fraction;
                     u.fire_fraction = @intCast(damage & 255);
                     if (damage >= 256) {
                         u.last_attacker = m.credit();
@@ -6107,7 +6121,7 @@ pub const GameInstance = struct {
             if (self.gi.evades(self.ls, victim, true)) return;
             if (m.flight) |*f| {
                 if ((f.pattern == .shard or (f.skill == 249 and f.pattern == .meteor)) and m.dmg_max > 0) {
-                    const damage = sim.combat.applyDamageComponent(m.rollDamage(&self.gi.combat_seed), .none, victim).applied;
+                    const damage = sim.combat.incomingDamage(m.rollDamage(&self.gi.combat_seed), .none, victim);
                     if (damage > 0) {
                         victim.last_attacker = m.credit();
                         sim.combat.applyToLife(victim, damage);
@@ -6128,12 +6142,12 @@ pub const GameInstance = struct {
                         const result = sim.combat.resolveMonsterAttack(attack, victim, &self.gi.combat_seed, self.gi.blockFactor(victim));
                         if (!result.hit or result.blocked) return;
                         critical = result.monster_critical;
-                        if (attack.max_damage > 0) damage = result.damage;
+                        if (attack.max_damage > 0) damage = sim.combat.incomingPhysical(result.raw_damage256, victim);
                     } else {
                         critical = attack.rollCritical(&self.gi.combat_seed);
                         if (attack.max_damage > 0) {
                             const roll = attack.min_damage + @as(i32, @intCast(self.gi.combat_seed.pick(@intCast(@max(0, attack.max_damage - attack.min_damage) + 1))));
-                            damage = sim.combat.applyDamageComponent(if (critical) roll * 2 else roll, .none, victim).applied;
+                            damage = sim.combat.incomingDamage(if (critical) roll * 2 else roll, .none, victim);
                         }
                     }
                     if (self.ls.units.getPtr(m.owner_id)) |source| self.gi.trigger(self.ls, victim, source, .struck, 0);
@@ -7079,8 +7093,8 @@ pub const GameInstance = struct {
             const dx: i64 = u.x - cx;
             const dy: i64 = u.y - cy;
             if (dx * dx + dy * dy > r2) continue;
-            const fire = sim.combat.applyDamageComponent(half, .fire, u).applied;
-            const phys = sim.combat.applyDamageComponent(hit.rolled - half, .none, u).applied;
+            const fire = sim.combat.incomingDamage(half, .fire, u);
+            const phys = sim.combat.incomingDamage(hit.rolled - half, .none, u);
             if (fire + phys > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, fire + phys);
         }
@@ -7102,7 +7116,7 @@ pub const GameInstance = struct {
             const dx: i64 = u.x - m.x;
             const dy: i64 = u.y - m.y;
             if (dx * dx + dy * dy > r2) continue;
-            const dmg = sim.combat.rollInclusive(&self.combat_seed, min, max);
+            const dmg = sim.combat.redirectWhole(u, sim.combat.rollInclusive(&self.combat_seed, min, max), .none);
             if (dmg > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, dmg);
         }
@@ -7198,13 +7212,13 @@ pub const GameInstance = struct {
             raw_cold += amount;
             duration += frames;
         } else if (amount > 0 and element != .none) {
-            const extra = sim.combat.applyDamageComponent(amount * scale, element, target).applied;
+            const extra = sim.combat.incomingDamage(amount * scale, element, target);
             if (element == .poison and frames > 1) {
                 ls.poisonSink(self.gpa).apply(target, owner, extra, frames, false);
             } else result.damage = extra;
         }
         if (raw_cold > 0) {
-            const cold = sim.combat.applyDamageComponent(raw_cold * scale, .cold, target).applied;
+            const cold = sim.combat.incomingDamage(raw_cold * scale, .cold, target);
             result.damage += cold;
             if (cold > 0) result.chill = duration;
         }
@@ -7220,32 +7234,28 @@ pub const GameInstance = struct {
 
     // Mana and stamina damage are separate from life damage. Critical
     // hits do not multiply them. Only mana actually lost heals the attacker.
-    fn drainResource(self: *GameInstance, m: *sim.Unit, t: *sim.Unit, row: *const sim.montable.MonCombat, amount: i32) void {
-        if (row.resource == .none or t.unit_type != .player or amount <= 0) return;
+    fn resourceDamage(self: *GameInstance, t: *sim.Unit, row: *const sim.montable.MonCombat, amount: i32) i32 {
+        if (row.resource == .none or t.unit_type != .player or amount <= 0) return 0;
         for (self.clients.items) |owner| {
             if (owner.player_guid != t.unit_id) continue;
             const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
             const penalty = sim.resistPenalty(diff);
             const extra = if (owner.ladder and self.difficulty != .normal) @min(7, self.clients.items.len - 1) else 0;
             const scaled = sim.combat.applyPercent(amount, 16 + @as(i32, @intCast(extra)), 16);
-            const drain = sim.combat.applyPercent(scaled, 100 - (if (owner.expansion) penalty else @divTrunc(penalty, 2)), 100);
-            if (row.resource == .mana) {
-                const loss = @min(drain, @max(0, t.get(.mana)));
-                t.set(.mana, t.get(.mana) - loss);
-                if (loss > 0 and m.isAlive()) m.setLife(@min(m.get(.maxhp), m.life() +| loss));
-            } else {
-                if (owner.remedies[2].frames != 0) return;
+            if (row.resource != .mana) {
+                if (owner.remedies[2].frames != 0) return 0;
                 if (owner.shrine) |active| {
-                    if (active.effect == .stamina) return;
+                    if (active.effect == .stamina) return 0;
                 }
-                t.set(.stamina, @max(0, t.get(.stamina) - drain));
             }
-            return;
+            return sim.combat.applyPercent(sim.combat.redirectWhole(t, scaled, .none), 100 - (if (owner.expansion) penalty else @divTrunc(penalty, 2)), 100);
         }
+        return 0;
     }
 
-    fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32, critical: bool) bool {
+    fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, raw256: i32, critical: bool) bool {
         if (self.evades(ls, t, false)) return false;
+        const damage = sim.combat.incomingPhysical(raw256, t);
         self.trigger(ls, t, m, .struck, 0);
         const crush = m.get(.item_crushingblow);
         var extra: i32 = 0;
@@ -7263,8 +7273,17 @@ pub const GameInstance = struct {
         const amount = if (row != null and (element != .none or row.?.resource != .none)) self.rollMonsterElement(m, row.?) orelse 0 else 0;
         const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
         const effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
+        const drain = if (row) |r| self.resourceDamage(t, r, amount) else 0;
         damageToMana(t, damage + effects.damage);
-        if (row) |r| self.drainResource(m, t, r, amount);
+        if (drain > 0) {
+            if (row.?.resource == .mana) {
+                const loss = @min(drain, @max(0, t.get(.mana)));
+                t.set(.mana, t.get(.mana) - loss);
+                if (loss > 0 and m.isAlive()) m.setLife(@min(m.get(.maxhp), m.life() +| loss));
+            } else {
+                t.set(.stamina, @max(0, t.get(.stamina) - drain));
+            }
+        }
         extra += effects.damage;
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
@@ -7944,7 +7963,7 @@ pub const GameInstance = struct {
                         if (tables.combat(@intCast(m.class_id))) |row| atk.critical = row.critical;
                     }
                     const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
-                    if (res.hit and !res.blocked and self.monsterMelee(ls, m, t, res.damage, res.monster_critical)) {
+                    if (res.hit and !res.blocked and self.monsterMelee(ls, m, t, res.raw_damage256, res.monster_critical)) {
                         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
                             for (self.clients.items) |victim| {
                                 if (victim.player_guid != t.unit_id) continue;
@@ -8518,6 +8537,10 @@ pub const GameInstance = struct {
             const ls = self.levels.get(c.level_id) orelse continue;
             const u = ls.units.getPtr(c.player_guid) orelse continue;
             self.tickStorms(c, ls, u);
+            if (u.energy_shield) |*shield| {
+                shield.frames -= 1;
+                if (shield.frames <= 0) u.energy_shield = null;
+            }
             c.buffs.tick(u, 1);
             if (c.merc_guid != 0) if (ls.units.getPtr(c.merc_guid)) |merc| c.merc_buffs.tick(merc, 1);
         }
@@ -14493,6 +14516,7 @@ test "srvdofunc gaps: Frenzy/Double Swing strike twice, Charge repositions + hit
 fn worldActivity(ls: *LevelState, c: *Client) u64 {
     var a: u64 = 0;
     if (ls.units.getPtr(c.player_guid)) |player| {
+        if (player.energy_shield) |shield| a += @intCast(shield.frames);
         for (player.stats.values) |v| a +%= @as(u64, @bitCast(@as(i64, v))); // stat delta = buff/shapeshift
     }
     a += ls.missiles.items.len;
@@ -15506,14 +15530,14 @@ test "weapon combat separates evasion, thorns, critical and elemental damage" {
     var m = testMonster(2, 1, 0, 100);
     u.set(.thorns_percent, 200);
     u.set(.passive_dodge, 100);
-    try std.testing.expect(!gi.monsterMelee(&ls, &m, &u, 10, false));
+    try std.testing.expect(!gi.monsterMelee(&ls, &m, &u, 10 << 8, false));
     try std.testing.expect(!gi.evades(&ls, &u, true));
     u.set(.passive_avoid, 100);
     try std.testing.expect(gi.evades(&ls, &u, true));
     try ls.targets.put(gpa, 1, .{ .x = 10, .y = 1 });
     try std.testing.expect(!gi.evades(&ls, &u, true));
     m.set(.damageresist, 50);
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10, false));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10 << 8, false));
     try std.testing.expectEqual(@as(i32, 90), m.life());
     try std.testing.expectEqual(u.unit_id, m.last_attacker);
     try std.testing.expectEqual(@as(i32, 90), u.life());
@@ -15587,11 +15611,11 @@ test "weapon combat scales drain by monster and difficulty, expires curses and l
     try std.testing.expectEqual(@as(i32, 60), u.life());
     curses.apply(&m, sk, &gi.buff_ctx.?.isc, 76, 1, 1);
     const hp = m.life();
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10, false));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10 << 8, false));
     try std.testing.expect(m.life() < hp);
     curses.tick(&m, 1);
     const after = m.life();
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10, false));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10 << 8, false));
     try std.testing.expectEqual(after, m.life());
     gi.difficulty = .normal;
     m.class_id = 5;
@@ -16394,7 +16418,7 @@ test "monster mana and stamina damage affect the player resource and respect cap
     try std.testing.expectEqual(40, row.chance[2]);
     row.chance[2] = 100;
     row.elem_max[2] = row.elem_min[2];
-    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 5, true));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 5 << 8, true));
     try std.testing.expectEqual(616, player.get(.mana));
     try std.testing.expectEqual(995, player.life());
     try std.testing.expectEqual(484, m.life());
@@ -16409,7 +16433,7 @@ test "monster mana and stamina damage affect the player resource and respect cap
     try std.testing.expectEqual(1000, m.life());
     player.set(.item_damagetomana, 50);
     m.setLife(100);
-    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 20, false));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 20 << 8, false));
     try std.testing.expectEqual(110, m.life());
     try std.testing.expectEqual(0, player.get(.mana));
     player.setLife(995);
@@ -16449,14 +16473,14 @@ test "monster native melee damage, critical hits and difficulty-specific chill t
     row.elem_min[0] = 20;
     row.elem_max[0] = 20;
     row.no_ratio = true;
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 10, false));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 10 << 8, false));
     try std.testing.expectEqual(970, t.life());
     try std.testing.expectEqual(gi.tick_count + 25, ls.chilled.get(1).?);
     try std.testing.expectEqual(10, gi.strikeSpacing(&ls, &t));
     gi.tick_count += 25;
     try std.testing.expectEqual(5, gi.strikeSpacing(&ls, &t));
     try std.testing.expectEqual(5, row.critical);
-    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 20, true));
+    try std.testing.expect(gi.monsterMelee(&ls, &m, &t, 20 << 8, true));
     try std.testing.expectEqual(910, t.life());
     t.set(.normal_damage_reduction, 3);
     var attack = sim.combat.MonsterAttack{ .min_damage = 10, .max_damage = 10, .attack_rating = 10000, .monster_level = 80, .critical = 100 };
@@ -16507,7 +16531,7 @@ test "Ghostly melee and missiles chill on hit and report cold expiry" {
     try ls.units.put(gpa, 1, testPlayer(1, 18, 20, 1000));
     const player = ls.units.getPtr(1).?;
     const source = ls.units.getPtr(2).?;
-    try std.testing.expect(gi.monsterMelee(&ls, source, player, 5, false));
+    try std.testing.expect(gi.monsterMelee(&ls, source, player, 5 << 8, false));
     try std.testing.expectEqual(995, player.life());
     source.pack_rank = .ghostly;
     try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, false));
@@ -16626,7 +16650,7 @@ test "weapon combat grants difficulty properties and separates melee from ranged
     brute.set(.item_crushingblow, 100);
     player.setLife(100);
     player.set(.damageresist, 50);
-    try std.testing.expect(gi.monsterMelee(&ls, &brute, &player, 10, false));
+    try std.testing.expect(gi.monsterMelee(&ls, &brute, &player, 20 << 8, false));
     try std.testing.expectEqual(85, player.life());
     var boss = testMonster(4, 2, 1, 100);
     boss.class_id = sim.skill.monClassByName(gpa, "mephisto") orelse return error.MissingBoss;
@@ -17244,7 +17268,7 @@ test "Conversion requires a landed strike and reverses temporary allegiance and 
     try std.testing.expect(!a.isPet() and !sim.select.isHostileMonster(a) and sim.select.isMonsterEnemy(a));
     try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a).?);
     try std.testing.expectEqual(a, GameInstance.monsterTarget(&ls, b).?);
-    try std.testing.expect(gi.monsterMelee(&ls, a, b, 10, false));
+    try std.testing.expect(gi.monsterMelee(&ls, a, b, 10 << 8, false));
     try std.testing.expectEqual(1, b.last_attacker);
     var shot = sim.Missile{ .owner_id = 2, .collide_type = 1, .collide_radius = 1, .x = p.x, .y = p.y, .flight = .{ .attack = .{ .attack_rating = 100, .min_damage = 20, .max_damage = 20, .monster_level = 1 }, .check_accuracy = false } };
     shot.setAllegiance(a, b);
@@ -18195,7 +18219,7 @@ test "equipment trigger events combine matching levels and respect hands, mana a
     try std.testing.expectEqual(3, ls.curses.getPtr(2).?.activeLevel(66));
     chances.count = 0;
     chances.merge(.{ .event = .struck, .skill = 267, .rank = 4, .percent = 100, .hand = 0 });
-    try std.testing.expect(gi.monsterMelee(&ls, victim, player, 1, false));
+    try std.testing.expect(gi.monsterMelee(&ls, victim, player, 1 << 8, false));
     gi.drainTriggers();
     try std.testing.expectEqual(4, c.buffs.activeLevel(267));
     c.merc_sets.chances.merge(.{ .event = .strike, .skill = 87, .rank = 2, .percent = 100, .hand = 0 });
@@ -19521,4 +19545,62 @@ test "pack rank uses base life defense and XP but elevated attack level" {
         try std.testing.expect(!std.mem.eql(u8, champ, online.treasureClass(3, 9, d, .unique)));
         try std.testing.expect(!std.mem.eql(u8, champ, online.treasureClass(3, 9, d, .normal)));
     }
+}
+
+test "Energy Shield uses cast rank and hard Telekinesis points before resistance" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .expansion = true };
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 5, 5, 1000));
+    const u = ls.units.getPtr(1).?;
+    u.set(.maxmana, 1000);
+    u.set(.mana, 1000);
+    c.learned.?.set(58, 20);
+    c.learned.?.equipment[43] = 5;
+    gi.castSkill(&c, &ls, 58, .{});
+    const first = u.energy_shield orelse return error.NoShield;
+    try std.testing.expectEqual(75, first.percent);
+    try std.testing.expectEqual(32, first.cost16);
+    try std.testing.expectEqual(32100, first.frames);
+    u.set(.fireresist, 60);
+    try std.testing.expectEqual(10, gi.monsterElements(&ls, u, 2, .fire, 100, 0, 0, false).damage);
+    try std.testing.expectEqual(845, u.get(.mana));
+    try std.testing.expectEqual(100, sim.combat.incomingDamage(100, .poison, u));
+    try std.testing.expectEqual(845, u.get(.mana));
+    c.learned.?.set(43, 20);
+    gi.castSkill(&c, &ls, 58, .{});
+    try std.testing.expectEqual(12, u.energy_shield.?.cost16);
+    var m = testMonster(2, 6, 5, 1000);
+    for (0..4) |_| try std.testing.expect(gi.monsterMelee(&ls, &m, u, 100 << 8, false));
+    try std.testing.expectEqual(900, u.life());
+    try std.testing.expectEqual(615, u.get(.mana));
+    for (0..4) |_| try std.testing.expect(gi.monsterMelee(&ls, &m, u, 1 << 8, false));
+    try std.testing.expectEqual(899, u.life());
+    try std.testing.expectEqual(613, u.get(.mana));
+    u.setLife(900);
+    c.learned.?.equipment[58] = 25;
+    gi.castSkill(&c, &ls, 58, .{});
+    try std.testing.expectEqual(95, u.energy_shield.?.percent);
+    u.set(.mana, 60);
+    try std.testing.expect(gi.monsterMelee(&ls, &m, u, 100 << 8, false));
+    try std.testing.expectEqual(880, u.life());
+    try std.testing.expectEqual(0, u.get(.mana));
+    try std.testing.expect(u.energy_shield == null);
+    u.set(.mana, 100);
+    gi.castSkill(&c, &ls, 58, .{});
+    u.energy_shield.?.frames = 1;
+    gi.tickBuffs();
+    try std.testing.expect(u.energy_shield == null);
+    gi.castSkill(&c, &ls, 58, .{});
+    try std.testing.expect(u.energy_shield != null);
+    u.setLife(0);
+    try std.testing.expect(u.energy_shield == null);
 }
