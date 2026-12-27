@@ -334,8 +334,9 @@ func TestShamanCastMode(t *testing.T) {
 	engineTickAll(555)
 	engineClientWarp(555, 1, 3)
 	var shaman uint32
+	first := -1
 	types := map[uint16]int{}
-	for frame := 0; frame < 100; frame++ {
+	for frame := 0; frame < 200; frame++ {
 		for _, p := range collectGamePackets(t) {
 			switch p[0] {
 			case 0xac:
@@ -352,9 +353,17 @@ func TestShamanCastMode(t *testing.T) {
 				if p[5] != 16 || p[6] != 0 || !bytes.Equal(translateS2C114dToUPD(p, 1, false), p) {
 					t.Fatalf("shaman action %x", p)
 				}
+				if first == -1 {
+					first = frame
+					continue
+				}
+				if frame-first < 15 {
+					t.Fatalf("Normal shaman casts only %d frames apart", frame-first)
+				}
+				t.Logf("shaman casts on frames %d and %d", first, frame)
 				return
 			}
 		}
 	}
-	t.Fatalf("no shaman cast, seen %v", types)
+	t.Fatalf("expected two shaman casts, first frame %d, seen %v", first, types)
 }

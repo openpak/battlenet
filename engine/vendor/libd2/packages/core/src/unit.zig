@@ -241,6 +241,8 @@ pub const Unit = struct {
     heal_blocked_until: u64 = 0,
     wound: ?struct { owner: u32, hand: u8, rate: i32, expires: u64, fraction: i32 = 0 } = null,
     quest_unique: bool = false,
+    /// Hostile resurrection preserves the original death's reward consumption.
+    raised_by_monster: bool = false,
     raven_attacks: ?i32 = null,
     // These are temporary allegiances, separate from permanent pet ownership.
     influence: ?struct { skill: u16, caster: u32, retreat: i32 = 0, origin: ?[2]i32 = null } = null,

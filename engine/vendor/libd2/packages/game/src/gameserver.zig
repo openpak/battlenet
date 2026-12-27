@@ -6574,47 +6574,54 @@ pub const GameInstance = struct {
         return guid;
     }
 
-    /// Raise-the-dead step shared by FallenShaman (@0x5f1440) and GreaterMummy (@0x5f2b10): find the
-    /// nearest monster corpse within `radius` subtiles (optionally only fallen, for the shaman) and, on a
-    /// `chance_pct` roll, resurrect it — a fresh hostile of the corpse's class spawns at the body and the
-    /// corpse is consumed. Returns true when a raise happened (the caster's turn ends there, as in the
-    /// binary's return after the revive cast). NOTE: spawning mutates ls.units — do not touch the
-    /// caster's `*Unit` after a true.
-    fn reviveNearbyCorpse(self: *GameInstance, ls: *LevelState, caster_guid: u32, sx: i32, sy: i32, level_id: u16, radius: i32, chance_pct: i32, fallen_only: bool) bool {
-        if (radius <= 0) return false;
+    // Keep only the guid across the decision. Spawning the replacement
+    // can relocate the unit and AI maps, including the caster.
+    fn revivalTarget(self: *GameInstance, ls: *LevelState, caster_guid: u32, sx: i32, sy: i32, radius: i32, fallen_only: bool) ?u32 {
+        if (radius <= 0) return null;
         const r2: i64 = @as(i64, radius) * radius;
         var best: u32 = 0;
         var best_d2: i64 = std.math.maxInt(i64);
-        var best_class: i32 = 0;
-        var best_x: i32 = 0;
-        var best_y: i32 = 0;
         var it = ls.corpses.keyIterator();
         while (it.next()) |cg| {
             if (cg.* == caster_guid) continue;
             const cu = ls.units.getPtr(cg.*) orelse continue;
             if (cu.unit_type != .monster) continue;
-            if (fallen_only and self.aiScript(@intCast(cu.class_id)) != .fallen) continue;
+            const tables = self.mon_combat orelse return null;
+            const row = tables.combat(@intCast(cu.class_id)) orelse continue;
+            if (row.boss) continue;
+            if (fallen_only) {
+                if (self.aiScript(@intCast(cu.class_id)) != .fallen) continue;
+            } else if (!row.lesser_undead) continue;
             const dx: i64 = cu.x - sx;
             const dy: i64 = cu.y - sy;
             const d2 = dx * dx + dy * dy;
             if (d2 > r2 or d2 >= best_d2) continue;
+            if (cu.isPet() or cu.quest_unique or !ls.hasLineOfSight(sx, sy, cu.x, cu.y)) continue;
             best = cg.*;
             best_d2 = d2;
-            best_class = @intCast(cu.class_id);
-            best_x = cu.x;
-            best_y = cu.y;
         }
-        if (best == 0) return false;
+        return if (best == 0) null else best;
+    }
+
+    fn reviveNearbyCorpse(self: *GameInstance, ls: *LevelState, caster_guid: u32, sx: i32, sy: i32, level_id: u16, radius: i32, chance_pct: i32, fallen_only: bool) bool {
+        const best = self.revivalTarget(ls, caster_guid, sx, sy, radius, fallen_only) orelse return false;
         if (self.combat_seed.pick(100) >= @as(u32, @intCast(@max(0, chance_pct)))) return false;
-        if (self.spawnHostileMonster(ls, level_id, best_class, best_x, best_y) == 0) return false;
+        return self.raiseMonster(ls, caster_guid, level_id, best, fallen_only);
+    }
+
+    fn raiseMonster(self: *GameInstance, ls: *LevelState, caster_guid: u32, level_id: u16, best: u32, fallen_only: bool) bool {
+        const body = ls.units.getPtr(best) orelse return false;
+        const id = self.spawnHostileMonster(ls, level_id, @intCast(body.class_id), body.x, body.y);
+        if (id == 0) return false;
+        ls.units.getPtr(id).?.raised_by_monster = true;
         // Spawning may have relocated both units. Announce the cast
         // against the old visible corpse before its removal in the diff.
         if (self.skills) |*skills| {
             if (ls.units.getPtr(caster_guid)) |caster| {
                 const mc = self.monsterCaster(@intCast(caster.class_id));
                 const raise = skills.idByName(if (fallen_only) "Resurrect" else "Resurrect2");
-                for (mc.ids[0..mc.count], 0..) |id, i| {
-                    if (id != raise) continue;
+                for (mc.ids[0..mc.count], 0..) |skill_id, i| {
+                    if (skill_id != raise) continue;
                     self.emitMonsterAction(ls, caster, ls.units.getPtr(best) orelse break, mc.actions[i]);
                     break;
                 }
@@ -7367,16 +7374,52 @@ pub const GameInstance = struct {
                 }
             },
             .fallen_shaman => {
-                // AI_Function1_FallenShaman: resurrect a nearby dead fallen (radius aip4, chance aip1,
-                // fallen corpses only). On a revive its turn ends (ls.units mutated — return).
+                if (self.tick_count < st.next_attack_tick) return;
                 const cls: i32 = @intCast(m.class_id);
-                if (self.reviveNearbyCorpse(ls, guid, m.x, m.y, ls.level_id, self.aip(cls, 4), self.aip(cls, 1), true)) return;
+                const d2 = if (tgt) |t| sim.select.dist2(m.x, m.y, t.x, t.y) else std.math.maxInt(i64);
+                const nearby = d2 <= pace.aggro_radius * pace.aggro_radius;
+                const body = self.revivalTarget(ls, guid, m.x, m.y, self.aip(cls, 4), true);
+                if (!nearby and body == null) return;
+                const close = d2 <= pace.melee_range * pace.melee_range;
+                const dist: i32 = if (nearby) @intCast(std.math.sqrt(@as(u64, @intCast(d2)))) else 0;
+                // Keep the summon roll in sequence. The pack comes from level
+                // generation and a successful roll alone cannot create a new pack.
+                const plan = sim.monai.decideFallenShaman(&self.combat_seed, close, nearby, dist, self.aip(cls, 1), self.aip(cls, 2), self.aip(cls, 3), self.aip(cls, 5), body != null, body != null);
+                if (plan.revive) {
+                    // A successful raise can invalidate st, m and tgt.
+                    st.next_attack_tick = self.tick_count + pace.attack_interval;
+                    _ = self.raiseMonster(ls, guid, ls.level_id, body.?, true);
+                    return;
+                }
+                if (!nearby) {
+                    st.next_attack_tick = self.tick_count + pace.attack_interval;
+                    return;
+                }
+                const t = tgt.?;
+                if (plan.flee and self.retreatStep(ls, m, t.x, t.y)) return;
+                const visible = ls.hasLineOfSight(m.x, m.y, t.x, t.y);
+                if (visible and (plan.cast_bolt or plan.flee) and self.tryMonsterCast(ls, m, t)) {
+                    st.next_attack_tick = self.tick_count + pace.attack_interval;
+                    return;
+                }
+                if (!visible or (plan.approach and !close)) {
+                    _ = self.moveUnitToward(ls, m, guid, t.x, t.y, pace.monster_step, false);
+                    return;
+                }
+                if (!close) {
+                    st.next_attack_tick = self.tick_count + pace.attack_interval;
+                    return;
+                }
+                // A cornered shaman with no usable spell can still fight.
             },
             .raiser => {
-                // AI_Function1_GreaterMummy: raise ANY nearby corpse (radius aip3, chance aip3). On a
-                // raise its turn ends; otherwise it drops to the generic loop for its curse/approach.
+                // Greater Mummies can raise lesser undead. Reacquire the AI
+                // state after spawning, since the map may have grown.
                 const cls: i32 = @intCast(m.class_id);
-                if (self.reviveNearbyCorpse(ls, guid, m.x, m.y, ls.level_id, self.aip(cls, 3), self.aip(cls, 3), false)) return;
+                if (self.tick_count >= st.next_attack_tick and self.reviveNearbyCorpse(ls, guid, m.x, m.y, ls.level_id, self.aip(cls, 3), self.aip(cls, 3), false)) {
+                    ls.ai.getPtr(guid).?.next_attack_tick = self.tick_count + pace.attack_interval;
+                    return;
+                }
             },
             .spawner => {
                 // AI_Function1_SandMaggot(Queen): lay a larva/egg of its spawn class up to the aip1 cap.
@@ -8356,7 +8399,7 @@ pub const GameInstance = struct {
                     }
                     if (ls.level_id == 8) ls.den_started = true;
                     const credit = if (attracted(u) and !liveCaster(ls, u.last_attacker)) u.influence.?.caster else u.last_attacker;
-                    self.rollMonsterDrops(ls, u.*, credit);
+                    if (!u.raised_by_monster) self.rollMonsterDrops(ls, u.*, credit);
                     if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
                         var bosses = ls.units.valueIterator();
                         while (bosses.next()) |boss| {
@@ -8369,7 +8412,7 @@ pub const GameInstance = struct {
                         }
                     }
                     const confused = if (u.influence) |fx| fx.skill == 81 else false;
-                    if (u.conversion == null and !confused) {
+                    if (!u.raised_by_monster and u.conversion == null and !confused) {
                         if (self.on_monster_death) |cb| {
                             cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, u.quest_unique);
                         }
@@ -18439,4 +18482,158 @@ test "weapon combat Smite requires a working shield and bypasses weapon rolls" {
     const immune = m.life();
     gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
     try std.testing.expectEqual(immune, m.life());
+}
+
+test "Fallen Shaman retreats up close and approaches outside bolt range" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    const reach = gi.aip(58, 5);
+    try std.testing.expectEqual(15, reach);
+    for ([_]i32{ 3, reach }) |distance| {
+        var lv = try bareLevel(gpa, 48, 48);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        try ls.units.put(gpa, 1, testPlayer(1, 20 + distance, 20, 100));
+        var m = testMonster(2, 20, 20, 100);
+        m.class_id = 58;
+        try ls.units.put(gpa, 2, m);
+        try ls.ai.put(gpa, 2, .{});
+        ls.syncOccupancy(gpa);
+        gi.aiThinkMonster(&ls, 2);
+        const x = ls.units.getPtr(2).?.x;
+        try std.testing.expect(if (distance == 3) x < 20 else x > 20);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+    }
+}
+
+test "hostile resurrection grants kill credit and rolls treasure only on first death" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    try online.init(gpa);
+    try gi.ensureItemTables();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 3;
+    var credits: u32 = 0;
+    gi.event_ctx = &credits;
+    gi.on_monster_death = struct {
+        fn count(ctx: ?*anyopaque, _: u16, _: i32, _: i32, _: i32, _: i32, _: u32, _: bool) void {
+            const total: *u32 = @ptrCast(@alignCast(ctx.?));
+            total.* += 1;
+        }
+    }.count;
+    var m = testMonster(3, 3, 0, 100);
+    m.class_id = 19;
+    m.setLife(0);
+    try ls.units.put(gpa, 3, m);
+    gi.next_guid = 4;
+    const initial = gi.drop_seed;
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(1, credits);
+    try std.testing.expect(!std.meta.eql(initial, gi.drop_seed));
+    for (0..2) |_| {
+        const id = gi.next_guid;
+        try std.testing.expect(gi.reviveNearbyCorpse(&ls, 2, 0, 0, 3, 20, 100, true));
+        const seed = gi.drop_seed;
+        ls.units.getPtr(id).?.setLife(0);
+        gi.sweepDeaths(&ls);
+        try std.testing.expect(ls.corpses.contains(id));
+        try std.testing.expectEqual(1, credits);
+        try std.testing.expectEqualDeep(seed, gi.drop_seed);
+    }
+}
+
+test "Fallen Shaman respects walls and waits between resurrection attempts" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    gi.next_guid = 10;
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 3;
+    var caster = testMonster(2, 20, 20, 100);
+    caster.class_id = 58;
+    try ls.units.put(gpa, 2, caster);
+    try ls.ai.put(gpa, 2, .{});
+    for (3..7) |i| {
+        const id: u32 = @intCast(i);
+        var body = testMonster(id, 20 + @as(i32, @intCast(i)), 20, 100);
+        body.class_id = 19;
+        if (id == 3) body.owner_id = 1;
+        if (id == 4) body.quest_unique = true;
+        body.setLife(0);
+        try ls.units.put(gpa, id, body);
+        try ls.corpses.put(gpa, id, 500);
+    }
+    try std.testing.expect(gi.revivalTarget(&ls, 2, 20, 20, 24, false) == null);
+    const wall = 22 + 20 * 48;
+    lv.cells[wall] = pf.Colbit.wall;
+    try std.testing.expect(gi.revivalTarget(&ls, 2, 20, 20, 24, true) == null);
+    lv.cells[wall] = 0;
+    try std.testing.expectEqual(5, gi.revivalTarget(&ls, 2, 20, 20, 24, true).?);
+    while (gi.tick_count < 1500) : (gi.tick_count += 1) {
+        gi.aiThinkMonster(&ls, 2);
+        if (!ls.corpses.contains(5)) break;
+    }
+    try std.testing.expect(!ls.corpses.contains(5));
+    const deadline = ls.ai.getPtr(2).?.next_attack_tick;
+    try std.testing.expectEqual(gi.tick_count + 15, deadline);
+    const seed = gi.combat_seed;
+    gi.tick_count += 1;
+    while (gi.tick_count < deadline) : (gi.tick_count += 1) gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqualDeep(seed, gi.combat_seed);
+    try std.testing.expect(ls.corpses.contains(6));
+}
+
+test "Greater Mummy raises a lesser undead instead of a closer demon or mummy" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    gi.next_guid = 10;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 47;
+    var caster = testMonster(2, 0, 0, 100);
+    caster.class_id = 101;
+    try ls.units.put(gpa, 2, caster);
+    try ls.ai.put(gpa, 2, .{});
+    for ([_]u32{ 19, 101, 1 }, 3..) |cls, i| {
+        const id: u32 = @intCast(i);
+        var body = testMonster(id, @intCast(i), 0, 100);
+        body.class_id = cls;
+        body.setLife(0);
+        try ls.units.put(gpa, id, body);
+        try ls.corpses.put(gpa, id, 500);
+    }
+    while (gi.tick_count < 150) : (gi.tick_count += 1) {
+        gi.aiThinkMonster(&ls, 2);
+        if (!ls.corpses.contains(5)) break;
+    }
+    try std.testing.expect(!ls.corpses.contains(5));
+    try std.testing.expect(ls.corpses.contains(3) and ls.corpses.contains(4));
+    try std.testing.expect(ls.units.getPtr(10).?.raised_by_monster);
+    try std.testing.expectEqual(1, ls.units.getPtr(10).?.class_id);
+    try std.testing.expectEqual(gi.tick_count + 15, ls.ai.getPtr(2).?.next_attack_tick);
 }

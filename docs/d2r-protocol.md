@@ -907,6 +907,29 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Fallen Shaman and Greater Mummy encounters in v0.18.100
+
+Fallen Shamans now use the difficulty-specific MonStats decision gates
+in the level simulation. At melee distance they can retreat one legal
+step, with a spell fallback when cornered. At the bolt range boundary
+they can approach instead of firing. A successful raise or bolt starts
+the attack delay. In the Normal Cold Plains fixture, two 0x6C actions
+for the same shaman must be at least 15 frames apart.
+
+A shaman looks for Fallen and a Greater Mummy looks for lesser undead
+(MonStats lUndead). Both skip pets, bosses, quest uniques and bodies
+behind walls. Resurrection can relocate the unit and AI maps, so the
+caster and body are identified by GUID. A raised monster can die and
+leave another corpse, but its death skips the treasure roll and the
+gateway callback for player, party and hireling rewards. The first
+death still rolls treasure and reports the kill.
+
+The simulation uses the shared combat random stream and one target.
+The summon roll does not independently create new minions. Retail
+pack replenishment and alternate target selection remain unverified.
+The packet fixture checks action timing and translation. It does not
+verify sound playback on the client.
+
 ### Live heartbeat handling in v0.18.99
 
 After the join burst the socket reader can answer 0x6D while gameplay
