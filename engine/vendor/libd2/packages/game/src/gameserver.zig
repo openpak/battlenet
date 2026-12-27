@@ -3532,13 +3532,14 @@ pub const GameInstance = struct {
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
                 const tu = ls.units.getPtr(ws.target_guid) orelse return;
                 const slot: u8 = if (ws.skill_id == 5 or (pairedStrike(ws.skill_id) and ws.index == 1)) 5 else 4;
-                if (self.throwEmpty(c, slot)) return;
+                if (ws.skill_id != 97 and self.throwEmpty(c, slot)) return;
                 if (ws.reposition) self.repositionPlayer(ls, c, caster, tu.x, tu.y);
                 if (!sim.select.isHostileMonster(tu)) return;
                 const sk = &self.skills.?;
                 const book = c.skillBook(sk);
                 const id = ws.skill_id;
                 const lvl = book.get(id);
+                if (id == 97) return self.smite(c, ls, caster, tu, lvl, ws.ed_percent);
                 var params = sim.combat.DamageParams{ .ed_percent = ws.ed_percent, .defender_block_factor = 0 };
                 var costs = StrikeCosts{ .ranged = thrownSkill(id), .slot = slot, .skill = id };
                 switch (id) {
@@ -4707,7 +4708,7 @@ pub const GameInstance = struct {
         if (self.mon_combat) |*tables| {
             if (tables.combat(@bitCast(victim.class_id))) |mon| {
                 const pct = mon.drain[@backingInt(diff)];
-                if (pct > 0) {
+                if (pct > 0 and costs.skill != 97) {
                     const life_pct = attacker.get(.lifedrainmindam) + costs.life;
                     const mana_pct = attacker.get(.manadrainmindam) + costs.mana;
                     heal += sim.combat.applyPercent(sim.combat.leech(physical, life_pct, sim.difficulty.lifeStealDivisor(diff)), pct, 100);
@@ -4728,6 +4729,70 @@ pub const GameInstance = struct {
                 }
             }
         }
+    }
+
+    // Some Armor exports have zero in both damage columns. Use the
+    // Arreat Summit base ranges only for those rows, never for non-shields.
+    const ShieldDamage = struct { lo: i32, hi: i32 };
+
+    fn shieldDamage(self: *GameInstance, c: *Client) ?ShieldDamage {
+        if (c.corpse_id != 0) return null;
+        self.ensureItemTables() catch return null;
+        const tables = &self.item_tables.?;
+        for ([_]u8{ 5, 4 }) |slot| {
+            const it = c.equipped.getPtr(slot) orelse continue;
+            if (self.brokenGear(it)) continue;
+            const code = std.mem.sliceTo(&it.code, 0);
+            const ref = tables.itemRef(code) orelse continue;
+            if (ref.table != .armor) continue;
+            const armor = tables.itemTable(.armor);
+            const kind = armor.str(ref.row, "type");
+            if (!std.mem.eql(u8, kind, "shie") and !std.mem.eql(u8, kind, "ashd")) continue;
+            const lo = armor.int(ref.row, "mindam");
+            const hi = armor.int(ref.row, "maxdam");
+            if (lo > 0 and hi >= lo and hi <= 65535) return .{ .lo = @intCast(lo), .hi = @intCast(hi) };
+            if (lo != 0 or hi != 0) continue;
+            const bases = [_]struct { *const [3]u8, i32, i32 }{
+                .{ "buc", 1, 3 }, .{ "sml", 2, 3 }, .{ "lrg", 2, 4 }, .{ "kit", 2, 5 },
+                .{ "tow", 1, 5 }, .{ "gts", 2, 6 }, .{ "bsh", 3, 6 }, .{ "spk", 5, 9 },
+                .{ "xuc", 8, 12 }, .{ "xml", 7, 14 }, .{ "xrg", 11, 15 }, .{ "xit", 15, 24 },
+                .{ "xow", 10, 17 }, .{ "xts", 12, 16 }, .{ "xsh", 14, 20 }, .{ "xpk", 18, 35 },
+                .{ "uuc", 16, 30 }, .{ "uml", 17, 29 }, .{ "urg", 14, 32 }, .{ "uit", 12, 34 },
+                .{ "uow", 18, 28 }, .{ "uts", 11, 35 }, .{ "ush", 24, 38 }, .{ "upk", 26, 40 },
+                .{ "pa1", 2, 6 }, .{ "pa2", 2, 8 }, .{ "pa3", 3, 9 }, .{ "pa4", 4, 10 }, .{ "pa5", 4, 12 },
+                .{ "pa6", 12, 16 }, .{ "pa7", 15, 20 }, .{ "pa8", 18, 24 }, .{ "pa9", 20, 28 }, .{ "paa", 24, 32 },
+                .{ "pab", 22, 70 }, .{ "pac", 35, 58 }, .{ "pad", 10, 82 }, .{ "pae", 46, 46 }, .{ "paf", 5, 87 },
+            };
+            for (bases) |base| if (std.mem.eql(u8, code, base[0])) return .{ .lo = base[1], .hi = base[2] };
+        }
+        return null;
+    }
+
+    fn smite(self: *GameInstance, c: *Client, ls: *LevelState, caster: *sim.Unit, victim: *sim.Unit, rank: i32, ed: i32) void {
+        const sk = &self.skills.?;
+        var damage = self.shieldDamage(c) orelse return;
+        const holy = c.buffs.activeLevel(117);
+        if (holy > 0) {
+            const bonus = physicalSkillDamage(sk, sk.rowById(117) orelse return);
+            damage.lo += bonus.minAt(holy);
+            damage.hi += bonus.maxAt(holy);
+        }
+        // Shield strikes bypass attack rating, block, weapon base damage,
+        // elemental additions, deadly strike and ordinary life/mana steal.
+        const flat = caster.get(.item_normaldamage);
+        const gear_ed = caster.get(.item_maxdamage_percent) - c.set_effects.weapon_ed;
+        const pct = @max(10, 100 + ed + caster.get(.strength) + caster.get(.damagepercent) + gear_ed);
+        const lo = sim.combat.applyPercent(damage.lo + flat, pct, 100);
+        const hi = sim.combat.applyPercent(damage.hi + flat, pct, 100);
+        const raw = lo + @as(i32, @intCast(self.combat_seed.pick(@intCast(hi - lo + 1))));
+        const hit = sim.combat.applyDamageComponent(raw, .none, victim);
+        self.applyWeaponHit(ls, caster, victim, .{
+            .hit = true, .chance = 100, .ar = 0, .def = 0, .raw_damage = raw, .damage = hit.applied,
+        }, .{ .skill = 97, .slot = 4 });
+        if (!victim.isAlive() or self.isBoss(victim) or victim.quest_unique) return;
+        const frames = sk.evalCalc(c.skillBook(sk), caster.level(), 97, rank, "calc2");
+        victim.stunned_until = @max(victim.stunned_until, self.tick_count + @as(u64, @intCast(@max(0, frames))));
+        self.knockMonsterBack(ls, caster, victim);
     }
 
     fn pairedStrike(skill: u16) bool {
@@ -4984,6 +5049,7 @@ pub const GameInstance = struct {
             if (victim.conversion != null and skill_id != 54) return;
         }
         if (!self.resolving_trigger and c.sequence != null) return;
+        if ((skill_id == 97 or skill_id == 117) and self.shieldDamage(c) == null) return;
         const charge = if (target.source != 0xffffffff) self.itemCharge(c, target.source, skill_id) orelse return else null;
         if (charge) |ch| {
             if (c.learned == null or !caster.isAlive()) return;
@@ -8596,6 +8662,7 @@ pub const GameInstance = struct {
         weapons: [2]bool = @splat(false),
         wound: [2]i32 = @splat(0),
         prevent: [2]i32 = @splat(0),
+        weapon_ed: i32 = 0,
         chances: Chances = .{},
         values: [512]i32 = @splat(0),
         states: u32 = 0,
@@ -8696,6 +8763,7 @@ pub const GameInstance = struct {
                 result.chances.include(rs, hand);
                 if (rs.stat == 252 and self.throwBase(std.mem.sliceTo(&it.code, 0)) == null) result.repair_rate[index] += rs.value;
                 if (hand != 0) switch (rs.stat) {
+                    17 => result.weapon_ed += rs.value,
                     117 => result.prevent[hand - 4] += rs.value,
                     135 => result.wound[hand - 4] += rs.value,
                     248 => result.wound[hand - 4] += @divTrunc(rs.value * level, 8),
@@ -13960,6 +14028,7 @@ test "srvdofunc gaps: Frenzy/Double Swing strike twice, Charge repositions + hit
     try ls.units.put(gpa, 9001, testMonster(9001, near.x, near.y, 100000));
 
     const skills = &gi.skills.?;
+    try c.equipped.put(gpa, 5, testSetPiece(3, "buc"));
     // Frenzy (9, buff + attack) / Double Swing (70, dual-strike) / Charge (67, close + strike): each
     // was a no-op before. Loop-cast until damage lands (hit rolls cap at ~95%, so a few casts suffice).
     for ([_][]const u8{
@@ -14036,6 +14105,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
     const c = try gi.addClient(-1, "", "");
     const ls = gi.levels.get(gi.level_id).?;
     const player = ls.units.getPtr(c.player_guid).?;
+    try c.equipped.put(gpa, 5, testSetPiece(3, "buc"));
     player.set(.mindamage, 50);
     player.set(.maxdamage, 50);
     player.set(.tohit, 1_000_000); // land melee/attack rolls immediately
@@ -18261,4 +18331,73 @@ test "weapon combat Impale wears a spear but consumes a whole javelin" {
             try std.testing.expectEqual(0, it.wear);
         }
     }
+}
+
+test "weapon combat Smite requires a working shield and bypasses weapon rolls" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 1, testPlayer(1, 1, 1, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 2, 1, 10000));
+    const u = ls.units.getPtr(1).?;
+    const m = ls.units.getPtr(2).?;
+    u.set(.level, 50);
+    u.set(.mana, 500);
+    u.set(.maxmana, 500);
+    u.set(.strength, 85);
+    u.set(.mindamage, 500);
+    u.set(.maxdamage, 600);
+    u.set(.firemindam, 100);
+    u.set(.firemaxdam, 100);
+    u.set(.item_deadlystrike, 100);
+    u.set(.item_normaldamage, 4);
+    m.set(.armorclass, 100000);
+    m.set(.level, 99);
+    m.class_id = 5;
+    c.learned.?.set(97, 1);
+    c.learned.?.set(117, 1);
+    for ([_]?StoredItem{ null, testSetPiece(3, "dgr"), testSetPiece(3, "cap"), testSetPiece(3, "buc") }) |it| {
+        if (it) |item| {
+            try c.equipped.put(gpa, 5, item);
+            c.equipped.getPtr(5).?.wear = if (item.code[0] == 'b') 12 else 0;
+        }
+        gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
+        gi.castSkill(&c, &ls, 117, .{});
+        try std.testing.expectEqual(500, u.get(.mana));
+        try std.testing.expectEqual(10000, m.life());
+        try std.testing.expect(!c.buffs.isActive(117));
+    }
+    try c.equipped.put(gpa, 5, testSetPiece(4, "pae"));
+    gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
+    try std.testing.expectEqual(498, u.get(.mana));
+    try std.testing.expectEqual(9900, m.life());
+    try std.testing.expectEqual(3, m.x);
+    try std.testing.expectEqual(gi.tick_count + 15, m.stunned_until);
+    gi.castSkill(&c, &ls, 117, .{});
+    try std.testing.expect(c.buffs.isActive(117));
+    try std.testing.expectEqual(25, u.get(.skill_armor_percent));
+    m.set(.damageresist, 50);
+    for (0..20) |_| {
+        m.x = 2;
+        const before = m.life();
+        gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
+        try std.testing.expect(before - m.life() >= 53 and before - m.life() <= 56);
+    }
+    c.buffs.tick(u, 750);
+    try std.testing.expectEqual(0, u.get(.skill_armor_percent));
+    try std.testing.expect(!c.buffs.isActive(117));
+    m.x = 2;
+    m.set(.damageresist, 100);
+    const immune = m.life();
+    gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
+    try std.testing.expectEqual(immune, m.life());
 }

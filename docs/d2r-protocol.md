@@ -1951,6 +1951,27 @@ The console panel transitions still need a client trace.
   Exact roll order and retail prices remain unverified. See also
   [vendor discounts](https://theamazonbasin.com/wiki/index.php/Reduces_All_Vendor_Prices).
 
+### Paladin shield skills in v0.18.97
+
+Smite (97) and Holy Shield (117) require an intact shield in the active
+hands before the server spends mana or charges. Smite uses Armor.txt
+mindam/maxdam. For exports with both fields zero the fallback covers 24
+standard and 15 Paladin shield bases, using the Arreat Summit ranges.
+It adds active Holy Shield damage and item_normaldamage before scaling by
+Strength, skill damage and non-weapon enhanced damage. The attack skips
+attack rating, block, ordinary leech, critical hits and elemental weapon
+damage. Physical resistance, Life Tap, hit effects and weapon wear still
+use the combat path. Surviving ordinary monsters receive the Skills.txt
+calc2 stun and a collision-checked push. Bosses and quest uniques are
+excluded from this control path. Special monster exceptions and timing
+on the console have not been compared across the full roster.
+
+Holy Shield applies its calc1 defense bonus alongside blocking and
+removes both on expiry. The name for the second aura stat is blank in
+the local data. The combat tests check invalid gear, a fixed-damage
+Zakarum Shield, Holy Shield, resistance and immunity. TestSmite sends a
+selected-skill command to the engine with and without a loaded shield.
+
 ### Melee weapon wear in v0.18.95
 
 Resolve [weapon durability](https://theamazonbasin.com/wiki/index.php/Durability)

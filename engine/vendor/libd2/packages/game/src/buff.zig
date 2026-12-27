@@ -53,6 +53,10 @@ pub const BuffList = struct {
     /// double-stacks), evaluate the skill's aurastat1..6 into stat deltas, add them to `u`'s
     /// StatList, and record the buff for `duration_frames`. `duration_frames <= 0` just clears it.
     pub fn apply(self: *BuffList, u: *Unit, skills: *const skillmod.Skills, isc: *const d2data.Table, skill_id: u16, level: i32, duration_frames: i32) void {
+        self.applyWithBook(u, skills, isc, .{}, skill_id, level, duration_frames);
+    }
+
+    fn applyWithBook(self: *BuffList, u: *Unit, skills: *const skillmod.Skills, isc: *const d2data.Table, book: skillmod.SkillBook, skill_id: u16, level: i32, duration_frames: i32) void {
         self.remove(u, skill_id); // refresh semantics: drop the old copy before re-adding
         if (duration_frames <= 0) return;
         if (skill_id == 258) self.remove(u, 267);
@@ -63,6 +67,12 @@ pub const BuffList = struct {
             b.deltas[0] = .{ .id = 16, .value = skills.evalCalc(.{}, 0, skill_id, level, "passivecalc1") };
             b.n = 1;
         } else b.n = gatherAuraStats(skills, isc, skill_id, level, &b.deltas);
+        // Holy Shield has no aurastat2 name. Its defense bonus is in
+        // calc1, including the caster's hard points in Defiance.
+        if (skill_id == 117 and u.unit_type == .player) {
+            b.deltas[b.n] = .{ .id = 171, .value = skills.evalCalc(book, 0, skill_id, level, "calc1") };
+            b.n += 1;
+        }
         for (b.deltas[0..b.n]) |d| u.stats.add(@fromBackingInt(d.id), d.value);
         self.buffs[slot] = b;
     }
@@ -71,7 +81,7 @@ pub const BuffList = struct {
     /// table-driven, no host-supplied duration. `book` provides the levels the duration calc reads
     /// (Battle Orders' length synergises off Shout / Battle Command).
     pub fn applySkill(self: *BuffList, u: *Unit, skills: *const skillmod.Skills, isc: *const d2data.Table, book: skillmod.SkillBook, skill_id: u16, level: i32) void {
-        self.apply(u, skills, isc, skill_id, level, buffDuration(skills, book, skill_id, level));
+        self.applyWithBook(u, skills, isc, book, skill_id, level, buffDuration(skills, book, skill_id, level));
     }
 
     /// Advance every buff by `frames`; a buff whose timer reaches 0 is removed and its stat deltas

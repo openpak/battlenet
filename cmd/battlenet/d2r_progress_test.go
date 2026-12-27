@@ -1964,3 +1964,38 @@ func TestSkillSnapshotFraming(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the same selected-skill command with and without a loaded shield.
+// Without the shield, the cast must neither spend mana nor award kill XP.
+func TestSmite(t *testing.T) {
+	for _, shield := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shield=%t", shield), func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Knight", Class: 3, Level: 80, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 150, StarterReceived: true, Skills: map[uint16]uint8{97: 20}}, 1)
+			if shield && !engineLoadState(555, 1, []d2rSavedItem{{Code: "pae", Quality: 2, Container: 1, BodyLoc: 5, ItemLevel: 82}}, nil) {
+				t.Fatal("load Zakarum Shield")
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 63 {
+					continue
+				}
+				target := binary.LittleEndian.Uint32(b[1:])
+				x, y := binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+				engineClientPos(555, 1, x-1, y)
+				engineClientCmd(555, 1, []byte{0x3c, 97, 0, 0, 0, 255, 255, 255, 255})
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+				engineTickAll(555)
+				s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+				if !ok {
+					t.Fatal("snapshot")
+				}
+				if shield && (s.Mana != 98 || s.XP == 0) || !shield && (s.Mana != 100 || s.XP != 0) {
+					t.Fatalf("mana %d XP %d", s.Mana, s.XP)
+				}
+				return
+			}
+			t.Fatal("missing enemy")
+		})
+	}
+}

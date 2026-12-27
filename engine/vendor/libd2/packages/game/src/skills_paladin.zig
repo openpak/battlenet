@@ -229,7 +229,7 @@ pub fn conviction(skills: *const Skills, level: i32) ConvictionValues {
 
 // ---------------------------------------------------------------------------
 // Holy Shield: +block% (asc1 = dm56) and +def% (asc2 = ln34+Defiance synergy).
-// calc1 carries the same ln34+synergy expr for Smite damage.
+// calc1 repeats the defense formula. Smite uses MinDam/MaxDam and their level increments.
 // ---------------------------------------------------------------------------
 
 pub const HolyShieldValues = struct {
