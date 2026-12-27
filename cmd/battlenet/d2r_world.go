@@ -53,7 +53,8 @@ type gsPlayer struct {
 	// Keep an engine read and its durable write in the same order, even
 	// when the tick and socket readers both save this character.
 	saveMu  sync.Mutex
-	retired bool // guarded by saveMu
+	retired bool              // guarded by saveMu
+	pending *pendingInventory // last failed full write, guarded by saveMu
 
 	stopEngineClose func() bool
 
@@ -380,12 +381,19 @@ func (p *gsPlayer) leave() {
 		return
 	}
 	p.retired = true
-	defer p.stash.release()
+	defer func() {
+		key := characterKey{p.subject, p.charID}
+		// Hand off only a live session's reservation. Neither a stale rejoin
+		// nor a second character can spend these items while storage is down.
+		if p.pending != nil && playingCharacters.CompareAndSwap(key, struct{}{}, p.pending) {
+			log.Printf("D2GS: holding final inventory for retry character=%d", key.id)
+			return
+		}
+		p.stash.release()
+		playingCharacters.Delete(key)
+	}()
 	if p.stopEngineClose != nil {
 		p.stopEngineClose()
-	}
-	if p.subject != "" && p.charID != 0 {
-		defer playingCharacters.Delete(characterKey{p.subject, p.charID})
 	}
 	lock := &gameLifecycle[p.world.gameID%64]
 	lock.Lock()

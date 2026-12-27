@@ -217,8 +217,10 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 		writes[group].data.Items = append(writes[group].data.Items, it)
 	}
 	if !commitCharacterState(p.subject, p.charID, snap, progress, &private, merc, p.world.difficulty, quests, writes) {
+		p.pending = &pendingInventory{snap: snap, items: private, merc: merc, progress: progress, difficulty: p.world.difficulty, quests: quests, writes: writes, stash: p.stash}
 		return false
 	}
+	p.pending = nil
 	worldsMu.Lock()
 	p.char.Items, p.char.Merc = private, merc
 	worldsMu.Unlock()
@@ -357,6 +359,14 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 	}
 	game, id := p.world.gameID, p.connID
 	if drop {
+		// If a pickup or another full save failed, settle the current
+		// inventory first. A rejected drop discards its engine session.
+		if p.pending != nil {
+			snap, items, merc, ok := d2Engine.checkpoint(game, id, false)
+			if !ok || !p.saveInventory(snap, items, merc, 0, nil) {
+				return false
+			}
+		}
 		changed, ok := d2Engine.dropCommand(engOpStageDrop, game, id, raw)
 		if !ok {
 			engineRemoveClient(game, id)
@@ -374,6 +384,8 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 	snap, items, merc, ok := d2Engine.checkpoint(game, id, false)
 	if !ok || !p.saveInventory(snap, items, merc, 0, nil) {
 		if drop {
+			// Never retry a debit whose pile will not be published.
+			p.pending = nil
 			// Discard the private pile and the unsaved owner state together.
 			// A later disconnect checkpoint must not spend that item again.
 			engineRemoveClient(game, id)

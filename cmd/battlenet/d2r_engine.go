@@ -206,6 +206,7 @@ func startD2Engine(ctx context.Context) {
 		d2Engine = p
 		context.AfterFunc(ctx, func() { p.close() })
 		go runEngineTicker(ctx)
+		go retryFinalInventories(ctx)
 	})
 }
 

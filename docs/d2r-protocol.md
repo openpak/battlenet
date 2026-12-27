@@ -2020,6 +2020,28 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Recovering a failed final inventory save in v0.18.84
+
+Failed full inventory writes retain the most recent snapshot, including
+the mercenary and attached shared tabs. A later successful full save
+supersedes it. A new ground drop first settles any outstanding write.
+The gateway never retries a debit for a drop it discarded.
+
+When the final save fails, the gateway releases the game and socket but
+keeps the character and stash leases until the write succeeds or the
+account is erased. A separate worker checks once per second and retries
+after 2, 4, 8, 16, 32 and then 60 seconds between failures. Shared saves
+retain the original version checks. Review repeated checkpoint errors
+before restarting the service. Pending snapshots live in gateway memory
+and cannot survive process loss. Persistent storage or version conflicts
+can keep a character unavailable.
+
+TestMultiplayerDropSave exercises a failed pickup and failed re-drop
+through logout, retry and reload for carried gold, backpack and belt
+drops. TestFinalInventoryPostgres forces the stash write to fail after
+the character update, checks transaction rollback and verifies a single
+commit after recovery. TestFinalInventoryErasure covers account deletion.
+
 ### Multiplayer drop visibility in v0.18.83
 
 The gateway stages item drops (0x17, including translated 0x5C), carried

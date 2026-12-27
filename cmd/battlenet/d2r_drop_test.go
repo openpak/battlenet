@@ -3,15 +3,15 @@ package main
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 func TestMultiplayerDropSave(t *testing.T) {
 	for _, kind := range []string{"item", "gold", "belt"} {
-		for _, fail := range []bool{false, true} {
-			name := kind + "/saved"
-			if fail {
-				name = kind + "/rejected"
-			}
+		for _, mode := range []string{"saved", "rejected", "pickup-outage", "redrop-outage"} {
+			name := kind + "/" + mode
+			fail := mode == "rejected"
+			outage := mode == "pickup-outage" || mode == "redrop-outage"
 			t.Run(name, func(t *testing.T) {
 				seedJoinRoster(t)
 				defer resetCharacters()
@@ -87,10 +87,40 @@ func TestMultiplayerDropSave(t *testing.T) {
 				if kind == "gold" {
 					id = ground
 				}
+				if outage {
+					t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
+				}
 				for range 2 {
 					engineClientCmd(555, 2, goldRequest(0x16, 4, id, 0))
 				}
 				peer.checkpointInventory()
+				if outage {
+					key := characterKey{"ally", ally.ID}
+					playingCharacters.Store(key, struct{}{})
+					defer playingCharacters.Delete(key)
+					if mode == "redrop-outage" {
+						again := selectItemDrop(id)
+						if kind == "gold" {
+							again = goldRequest(0x47, 75, 25)
+						}
+						if peer.transferInventory(again) {
+							t.Fatal("redrop during outage")
+						}
+					}
+					peer.leave()
+					if _, busy := playingCharacters.Load(key); !busy {
+						t.Fatal("picker released with an unsaved pickup")
+					}
+					retryInventories(time.Now())
+					if _, busy := playingCharacters.Load(key); !busy {
+						t.Fatal("failed retry released picker")
+					}
+					t.Setenv("BATTLENET_CHARACTER_STORE", path)
+					retryInventories(time.Now().Add(time.Minute))
+					if _, busy := playingCharacters.Load(key); busy {
+						t.Fatal("successful retry retained picker")
+					}
+				}
 				resetCharacters()
 				loadCharacters()
 				a, _ := findCharacter("owner", hero.ID)
