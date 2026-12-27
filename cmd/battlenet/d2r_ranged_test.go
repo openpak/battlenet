@@ -387,3 +387,28 @@ func TestMonsterTeleportRoom(t *testing.T) {
 		}
 	}
 }
+
+func TestRangedPursuit(t *testing.T) {
+	// This Catacombs 3 lane starts inside the general casting radius
+	// but outside the 21-subtile reach of the monster's secondary shot.
+	id, x, y := startMonsterEncounter(t, 36, 10, 10)
+	engineClientPos(555, 1, x, y-24)
+	var steps []int
+	for frame := 0; frame < 30; frame++ {
+		for _, b := range collectGamePackets(t) {
+			if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			if b[0] == 0x67 {
+				steps = append(steps, frame)
+				continue
+			}
+			if len(steps) < 3 || b[5] != 16 {
+				t.Fatalf("unexpected attack %x after steps %v", b, steps)
+			}
+			t.Logf("steps %v, secondary attack on frame %d", steps, frame)
+			return
+		}
+	}
+	t.Fatalf("no shot after steps %v", steps)
+}

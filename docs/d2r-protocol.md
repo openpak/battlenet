@@ -2080,6 +2080,13 @@ for cover and hostile units. It keeps attacker identity for leech and
 kill credit, including Rogue kills. MonStats MissA1 and MissA2 select
 basic projectiles. Damage uses attack stats, SrcDamage and the missile
 range of damage values. El1 effects follow the corresponding attack mode.
+Before scheduling an attack, the host checks basic missile reach using
+`min(24, floor(Vel * Range / 16) + max(1, Size))` in subtiles. For
+example, bighead1 can shoot at 21. At 22–24 it walks on its movement
+timer unless another attack is available. If a target moves out of
+reach during recovery the shooter can pursue, but must still wait for
+the original deadline to fire again. A rejected ranged action does
+not start a new attack interval.
 A monster that cannot launch must close to melee range to land a blow.
 
 Normal shots and Amazon bow attacks check the active weapon and aqv or

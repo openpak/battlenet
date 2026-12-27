@@ -714,6 +714,8 @@ pub const GameInstance = struct {
     baal_clone_class: i32 = -2,
     hydra_class: ?u16 = null,
     suicide_class: ?u16 = null,
+    // Keys point into mon_combat or a static hireling missile name.
+    basic_missiles: std.StringHashMapUnmanaged(sim.missile.MissileData) = .empty,
     /// Cache of each monster CLASS's resolved castable skills (MonStats Skill1..8 -> Skills ids +
     /// levels), built lazily on first cast attempt. Keyed by class id (the MonStats row index).
     monster_casters: std.AutoHashMapUnmanaged(u16, sim.skill.MonsterCaster) = .empty,
@@ -788,6 +790,7 @@ pub const GameInstance = struct {
         self.triggered.deinit(self.gpa);
         if (self.world) |*w| w.deinit();
         if (self.skills) |*s| s.deinit();
+        self.basic_missiles.deinit(self.gpa);
         if (self.missile_data) |*m| m.deinit();
         if (self.mon_combat) |*t| t.deinit();
         self.monster_casters.deinit(self.gpa);
@@ -8301,15 +8304,25 @@ pub const GameInstance = struct {
         return true;
     }
 
-    fn fireBasicShot(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
+    fn basicShotInRange(self: *GameInstance, m: *const sim.Unit, t: *const sim.Unit) ?sim.missile.MissileData {
         const name = self.rangedAttackName(m);
-        if (name.len == 0 or self.missile_data == null) return false;
-        const data = self.missile_data.?.byName(name) orelse return false;
-        if (data.vel <= 0 or data.collide_type == 0) return false;
+        if (name.len == 0 or self.missile_data == null) return null;
+        // The range check runs even on cooldown. Avoid scanning the
+        // missile table on every decision for every visible shooter.
+        const data = self.basic_missiles.get(name) orelse blk: {
+            const row = self.missile_data.?.byName(name) orelse return null;
+            self.basic_missiles.put(self.gpa, name, row) catch {};
+            break :blk row;
+        };
+        if (data.vel <= 0 or data.collide_type == 0) return null;
         const reach = @min(MONSTER_CAST_RANGE, @divTrunc(data.vel * data.range, 16) + @max(1, data.size));
-        const dx: i64 = m.x - t.x;
-        const dy: i64 = m.y - t.y;
-        if (dx * dx + dy * dy > reach * reach or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
+        return if (sim.select.dist2(m.x, m.y, t.x, t.y) <= reach * reach) data else null;
+    }
+
+    fn fireBasicShot(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
+        const data = self.basicShotInRange(m, t) orelse return false;
+        if (!ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
+        const name = self.rangedAttackName(m);
         var flight = sim.missile.WeaponFlight{};
         if (!m.isPet()) {
             const tables = &self.mon_combat.?;
@@ -8926,8 +8939,9 @@ pub const GameInstance = struct {
         const ranged = if (tgt) |t| !taunted and !in_melee and
             sim.select.dist2(m.x, m.y, t.x, t.y) <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and
             ls.hasLineOfSight(m.x, m.y, t.x, t.y) and
-            ((hire != null and hire.?.merc_kind == 359) or self.rangedAttackName(m).len != 0 or
+            ((hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(m, t) != null or
                 (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) else false;
+        const previous_attack_tick = st.next_attack_tick;
         switch (sim.ai.decideInRange(m, tgt, pace, self.tick_count, st, in_melee or ranged)) {
             .idle => {},
             .approach => |a| _ = self.advanceUnit(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false, 1),
@@ -8945,6 +8959,14 @@ pub const GameInstance = struct {
                 }
                 const shot = !blind and !taunted and self.fireBasicShot(ls, m, t);
                 const launched = shot or (!blind and !taunted and self.tryMonsterCast(ls, m, t));
+                if (!launched and ranged) {
+                    // decideInRange reserves an attack. A rejected cast is
+                    // just a path step and must not charge that interval.
+                    st.next_attack_tick = previous_attack_tick;
+                    st.state = .approach;
+                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+                    return;
+                }
                 const casting = launched and !shot;
                 const chill = if (casting) 0 else self.chillEffect(ls, m);
                 const speed = if (casting) m.get(.item_fastercastrate) else m.get(.item_fasterattackrate) + m.get(.attackrate) + chill;
@@ -8953,10 +8975,6 @@ pub const GameInstance = struct {
                 } else if (speed != 0) {
                     const scale: u64 = @intCast(std.math.clamp(100 + speed, 15, 1000));
                     st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + scale / 2) / scale);
-                }
-                if (!launched and ranged) {
-                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, 1);
-                    return;
                 }
                 if (shot or !launched) self.emitMonsterAttack(ls, m, t, shot);
                 if (launched) return;
@@ -22450,6 +22468,56 @@ test "continuous monster walks preserve diagonal and axial timing across a chase
         try std.testing.expectEqual(gi.tick_count + 1, state.walk_until);
         gi.tick_count += 1;
     }
+}
+
+test "short projectile pursuit waits only for movement until the first reachable shot" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    try ls.units.put(gpa, 1, testPlayer(1, 34, 20, 999));
+    var monster = testMonster(2, 10, 20, 100);
+    monster.class_id = sim.skill.monClassByName(gpa, "bighead1").?;
+    monster.collision = gi.world.?.monCollision(@intCast(monster.class_id), false);
+    try ls.units.put(gpa, 2, monster);
+    try ls.ai.put(gpa, 2, .{});
+    ls.syncOccupancy(gpa);
+    const mob = ls.units.getPtr(2).?;
+    const state = ls.ai.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    // bighead1 travels 20 cells and collides within one more.
+    for (11..14) |x| {
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(@as(i32, @intCast(x)), mob.x);
+        try std.testing.expectEqual(0, state.next_attack_tick);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expect(state.walk_until > gi.tick_count);
+        gi.tick_count = state.walk_until;
+    }
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    const ready = state.next_attack_tick;
+    try std.testing.expectEqual(gi.tick_count + 15, ready);
+    gi.tick_count += 1;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(13, mob.x);
+    player.x += 1;
+    ls.syncOccupancy(gpa);
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(14, mob.x);
+    try std.testing.expectEqual(ready, state.next_attack_tick);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    gi.tick_count = ready;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(2, ls.missiles.items.len);
 }
 
 test "monster melee reach drives pursuit and pet reach uses target size" {
