@@ -358,8 +358,13 @@ func TestSkillSpendAndItemDrop(t *testing.T) {
 
 func collectGamePackets(t *testing.T) [][]byte {
 	t.Helper()
-	var result [][]byte
 	pkts, _, _ := engineTickAll(555)
+	return splitGamePackets(t, pkts)
+}
+
+func splitGamePackets(t *testing.T, pkts []engineS2C) [][]byte {
+	t.Helper()
+	var result [][]byte
 	for _, p := range pkts {
 		for b := p.Raw114d; len(b) > 0; {
 			n := s2cPacketLen114d(b)
@@ -2453,4 +2458,66 @@ func TestIdleEncounterReturn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBloodRavenEncounter(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 17)
+	packets, rooms, _ := engineTickAll(555)
+	if len(rooms) == 0 {
+		t.Fatal("missing Burial Grounds")
+	}
+	var boss uint32
+	var x, y uint16
+	find := func(packets []engineS2C) {
+		for _, b := range splitGamePackets(t, packets) {
+			if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 267 {
+				boss = binary.LittleEndian.Uint32(b[1:])
+				x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+				return
+			}
+		}
+	}
+	find(packets)
+	for _, r := range rooms[0].Rooms {
+		if boss != 0 {
+			break
+		}
+		if r.Area != 17 {
+			continue
+		}
+		engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+		packets, _, _ = engineTickAll(555)
+		find(packets)
+	}
+	if boss == 0 {
+		t.Fatal("missing Blood Raven")
+	}
+	standNear(t, 555, 1, 17, x+12, y, 8)
+	shot, cast, zombie := false, false, false
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x6c:
+				if binary.LittleEndian.Uint32(b[1:]) != boss {
+					continue
+				}
+				if b[5] == 10 {
+					shot = true
+				}
+				if b[5] == 13 && binary.LittleEndian.Uint32(b[7:]) == boss {
+					cast = true
+				}
+			case 0xac:
+				if cast && binary.LittleEndian.Uint16(b[5:]) == 6 {
+					zombie = true
+				}
+			}
+		}
+		if shot && cast && zombie {
+			return
+		}
+	}
+	t.Fatalf("Blood Raven %d at %d,%d shot=%v cast=%v zombie=%v", boss, x, y, shot, cast, zombie)
 }

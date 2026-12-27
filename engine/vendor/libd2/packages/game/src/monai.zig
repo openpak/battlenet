@@ -37,9 +37,12 @@ pub const Script = enum {
     /// Immobile emplacement: never walks — holds position and fires its MonStats skill at any enemy
     /// in range. Towers/turrets/hydras/totems/catapults/traps all sit on this script.
     stationary,
-    /// Resurrects the dead: scans for a nearby monster corpse and raises it (GreaterMummy @0x5f2b10,
-    /// MONSTERAI_FindMonsterToResurrect + cast Skill2 on it), then falls through to its attack/curse.
+    /// Greater Mummies heal and revive lesser undead.
     raiser,
+    /// Fetish Shamans revive the two minion classes assigned to their row.
+    fetish_shaman,
+    /// An archer with a separate Nest summon sequence.
+    blood_raven,
     /// An immobile producer, including eggs which disappear on hatching.
     nest,
     /// A monster that can produce offspring between attacks.
@@ -86,8 +89,9 @@ pub const Script = enum {
             "SkeletonMage", "FingerMage",  "ThornHulk",    "PantherJavelin", "Mosquito",
             "Imp",          "FetishBlowgun",
         })) return .ranged_kite;
-        // Raise the dead: rez nearby corpses (GreaterMummy) / raise zombies (BloodRaven Skill1).
-        if (inAny(name, &.{ "GreaterMummy", "BloodRaven" })) return .raiser;
+        if (eq(name, "GreaterMummy")) return .raiser;
+        if (eq(name, "FetishShaman")) return .fetish_shaman;
+        if (eq(name, "BloodRaven")) return .blood_raven;
         if (inAny(name, &.{ "FoulCrowNest", "Sarcophagus", "MosquitoNest", "MaggotEgg", "EvilHole", "MinionSpawner", "GenericSpawner" })) return .nest;
         if (inAny(name, &.{ "SandMaggot", "SandMaggotQueen", "VileMother" })) return .spawner;
         // Teleporting bosses + their Pandemonium (Uber) counterparts, which share the base mechanics.
@@ -323,7 +327,8 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.generic, Script.fromName("FrozenHorror"));
     try testing.expectEqual(Script.spawner, Script.fromName("VileMother"));
     try testing.expectEqual(Script.generic, Script.fromName("Vulture"));
-    try testing.expectEqual(Script.raiser, Script.fromName("BloodRaven"));
+    try testing.expectEqual(Script.blood_raven, Script.fromName("BloodRaven"));
+    try testing.expectEqual(Script.fetish_shaman, Script.fromName("FetishShaman"));
     try testing.expectEqual(Script.coward, Script.fromName("Vampire"));
     try testing.expectEqual(Script.ally_support, Script.fromName("Overseer"));
     try testing.expectEqual(Script.nihlathak, Script.fromName("Nihlathak"));

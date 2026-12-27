@@ -907,6 +907,25 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Monster summons and support in v0.18.120
+
+Blood Raven uses the archer retreat logic and can use Nest without
+a corpse. The spawn class comes from MonStats.spawn (zombie2).
+A visible enemy within 24 subtiles starts the timer. The 20-frame
+seq_bloodravencast sequence emits 0x6C action 13 targeting the caster.
+Her AI parameters are empty, so the four-attack delay and use of
+PartyMax for nearby and total summons are estimates. Failed placements
+do not spend quota. The encounter test watches for an arrow attack,
+the cast and a new zombie assignment in the Burial Grounds.
+
+Greater Mummies use aip2 for resurrection chance and aip5 for range.
+Bestow uses aip3 to attempt a heal on a visible wounded lesser undead.
+It uses the existing 1/32 maximum life heal. Fetish Shamans use aip1
+and aip3 for a resurrection attempt on either minion class in their
+MonStats row. These support choices and heal size still need retail
+timing comparisons. Successful raises consume the body and suppress
+repeat rewards. Pets, bosses, champions and unique leaders are excluded.
+
 ### Idle encounters in v0.18.119
 
 After 110 idle frames, an empty area can leave the active simulation.
