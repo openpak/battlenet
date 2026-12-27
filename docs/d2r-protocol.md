@@ -905,10 +905,32 @@ IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
-path entry). Position corrections use 0x15. Attack modes use 0x6C and cues
-use 0x2C when the data pack maps a sound. The client handler at 0x4bd710
-dispatches selected events and only takes the default branch for player
-units. A raw Sounds index on a monster does not establish audible playback.
+path entry). Position corrections use 0x15. Attack modes use 0x6C.
+
+### Monster cast animations in v0.18.98
+
+The Switch 1.0.35.0 0x2C handler reads an event selector at 0x2e8568
+(020c4079). At 0x4bd760–0x4bd76c (c82a0051 f30300aa 1f790171
+68120054), selectors outside 10–104 take the default path. At 0x4bd9b8
+(680240b9 88000035) non-player units skip the call at 0x4bd9c8
+(defbff97). This explains why sending raw monster Sounds indices such
+as 1866 did not request playback. Retain player pickup event 1.
+
+Use the unit-target 0x6C branch instead. The action rows at 0x1da7c4c
+plus eight times the selector map 5, 10, 13, 15, 16, 27 and 29 to
+SC, A1, S1, S2, A2, S3 and S4 respectively. For example, 0x1da7c74
+contains 0700000001000000. Each matching jump entry at 0x1da79b8
+plus twice the selector contains 8c00, reaching 0x49fa64 (fa1b40f9).
+
+Keep the MonStats SkNmode alongside the resolved skill. For a named
+MonSeq, use the first attack frame with an event, or the first attack
+frame if none has an event. Unmapped modes fall back to A1. This
+approximates multi-stage animations. Successful casts send one action
+to viewers who know both units, including casts outside the normal
+attack loop. A raise targets the original corpse before its removal.
+TestShamanCastMode checks a Cold Plains shaman using A2 on seed 2.
+These checks establish packet delivery only. Audible playback and
+individual animation timing still need client observation.
 
 ### Switch action selectors (v0.18.6)
 
@@ -1270,8 +1292,8 @@ approaching. Pets retain their separate follow behavior.
 Use positive aidel, aidel(N) or aidel(H) for the base attack interval
 before speed modifiers. This approximates attack timing. Per-animation
 hit frames, individual weapon reach and separate running speeds still
-need calibration. TestQuillRatAttackSounds checks the 15-frame minimum
-on Normal and one sound event per shot. The zombie test covers diagonal
+need calibration. TestQuillRatAttackMode checks the 15-frame minimum
+on Normal and rejects raw monster sound indexes. The zombie test covers diagonal
 and axial steps, chill, melee reach and Normal and Hell attack timing.
 No client update, schema or service configuration changes are required.
 
@@ -1313,8 +1335,8 @@ selection. Each chain visits a target at most once. See
 and [Lightning Strike](https://theamazonbasin.com/wiki/index.php/Lightning_Strike).
 
 TestThrowingWeapons covers the launch and save paths. TestThrowRepair
-checks the smith transaction and ethereal exclusion. TestQuillRatAttackSounds
-uses Blood Moor seeds 1 and 3 to compare class 63 attack and sound packets
+checks the smith transaction and ethereal exclusion. TestQuillRatAttackMode
+uses Blood Moor seeds 1 and 3 to compare class 63 attack packets
 frame by frame through the translator. This cannot confirm client playback.
 
 ### Stationary attacks and monster properties in v0.18.31
@@ -1327,7 +1349,7 @@ subtiles or the estimated travel distance plus collision radius.
 Missiles without SrcDamage can carry their own base physical and elemental
 damage. Poison uses HitShift and ELen before rounding the total.
 ToHit controls the attack rating check. Basic shots use the same 0x6C
-and 0x2C notifications as mobile archers.
+notification as mobile archers.
 
 MonStats.MonProp selects the difficulty row on spawn. Ranges roll from
 the game seed and unit ID without advancing loot or attack rolls.

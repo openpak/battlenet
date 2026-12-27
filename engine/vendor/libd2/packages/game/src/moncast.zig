@@ -20,6 +20,9 @@ pub const MonsterCaster = struct {
     ids: [monskill.MAX_SKILLS]u16 = undefined,
     levels: [monskill.MAX_SKILLS]i32 = undefined,
     count: usize = 0,
+    // Switch unit-target action selectors. Keep values rather than slices
+    // because the source tables are released after building this caster.
+    actions: [monskill.MAX_SKILLS]u8 = @splat(10),
 
     /// The first assigned skill that resolves to a DAMAGING cast (a missile or a direct-elemental
     /// hit) — a minimal AI-selection primitive. Returns its Skills id, or null when the monster has
@@ -97,7 +100,37 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
     const raw = rawRowForClassId(&mt, class_id) orelse return .{};
     var buf: [monskill.MAX_SKILLS]monskill.MonSkill = undefined;
     const n = monskill.read(&mt, raw, &buf);
+    // A sequence can include a walk or run before its attack. Use the
+    // first attack with an event, falling back to the first attack frame.
+    for (buf[0..n]) |entry| {
+        if (!std.ascii.startsWithIgnoreCase(entry.mode, "seq_")) continue;
+        var seq = d2data.open(gpa, "MonSeq") catch break;
+        defer seq.deinit();
+        for (buf[0..n]) |*ms| {
+            if (!std.ascii.startsWithIgnoreCase(ms.mode, "seq_")) continue;
+            var first: ?[]const u8 = null;
+            for (0..seq.rowCount()) |row| {
+                if (!std.ascii.eqlIgnoreCase(seq.get(row, "sequence"), ms.mode)) continue;
+                const mode = seq.get(row, "mode");
+                if (actionFor(mode) == null) continue;
+                if (first == null) first = mode;
+                if ((seq.getInt(u8, row, "event") orelse 0) != 0) {
+                    first = mode;
+                    break;
+                }
+            }
+            if (first) |mode| ms.mode = mode;
+        }
+        return resolveMonsterCaster(skills, buf[0..n]);
+    }
     return resolveMonsterCaster(skills, buf[0..n]);
+}
+
+fn actionFor(mode: []const u8) ?u8 {
+    inline for (.{ "A1", "A2", "SC", "S1", "S2", "S3", "S4" }, .{ 10, 16, 5, 13, 15, 27, 29 }) |name, action| {
+        if (std.ascii.eqlIgnoreCase(mode, name)) return action;
+    }
+    return null;
 }
 
 /// Resolve a monster's MonStats skill assignments (from monskill.read) into a MonsterCaster: map
@@ -109,6 +142,7 @@ pub fn resolveMonsterCaster(skills: *const Skills, mon_skills: []const monskill.
         if (mc.count >= mc.ids.len) break;
         const id = skills.idByName(ms.name) orelse continue;
         mc.ids[mc.count] = id;
+        mc.actions[mc.count] = actionFor(ms.mode) orelse 10;
         mc.levels[mc.count] = ms.level;
         mc.book.set(id, @intCast(@max(0, ms.level)));
         mc.count += 1;

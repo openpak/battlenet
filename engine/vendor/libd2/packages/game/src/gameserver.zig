@@ -6607,6 +6607,19 @@ pub const GameInstance = struct {
         if (best == 0) return false;
         if (self.combat_seed.pick(100) >= @as(u32, @intCast(@max(0, chance_pct)))) return false;
         if (self.spawnHostileMonster(ls, level_id, best_class, best_x, best_y) == 0) return false;
+        // Spawning may have relocated both units. Announce the cast
+        // against the old visible corpse before its removal in the diff.
+        if (self.skills) |*skills| {
+            if (ls.units.getPtr(caster_guid)) |caster| {
+                const mc = self.monsterCaster(@intCast(caster.class_id));
+                const raise = skills.idByName(if (fallen_only) "Resurrect" else "Resurrect2");
+                for (mc.ids[0..mc.count], 0..) |id, i| {
+                    if (id != raise) continue;
+                    self.emitMonsterAction(ls, caster, ls.units.getPtr(best) orelse break, mc.actions[i]);
+                    break;
+                }
+            }
+        }
         _ = ls.corpses.remove(best);
         _ = ls.units.remove(best);
         _ = ls.ai.remove(best);
@@ -7060,18 +7073,25 @@ pub const GameInstance = struct {
     }
 
     fn emitMonsterAttack(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, shot: bool) void {
+        var action: u8 = 10;
+        if (shot) {
+            if (self.mon_combat) |*tables| {
+                if (tables.combat(@intCast(m.class_id))) |row| {
+                    if (row.secondary and row.projectile[0] != 0) action = 16;
+                }
+            }
+        }
+        self.emitMonsterAction(ls, m, t, action);
+    }
+
+    // 0x6C selects the animation, including its client-side cues.
+    // 0x2C is an event dispatch, not a way to play a raw Sounds index.
+    fn emitMonsterAction(self: *GameInstance, ls: *LevelState, m: *const sim.Unit, t: *const sim.Unit, action: u8) void {
         const guid = m.unit_id;
         var swing: [16]u8 = @splat(0);
         swing[0] = 0x6c;
         std.mem.writeInt(u32, swing[1..5], guid, .little);
-        swing[5] = 10; // Unit-target A1 (mode 4).
-        if (shot) {
-            if (self.mon_combat) |*tables| {
-                if (tables.combat(@intCast(m.class_id))) |row| {
-                    if (row.secondary and row.projectile[0] != 0) swing[5] = 16; // Unit-target A2 (mode 5).
-                }
-            }
-        }
+        swing[5] = action;
         swing[6] = @backingInt(t.unit_type);
         std.mem.writeInt(u32, swing[7..11], t.unit_id, .little);
         std.mem.writeInt(u16, swing[12..14], clampU16(m.x), .little);
@@ -7079,14 +7099,6 @@ pub const GameInstance = struct {
         for (self.clients.items) |viewer| {
             if (viewer.level_id == ls.level_id and viewer.known.contains(guid) and viewer.known.contains(t.unit_id)) {
                 self.queueToClient(viewer, &swing);
-                if (m.class_id >= online.attackSound.len) continue;
-                const sound_id = if (swing[5] == 16 and online.secondarySound[m.class_id] != 0) online.secondarySound[m.class_id] else online.attackSound[m.class_id];
-                if (sound_id != 0) {
-                    var sound = [_]u8{ 0x2c, 1, 0, 0, 0, 0, 0, 0 };
-                    std.mem.writeInt(u32, sound[2..6], guid, .little);
-                    std.mem.writeInt(u16, sound[6..8], sound_id, .little);
-                    self.queueToClient(viewer, &sound);
-                }
             }
         }
     }
@@ -7558,7 +7570,7 @@ pub const GameInstance = struct {
                     _ = self.moveUnitToward(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false);
                     return;
                 }
-                self.emitMonsterAttack(ls, m, t, shot);
+                if (shot or !launched) self.emitMonsterAttack(ls, m, t, shot);
                 if (launched) return;
                 if (is_pet) {
                     if (m.raven_attacks) |*remaining| {
@@ -7728,7 +7740,9 @@ pub const GameInstance = struct {
         // Committed to a cast this tick — advance the rotation so the next cast picks the next skill.
         ls.cast_rotation.put(self.gpa, m.unit_id, (slot + 1) % mc.count) catch {};
 
-        return self.castMonsterSkill(ls, m, t, cast_id, lvl, mc.book);
+        if (!self.castMonsterSkill(ls, m, t, cast_id, lvl, mc.book)) return false;
+        self.emitMonsterAction(ls, m, t, mc.actions[slot]);
+        return true;
     }
 
     fn launchFan(self: *GameInstance, ls: *LevelState, shooter: *const sim.Unit, target: ?*const sim.Unit, sm: @FieldType(sim.effect.Effect, "spawn_missiles"), book: sim.skill.SkillBook, cast: sim.spell.Cast) bool {
@@ -12944,14 +12958,26 @@ test "behavior: a raiser resurrects a nearby corpse into a fresh hostile monster
     gi.world = drlg.World.init(gpa, 0x1, .normal) catch return; // buildMonsterUnit needs a world
     var ls = testLevelState();
     defer ls.deinit(gpa);
-    try ls.units.put(gpa, 2, testMonster(2, 0, 0, 100)); // the raiser
+    var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = ls.level_id, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try viewer.known.put(gpa, 2, .{ 0, 0 });
+    try viewer.known.put(gpa, 3, .{ 3, 0 });
+    var raiser = testMonster(2, 0, 0, 100);
+    raiser.class_id = 58;
+    try ls.units.put(gpa, 2, raiser);
     var corpse = testMonster(3, 3, 0, 100); // a monster corpse nearby
     corpse.class_id = 19; // a plain monster class
     corpse.setLife(0);
     try ls.units.put(gpa, 3, corpse);
     try ls.corpses.put(gpa, 3, 500);
-    // radius 20, chance 100 (always), any corpse (not fallen-only).
-    const raised = gi.reviveNearbyCorpse(&ls, 2, 0, 0, 0, 20, 100, false);
+    try gi.ensureMonCombat();
+    const raised = gi.reviveNearbyCorpse(&ls, 2, 0, 0, 0, 20, 100, true);
+    try std.testing.expectEqual(16, viewer.pending.items.len);
+    try std.testing.expectEqual(16, viewer.pending.items[5]); // seq_shamanresurrect uses A2
+    try std.testing.expectEqual(3, std.mem.readInt(u32, viewer.pending.items[7..11], .little));
     try std.testing.expect(raised);
     try std.testing.expect(!ls.corpses.contains(3)); // the body was consumed
     try std.testing.expect(!ls.units.contains(3));
@@ -14265,18 +14291,33 @@ test "hosted casting rotates projectiles past non-damaging skills" {
     try gi.ensureSkillTables();
     var ls = testLevelState();
     defer ls.deinit(gpa);
+    var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = ls.level_id, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try viewer.known.put(gpa, 1, .{ 5, 1 });
+    try viewer.known.put(gpa, 10, .{ 1, 1 });
     var m = testMonster(10, 1, 1, 100);
     var player = testPlayer(1, 100, 1, 100);
     const mc = sim.skill.resolveMonsterCaster(&gi.skills.?, &.{
         .{ .name = "Fire Bolt", .mode = "SC", .level = 1 },
         .{ .name = "Warmth", .mode = "SC", .level = 1 },
-        .{ .name = "Ice Bolt", .mode = "SC", .level = 3 },
+        .{ .name = "Ice Bolt", .mode = "S2", .level = 3 },
     });
     try gi.monster_casters.put(gpa, 0, mc);
     try std.testing.expect(!gi.tryMonsterCast(&ls, &m, &player));
+    try std.testing.expectEqual(0, viewer.pending.items.len);
     player.x = 5;
     for ([_]u16{ 36, 39, 36, 39 }, 0..) |id, i| {
         try std.testing.expect(gi.tryMonsterCast(&ls, &m, &player));
+        try std.testing.expectEqual(16, viewer.pending.items.len);
+        const packet = viewer.pending.items;
+        try std.testing.expectEqual(0x6c, packet[0]);
+        try std.testing.expectEqual(m.unit_id, std.mem.readInt(u32, packet[1..5], .little));
+        try std.testing.expectEqual(@as(u8, if (id == 36) 5 else 15), packet[5]);
+        try std.testing.expectEqual(player.unit_id, std.mem.readInt(u32, packet[7..11], .little));
+        viewer.pending.clearRetainingCapacity();
         const bolt = ls.missiles.items[i];
         const expected = gi.missile_data.?.byName(gi.skills.?.byId(id).?.serverMissile()).?;
         try std.testing.expectEqual(expected.id, bolt.id);
@@ -14287,6 +14328,9 @@ test "hosted casting rotates projectiles past non-damaging skills" {
     try ls.units.put(gpa, player.unit_id, player);
     try ls.ai.put(gpa, m.unit_id, .{});
     gi.aiThinkMonster(&ls, m.unit_id);
+    // Generic AI must not append a second melee swing over the cast.
+    try std.testing.expectEqual(16, viewer.pending.items.len);
+    try std.testing.expectEqual(5, viewer.pending.items[5]);
     try std.testing.expectEqual(5, ls.missiles.items.len);
     try std.testing.expect(ls.missiles.items[4].flight.?.spell_hostile.?);
     try std.testing.expectEqual(1, ls.units.getPtr(m.unit_id).?.x);
@@ -15808,7 +15852,7 @@ test "weapon combat zombie must finish walking before melee and respects difficu
     try std.testing.expectEqual(106, st.walk_until);
 }
 
-test "weapon combat visible quill attack announces secondary mode and sound" {
+test "weapon combat visible quill attack announces secondary mode without raw sound indexes" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
@@ -15830,15 +15874,10 @@ test "weapon combat visible quill attack announces secondary mode and sound" {
     m.set(.level, 2);
     try ls.units.put(gpa, 2, m);
     try ls.ai.put(gpa, 2, .{});
-    const old = online.secondarySound[63];
-    defer online.secondarySound[63] = old;
-    online.secondarySound[63] = 300;
     gi.aiThinkMonster(&ls, 2);
-    try std.testing.expectEqual(24, c.pending.items.len);
+    try std.testing.expectEqual(16, c.pending.items.len);
     try std.testing.expectEqual(0x6c, c.pending.items[0]);
     try std.testing.expectEqual(16, c.pending.items[5]);
-    try std.testing.expectEqual(0x2c, c.pending.items[16]);
-    try std.testing.expectEqual(300, std.mem.readInt(u16, c.pending.items[22..24], .little));
 }
 
 test "weapon combat piercing cannot hit an earlier victim again in a crowd" {

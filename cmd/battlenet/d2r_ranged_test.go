@@ -272,7 +272,7 @@ func TestThrowRepair(t *testing.T) {
 
 // Both maps have a quill rat with a clear line of fire to the west.
 // Compare the paired events before and after the Switch packet translator.
-func TestQuillRatAttackSounds(t *testing.T) {
+func TestQuillRatAttackMode(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		seed uint32
@@ -285,7 +285,7 @@ func TestQuillRatAttackSounds(t *testing.T) {
 			lastShot := -15
 			var attacks int
 			for frame := 0; frame < 85; frame++ {
-				fired, sounded := 0, 0
+				fired := 0
 				for _, packet := range collectGamePackets(t) {
 					switch packet[0] {
 					case 0xac:
@@ -308,13 +308,10 @@ func TestQuillRatAttackSounds(t *testing.T) {
 						lastShot = frame
 						fired++
 					case 0x2c:
-						if rat == 0 || binary.LittleEndian.Uint32(packet[2:]) != rat {
-							continue
+						if packet[1] == 1 && rat != 0 && binary.LittleEndian.Uint32(packet[2:]) == rat {
+							t.Fatalf("unexpected monster sound index %x", packet)
 						}
-						if binary.LittleEndian.Uint16(packet[6:]) == 0 {
-							t.Fatal("empty sound")
-						}
-						sounded++
+						continue
 					default:
 						continue
 					}
@@ -322,15 +319,42 @@ func TestQuillRatAttackSounds(t *testing.T) {
 						t.Fatalf("gateway changed event %x", packet)
 					}
 				}
-				if fired != sounded {
-					t.Fatalf("frame %d attacks %d sounds %d", frame, fired, sounded)
-				}
 				attacks += fired
 			}
 			if attacks == 0 {
 				t.Fatal("missing ranged attack")
 			}
-			t.Logf("seed %d secondary attacks %d sounds %d", tc.seed, attacks, attacks)
+			t.Logf("seed %d secondary attacks %d", tc.seed, attacks)
 		})
 	}
+}
+
+func TestShamanCastMode(t *testing.T) {
+	startProgressGameSeed(t, d2rCharacter{Name: "Ward", Level: 60, HP: 900, MaxHP: 900}, 2)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 3)
+	var shaman uint32
+	types := map[uint16]int{}
+	for frame := 0; frame < 100; frame++ {
+		for _, p := range collectGamePackets(t) {
+			switch p[0] {
+			case 0xac:
+				cls := binary.LittleEndian.Uint16(p[5:])
+				types[cls]++
+				if cls == 58 && shaman == 0 {
+					shaman = binary.LittleEndian.Uint32(p[1:])
+					engineClientPos(555, 1, binary.LittleEndian.Uint16(p[7:])-8, binary.LittleEndian.Uint16(p[9:]))
+				}
+			case 0x6c:
+				if shaman == 0 || binary.LittleEndian.Uint32(p[1:]) != shaman {
+					continue
+				}
+				if p[5] != 16 || p[6] != 0 || !bytes.Equal(translateS2C114dToUPD(p, 1, false), p) {
+					t.Fatalf("shaman action %x", p)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("no shaman cast, seen %v", types)
 }

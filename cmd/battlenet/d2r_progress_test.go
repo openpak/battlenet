@@ -145,7 +145,7 @@ func TestCombatAndDeath(t *testing.T) {
 		}
 	}
 	t.Logf("opcode counts %v", counts)
-	if counts[0x67] == 0 || counts[0x6c] == 0 || counts[0x2c] == 0 || counts[0x0d] != 1 {
+	if counts[0x67] == 0 || counts[0x6c] == 0 || counts[0x2c] != 0 || counts[0x0d] != 1 {
 		t.Error("expected walk, attack and a single death")
 	}
 	s, ok := engineRemoveClient(555, 1)
