@@ -2278,3 +2278,50 @@ func TestNamedMonsterAssignments(t *testing.T) {
 		}
 	}
 }
+
+// The Stony Field density pool has neither Fallen nor shamans. On this seed
+// the camps supply seven ordinary Fallen and four shamans. Rakanishu's
+// named pack must not count towards either total.
+func TestStonyFieldCampAssignments(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Scout", Level: 80, HP: 9000, MaxHP: 9000, StarterReceived: true})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 4)
+	pkts, rooms, _ := engineTickAll(555)
+	if len(rooms) == 0 {
+		t.Fatal("no Stony Field rooms")
+	}
+	fallen := map[uint32]bool{}
+	shamans := map[uint32]bool{}
+	scan := func(packets []engineS2C) {
+		for _, packet := range packets {
+			for b := packet.Raw114d; len(b) > 0; {
+				n := s2cPacketLen114d(b)
+				if n <= 0 || n > len(b) {
+					t.Fatalf("invalid Stony Field packet %x", b[0])
+				}
+				if b[0] == 0xac && n == 13 {
+					guid := binary.LittleEndian.Uint32(b[1:])
+					switch binary.LittleEndian.Uint16(b[5:]) {
+					case 19:
+						fallen[guid] = true
+					case 58:
+						shamans[guid] = true
+					}
+				}
+				b = b[n:]
+			}
+		}
+	}
+	scan(pkts)
+	for _, room := range rooms[0].Rooms {
+		if room.Area != 4 {
+			continue
+		}
+		engineClientPos(555, 1, room.TileX*5+uint16(room.TileW)*2, room.TileY*5+uint16(room.TileH)*2)
+		pkts, _, _ = engineTickAll(555)
+		scan(pkts)
+	}
+	if len(fallen) != 7 || len(shamans) != 4 {
+		t.Fatalf("camp assignments: %d Fallen and %d shamans", len(fallen), len(shamans))
+	}
+}

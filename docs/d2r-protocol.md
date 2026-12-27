@@ -907,6 +907,32 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Monster group markers in v0.18.115
+
+After placing density packs, the host resolves MonPlace indices from
+the live level before adding missing quest targets. The first index
+follows MonStats and SuperUniques (800 in the Switch tables). Marker
+coordinates are local subtiles. Each successful spawn claims space
+and starts AI and regeneration. Re-entering a loaded level reuses its
+units. Towns skip hostile group placement.
+
+| MonPlace index | Handling |
+| --- | --- |
+| 2, 3 | Force a Unique or Champion pack respectively. Use the Normal unique pool or the higher difficulty region roster. |
+| 5 | Place Blood Raven once in the Burial Grounds before quest fallback. |
+| 17, 18, 22, 23 | Place individual Fallen, shamans, Fetishes or Fetish shamans. |
+| 19–21, 24–28 | Resolve maggots, eggs, nests and Act V families from the difficulty pool with a base class fallback. Indices 24 and 26 roll groups. |
+| 33–36 | Roll 25%, 50%, 75% or 100% and choose a type from the seeded density roster. |
+
+The marker seed, family fallback and group sizes are approximations.
+Special water encounters, nest scripts, NPC markers and dead-body
+markers still need separate handling. Ordinary monsters on a preset
+retain normal rank so Fallen can be revived. With seed 0x01403123,
+the Stony Field gateway test checks seven distinct ordinary Fallen
+and four shamans via 0xAC. Neither class is in the Normal density pool
+there. Engine tests cover all difficulties, Cold Plains re-entry and
+Blood Raven uniqueness. Client animation and audio require separate checks.
+
 ### Named encounter markers in v0.18.114
 
 Both indoor and outdoor maps expose level-local preset units. The

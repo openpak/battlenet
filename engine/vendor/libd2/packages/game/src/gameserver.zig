@@ -1086,6 +1086,33 @@ pub const GameInstance = struct {
         }
     }
 
+    fn populateGroups(self: *GameInstance, ls: *LevelState, pop: *const drlg.Populated) void {
+        if (isTownLevelId(ls.level_id)) return;
+        const level = ls.level orelse return;
+        var region = pop.region orelse return;
+        const world = &self.world.?;
+        const base: i32 = @intCast(world.montbl.mon_stats.len + online.namedPacks.len);
+        for (level.presets, 0..) |marker, index| {
+            if (marker.etype != 1 or marker.txt_file_no < base) continue;
+            const code = marker.txt_file_no - base;
+            const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+            const spawn = drlg.markerSpawn(world, &region, code, pt.x, pt.y, index) orelse continue;
+            if (self.aiScript(spawn.class_id) == .passive) continue;
+            if (code == 5) {
+                var it = ls.units.valueIterator();
+                while (it.next()) |mob| {
+                    if (mob.class_id == spawn.class_id) break;
+                } else {
+                    const guid = self.spawnHostileMonster(ls, ls.level_id, spawn.class_id, pt.x, pt.y);
+                    if (ls.units.getPtr(guid)) |mob| mob.quest_unique = true;
+                }
+                continue;
+            }
+            const guid = self.spawnHostileMonster(ls, ls.level_id, spawn.class_id, pt.x, pt.y);
+            if (guid != 0) self.populatePack(ls, spawn, guid, pop.spawns.len + index);
+        }
+    }
+
     fn questKill(area: u16, mob: *const sim.Unit) bool {
         if (area == 25 and mob.class_id == 45) return mob.super_unique_id == 6;
         if (area == 110 and mob.class_id == 479) return mob.super_unique_id == 42;
@@ -1164,7 +1191,11 @@ pub const GameInstance = struct {
         const row = self.mon_combat.?.combat(spawn.class_id) orelse return;
         var seed = sim.Seed.fromValue(self.seed +% (@as(u32, ls.level_id) << 16) +% @as(u32, @truncate(index)));
         const single = stats.base_id == 19 or stats.base_id == 91;
-        const champions = spawn.unique and seed.pick(100) < @as(u32, @intCast(std.math.clamp(modConstant(0, 20), 0, 100)));
+        const champions = switch (spawn.pack) {
+            .unique => false,
+            .champion => true,
+            .random => spawn.unique and seed.pick(100) < @as(u32, @intCast(std.math.clamp(modConstant(0, 20), 0, 100))),
+        };
         const size = if (champions) seed.rollRange(2, 5) else if (spawn.unique) seed.rollRange(4, 8) else if (single) 1 else seed.rollRange(spawn.count, stats.max_grp + 1);
         const party = if (spawn.unique or row.minion[0] < 0) 0 else seed.rollRange(row.party_min, row.party_max + 1);
         var mods: [5]u8 = @splat(0);
@@ -1334,6 +1365,7 @@ pub const GameInstance = struct {
             try ls.objects.append(self.gpa, wo);
         }
 
+        self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
         // The terrain entry was resolved before the population. A monster
@@ -21074,4 +21106,92 @@ test "named leaders retain fixed modifiers and roll two distinct Hell bonuses" {
             try std.testing.expect(mod != 0 and std.mem.indexOfScalar(u8, mods[0..j], mod) == null);
         }
     }
+}
+
+test "group markers arm live monsters, honor elite rank and leave scenery alone" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    for ([_]sim.Difficulty{ .normal, .nightmare, .hell }) |difficulty| {
+        var gi = GameInstance.init(gpa, 1, 0x01403123, 0, @fromBackingInt(@backingInt(difficulty)));
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        const world = try gi.ensureWorld();
+        var pop = try world.populated(3);
+        defer pop.deinit(gpa);
+        for ([_]i32{ 0, 2, 3, 17, 18, 22, 23, 24, 26, 29, 30, 31, 32, 36, 37 }) |code| {
+            var lv = try bareLevel(gpa, 48, 48);
+            defer lv.deinit();
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level = &lv;
+            lv.presets = try gpa.alloc(@import("d2-drlg").PresetUnit, 1);
+            lv.presets[0] = .{ .etype = 1, .txt_file_no = 800 + code, .x = 24, .y = 24 };
+            ls.level_id = 1;
+            gi.populateGroups(&ls, &pop);
+            try std.testing.expectEqual(0, ls.units.count());
+            ls.level_id = 3;
+            gi.populateGroups(&ls, &pop);
+            switch (code) {
+                0, 29...32, 37 => try std.testing.expectEqual(0, ls.units.count()),
+                2, 3, 24, 26 => try std.testing.expect(ls.units.count() >= 2),
+                36 => try std.testing.expect(ls.units.count() > 0),
+                else => try std.testing.expectEqual(1, ls.units.count()),
+            }
+            var bosses: usize = 0;
+            var it = ls.units.valueIterator();
+            while (it.next()) |mob| {
+                try std.testing.expect(ls.ai.contains(mob.unit_id) and mob.isAlive());
+                try std.testing.expect(mob.super_unique_id == null);
+                if (mob.pack_rank == .unique) bosses += 1;
+                if (code == 3) try std.testing.expect(mob.pack_rank.isChampion());
+                if (code >= 17) try std.testing.expect(!mob.quest_unique and mob.pack_rank == .ordinary);
+                const expected: u32 = switch (code) {
+                    17 => 19,
+                    18 => 58,
+                    22 => 141,
+                    23 => 278,
+                    24 => 492,
+                    26 => 453,
+                    else => continue,
+                };
+                try std.testing.expectEqual(expected, mob.class_id);
+            }
+            try std.testing.expectEqual(@as(usize, @intFromBool(code == 2)), bosses);
+        }
+    }
+}
+
+test "Cold Plains camps survive reentry and Blood Raven only appears once" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(3);
+    var camps: usize = 0;
+    for (ls.level.?.presets) |marker| {
+        if (marker.etype != 1 or (marker.txt_file_no != 817 and marker.txt_file_no != 818)) continue;
+        const pt = ls.level.?.toWorld(.{ .x = marker.x, .y = marker.y });
+        var it = ls.units.valueIterator();
+        while (it.next()) |mob| {
+            if (mob.class_id != @as(u32, if (marker.txt_file_no == 817) 19 else 58) or mob.pack_rank != .ordinary) continue;
+            if (sim.select.dist2(mob.x, mob.y, pt.x, pt.y) > 32 * 32) continue;
+            try std.testing.expect(ls.ai.contains(mob.unit_id));
+            camps += 1;
+            break;
+        } else return error.MissingCampMonster;
+    }
+    try std.testing.expect(camps >= 5);
+    const before = ls.units.count();
+    try std.testing.expectEqual(before, (try gi.ensureLevel(3)).units.count());
+    const burial = try gi.ensureLevel(17);
+    var it = burial.units.valueIterator();
+    var count: usize = 0;
+    while (it.next()) |mob| {
+        if (mob.class_id != 267) continue;
+        try std.testing.expect(mob.quest_unique and burial.ai.contains(mob.unit_id));
+        count += 1;
+    }
+    try std.testing.expectEqual(1, count);
 }

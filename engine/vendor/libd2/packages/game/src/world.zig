@@ -132,6 +132,7 @@ pub const Spawn = struct {
     /// The game host resolves these to their real MonStats HP + boss flags rather than the
     /// generic density-monster placeholder HP.
     preset: bool = false,
+    pack: enum { random, unique, champion } = .random,
 };
 
 /// One outgoing inter-level adjacency of a level: a destination level reachable from this
@@ -199,6 +200,7 @@ pub const Object = struct { class_id: i32, x: i32, y: i32, operate_fn: i32 = 0 }
 pub const Populated = struct {
     summary: LevelSummary,
     spawns: []Spawn,
+    region: ?realdrlg.monpop.Region = null,
     warps: []WarpTarget = &.{},
     objects: []Object = &.{},
     entry_x: i32,
@@ -435,6 +437,7 @@ fn populateSingle(
     return .{
         .summary = summary,
         .spawns = try spawns.toOwnedSlice(gpa),
+        .region = if (rg) |region| region.* else null,
         .warps = warps,
         .entry_x = entry_x,
         .entry_y = entry_y,
@@ -908,6 +911,7 @@ pub const World = struct {
         return .{
             .summary = summary,
             .spawns = try spawns.toOwnedSlice(gpa),
+            .region = if (rg) |region| region.* else null,
             .warps = warps,
             .objects = try objects.toOwnedSlice(gpa),
             .entry_x = entry_x,
@@ -915,6 +919,64 @@ pub const World = struct {
         };
     }
 };
+
+/// Resolve an already-decoded MonPlace index. The region is the exact
+/// roster used for density spawns, copied before its allocation is freed.
+/// Marker rolls use a separate stream so adding a group cannot change
+/// treasure, combat or later room rolls.
+pub fn markerSpawn(world: *World, region: *realdrlg.monpop.Region, code: i32, x: i32, y: i32, index: usize) ?Spawn {
+    const tbl = &world.montbl;
+    const lm = tbl.levelMon(region.level_id) orelse return null;
+    const higher = @backingInt(world.difficulty) != 0;
+    var seed = deriveRoomSeed(world.seed, x, y, index);
+    const elite = code == 2 or code == 3;
+    const group = elite or (code >= 33 and code <= 36) or code == 24 or code == 26;
+    const cls = switch (code) {
+        2, 3, 33...36 => blk: {
+            if (code >= 33 and @as(u32, @bitCast(seed.nSeedLow)) % 100 >= @as(u32, @intCast(25 * (code - 32)))) return null;
+            if ((!elite or higher) and region.n_total_rarity <= 0) return null;
+            break :blk realdrlg.monpop.rollRandomMonsterType(region, tbl, lm, &seed, 20, @intFromBool(elite), higher);
+        },
+        5 => if (region.level_id == 17) realdrlg.monpop.resolveSpawnMonsterCode(code, 0) else return null,
+        17, 18, 22, 23 => realdrlg.monpop.resolveSpawnMonsterCode(code, 0),
+        19, 20, 21, 24...28 => blk: {
+            const base: i32 = switch (code) {
+                19, 20 => 68, // sand maggot
+                21 => 334, // sucker nest
+                24, 25 => 492, // imp
+                26, 27 => 453, // enslaved
+                else => 506, // blood lord
+            };
+            const pool = if (higher) lm.nmon else lm.mon;
+            for (pool) |id| {
+                const row = tbl.stat(id) orelse continue;
+                if (row.base_id != base) continue;
+                if (code != 20) break :blk id;
+                // The expansion's sixth egg is outside the original sequence.
+                break :blk switch (id) {
+                    68...72 => 190 + id - 68,
+                    679 => 681,
+                    else => 190,
+                };
+            }
+            break :blk if (code == 20) @as(i32, 190) else base;
+        },
+        // No-op markers, NPCs, scenery corpses and scripted encounters
+        // must never turn into arbitrary live enemies.
+        else => return null,
+    };
+    const stats = tbl.stat(cls) orelse return null;
+    if (stats.is_boss and code != 5) return null;
+    return .{
+        .class_id = cls,
+        .x = x,
+        .y = y,
+        .count = if (group) @max(1, stats.min_grp) else 1,
+        .preset = !group,
+        .unique = elite or code == 5,
+        .pack = if (code == 2) .unique else if (code == 3) .champion else .random,
+    };
+}
 
 /// Deterministic per-room seed for outdoor monster population. Not the engine's live
 /// room sSeed (not exposed by the act result) — a stable hash of game seed + room world
