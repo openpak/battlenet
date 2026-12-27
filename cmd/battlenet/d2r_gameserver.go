@@ -128,6 +128,12 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	}
 	// Capacity was claimed atomically with the reservation.
 	defer leaveGame(join.gameID, join.subject)
+	// Per-packet idle deadlines can be extended by unrelated traffic.
+	// Bound both directions until the load has completed on both sides.
+	join.load.timeout = time.AfterFunc(time.Until(join.load.deadline), func() {
+		_ = conn.Close()
+	})
+	defer join.load.timeout.Stop()
 	defer join.load.abort()
 	// No player writer exists yet. Echo the validated tick before waiting
 	// for world setup, without advancing the load barrier.
@@ -467,7 +473,8 @@ var (
 // Protected by pendingMu. The original dial window bounds a failed load.
 type joinLoad struct {
 	burst           atomic.Pointer[byte] // exact queued buffer, shared with the writer
-	until           time.Time
+	until, deadline time.Time
+	timeout         *time.Timer
 	written, active bool
 }
 
@@ -488,6 +495,9 @@ func (l *joinLoad) progress(written bool) {
 		l.active = true
 	}
 	if l.written && l.active {
+		if l.timeout != nil {
+			l.timeout.Stop()
+		}
 		loadingJoin = nil
 		joinResume = time.Time{}
 		if len(pendingJoins) > 0 {
@@ -793,10 +803,10 @@ func claimPendingJoin(accepted time.Time, name string) pendingJoin {
 	if !time.Now().Before(j.at.Add(pendingJoinTTL)) || !canSeatReservation(j, true) {
 		return pendingJoin{}
 	}
-	j.load = &joinLoad{until: j.at.Add(pendingJoinTTL)}
+	j.load = &joinLoad{until: j.at.Add(pendingJoinTTL), deadline: time.Now().Add(pendingJoinTTL)}
 	loadingJoin = j.load
 	// A dial just before expiry still needs a full loading interval.
-	joinResume = time.Now().Add(pendingJoinTTL)
+	joinResume = j.load.deadline
 	return j
 }
 

@@ -2840,8 +2840,13 @@ The unsolicited pong, optional logon, opening heartbeat and a partial
 write cannot release the queue. A duplicate accepted before the next
 response cannot claim that seat even if its heartbeat arrives later.
 
-The loading hold lasts at most 30 seconds from the claim. An interrupted
-load or failed seat recheck preserves the unused portion of the original
+The loading hold lasts at most 30 seconds from the claim. If either side
+is still incomplete then, the server closes that connection so normal
+disconnect cleanup can save and release the character and seat. Partial
+packets and unrelated activity cannot reset this deadline. Once both
+conditions are met, only the normal gameplay idle timeout applies.
+
+An interrupted load or failed seat recheck preserves the unused portion of the original
 30-second dial window. A queued RPC still waits at most eight seconds.
 Late callbacks from a previous connection cannot release another load.
 

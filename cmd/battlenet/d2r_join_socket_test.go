@@ -444,3 +444,68 @@ func TestDuplicateDialDuringLoad(t *testing.T) {
 	client.Close()
 	<-drained
 }
+
+func TestJoinLoadDeadline(t *testing.T) {
+	for _, mode := range []string{"partial-heartbeat", "blocked-write", "complete"} {
+		t.Run(mode, func(t *testing.T) {
+			testGameEnv(t)
+			seedJoinRoster(t, "100")
+			synctest.Test(t, func(t *testing.T) {
+				defer resetGameRegistry()
+				rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "load", MaxPlayers: 2})
+				a := newGatewaySession("proxy")
+				a.subject = "100"
+				if !reserveGameJoin(a, 1, rec) {
+					t.Fatal("host")
+				}
+				time.Sleep(pendingJoinTTL - time.Second)
+				server, client := net.Pipe()
+				done := make(chan struct{})
+				go func() { defer close(done); serveGame(server) }()
+				defer func() { client.Close(); <-done }()
+				readN(t, client, 35)
+				ping := append([]byte{0x6d}, make([]byte, 12)...)
+				if _, err := client.Write(ping); err != nil {
+					t.Fatal(err)
+				}
+				readN(t, client, 33)
+				if mode != "blocked-write" {
+					go io.Copy(io.Discard, client)
+				}
+				synctest.Wait()
+				time.Sleep(pendingJoinTTL - time.Second)
+				if mode == "partial-heartbeat" {
+					ping = ping[:5]
+				}
+				if _, err := client.Write(ping); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				key := characterKey{"100", 1}
+				if _, busy := playingCharacters.Load(key); !busy {
+					t.Fatal("lost seat before load deadline")
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				select {
+				case <-done:
+					if mode == "complete" {
+						t.Fatal("closed healthy connection")
+					}
+				default:
+					if mode != "complete" {
+						t.Fatal("incomplete load still connected")
+					}
+					return
+				}
+				if _, busy := playingCharacters.Load(key); busy {
+					t.Fatal("character still busy")
+				}
+				retry := mustCreateGame(t, "proxy", gameCreateRequest{Key: "retry", MaxPlayers: 2})
+				if !reserveGameJoin(a, 1, retry) {
+					t.Fatal("retry refused")
+				}
+			})
+		})
+	}
+}
