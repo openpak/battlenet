@@ -1980,7 +1980,9 @@ pub const GameInstance = struct {
                 c.known.put(self.gpa, guid, .{ clampU16(u.x), clampU16(u.y) }) catch {};
             }
             self.diffStates(c, ls, pw, u);
-            if (known and ls.moved.contains(guid)) {
+            // Commands can displace a monster before dispatchAllTimers clears
+            // moved. Compare the last coordinates each viewer actually saw.
+            if (known and (u.unit_type == .monster or ls.moved.contains(guid))) {
                 if (u.unit_type == .monster) {
                     const last = c.known.getPtr(guid).?;
                     const x = clampU16(u.x);
@@ -2323,13 +2325,14 @@ pub const GameInstance = struct {
                 // A controller ground cast must resolve to a reachable enemy before
                 // spending mana. Rank candidates by distance to the aim point.
                 self.ensureSkillTables() catch return n;
-                if (self.strikeReach(c, skill_id)) |reach| {
+                const aim_reach = if (skill_id == 253) hammer_reach else self.strikeReach(c, skill_id);
+                if (aim_reach) |reach| {
                     const caster = ls.units.getPtr(c.player_guid) orelse return n;
                     var best: i64 = std.math.maxInt(i64);
                     var uit = ls.units.iterator();
                     while (uit.next()) |entry| {
                         const mu = entry.value_ptr;
-                        if (!canStrike(ls, caster, mu, reach)) continue;
+                        if (ls.npcs.contains(entry.key_ptr.*) or !canStrike(ls, caster, mu, reach)) continue;
                         const dx: i64 = mu.x - @as(i32, x);
                         const dy: i64 = mu.y - @as(i32, y);
                         const d = dx * dx + dy * dy;
@@ -4769,6 +4772,11 @@ pub const GameInstance = struct {
             }
             return;
         }
+        const hammer_target = if (skill_id == 253) blk: {
+            const enemy = ls.units.getPtr(target.guid) orelse return;
+            if (!caster.isAlive() or ls.npcs.contains(target.guid) or !canStrike(ls, caster, enemy, hammer_reach)) return;
+            break :blk enemy;
+        } else null;
         // Resolve the corpse before charging mana or starting the cooldown.
         const ward_corpse = if (skill_id == 150) blk: {
             if (target.guid != 0 and ls.corpses.contains(target.guid)) break :blk target.guid;
@@ -4820,6 +4828,7 @@ pub const GameInstance = struct {
                 if (charge != null and skill.kind() == .teleport) return;
             }
         }
+        if (hammer_target) |enemy| return self.psychicHammer(ls, caster, enemy, c.skillBook(&self.skills.?));
         if (throwing) |plan| return self.fireThrow(c, ls, caster, plan);
         if (self.utilitySkill(c, ls, skill_id, target)) return;
         if (c.learned != null) {
@@ -5887,17 +5896,66 @@ pub const GameInstance = struct {
         for (conversion_stats, target.conversion.?.adjustment) |stat, delta| target.stats.add(stat, delta);
     }
 
+    const hammer_reach: i32 = 40;
+
+    fn psychicHammer(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, victim: *sim.Unit, book: sim.skill.SkillBook) void {
+        const sk = &self.skills.?;
+        const rank = book.get(253);
+        const row = sk.rowById(253) orelse return;
+        const damage = physicalSkillDamage(sk, row);
+        const lo = damage.minAt(rank);
+        const hi = damage.maxAt(rank);
+        const roll = lo + @as(i32, @intCast(self.combat_seed.pick(@intCast(hi - lo + 1))));
+        const physical = sim.combat.applyDamageComponent(roll, .none, victim);
+        const magic = sim.skill.castDirectElemental(sk, book, 253, rank, victim, &self.combat_seed);
+        sim.combat.applyToLife(victim, physical.applied + magic.applied);
+        if (!victim.isAlive()) return;
+
+        const chance: i32 = if (self.isBoss(victim))
+            @intCast(sim.calc.diminishing(rank, sk.param(253, 5), sk.param(253, 6)))
+        else if (victim.quest_unique)
+            @intCast(sim.calc.diminishing(rank, sk.param(253, 3), sk.param(253, 4)))
+        else
+            sk.param(253, 1);
+        if (sim.combat.rollHit(&self.combat_seed, chance)) self.knockMonsterBack(ls, caster, victim);
+    }
+
+    // Forced movement cannot route around an obstacle or snap to a nearby goal.
+    fn knockMonsterBack(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *sim.Unit) void {
+        const dx = std.math.sign(victim.x - caster.x);
+        const dy = std.math.sign(victim.y - caster.y);
+        if (dx == 0 and dy == 0) return;
+        const x = victim.x + dx;
+        const y = victim.y + dy;
+        const guid = victim.unit_id;
+        defer ls.settle(guid, victim);
+        if (ls.level) |lv| {
+            if (lv.units.get(guid) != null) lv.units.lift(guid);
+            const mask = victim.collision.path_mask;
+            if (!ls.passable(x, y, mask)) return;
+            if (dx != 0 and dy != 0 and (!ls.passable(x, victim.y, mask) or !ls.passable(victim.x, y, mask))) return;
+        }
+        victim.x = x;
+        victim.y = y;
+        ls.moved.put(self.gpa, guid, {}) catch {};
+    }
+
+    fn physicalSkillDamage(sk: *const sim.Skills, row: usize) sim.spell.ElementalDamage {
+        var damage = sim.spell.ElementalDamage{ .hit_shift = sk.table.getInt(i32, row, "HitShift") orelse 8, .e_min = sk.table.getInt(i32, row, "MinDam") orelse 0, .e_max = sk.table.getInt(i32, row, "MaxDam") orelse 0 };
+        inline for (0..5) |i| {
+            damage.e_min_lev[i] = sk.table.getInt(i32, row, std.fmt.comptimePrint("MinLevDam{d}", .{i + 1})) orelse 0;
+            damage.e_max_lev[i] = sk.table.getInt(i32, row, std.fmt.comptimePrint("MaxLevDam{d}", .{i + 1})) orelse 0;
+        }
+        return damage;
+    }
+
     fn mindBlast(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, x: i32, y: i32, rank: i32) void {
         const sk = &self.skills.?;
         const row = sk.rowById(273) orelse return;
         const radius: i64 = sk.param(273, 7);
         const chance: i32 = @intCast(sim.calc.diminishing(rank, sk.param(273, 5), sk.param(273, 6)));
         const stun: u64 = @intCast(@min(250, sk.param(273, 1) + (rank - 1) * sk.param(273, 2)));
-        var damage = sim.spell.ElementalDamage{ .hit_shift = sk.table.getInt(i32, row, "HitShift") orelse 8, .e_min = sk.table.getInt(i32, row, "MinDam") orelse 0, .e_max = sk.table.getInt(i32, row, "MaxDam") orelse 0 };
-        inline for (0..5) |i| {
-            damage.e_min_lev[i] = sk.table.getInt(i32, row, std.fmt.comptimePrint("MinLevDam{d}", .{i + 1})) orelse 0;
-            damage.e_max_lev[i] = sk.table.getInt(i32, row, std.fmt.comptimePrint("MaxLevDam{d}", .{i + 1})) orelse 0;
-        }
+        const damage = physicalSkillDamage(sk, row);
         const lo = damage.minAt(rank);
         const hi = damage.maxAt(rank);
         var units = ls.units.valueIterator();
@@ -5916,9 +5974,7 @@ pub const GameInstance = struct {
             } else if (!u.quest_unique or self.combat_seed.pick(10) == 0) {
                 u.stunned_until = @max(u.stunned_until, self.tick_count + stun);
             }
-            const dx = std.math.sign(u.x - caster.x);
-            const dy = std.math.sign(u.y - caster.y);
-            if (dx != 0 or dy != 0) _ = self.advanceUnit(ls, u, u.unit_id, u.x + dx, u.y + dy, 1, false, 0);
+            self.knockMonsterBack(ls, caster, u);
         }
     }
 
@@ -13510,7 +13566,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         _ = ls.units.remove(9002);
         // Earlier movement skills may have moved the caster away from the original point.
         const current = ls.units.getPtr(c.player_guid).?;
-        const enemy = if (sd.doFunc() == .conversion) testMonster(9001, current.x + 1, current.y, 1_000_000) else testMonster(9001, mx, my, 1_000_000);
+        const enemy = if (sd.doFunc() == .conversion or id == 253) testMonster(9001, current.x + 1, current.y, 1_000_000) else testMonster(9001, mx, my, 1_000_000);
         try ls.units.put(gpa, 9001, enemy);
         var corpse = testMonster(9002, mx, my + 1, 1_000_000);
         corpse.class_id = 19; // a plain monster class so Revive can clone it
@@ -13522,6 +13578,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         var k: usize = 0;
         while (k < 40 and !handled) : (k += 1) {
             if (ls.units.getPtr(9001)) |t| t.setLife(1_000_000) else handled = true;
+            c.sequence = null; // A missed opening strike can still schedule a follow-up.
             const a0 = worldActivity(ls, c);
             gi.castSkill(c, ls, id, .{ .guid = 9001, .x = mx, .y = my });
             if (worldActivity(ls, c) != a0) handled = true;
@@ -13632,6 +13689,65 @@ test "hosted casting rotates projectiles past non-damaging skills" {
     try std.testing.expectEqual(5, ls.missiles.items.len);
     try std.testing.expect(ls.missiles.items[4].flight.?.spell_hostile.?);
     try std.testing.expectEqual(1, ls.units.getPtr(m.unit_id).?.x);
+}
+
+test "hosted casting separates Psychic Hammer damage, knockback and kill credit" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var lv = try bareLevel(gpa, 40, 40);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 14, 10, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 14, 11, 500));
+    const caster = ls.units.getPtr(1).?;
+    const victim = ls.units.getPtr(2).?;
+    caster.set(.mana, 500);
+    c.learned.?.set(253, 1);
+    for ([_]i32{ 0, 100, 0, 100 }, [_]i32{ 100, 0, 0, 100 }, [_]i32{ 1, 1, 2, 0 }) |phys, magic, components| {
+        victim.* = testMonster(2, 14, 10, 500);
+        victim.last_attacker = 9;
+        victim.set(.damageresist, phys);
+        victim.set(.magicresist, magic);
+        gi.castSkill(&c, &ls, 253, .{ .guid = 2 });
+        const loss = 500 - victim.life();
+        try std.testing.expect(loss >= components and loss <= 3 * components);
+        try std.testing.expectEqual(if (components > 0) @as(u32, 1) else 9, victim.last_attacker);
+        try std.testing.expectEqual(15, victim.x);
+        try std.testing.expectEqual(10, victim.y);
+        try std.testing.expectEqual(500, ls.units.get(3).?.life());
+    }
+    const mana = caster.get(.mana);
+    victim.* = testMonster(2, 100, 10, 1);
+    gi.castSkill(&c, &ls, 253, .{ .guid = 2 });
+    try std.testing.expectEqual(mana, caster.get(.mana));
+    try std.testing.expect(victim.isAlive());
+    victim.x = 14;
+    lv.cells[10 * 40 + 12] = pf.Colbit.wall;
+    gi.castSkill(&c, &ls, 253, .{ .guid = 2 });
+    try std.testing.expectEqual(mana, caster.get(.mana));
+    try std.testing.expect(victim.isAlive());
+    lv.cells[10 * 40 + 12] = 0;
+    lv.cells[10 * 40 + 15] = pf.Colbit.wall;
+    victim.setLife(500);
+    gi.castSkill(&c, &ls, 253, .{ .guid = 2 });
+    try std.testing.expect(victim.life() < 500);
+    try std.testing.expectEqual(14, victim.x);
+    try std.testing.expectEqual(10, victim.y);
+    lv.cells[10 * 40 + 15] = 0;
+    victim.setLife(1);
+    victim.last_attacker = 9;
+    gi.castSkill(&c, &ls, 253, .{ .guid = 2 });
+    try std.testing.expect(!victim.isAlive());
+    try std.testing.expectEqual(1, victim.last_attacker);
+    try std.testing.expectEqual(14, victim.x);
 }
 
 test "hosted casting preserves fractional Poison Dagger damage" {
@@ -16884,7 +17000,8 @@ test "crowded visibility sends each monster walk exactly once in whole packets" 
     for (0..total) |i| {
         const id: u32 = @intCast(i + 2);
         try ls.units.put(gpa, id, testMonster(id, 11, 10, 100));
-        try ls.moved.put(gpa, id, {});
+        // Commands before timer dispatch can lose the movement flag.
+        if (i % 2 == 0) try ls.moved.put(gpa, id, {});
         try c.known.put(gpa, id, .{ 10, 10 });
     }
     const Sink = struct {

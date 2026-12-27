@@ -2020,6 +2020,28 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Psychic Hammer and monster movement in v0.18.77
+
+Skill 253 accepts entity and location casts. The controller path uses
+the existing 14-subtile aim search and 40-subtile ranged reach. Reject
+town, NPCs, non-hostile targets, dead casters and obstructed casts before
+spending mana or charges. Roll physical MinDam/MaxDam and magic EMin/EMax
+separately with their level increments and HitShift, then apply their own
+resistances. The caster receives credit when the target loses life.
+
+Use Skills.txt par1 for ordinary monsters, dm34 for quest uniques and
+dm56 for bosses. The host models a successful push as one subtile away
+from the caster. Mind Blast shares the collision check. Neither effect
+routes around a blocked destination. The exact retail displacement and
+animation timing have not been verified.
+
+Monster visibility compares the current position with each viewer's last
+sent position. Timer dispatch clears the movement set after command
+processing, which previously suppressed some pushes. TestPsychicHammer
+checks the 0x67 displacement and 0xAB health update after both Switch
+0x0C and 0x0D casts. The simulation tests isolate immunity, obstruction,
+mana and lethal damage. No save or configuration changes are required.
+
 ### Scroll and tome labels in v0.18.76
 
 The normal-quality item body includes a five-bit Books.txt row after

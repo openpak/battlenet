@@ -1382,6 +1382,57 @@ func TestMonsterControl(t *testing.T) {
 	}
 }
 
+func TestPsychicHammer(t *testing.T) {
+	for _, aim := range []string{"unit", "ground"} {
+		t.Run(aim, func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Hammer", Class: 6, Level: 20, HP: 500, MaxHP: 500, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{253: 1}}, 1)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != 63 {
+					continue
+				}
+				target = binary.LittleEndian.Uint32(b[1:])
+				x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+				break
+			}
+			if target == 0 {
+				t.Fatal("missing enemy")
+			}
+			engineClientPos(555, 1, x-1, y)
+			engineClientCmd(555, 1, []byte{0x3c, 253, 0, 0, 0, 255, 255, 255, 255})
+			cmd := goldRequest(0x0d, 1, target)
+			if aim == "ground" {
+				cmd = goldRequest(0x0c, uint32(x)|uint32(y)<<16, 0)
+			}
+			engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
+			var moved, hurt int
+			for tick := 0; tick < 3; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0x67:
+						if binary.LittleEndian.Uint32(b[1:]) != target {
+							continue
+						}
+						if binary.LittleEndian.Uint16(b[6:]) == x+1 && binary.LittleEndian.Uint16(b[8:]) == y && binary.LittleEndian.Uint16(b[10:]) == x && binary.LittleEndian.Uint16(b[12:]) == y {
+							moved++
+						}
+					case 0xab:
+						if b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == target && b[6] < 128 {
+							hurt++
+						}
+					}
+				}
+			}
+			if moved != 1 || hurt == 0 {
+				t.Fatalf("target %d at (%d,%d), moves %d hits %d", target, x, y, moved, hurt)
+			}
+		})
+	}
+}
+
 func TestSpellArrival(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
