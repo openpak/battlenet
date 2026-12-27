@@ -228,3 +228,154 @@ func TestMultiplayerDropVisibility(t *testing.T) {
 		t.Fatalf("saved copies %d, want 1", copies)
 	}
 }
+
+func TestBeltGroundPickup(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, base string
+		waist            bool
+		container, x, y  uint8
+	}{
+		{"empty", "hp1", "", false, 2, 0, 0},
+		{"next", "mp2", "hp1", false, 2, 1, 0},
+		{"upgrade", "hp4", "hp1", true, 2, 4, 0},
+		{"rejuvenation", "rvl", "rvs", true, 2, 4, 0},
+		{"matching-scroll", "tsc", "tsc", true, 2, 4, 0},
+		{"other-scroll", "isc", "tsc", true, 0, 9, 3},
+		{"loose-scroll", "isc", "", false, 0, 9, 3},
+		{"antidote", "yps", "", false, 0, 0, 0},
+		{"full-belt", "hp2", "hp1", false, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := startProgressMode(t, d2rCharacter{Name: "Gather", StarterReceived: true, Level: 60, Strength: 85}, 0x01403123, 0, 0)
+			gear := []d2rSavedItem{{Code: tc.code, Quantity: 1, Quality: 2, ItemLevel: 1}}
+			if tc.waist {
+				gear = append(gear, d2rSavedItem{Code: "hbl", Container: 1, BodyLoc: 8, Quality: 2})
+			}
+			if tc.base != "" {
+				n := 1
+				if tc.name == "full-belt" {
+					n = 4
+				}
+				for i := 0; i < n; i++ {
+					gear = append(gear, d2rSavedItem{Code: tc.base, Container: 2, X: uint8(i), Quality: 2, Quantity: 1})
+				}
+			}
+			if !engineLoadState(555, 1, gear, nil) {
+				t.Fatal("load")
+			}
+			var id uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					id = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if id == 0 {
+				t.Fatal("missing source")
+			}
+			engineClientCmd(555, 1, selectItemDrop(id))
+			collectGamePackets(t)
+			for range 2 {
+				engineClientCmd(555, 1, goldRequest(0x16, 4, id, 0))
+			}
+			sounds, puts := 0, 0
+			removed := false
+			for _, b := range collectGamePackets(t) {
+				switch b[0] {
+				case 0x2c:
+					if b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == j.PlayerGUID && binary.LittleEndian.Uint16(b[6:]) == 1 {
+						sounds++
+					}
+				case 0x0a:
+					if b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == id {
+						removed = true
+					}
+				case 0x9d:
+					if b[1] == 14 && binary.LittleEndian.Uint32(b[4:]) == id {
+						out := translateS2C114dToUPD(b, j.PlayerGUID, false)
+						if !removed || len(out) < 18 || out[0] != 0x9c || out[1] != 13 || readBitsLE(out[8:], 42, 3) != 2 {
+							t.Fatal("ground removal and belt order")
+						}
+						puts++
+					}
+				}
+			}
+			if sounds != 1 || puts > 1 || (puts == 1) != (tc.container == 2) {
+				t.Errorf("sounds=%d belt puts=%d", sounds, puts)
+			}
+			got, _, ok := engineQueryState(555, 1)
+			if !ok || len(got) != len(gear) {
+				t.Fatal("item count", len(got))
+			}
+			for _, it := range got {
+				if it.Code == tc.code && it.Container == tc.container && it.X == tc.x && it.Y == tc.y {
+					return
+				}
+			}
+			t.Errorf("wrong destination for %s", tc.code)
+		})
+	}
+}
+
+// A full backpack must allow a belt pickup but leave ordinary loot on
+// the ground. Only a successful picker hears the event, even on retry.
+func TestBeltGroundPickupFullBag(t *testing.T) {
+	host := startProgressMode(t, d2rCharacter{Name: "Giver", StarterReceived: true}, 0x01403123, 0, 0)
+	peer, ok := engineAddClient(555, 2, d2rCharacter{Name: "Picker", StarterReceived: true})
+	if !ok {
+		t.Fatal("join picker")
+	}
+	engineClientPos(555, 2, host.X, host.Y)
+	var bag []d2rSavedItem
+	for i := range 40 {
+		bag = append(bag, d2rSavedItem{Code: "isc", Quality: 2, Quantity: 1, X: uint8(i % 10), Y: uint8(i / 10)})
+	}
+	if !engineLoadState(555, 2, bag, nil) {
+		t.Fatal("load full backpack")
+	}
+	collectGamePackets(t)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gcg", Quality: 2, Quantity: 1}, {Code: "hp1", Quality: 2, X: 1, Quantity: 1}}, nil) {
+		t.Fatal("load drops")
+	}
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatal("source count", len(ids))
+	}
+	for i, id := range ids {
+		engineClientCmd(555, 1, selectItemDrop(id))
+		collectGamePackets(t)
+		for range 2 {
+			engineClientCmd(555, 2, goldRequest(0x16, 4, id, 0))
+		}
+		packets, _, _ := engineTickAll(555)
+		sounds := 0
+		for _, pkt := range packets {
+			for b := pkt.Raw114d; len(b) > 0; {
+				n := s2cPacketLen114d(b)
+				if n <= 0 || n > len(b) {
+					t.Fatal("invalid packet")
+				}
+				if b[0] == 0x2c && b[1] == 0 {
+					if pkt.ConnID != 2 || binary.LittleEndian.Uint32(b[2:]) != peer.PlayerGUID || binary.LittleEndian.Uint16(b[6:]) != 1 {
+						t.Fatal("wrong pickup recipient")
+					}
+					sounds++
+				}
+				b = b[n:]
+			}
+		}
+		got, _, ok := engineQueryState(555, 2)
+		if !ok || len(got) != 40+i || sounds != i {
+			t.Fatalf("drop %d items %d sounds %d", i, len(got), sounds)
+		}
+	}
+	engineClientCmd(555, 1, goldRequest(0x16, 4, ids[0], 0))
+	got, _, ok := engineQueryState(555, 1)
+	if !ok || len(got) != 1 || got[0].Code != "gcg" {
+		t.Fatal("rejected gem lost")
+	}
+}

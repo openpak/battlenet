@@ -501,15 +501,15 @@ func TestStartingItems(t *testing.T) {
 			if !ok || len(got) != len(hero.Items) {
 				t.Fatalf("saved %d items, created %d", len(got), len(hero.Items))
 			}
-			want := map[[3]uint8]string{{1, 4, 0}: weapon, {0, 0, 0}: "tsc", {0, 0, 1}: "isc"}
+			want := map[[4]uint8]string{{1, 4, 0, 0}: weapon, {0, 0, 9, 3}: "tsc", {0, 0, 9, 2}: "isc"}
 			if class != 1 && class != 2 {
-				want[[3]uint8{1, 5, 0}] = "buc"
+				want[[4]uint8{1, 5, 0, 0}] = "buc"
 			}
 			for i := range uint8(4) {
-				want[[3]uint8{2, 0, i}] = "hp1"
+				want[[4]uint8{2, 0, i, 0}] = "hp1"
 			}
 			for _, it := range got {
-				key := [3]uint8{it.Container, it.BodyLoc, it.X}
+				key := [4]uint8{it.Container, it.BodyLoc, it.X, it.Y}
 				if want[key] != it.Code || (it.Code == "jav" && it.Quantity != 60) {
 					t.Errorf("unexpected %s at %v qty %d", it.Code, key, it.Quantity)
 				}

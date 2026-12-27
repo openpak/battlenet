@@ -170,21 +170,21 @@ func classStartingItems(class uint64) []d2rSavedItem {
 		return nil
 	}
 	items := make([]d2rSavedItem, 0, 8)
-	add := func(code string, container, loc, x uint8) {
-		items = append(items, d2rSavedItem{Code: code, Container: container, BodyLoc: loc, X: x, Quantity: 1, Quality: 2, ItemLevel: 1})
+	add := func(code string, container, loc, x, y uint8) {
+		items = append(items, d2rSavedItem{Code: code, Container: container, BodyLoc: loc, X: x, Y: y, Quantity: 1, Quality: 2, ItemLevel: 1})
 	}
-	add(weapons[class], 1, 4, 0)
+	add(weapons[class], 1, 4, 0, 0)
 	if class == 0 {
 		items[0].Quantity = 60
 	} // Weapons.txt spawnstack
 	if class != 1 && class != 2 {
-		add("buc", 1, 5, 0)
+		add("buc", 1, 5, 0, 0)
 	}
 	for x := range uint8(4) {
-		add("hp1", 2, 0, x)
+		add("hp1", 2, 0, x, 0)
 	}
-	add("tsc", 0, 0, 0)
-	add("isc", 0, 0, 1)
+	add("tsc", 0, 0, 9, 3)
+	add("isc", 0, 0, 9, 2)
 	return items
 }
 

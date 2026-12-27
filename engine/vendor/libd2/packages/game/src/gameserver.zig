@@ -2796,6 +2796,52 @@ pub const GameInstance = struct {
         if (notify) c.pickup_completed = true;
     }
 
+    // The bottom item selects the column. Potion grades share a type,
+    // but different scrolls must never refill each other's columns.
+    fn pickupBeltSlot(self: *GameInstance, c: *Client, code: []const u8) ?u8 {
+        const tables = if (self.item_tables) |*t| t else return null;
+        const ref = tables.itemRef(code) orelse return null;
+        if (ref.table != .misc) return null;
+        const misc = tables.itemTable(.misc);
+        if (misc.int(ref.row, "belt") != 1) return null;
+        const kind = misc.str(ref.row, "type");
+        const capacity = self.beltCapacity(c);
+        var occupied: [16]bool = @splat(false);
+        var matching: [4]bool = @splat(false);
+        for (c.belt.items) |it| {
+            if (it.x >= capacity) continue;
+            occupied[it.x] = true;
+            if (it.x >= 4) continue;
+            const base = std.mem.sliceTo(&it.code, 0);
+            if (std.mem.eql(u8, base, code)) {
+                matching[it.x] = true;
+            } else if (bookForScroll(code) == null and kind.len != 0) {
+                const other = tables.itemRef(base) orelse continue;
+                matching[it.x] = other.table == .misc and std.mem.eql(u8, kind, misc.str(other.row, "type"));
+            }
+        }
+        for (4..capacity) |slot| {
+            if (!occupied[slot] and matching[slot % 4]) return @intCast(slot);
+        }
+        if (misc.int(ref.row, "autobelt") == 1) {
+            for (0..4) |slot| if (!occupied[slot]) return @intCast(slot);
+        }
+        return null;
+    }
+
+    fn looseScrollSlot(c: *const Client) ?[2]u8 {
+        var x = INV_W;
+        while (x > 0) {
+            x -= 1;
+            var y = INV_H;
+            while (y > 0) {
+                y -= 1;
+                if (!c.invCellOccupied(x, y)) return .{ x, y };
+            }
+        }
+        return null;
+    }
+
     fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32, notify: bool) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const idx = for (ls.ground_items.items, 0..) |*gi, i| {
@@ -2822,8 +2868,7 @@ pub const GameInstance = struct {
         if (gi.is_gold) {
             if (!self.shareGold(c, ls, player, @max(1, gi.quantity))) return;
         } else {
-            // Store it in the server-side inventory. Resolve the grid footprint from the item tables
-            // (default 1x1 when unknown); a FULL inventory rejects the pickup, leaving it on the ground.
+            // Try a tome and the belt before requiring backpack space.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
             if (duplicateCharm(c, &gi.drop)) return;
             if (self.refillBook(c, code_slice, null)) {
@@ -2831,7 +2876,29 @@ pub const GameInstance = struct {
                 return;
             }
             const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
-            const slot = c.invFindSlot(dims[0], dims[1]) orelse return; // no room -> item stays on the ground
+            if (dims[0] == 1 and dims[1] == 1) {
+                if (self.pickupBeltSlot(c, code_slice)) |belt_slot| {
+                    const incoming = StoredItem{
+                        .guid = gi.guid,
+                        .code = gi.code,
+                        .wear = gi.wear,
+                        .quantity = self.stackQuantity(code_slice, gi.quantity),
+                        .x = belt_slot,
+                        .y = 0,
+                        .w = 1,
+                        .h = 1,
+                        .drop = gi.drop,
+                        .item_seed = gi.drop.item_seed,
+                    };
+                    c.pending.ensureUnusedCapacity(self.gpa, 6 + 8 + 255) catch return;
+                    c.belt.append(self.gpa, incoming) catch return;
+                    // Retire the ground instance before reusing its GUID in the belt.
+                    self.finishPickup(c, ls, idx, notify);
+                    self.emitOwnedItemPage(c, 0x0e, &incoming, 2, belt_slot, 0, 0);
+                    return;
+                }
+            }
+            const slot = (if (bookForScroll(code_slice) != null) looseScrollSlot(c) else c.invFindSlot(dims[0], dims[1])) orelse return;
             c.inventory.append(self.gpa, .{
                 .guid = gi.guid,
                 .code = gi.code,
@@ -2883,7 +2950,8 @@ pub const GameInstance = struct {
     fn finishPickup(self: *GameInstance, picker: *Client, ls: *LevelState, idx: usize, notify: bool) void {
         // Gold overflow can replace a consumed pile with several others.
         if (notify) picker.pickup_completed = true;
-        const guid = ls.ground_items.swapRemove(idx).guid;
+        const picked = ls.ground_items.swapRemove(idx);
+        const guid = picked.guid;
         var buf: [16]u8 = undefined;
         const remove = (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = guid }).encode(&buf);
         for (self.clients.items) |peer| {
@@ -2895,6 +2963,12 @@ pub const GameInstance = struct {
             // Ordinary pickups already moved the picker's item with ItemAction.
             // Gold and scroll refills also need a removal for the picker.
             if (peer.known_items.remove(guid)) self.queueToClient(peer, remove);
+        }
+        if (!picked.is_gold) {
+            // Switch player event 1 selects item_pickup. Only the picker hears it.
+            var sound = [_]u8{ 0x2c, 0, 0, 0, 0, 0, 1, 0 };
+            std.mem.writeInt(u32, sound[2..6], picker.player_guid, .little);
+            self.queueToClient(picker, &sound);
         }
     }
 

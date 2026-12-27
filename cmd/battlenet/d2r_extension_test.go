@@ -743,6 +743,8 @@ func TestBeltQuickTransfer(t *testing.T) {
 	check("mp2", 2, 2, 0, 5)
 	checkDropPackets(t, ids[1])
 	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x43, 4, ids[1])))
+	check("hp1", 2, 0, 0, 6) // Empty hotkey after the previous column shifted to mana.
+	send(request(ids[1], 0, 0, 2, 0))
 	check("hp1", 0, 2, 0, 6)
 	send(request(ids[2], 2, 0, 0, 0))
 	check("mp2", 2, 2, 0, 6)

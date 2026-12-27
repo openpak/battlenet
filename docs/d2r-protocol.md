@@ -2051,6 +2051,32 @@ failed save, withheld drop, retry, duplicate rejection, return to town,
 same-game recovery and reload. The engine suite also checks level 98
 and 99, the gold percentage cap, shared storage and repeated deaths.
 
+### Picking up loose items in v0.18.91
+
+A direct pickup on the offline 1.0.35.0 client produced the same short
+audio cue for a minor healing potion and a scroll of identify. Online
+v0.18.90 was silent with the same sound settings. Send 0x2C only to the
+successful picker with player type 0, player GUID and event 1. Gold uses
+its own update. The event is a selector, not the Sounds.txt index.
+
+Switch 1.0.35.0 reads the selector at 0x2e8568 (020c4079). For a player,
+0x4bd9c8 (defbff97) calls 0x4bc940. At 0x4bcafc–0x4bcb14 the first
+entry of the table at 0x1da8238 (0202) jumps to 0x4bd320, retaining
+0xeb from 0x4bcb0c (751d8052). Sounds.txt names index 235 item_pickup.
+
+Apply [belt stacking](https://classic.battle.net/diablo2exp/basics/)
+before reserving backpack space. A matching tome gets first choice.
+Use Misc.txt belt and autobelt to distinguish eligible items and those
+that can start a column. Match potion types across grades and scrolls
+by code. Retire a visible ground GUID before reusing it for the belt
+(0x9C action 13 on Switch). For loose scrolls scan upwards from the
+bottom right. New class kits put the town portal scroll at (9,3) and
+the identify scroll at (9,2). Existing saved positions stay unchanged.
+
+TestBeltGroundPickup and TestBeltGroundPickupFullBag cover repeated
+commands, full bags, pickup rejection, recipients, event counts, belt
+framing and saved destinations. TestStartingItems checks all seven kits.
+
 ### Ground item effects in v0.18.90
 
 On Switch 1.0.35.0 the first 0x9C dispatch table byte at 0x1da332a
