@@ -379,13 +379,36 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 			return true
 		}
 	} else {
-		// A tab move updates both halves of a single inventory.
+		// Exclude ticks from the command and snapshot only. The owner
+		// cannot see the move until both halves commit together.
 		d2Engine.tickGate.RLock()
-		defer d2Engine.tickGate.RUnlock()
+		worldsMu.Lock()
+		p.tabSaving = true
+		worldsMu.Unlock()
 		engineClientCmd(game, id, raw)
 	}
 	snap, items, merc, ok := d2Engine.checkpoint(game, id, false)
-	if !ok || !p.saveInventory(snap, items, merc, 0, nil) {
+	if !drop {
+		d2Engine.tickGate.RUnlock()
+	}
+	saved := ok && p.saveInventory(snap, items, merc, 0, nil)
+	if !drop {
+		worldsMu.Lock()
+		if saved {
+			p.tabSaving = false
+			if p.ready {
+				for _, b := range p.pendingEngine {
+					p.send(b)
+				}
+				p.pendingEngine = nil
+			}
+		} else {
+			// The command loop will close this session and retry on leave.
+			p.pendingEngine = nil
+		}
+		worldsMu.Unlock()
+	}
+	if !saved {
 		if drop {
 			// Never retry a debit whose pile will not be published.
 			p.pending = nil

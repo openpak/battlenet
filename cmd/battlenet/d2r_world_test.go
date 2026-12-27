@@ -243,12 +243,12 @@ func TestRebuiltWorldRejectsLateEvents(t *testing.T) {
 	previous.leave()
 	current := connect("Current")
 	defer current.leave()
-	dispatchEngineEvent(engineEvent{GameID: 4422, ConnID: previous.connID, Kind: engEventActClear, Arg1: 1})
+	dispatchAndWait(engineEvent{GameID: 4422, ConnID: previous.connID, Kind: engEventActClear, Arg1: 1})
 	c, ok := findCharacter(current.subject, current.charID)
 	if !ok || c.Progression != 0 || c.Quests[12] != 0 || lookupWorldPlayer(4422, previous.connID) != nil {
 		t.Fatal("old session event reached a new player")
 	}
-	dispatchEngineEvent(engineEvent{GameID: 4422, ConnID: current.connID, Kind: engEventActClear, Arg1: 1})
+	dispatchAndWait(engineEvent{GameID: 4422, ConnID: current.connID, Kind: engEventActClear, Arg1: 1})
 	if c, ok := findCharacter(current.subject, current.charID); !ok || c.Progression != 1 || c.Quests[12] != 1 {
 		t.Fatal("current session event lost")
 	}
@@ -388,5 +388,172 @@ func TestFailedDropStopsQueuedCommands(t *testing.T) {
 	close(commands)
 	if p.runCommands(commands, true, "test") || len(commands) != 1 || len(p.out) != 0 {
 		t.Fatal("continued after failed drop")
+	}
+}
+
+// Tests that inspect durable state wait for the connection's worker.
+func dispatchAndWait(ev engineEvent) {
+	dispatchEngineEvent(ev)
+	if p := lookupWorldPlayer(ev.GameID, ev.ConnID); p != nil {
+		p.tickMu.Lock()
+		done := p.tickDone
+		p.tickMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+func TestSlowProgressKeepsWorldMoving(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	hero, _ := addCharacter("blocked", d2rCharacter{Name: "Slow"})
+	w := &gsWorld{gameID: 7722, players: map[uint32]*gsPlayer{}, byConn: map[uint32]*gsPlayer{}}
+	p := &gsPlayer{world: w, connID: 1, id: 1, charID: hero.ID, subject: "blocked", char: hero, out: make(chan []byte, 16)}
+	o := &gsPlayer{world: w, connID: 2, id: 2, out: make(chan []byte, 16)}
+	w.players[1], w.byConn[1], w.players[2], w.byConn[2] = p, p, o, o
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+
+	// Hold the same lock as a slow roster write. The next frame must
+	// still reach another player, including the kill experience delta.
+	charMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dispatchEngineEvent(engineEvent{GameID: w.gameID, ConnID: 1, Kind: engEventActClear, Arg1: 1})
+		dispatchEngineEvent(engineEvent{GameID: w.gameID, ConnID: 1, Kind: engEventActClear, Arg1: 2})
+		dispatchEngineEvent(engineEvent{GameID: w.gameID, ConnID: 2, Kind: engEventMonsterKill, Arg2: 777})
+	}()
+	select {
+	case <-done:
+		if len(o.out) != 1 {
+			t.Error("other player lost kill update")
+		}
+	case <-time.After(time.Second):
+		t.Error("roster write blocked frame dispatch")
+	}
+	charMu.Unlock()
+	<-done
+	p.leave()
+	if c, ok := findCharacter("blocked", hero.ID); !ok || c.Progression != 2 || c.Quests[12] != 1 {
+		t.Fatal("leave lost queued progression")
+	}
+}
+
+func TestSlowStashKeepsEngineTicking(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+	c, _ := addCharacter("owner", d2rCharacter{Name: "Bank", Field4: 2, StarterReceived: true, Gold: 100})
+	s := acquireStash("owner", c)
+	defer s.release()
+	j := startProgressMode(t, c, 0x01403123, 0, 0)
+	if s == nil || !engineLoadTabs(555, 1, nil, nil, s) {
+		t.Fatal("tabs")
+	}
+	p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, id: j.PlayerGUID, stash: s, ready: true, out: make(chan []byte, 32)}
+	p.world.byConn = map[uint32]*gsPlayer{1: p}
+	worldsMu.Lock()
+	old := worlds[555]
+	worlds[555] = p.world
+	worldsMu.Unlock()
+	defer func() {
+		worldsMu.Lock()
+		delete(worlds, 555)
+		if old != nil {
+			worlds[555] = old
+		}
+		worldsMu.Unlock()
+	}()
+	var x, y uint16
+	for _, raw := range collectGamePackets(t) {
+		if raw[0] == 0x51 && binary.LittleEndian.Uint16(raw[6:]) == 267 {
+			x = binary.LittleEndian.Uint16(raw[8:])
+			y = binary.LittleEndian.Uint16(raw[10:])
+		}
+	}
+	if x == 0 {
+		t.Fatal("stash")
+	}
+	engineClientPos(555, 1, x+1, y)
+	raw := translateC2SUPDTo114d(goldRequest(0x27, s.ids[0], 0, 100, ^uint32(9)))
+	charMu.Lock()
+	saved := make(chan bool, 1)
+	go func() { saved <- p.transferInventory(raw) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+		if ok && snap.Gold == 90 {
+			break
+		}
+		if time.Now().After(deadline) {
+			charMu.Unlock()
+			<-saved
+			t.Fatal("no deposit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ticked := make(chan struct{})
+	go func() {
+		defer close(ticked)
+		packets, _, _ := engineTickAll(0)
+		for _, msg := range packets {
+			dispatchEngineS2C(msg)
+		}
+	}()
+	select {
+	case <-ticked:
+		if len(p.out) != 0 {
+			t.Error("premature update")
+		}
+	case <-time.After(time.Second):
+		t.Error("stash write blocked engine tick")
+	}
+	charMu.Unlock()
+	ok := <-saved
+	<-ticked
+	var updates []byte
+	for len(p.out) > 0 {
+		updates = append(updates, (<-p.out)...)
+	}
+	want := binary.LittleEndian.AppendUint32([]byte{0x20, 15, 0, 0, 0}, s.ids[0])
+	want = binary.LittleEndian.AppendUint32(want, 10)
+	if !ok || bytes.Count(updates, want) != 1 {
+		t.Fatalf("expected one deferred balance update %x in %x", want, updates)
+	}
+	if savedChar, ok := findCharacter("owner", c.ID); !ok || savedChar.Gold != 90 || sharedTabs["owner"][s.mode].Gold[0] != 10 {
+		t.Fatal("deposit missing")
+	}
+}
+
+func TestBusyLifecycleDefersAutoReturn(t *testing.T) {
+	w := &gsWorld{gameID: 7723, engineBacked: true}
+	p := &gsPlayer{world: w, connID: 1, id: 1, dead: true, diedAt: time.Now().Add(-11 * time.Second)}
+	w.players = map[uint32]*gsPlayer{1: p}
+	w.byConn = w.players
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	lock := &gameLifecycle[w.gameID%64]
+	lock.Lock()
+	done := make(chan struct{})
+	go func() { advanceDeaths(time.Now()); close(done) }()
+	select {
+	case <-done:
+		if p.returning {
+			t.Error("early warp")
+		}
+	case <-time.After(time.Second):
+		t.Error("lifecycle blocked frame")
+	}
+	lock.Unlock()
+	<-done
+	advanceDeaths(time.Now())
+	if !p.returning {
+		t.Error("return was not retried")
 	}
 }

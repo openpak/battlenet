@@ -703,7 +703,7 @@ func TestPartyGold(t *testing.T) {
 			}
 			for _, ev := range events {
 				if ev.Kind == engEventPickup {
-					dispatchEngineEvent(ev)
+					dispatchAndWait(ev)
 				}
 			}
 			var overflow uint32

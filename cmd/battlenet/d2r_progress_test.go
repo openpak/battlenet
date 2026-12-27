@@ -1769,7 +1769,7 @@ func TestWalkPickupCheckpoint(t *testing.T) {
 		for _, ev := range events {
 			if ev.Kind == engEventPickup {
 				completions++
-				dispatchEngineEvent(ev)
+				dispatchAndWait(ev)
 			}
 		}
 		if i == 3 {
@@ -1787,7 +1787,7 @@ func TestWalkPickupCheckpoint(t *testing.T) {
 	// An event held by the ticker must never overwrite a later disconnect.
 	p.retired = true
 	engineClientCmd(555, 1, selectItemDrop(id))
-	dispatchEngineEvent(engineEvent{Kind: engEventPickup, GameID: 555, ConnID: 1})
+	dispatchAndWait(engineEvent{Kind: engEventPickup, GameID: 555, ConnID: 1})
 	if saved, _ := findCharacter("walker", hero.ID); len(saved.Items) != 1 {
 		t.Fatal("stale pickup overwrote save")
 	}

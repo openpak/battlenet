@@ -907,6 +907,36 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Storage waits and multiplayer frames in v0.18.105
+
+The 25 Hz dispatcher previously waited for character saves. A slow
+checkpoint for one player could delay monster movement, combat and
+item updates in every hosted game. Pickup, death, level, quest, act,
+waypoint and Hardcore saves now run in order on a worker for the
+affected connection. Repeated adjacent pickup or identical death
+requests can share one pending checkpoint. Kill XP still goes directly
+to the player. The existing per-character save lock orders engine
+reads and durable writes with commands. Death gold remains private
+until the debit succeeds.
+
+Disconnect stops accepting tick work and drains accepted events before
+the final snapshot. The character and shared tabs remain reserved until
+the write completes or the retry journal takes ownership. Automatic
+town returns retry a busy game on the next frame.
+
+Restore shared tabs before taking the join gate. A tab transfer still
+excludes ticks between the command and its snapshot. During storage,
+queue the owner's engine updates in order and release them only on
+success. A failed transfer closes the session and leaves the final save
+to disconnect. At 512 buffered packets a further packet closes a slow
+connection. A slow store can still delay the affected player and other
+storage operations. No wire or database changes are required.
+
+TestSlowProgressKeepsWorldMoving holds the roster lock while another
+player earns experience. TestSlowStashKeepsEngineTicking checks a real
+deposit and the single balance update after commit. These tests reproduce
+server stalls without identifying the cause of any particular disconnect.
+
 ### Basic monster damage and chill timing in v0.18.104
 
 The host reads MonStats Crit and coldeffect for each class. After
@@ -2537,8 +2567,7 @@ The 0x5C sender writes the source field at +5 (0x3b9e2c `f45200b8`),
 page at +9 and packed position at +13 (0x3b9e30 `e89200b8 f5d200b8`).
 Check the source owner when supplied and the original cell on page 4.
 A short 0x17 release requires a matching cursor reservation. Checkpoint
-drops with the character and attached tabs before releasing the tick
-gate. TestSharedStashEngine checks distance, stale cells, wrong owners,
+drops with the character and attached tabs before publishing the pile. TestSharedStashEngine checks distance, stale cells, wrong owners,
 duplicate releases, ground visibility and pickup.
 
 A separate v0.18.80 Harbor test picked up five gold from a Blood Moor

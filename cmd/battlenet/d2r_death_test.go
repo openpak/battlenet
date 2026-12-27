@@ -102,7 +102,7 @@ func TestDeathCosts(t *testing.T) {
 			if tc.drop > 0 {
 				path := charStorePath()
 				t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
-				dispatchEngineEvent(change)
+				dispatchAndWait(change)
 				if saved, _ := findCharacter("owner", hero.ID); saved.Gold != tc.carried {
 					t.Fatal("rejected debit visible")
 				}
@@ -132,7 +132,7 @@ func TestDeathCosts(t *testing.T) {
 				}
 				t.Setenv("BATTLENET_CHARACTER_STORE", path)
 			}
-			dispatchEngineEvent(change)
+			dispatchAndWait(change)
 			if len(p.out) == 0 || !bytes.Equal(<-p.out, buildStatU32(statExperience, tc.after)) {
 				t.Fatal("XP update missing")
 			}
@@ -177,7 +177,7 @@ func TestDeathCosts(t *testing.T) {
 				_, _, events := engineTickAll(555)
 				for _, ev := range events {
 					if ev.Kind == engEventDeathChange {
-						dispatchEngineEvent(ev)
+						dispatchAndWait(ev)
 					}
 				}
 			}

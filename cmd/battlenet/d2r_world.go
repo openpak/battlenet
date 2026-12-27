@@ -48,7 +48,21 @@ type characterKey struct {
 // the second connection targets a different game.
 var playingCharacters sync.Map
 
+// Tick work belongs to one connection. Never hold the queue lock during
+// engine IPC or storage. The final checkpoint drains accepted work first.
+type tickSave struct {
+	event          engineEvent
+	waypoints      [12]byte
+	unlock, fallen bool
+}
+
 type gsPlayer struct {
+	tickMu     sync.Mutex
+	tickQueue  []tickSave
+	tickDone   chan struct{}
+	tickClosed bool
+	tabSaving  bool // guarded by worldsMu, defer only this owner's engine deltas
+
 	stash *stashLease
 	// Keep an engine read and its durable write in the same order, even
 	// when the tick and socket readers both save this character.
@@ -158,8 +172,16 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 		c.Name = "Player"
 	}
 
+	// Reading a leased stash can wait on storage. Do it before either
+	// the lifecycle lock or tick gate. The reservation protects the copy.
+	var items []d2rSavedItem
 	if join.gameID != 0 && engineAvailable() {
 		stash = acquireStash(join.subject, c)
+		var valid bool
+		items, valid = stash.restore(c)
+		if !valid {
+			return nil, nil, false
+		}
 	}
 	lock := &gameLifecycle[join.gameID%64]
 	lock.Lock()
@@ -226,8 +248,7 @@ func joinWorld(join pendingJoin, conn net.Conn) (*gsPlayer, *engineJoinResult, b
 			d2Engine.tickGate.RLock()
 			defer d2Engine.tickGate.RUnlock()
 			res, ok := engineAddClient(w.gameID, connID, c)
-			items, valid := stash.restore(c)
-			if !ok || !valid || !engineLoadTabs(w.gameID, connID, items, c.Merc, stash) {
+			if !ok || !engineLoadTabs(w.gameID, connID, items, c.Merc, stash) {
 				if ok {
 					engineRemoveClient(w.gameID, connID)
 				}
@@ -393,6 +414,13 @@ func (p *gsPlayer) checkpointEvent(death *engineEvent) {
 // other players to drop its unit (0A) and roster entry (5C), and tears down
 // empty engine worlds.
 func (p *gsPlayer) leave() {
+	p.tickMu.Lock()
+	p.tickClosed = true
+	done := p.tickDone
+	p.tickMu.Unlock()
+	if done != nil {
+		<-done
+	}
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.retired {
@@ -415,7 +443,6 @@ func (p *gsPlayer) leave() {
 	}
 	lock := &gameLifecycle[p.world.gameID%64]
 	lock.Lock()
-	defer lock.Unlock()
 	worldsMu.Lock()
 	engineBacked := p.world.engineBacked
 	gameID := p.world.gameID
@@ -441,13 +468,18 @@ func (p *gsPlayer) leave() {
 	worldsMu.Unlock()
 
 	if engineBacked {
-		if snap, items, merc, ok := d2Engine.checkpoint(gameID, connID, true); ok {
-			p.saveInventory(snap, items, merc, 0, nil)
-		}
+		snap, items, merc, ok := d2Engine.checkpoint(gameID, connID, true)
 		if empty {
 			engineDestroyGame(gameID)
 		}
+		// The engine seat is gone. Keep character and stash reservations
+		// through persistence, without delaying unrelated game lifecycles.
+		lock.Unlock()
+		if ok {
+			p.saveInventory(snap, items, merc, 0, nil)
+		}
 	} else {
+		lock.Unlock()
 		// Persist any stat/gold/quest changes made in fallback mode.
 		snap := &charSnapshot{
 			Level:      p.char.Level,
@@ -1215,10 +1247,17 @@ func (p *gsPlayer) sendOrQueueEngineLocked(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	if p.ready {
+	if p.ready && !p.tabSaving {
 		p.send(b)
-	} else {
+	} else if len(p.pendingEngine) < 512 {
 		p.pendingEngine = append(p.pendingEngine, b)
+	} else {
+		p.sendMu.Lock()
+		if !p.closed {
+			p.closed = true
+			go p.conn.Close()
+		}
+		p.sendMu.Unlock()
 	}
 }
 
@@ -1264,15 +1303,23 @@ func advanceDeaths(now time.Time) {
 	}
 	worldsMu.Unlock()
 	for _, p := range due {
-		p.returnAfterDeath()
+		lock := &gameLifecycle[p.world.gameID%64]
+		if lock.TryLock() {
+			p.returnAfterDeathLocked()
+			lock.Unlock()
+		} // Busy games are retried on the next frame.
 	}
 }
 
 func (p *gsPlayer) returnAfterDeath() {
-	w := p.world
-	lock := &gameLifecycle[w.gameID%64]
+	lock := &gameLifecycle[p.world.gameID%64]
 	lock.Lock()
 	defer lock.Unlock()
+	p.returnAfterDeathLocked()
+}
+
+func (p *gsPlayer) returnAfterDeathLocked() {
+	w := p.world
 	worldsMu.Lock()
 	if worlds[w.gameID] != w || w.byConn[p.connID] != p || !p.dead || p.returning || p.char.Flags&4 != 0 || !w.engineBacked {
 		worldsMu.Unlock()
@@ -1366,11 +1413,11 @@ func dispatchEngineS2C(msg engineS2C) {
 			worldsMu.Lock()
 			p.char.Flags |= 8
 			worldsMu.Unlock()
-			markFallen(p.subject, p.charID)
+			p.queueTickSave(tickSave{fallen: true})
 		}
 	}
 	if unlock {
-		saveWaypoints(p.subject, p.charID, wp, p.world.difficulty)
+		p.queueTickSave(tickSave{unlock: true, waypoints: wp})
 	}
 	if addedRooms > 0 || droppedUnits > 0 {
 		log.Printf("D2GS: room guard player=%d auto_added=%d dropped_oob=%d", p.id, addedRooms, droppedUnits)
@@ -1382,6 +1429,54 @@ func dispatchEngineEvent(ev engineEvent) {
 	if p == nil {
 		return
 	}
+	switch ev.Kind {
+	case engEventMonsterKill:
+		worldsMu.Lock()
+		p.char.XP = ev.Arg2
+		worldsMu.Unlock()
+		p.send(buildStatU32(statExperience, ev.Arg2))
+	case engEventBossKill, engEventDeathChange, engEventPickup, engEventLevelUp, engEventStage, engEventQuest, engEventActClear:
+		p.queueTickSave(tickSave{event: ev})
+	}
+}
+
+func (p *gsPlayer) queueTickSave(job tickSave) {
+	p.tickMu.Lock()
+	defer p.tickMu.Unlock()
+	if p.tickClosed {
+		return
+	}
+	// The engine repeats unconfirmed death piles. Consecutive pickup
+	// notifications also need just one fresh full inventory read.
+	if n := len(p.tickQueue); n > 0 && (job.event.Kind == engEventPickup || job.event.Kind == engEventDeathChange) && p.tickQueue[n-1] == job {
+		return
+	}
+	p.tickQueue = append(p.tickQueue, job)
+	if p.tickDone == nil {
+		p.tickDone = make(chan struct{})
+		go p.runTickSaves()
+	}
+}
+
+func (p *gsPlayer) runTickSaves() {
+	for {
+		p.tickMu.Lock()
+		if len(p.tickQueue) == 0 {
+			p.tickQueue = nil
+			close(p.tickDone)
+			p.tickDone = nil
+			p.tickMu.Unlock()
+			return
+		}
+		job := p.tickQueue[0]
+		p.tickQueue = p.tickQueue[1:]
+		p.tickMu.Unlock()
+		p.applyTickSave(job)
+	}
+}
+
+func (p *gsPlayer) applyTickSave(job tickSave) {
+	ev := job.event
 	if ev.Kind == engEventDeathChange {
 		p.checkpointEvent(&ev)
 		return
@@ -1390,19 +1485,18 @@ func dispatchEngineEvent(ev engineEvent) {
 		p.checkpointInventory()
 		return
 	}
-	if ev.Kind == engEventLevelUp || ev.Kind == engEventStage || ev.Kind == engEventQuest || ev.Kind == engEventActClear {
-		p.saveMu.Lock()
-		defer p.saveMu.Unlock()
-		if p.retired {
-			return
-		}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	if p.retired {
+		return
+	}
+	if job.fallen {
+		markFallen(p.subject, p.charID)
+	}
+	if job.unlock {
+		saveWaypoints(p.subject, p.charID, job.waypoints, p.world.difficulty)
 	}
 	switch ev.Kind {
-	case engEventMonsterKill:
-		worldsMu.Lock()
-		p.char.XP = ev.Arg2
-		worldsMu.Unlock()
-		p.send(buildStatU32(statExperience, ev.Arg2))
 	case engEventBossKill:
 		log.Printf("D2GS game %d player %d: boss slain (class=%d act=%d)", ev.GameID, p.id, ev.Arg1, ev.Arg2)
 		emitD2RBossSlain(p.subject, ev.Arg1)
