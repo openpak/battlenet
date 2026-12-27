@@ -423,3 +423,63 @@ func TestCharactersPostgresRestart(t *testing.T) {
 	}
 
 }
+
+func TestStartingItems(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	resetCharacters()
+	defer resetCharacters()
+	s := &gatewaySession{subject: "starter"}
+	create := func(class uint64) []byte {
+		body := append(pbBytes(1, []byte("Hero")), pbVarint(2, class)...)
+		resp, _ := handleCharacterRPC(s, d2rHeader{service: characterHash, method: charCreate, body: append(body, pbVarint(4, 2)...)})
+		return resp
+	}
+	for _, class := range []uint64{7, ^uint64(0)} {
+		if len(create(class)) != 0 || len(accountCharacters(s.subject)) != 0 {
+			t.Fatal("unexpected class stored")
+		}
+	}
+	for class, weapon := range []string{"jav", "sst", "wnd", "ssd", "hax", "clb", "ktr"} {
+		t.Run(weapon, func(t *testing.T) {
+			if len(create(uint64(class))) == 0 {
+				t.Fatal("create")
+			}
+			resetCharacters()
+			loadCharacters()
+			roster := accountCharacters(s.subject)
+			if len(roster) != class+1 {
+				t.Fatal("reload")
+			}
+			hero := roster[class]
+			if !hero.StarterReceived || hero.Class != uint64(class) {
+				t.Fatal("starter flag")
+			}
+			startProgressGame(t, hero)
+			if !engineLoadState(555, 1, hero.Items, nil) {
+				t.Fatal("load kit")
+			}
+			engineTickAll(555)
+			got, _, ok := engineQueryState(555, 1)
+			if !ok || len(got) != len(hero.Items) {
+				t.Fatalf("saved %d items, created %d", len(got), len(hero.Items))
+			}
+			want := map[[3]uint8]string{{1, 4, 0}: weapon, {0, 0, 0}: "tsc", {0, 0, 1}: "isc"}
+			if class != 1 && class != 2 {
+				want[[3]uint8{1, 5, 0}] = "buc"
+			}
+			for i := range uint8(4) {
+				want[[3]uint8{2, 0, i}] = "hp1"
+			}
+			for _, it := range got {
+				key := [3]uint8{it.Container, it.BodyLoc, it.X}
+				if want[key] != it.Code || (it.Code == "jav" && it.Quantity != 60) {
+					t.Errorf("unexpected %s at %v qty %d", it.Code, key, it.Quantity)
+				}
+				delete(want, key)
+			}
+			if len(want) != 0 {
+				t.Errorf("missing %v", want)
+			}
+		})
+	}
+}

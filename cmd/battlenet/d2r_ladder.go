@@ -321,7 +321,7 @@ func encodeLeaderboardRank(leaderboardID string, pos uint64, entry d2rLadderChar
 	//   4: uint64 experience (client derives level via Experience.txt)
 	//   5: string hexId (Switch 64-bit hex NSA ID resolved by 0xe17390 -> platform display name)
 	className := classIDToName[0]
-	if int(c.Class) < len(classIDToName) {
+	if c.Class < uint64(len(classIDToName)) {
 		className = classIDToName[c.Class]
 	}
 	hexID := c.NSAID

@@ -161,11 +161,38 @@ var classStartingTable = [7][7]uint16{
 	{20, 20, 20, 25, 50, 25, 95},
 }
 
+// Use CharStats item rows in class order, skipping the Expansion separator.
+// Create the full kit in the same write as the hero. An empty inventory on a
+// returning hero must never trigger another grant.
+func classStartingItems(class uint64) []d2rSavedItem {
+	weapons := [...]string{"jav", "sst", "wnd", "ssd", "hax", "clb", "ktr"}
+	if class >= uint64(len(weapons)) {
+		return nil
+	}
+	items := make([]d2rSavedItem, 0, 8)
+	add := func(code string, container, loc, x uint8) {
+		items = append(items, d2rSavedItem{Code: code, Container: container, BodyLoc: loc, X: x, Quantity: 1, Quality: 2, ItemLevel: 1})
+	}
+	add(weapons[class], 1, 4, 0)
+	if class == 0 {
+		items[0].Quantity = 60
+	} // Weapons.txt spawnstack
+	if class != 1 && class != 2 {
+		add("buc", 1, 5, 0)
+	}
+	for x := range uint8(4) {
+		add("hp1", 2, 0, x)
+	}
+	add("tsc", 0, 0, 0)
+	add("isc", 0, 0, 1)
+	return items
+}
+
 // withDefaults returns a copy of c with any uninitialized RPG stats populated
 // from the class starting table and town waypoint unlocked.
 func (c d2rCharacter) withDefaults() d2rCharacter {
 	row := classStartingTable[4]
-	if int(c.Class) < len(classStartingTable) {
+	if c.Class < uint64(len(classStartingTable)) {
 		row = classStartingTable[c.Class]
 	}
 	if c.Level == 0 {
@@ -1070,6 +1097,11 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			log.Printf("D2RSVC %s: CreateCharacter refused: session has no account", s.remote)
 			return []byte{}, true
 		}
+		c.Items = classStartingItems(c.Class)
+		if c.Items == nil {
+			return []byte{}, true
+		}
+		c.StarterReceived = true
 		c, count := addCharacter(s.subject, c)
 		if c.ID == 0 {
 			return []byte{}, true

@@ -2020,6 +2020,22 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### New online characters in v0.18.70
+
+CreateCharacter persists the base kit and starter flag with the character.
+Use CharStats class order without the Expansion separator. The right-hand
+codes are `jav`, `sst`, `wnd`, `ssd`, `hax`, `clb` and `ktr`. The javelin
+quantity is the Weapons spawn stack of 60. All except Sorceress and
+Necromancer equip a buckler in the left hand. Belt slots 0 through 3
+each contain one minor healing potion. The backpack contains one town
+portal scroll and one identify scroll. Class IDs outside 0 through 6
+are rejected before insertion.
+
+No inventory migration is needed. Old saves retain their original
+starter flag and the engine fallback for unclaimed portal tomes.
+The base kit test covers creation, file reload and engine inventory
+snapshots for each class. It does not verify staff or wand skill bonuses.
+
 ### Ordinary shared pages in v0.18.69
 
 The Switch 1.0.35.0 client shows Shared and a three-page counter even
