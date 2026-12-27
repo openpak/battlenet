@@ -2992,14 +2992,14 @@ pub const GameInstance = struct {
                 // A controller ground cast must resolve to a reachable enemy before
                 // spending mana. Rank candidates by distance to the aim point.
                 self.ensureSkillTables() catch return n;
-                const aim_reach = if (skill_id == 253) hammer_reach else self.strikeReach(c, skill_id);
+                const aim_reach = if (skill_id == 253) StrikeReach{ .fixed = hammer_reach } else self.strikeReach(c, skill_id);
                 if (aim_reach) |reach| {
                     const caster = ls.units.getPtr(c.player_guid) orelse return n;
                     var best: i64 = std.math.maxInt(i64);
                     var uit = ls.units.iterator();
                     while (uit.next()) |entry| {
                         const mu = entry.value_ptr;
-                        if (ls.npcs.contains(entry.key_ptr.*) or !canStrike(ls, caster, mu, reach)) continue;
+                        if (ls.npcs.contains(entry.key_ptr.*) or !self.playerCanStrike(ls, caster, mu, reach)) continue;
                         const dx: i64 = mu.x - @as(i32, x);
                         const dy: i64 = mu.y - @as(i32, y);
                         const d = dx * dx + dy * dy;
@@ -4239,13 +4239,15 @@ pub const GameInstance = struct {
             },
             .weapon_area => |wa| {
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
-                const reach2: i64 = if (wa.sweep) @as(i64, AI_CONFIG.melee_range) * AI_CONFIG.melee_range else @as(i64, wa.radius) * wa.radius;
+                const reach2: i64 = @as(i64, wa.radius) * wa.radius;
+                const adder = if (wa.sweep) self.weaponRange(c) else 0;
                 var it = ls.units.valueIterator();
                 while (it.next()) |u| {
                     if (!sim.select.isHostileMonster(u)) continue;
-                    const inside = if (wa.sweep)
-                        segDist2(wa.from_x, wa.from_y, wa.x, wa.y, u.x, u.y) <= reach2
-                    else blk: {
+                    const inside = if (wa.sweep) blk: {
+                        const at = closestOnSegment(wa.from_x, wa.from_y, wa.x, wa.y, u.x, u.y);
+                        break :blk self.meleeContact(ls, at[0], at[1], 2, u, adder);
+                    } else blk: {
                         const dx: i64 = u.x - wa.x;
                         const dy: i64 = u.y - wa.y;
                         break :blk dx * dx + dy * dy <= reach2;
@@ -4840,7 +4842,7 @@ pub const GameInstance = struct {
                 var distances: [12]i64 = undefined;
                 var it = ls.units.valueIterator();
                 while (it.next()) |other| {
-                    if (other.unit_id == first.unit_id or !canStrike(ls, caster, other, reach)) continue;
+                    if (other.unit_id == first.unit_id or !self.playerCanStrike(ls, caster, other, reach)) continue;
                     const dx: i64 = other.x - caster.x;
                     const dy: i64 = other.y - caster.y;
                     const distance = dx * dx + dy * dy;
@@ -4884,7 +4886,7 @@ pub const GameInstance = struct {
             const guid = seq.targets[seq.next];
             seq.next += 1;
             const target = ls.units.getPtr(guid) orelse continue;
-            if (!canStrike(ls, caster, target, reach)) continue;
+            if (!self.playerCanStrike(ls, caster, target, reach)) continue;
             self.applyEffect(c, ls, .{ .weapon_strike = .{ .skill_id = seq.skill, .target_guid = guid, .ed_percent = seq.ed, .hits = 1, .index = seq.index, .reposition = false } });
             seq.index += 1;
             if (seq.index < seq.limit and caster.isAlive() and std.meta.eql(seq.hands, StrikeSequence.weapons(self, c))) {
@@ -5191,21 +5193,67 @@ pub const GameInstance = struct {
         return false;
     }
 
-    fn strikeReach(self: *GameInstance, c: *Client, id: u16) ?i32 {
-        const melee = 14;
-        const ranged = 40;
-        if (id == 73 or id == 116) return melee; // Poison Dagger and Conversion
-        if (id == 26) return @max(1, self.skills.?.param(id, 5));
+    const StrikeReach = union(enum) { melee: i32, fixed: i32 };
+
+    // Both hands use the primary weapon's reach, even when damage comes
+    // from a shield, boots, or a secondary weapon.
+    fn weaponRange(self: *GameInstance, c: *Client) i32 {
+        if (c.corpse_id != 0 or c.equipped.count() == 0) return 0;
+        self.ensureItemTables() catch return 0;
+        const tables = &self.item_tables.?;
+        for ([_]u8{ 4, 5 }) |slot| {
+            const item = c.equipped.getPtr(slot) orelse continue;
+            if (self.brokenGear(item)) continue;
+            const ref = tables.itemRef(std.mem.sliceTo(&item.code, 0)) orelse continue;
+            if (ref.table == .weapons) return @intCast(tables.itemTable(.weapons).int(ref.row, "rangeadder"));
+        }
+        return 0;
+    }
+
+    fn unitSize(self: *GameInstance, u: *const sim.Unit) i32 {
+        if (u.unit_type == .monster) {
+            if (self.mon_combat) |*tables| {
+                if (tables.combat(@intCast(u.class_id))) |row| return row.size_x;
+            }
+        }
+        return 2;
+    }
+
+    fn meleeContact(self: *GameInstance, ls: *LevelState, x: i32, y: i32, size: i32, victim: *const sim.Unit, adder: i32) bool {
+        const distance = sim.select.meleeDistance(@abs(victim.x - x), @abs(victim.y - y), size, self.unitSize(victim));
+        if (distance == 0) return true;
+        if (victim.unit_type == .monster and distance < adder + 8) {
+            if (self.mon_combat) |*tables| {
+                if (tables.combat(@intCast(victim.class_id))) |row| {
+                    if (row.tentacle) return true;
+                }
+            }
+        }
+        return distance <= adder + 1 and ls.clearTrace(x, y, victim.x, victim.y, pf.Colbit.door | pf.Colbit.missile_barrier);
+    }
+
+    fn playerCanStrike(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *const sim.Unit, reach: StrikeReach) bool {
+        return switch (reach) {
+            .fixed => |r| canStrike(ls, caster, victim, r),
+            .melee => |adder| !isTownLevelId(ls.level_id) and sim.select.isHostileMonster(victim) and
+                self.meleeContact(ls, caster.x, caster.y, 2, victim, adder + @as(i32, if (caster.class_id == 7) 2 else 0)),
+        };
+    }
+
+    fn strikeReach(self: *GameInstance, c: *Client, id: u16) ?StrikeReach {
+        const ranged = StrikeReach{ .fixed = 40 };
+        if (id == 73 or id == 116) return .{ .melee = self.weaponRange(c) }; // Poison Dagger and Conversion
+        if (id == 26) return .{ .fixed = @max(1, self.skills.?.param(id, 5)) };
         if (c.learned != null and self.launcher(c) != null) switch (id) {
             6, 7, 11, 12, 16, 21, 22, 27, 31 => return ranged,
             else => {},
         };
         if (c.learned != null and thrownSkill(id)) return ranged;
-        if (id == 0) return if (self.launcher(c) != null) ranged else melee;
+        if (id == 0) return if (self.launcher(c) != null) ranged else .{ .melee = self.weaponRange(c) };
         const sd = self.skills.?.byId(id) orelse return null;
         return switch (sd.doFunc()) {
             .throw_weapon_left_hand, .throw_weapon_right_hand, .double_throw, .charge, .dragon_flight => ranged,
-            .generic_melee_hit, .multi_hit_attack, .sacrifice, .smite, .frenzy_melee_hit, .double_swing, .jab, .charged_strike, .lightning_strike, .dragon_talon, .dragon_claw, .dragon_tail_fire_explosion, .melee_attack_with_missile_wrapper, .feral_rage, .rabies, .hunger, .charge_up_stack_melee, .elemental_charge_release => melee,
+            .generic_melee_hit, .multi_hit_attack, .sacrifice, .smite, .frenzy_melee_hit, .double_swing, .jab, .charged_strike, .lightning_strike, .dragon_talon, .dragon_claw, .dragon_tail_fire_explosion, .melee_attack_with_missile_wrapper, .feral_rage, .rabies, .hunger, .charge_up_stack_melee, .elemental_charge_release => .{ .melee = self.weaponRange(c) },
             else => null,
         };
     }
@@ -5853,7 +5901,7 @@ pub const GameInstance = struct {
                 if (ammo.quantity <= 0 or !std.mem.eql(u8, ammo.code[0..3], if (weapon.bolt) "cqv" else "aqv")) return;
             }
             const enemy = ls.units.getPtr(target.guid) orelse return;
-            if (!canStrike(ls, caster, enemy, self.strikeReach(c, skill_id) orelse 40)) return;
+            if (!self.playerCanStrike(ls, caster, enemy, self.strikeReach(c, skill_id) orelse .{ .fixed = 40 })) return;
         }
         if (c.learned) |book| {
             if (skill_id >= 6 and book.get(skill_id) == 0) return;
@@ -5862,7 +5910,7 @@ pub const GameInstance = struct {
             if (pairedStrike(skill_id) and !self.validPair(c, skill_id)) return;
             if (self.strikeReach(c, skill_id)) |reach| {
                 const enemy = ls.units.getPtr(target.guid) orelse return;
-                if (!canStrike(ls, caster, enemy, reach)) return;
+                if (!self.playerCanStrike(ls, caster, enemy, reach)) return;
             }
             if (skill_id >= 6) {
                 const skill = self.skills.?.byId(skill_id) orelse return;
@@ -6146,8 +6194,7 @@ pub const GameInstance = struct {
         // Whirlwind (srvdofunc 76): sweep from the caster to the target point, hitting every hostile
         // monster within melee reach of that path with a weapon attack boosted by calc1% enhanced
         // damage (recon SKILLBAR_WhirlwindHitCycle: weapon SrcDam x (1 + calc1% ED), one to-hit roll per
-        // victim). The barb ends at the whirl endpoint. Reuses the AI melee reach (no separate hit
-        // radius exists in the table — Whirlwind hits what it passes at melee range).
+        // victim). The barb ends at the whirl endpoint.
         // Whirlwind / Leap / Leap Attack: resolve() emits the sweep/area-strike + reposition.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
@@ -7073,7 +7120,7 @@ pub const GameInstance = struct {
         if (id == 273) return self.mindBlast(ls, caster, action.x, action.y, rank);
         if (id == 116) {
             const target = ls.units.getPtr(action.guid) orelse return;
-            if (!canStrike(ls, caster, target, 14)) return;
+            if (!self.playerCanStrike(ls, caster, target, .{ .melee = self.weaponRange(c) })) return;
             const hit = sim.combat.resolveAttack(caster, target, &self.combat_seed, .{ .defender_block_factor = self.blockFactor(target) });
             self.applyWeaponHit(ls, caster, target, hit, .{});
             if (hit.hit and !hit.blocked and self.canBlind(target) and sim.combat.rollHit(&self.combat_seed, sk.evalCalc(c.skillBook(sk), caster.level(), id, rank, "calc1")))
@@ -8407,15 +8454,14 @@ pub const GameInstance = struct {
         return book;
     }
 
-    fn monsterReach(self: *GameInstance, attacker: *const sim.Unit, target: *const sim.Unit) i32 {
-        const tables = if (self.mon_combat) |*t| t else return AI_CONFIG.melee_range;
-        const row = tables.combat(@intCast(attacker.class_id)) orelse return AI_CONFIG.melee_range;
-        // Pets add the target's size. Hostile monsters use their own.
-        const sized = if (attacker.isPet() and target.unit_type == .monster)
-            tables.combat(@intCast(target.class_id)) orelse row
-        else
-            row;
-        return row.melee_rng + (if (sized.size_x > 0) sized.size_x else 2);
+    fn monsterContact(self: *GameInstance, ls: *LevelState, attacker: *const sim.Unit, target: *const sim.Unit) bool {
+        if (self.mon_combat) |*tables| {
+            if (tables.combat(@intCast(attacker.class_id))) |row| {
+                return self.meleeContact(ls, attacker.x, attacker.y, row.size_x, target, row.melee_rng);
+            }
+        }
+        return sim.select.dist2(attacker.x, attacker.y, target.x, target.y) <= AI_CONFIG.melee_range * AI_CONFIG.melee_range and
+            ls.hasLineOfSight(attacker.x, attacker.y, target.x, target.y);
     }
 
     fn nextJab(self: *GameInstance, c: *Client, ls: *LevelState) void {
@@ -8429,7 +8475,7 @@ pub const GameInstance = struct {
             return;
         };
         if (!merc.isAlive() or self.hireOwner(merc) != c or self.tick_count < merc.stunned_until or
-            self.tick_count < (ls.frozen.get(merc.unit_id) orelse 0) or !canStrike(ls, merc, target, self.monsterReach(merc, target)))
+            self.tick_count < (ls.frozen.get(merc.unit_id) orelse 0) or isTownLevelId(ls.level_id) or !sim.select.isHostileMonster(target) or !self.monsterContact(ls, merc, target))
         {
             c.jab = null;
             return;
@@ -8608,15 +8654,10 @@ pub const GameInstance = struct {
             visibleEnemy(ls, m, null, MONSTER_CAST_RANGE * MONSTER_CAST_RANGE)
         else
             monsterTarget(ls, m);
-        if (tgt) |t| pace.melee_range = self.monsterReach(m, t);
+        const in_melee = if (tgt) |t| self.monsterContact(ls, m, t) else false;
         const redirected = m.conversion != null or m.attacksBothSides() or (if (tgt) |t| t.attacksBothSides() and !is_pet else false);
 
-        if (blind) {
-            const enemy = tgt orelse return;
-            const dx: i64 = m.x - enemy.x;
-            const dy: i64 = m.y - enemy.y;
-            if (dx * dx + dy * dy > pace.melee_range * pace.melee_range or !ls.hasLineOfSight(m.x, m.y, enemy.x, enemy.y)) return;
-        }
+        if (blind and !in_melee) return;
 
         // A fixed attacker never falls through to pursuit or pet follow.
         if (fixed) {
@@ -8680,7 +8721,7 @@ pub const GameInstance = struct {
                 const body = self.revivalTarget(ls, guid, m.x, m.y, self.aip(cls, 4), .fallen);
                 if (!nearby and body == null) return;
                 const visible = nearby and ls.hasLineOfSight(m.x, m.y, tgt.?.x, tgt.?.y);
-                const close = visible and d2 <= pace.melee_range * pace.melee_range;
+                const close = visible and in_melee;
                 const reach = self.aip(cls, 5);
                 const limit = @min(MONSTER_CAST_RANGE * MONSTER_CAST_RANGE, @as(i64, reach) * reach - 1);
                 const alternate = if (reach > 0 and d2 <= limit) visibleEnemy(ls, m, tgt, limit) else null;
@@ -8706,7 +8747,7 @@ pub const GameInstance = struct {
                     return;
                 }
                 if (!visible or (plan.approach and !close)) {
-                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, pace.monster_step, false, pace.melee_range);
+                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, pace.monster_step, false, 1);
                     return;
                 }
                 if (!close) {
@@ -8870,31 +8911,19 @@ pub const GameInstance = struct {
             .generic => {},
         };
 
-        // At melee range on opposite sides of a wall, route to the
-        // target before committing to an attack or spending its cooldown.
-        if (tgt) |t| {
-            if (@abs(t.x - m.x) <= pace.melee_range and @abs(t.y - m.y) <= pace.melee_range and !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
-                _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, pace.melee_range);
-                return;
-            }
-        }
         const hire = self.hireOwner(m);
-        var config = pace;
-        if (tgt) |t| {
-            const dx: i64 = t.x - m.x;
-            const dy: i64 = t.y - m.y;
-            const d2 = dx * dx + dy * dy;
-            if (!taunted and d2 > pace.melee_range * pace.melee_range and d2 <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
-                if ((hire != null and hire.?.merc_kind == 359) or self.rangedAttackName(m).len != 0 or (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) config.melee_range = MONSTER_CAST_RANGE;
-            }
-        }
-        switch (sim.ai.decideMonster(m, tgt, config, self.tick_count, st)) {
+        const ranged = if (tgt) |t| !taunted and !in_melee and
+            sim.select.dist2(m.x, m.y, t.x, t.y) <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and
+            ls.hasLineOfSight(m.x, m.y, t.x, t.y) and
+            ((hire != null and hire.?.merc_kind == 359) or self.rangedAttackName(m).len != 0 or
+                (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) else false;
+        switch (sim.ai.decideInRange(m, tgt, pace, self.tick_count, st, in_melee or ranged)) {
             .idle => {},
-            .approach => |a| _ = self.advanceUnit(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false, pace.melee_range),
+            .approach => |a| _ = self.advanceUnit(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false, 1),
             .attack => if (tgt) |t| {
                 st.close_after_retreat = false;
                 if (hire) |c| {
-                    const skill = if (blind) null else self.hireAction(c, ls, m, t, sim.select.dist2(m.x, m.y, t.x, t.y) <= pace.melee_range * pace.melee_range);
+                    const skill = if (blind) null else self.hireAction(c, ls, m, t, in_melee);
                     if (skill) |id| {
                         const spell = id == 8 or c.merc_kind == 359;
                         st.next_attack_tick = self.tick_count + self.hireInterval(ls, m, pace.attack_interval, spell);
@@ -8914,8 +8943,8 @@ pub const GameInstance = struct {
                     const scale: u64 = @intCast(std.math.clamp(100 + speed, 15, 1000));
                     st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + scale / 2) / scale);
                 }
-                if (!launched and config.melee_range > pace.melee_range) {
-                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, pace.melee_range);
+                if (!launched and ranged) {
+                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, AI_CONFIG.monster_step, false, 1);
                     return;
                 }
                 if (shot or !launched) self.emitMonsterAttack(ls, m, t, shot);
@@ -13836,24 +13865,17 @@ pub const GameInstance = struct {
 
 const GroundEffect = sim.GroundEffect;
 
-/// Squared distance from point (px,py) to the segment [(ax,ay),(bx,by)] — for swept-path skills like
-/// Whirlwind (a monster is hit if it lies within melee reach of the whirl line).
-fn segDist2(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) i64 {
+/// Nearest point on the Whirlwind path for the weapon reach check.
+fn closestOnSegment(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) [2]i32 {
     const dx: i64 = bx - ax;
     const dy: i64 = by - ay;
     const len2 = dx * dx + dy * dy;
-    if (len2 == 0) {
-        const ex = @as(i64, px - ax);
-        const ey = @as(i64, py - ay);
-        return ex * ex + ey * ey;
-    }
+    if (len2 == 0) return .{ ax, ay };
     var t = @as(i64, px - ax) * dx + @as(i64, py - ay) * dy;
     if (t < 0) t = 0 else if (t > len2) t = len2;
     const cx = @as(i64, ax) + @divTrunc(t * dx, len2);
     const cy = @as(i64, ay) + @divTrunc(t * dy, len2);
-    const ex = @as(i64, px) - cx;
-    const ey = @as(i64, py) - cy;
-    return ex * ex + ey * ey;
+    return .{ @intCast(cx), @intCast(cy) };
 }
 
 /// The town level id for an act (0-based act) — Town Portal's destination.
@@ -16953,6 +16975,8 @@ test "weapon combat schedules follow-up strikes, skips dead targets and cancels 
     const a = ls.units.getPtr(2).?;
     const b = ls.units.getPtr(3).?;
     const d = ls.units.getPtr(4).?;
+    d.x = 3;
+    d.y = 0;
     ls.units.getPtr(5).?.owner_id = 1;
     ls.units.getPtr(6).?.x = 60;
     u.set(.level, 50);
@@ -17475,7 +17499,7 @@ test "weapon combat zombie must finish walking before melee and respects difficu
     try gi.ensureMonCombat();
     var ls = testLevelState();
     defer ls.deinit(gpa);
-    try ls.units.put(gpa, 1, testPlayer(1, 7, 11, 100));
+    try ls.units.put(gpa, 1, testPlayer(1, 8, 13, 100));
     var m = testMonster(2, 5, 10, 100);
     m.class_id = 5;
     try ls.units.put(gpa, 2, m);
@@ -22442,22 +22466,111 @@ test "monster melee reach drives pursuit and pet reach uses target size" {
     ls.syncOccupancy(gpa);
     const mob = ls.units.getPtr(2).?;
     const state = ls.ai.getPtr(2).?;
-    try std.testing.expectEqual(2, gi.monsterReach(mob, ls.units.getPtr(1).?));
-    for (17..19) |x| {
-        gi.aiThinkMonster(&ls, 2);
-        try std.testing.expectEqual(@as(i32, @intCast(x)), mob.x);
-        try std.testing.expectEqual(0, state.next_attack_tick);
-        gi.tick_count = state.walk_until;
-    }
+    const player = ls.units.getPtr(1).?;
+    try std.testing.expect(!gi.monsterContact(&ls, mob, player));
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(17, mob.x);
+    try std.testing.expectEqual(0, state.next_attack_tick);
+    gi.tick_count = state.walk_until;
+    try std.testing.expect(gi.monsterContact(&ls, mob, player));
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expect(state.next_attack_tick > gi.tick_count);
     var pet = testMonster(3, 10, 20, 100);
     pet.owner_id = 1;
     pet.class_id = sim.skill.monClassByName(gpa, "act2hire").?;
-    try std.testing.expectEqual(4, gi.monsterReach(&pet, mob));
-    mob.class_id = sim.skill.monClassByName(gpa, "bighead1").?;
-    try std.testing.expectEqual(5, gi.monsterReach(&pet, mob));
+    pet.x = 13;
+    try std.testing.expect(gi.monsterContact(&ls, &pet, mob));
     pet.class_id = sim.skill.monClassByName(gpa, "necroskeleton").?;
-    try std.testing.expectEqual(3, gi.monsterReach(&pet, mob));
-    try std.testing.expectEqual(3, gi.monsterReach(mob, &pet));
+    try std.testing.expect(!gi.monsterContact(&ls, &pet, mob));
+    mob.class_id = sim.skill.monClassByName(gpa, "bighead1").?;
+    try std.testing.expect(gi.monsterContact(&ls, &pet, mob));
+    try std.testing.expect(gi.monsterContact(&ls, mob, &pet));
+}
+
+test "weapon reach rejects a distant strike before costs and uses the primary hand" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    try gi.ensureItemTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 14, 10, 100000));
+    const player = ls.units.getPtr(1).?;
+    const victim = ls.units.getPtr(2).?;
+    victim.class_id = 19;
+    player.set(.mana, 500);
+    player.set(.level, 50);
+    c.learned.?.set(152, 1);
+    try c.equipped.put(gpa, 4, testSetPiece(1, "dir"));
+    try c.equipped.put(gpa, 5, testSetPiece(2, "lsd"));
+    const before = gi.combat_seed;
+    gi.castSkill(&c, &ls, 152, .{ .guid = 2 });
+    try std.testing.expectEqual(500, player.get(.mana));
+    try std.testing.expectEqual(0, c.next_cast[152]);
+    try std.testing.expectEqual(before, gi.combat_seed);
+    try std.testing.expectEqual(0, c.equipped.get(4).?.wear);
+    std.mem.swap(StoredItem, c.equipped.getPtr(4).?, c.equipped.getPtr(5).?);
+    gi.castSkill(&c, &ls, 152, .{ .guid = 2 });
+    try std.testing.expect(player.get(.mana) < 500);
+}
+
+test "weapon reach tests each target, doors, broken weapons and tentacles" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    try gi.ensureItemTables();
+    var lv = try bareLevel(gpa, 32, 32);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    try ls.units.put(gpa, 2, testMonster(2, 14, 10, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 10, 14, 500));
+    const player = ls.units.getPtr(1).?;
+    const small = ls.units.getPtr(2).?;
+    const large = ls.units.getPtr(3).?;
+    small.class_id = 19;
+    large.class_id = sim.skill.monClassByName(gpa, "bighead1").?;
+    const fists = gi.strikeReach(&c, 0).?;
+    try std.testing.expect(!gi.playerCanStrike(&ls, player, small, fists));
+    try std.testing.expect(gi.playerCanStrike(&ls, player, large, fists));
+    gi.beginStrikes(&c, &ls, player, large, 106, 0, 5);
+    try std.testing.expectEqual(1, c.sequence.?.count);
+    large.y = 15;
+    gi.tick_count = c.sequence.?.due;
+    gi.nextStrike(&c, &ls);
+    try std.testing.expect(c.sequence == null);
+    try std.testing.expectEqual(500, large.life());
+    var sword = testSetPiece(4, "lsd");
+    sword.drop.quality = .normal;
+    try c.equipped.put(gpa, 4, sword);
+    const reach = gi.strikeReach(&c, 97).?;
+    try std.testing.expect(gi.playerCanStrike(&ls, player, small, reach));
+    lv.cells[12 + 10 * 32] = pf.Colbit.door;
+    try std.testing.expect(!gi.playerCanStrike(&ls, player, small, reach));
+    lv.cells[12 + 10 * 32] = pf.Colbit.missile_barrier;
+    try std.testing.expect(!gi.playerCanStrike(&ls, player, small, reach));
+    lv.cells[12 + 10 * 32] = 0;
+    c.equipped.getPtr(4).?.wear = 44;
+    try std.testing.expectEqual(0, gi.weaponRange(&c));
+    small.class_id = 259;
+    small.x = 16;
+    try std.testing.expect(gi.playerCanStrike(&ls, player, small, fists));
+    small.x = 18;
+    try std.testing.expect(!gi.playerCanStrike(&ls, player, small, fists));
 }

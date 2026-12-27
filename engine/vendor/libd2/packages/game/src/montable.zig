@@ -38,6 +38,7 @@ pub const MonCombat = struct {
     velocity: i32 = 0,
     size_x: i32 = 0,
     melee_rng: i32 = 0,
+    tentacle: bool = false,
     ranged: bool = false,
     can_teleport: bool = false,
     can_multishot: bool = false,
@@ -207,6 +208,7 @@ pub const Tables = struct {
                 const mode = if (secondary) "A2" else "A1";
                 const primary_effect = std.mem.eql(u8, mt.str(r, "El1Mode"), "A1");
                 const token = mt.str(r, "El1Type");
+                const base = mt.str(r, "BaseId");
                 const mode_row = mode_rows.get(mt.str(r, "MonStatsEx"));
                 mon[out_i] = .{
                     .critical = @intCast(mt.int(r, "Crit")),
@@ -223,6 +225,7 @@ pub const Tables = struct {
                     .elem_len = triple(&mt, r, "El1Dur"),
                     .no_ratio = mt.int(r, "noRatio") != 0,
                     .velocity = @intCast(mt.int(r, "Velocity")),
+                    .tentacle = std.mem.eql(u8, base, "tentacle1") or std.mem.eql(u8, base, "tentaclehead1"),
                     .size_x = if (mode_row) |idx| @intCast(modes.int(idx, "SizeX")) else 0,
                     .melee_rng = if (mode_row) |idx| @intCast(modes.int(idx, "MeleeRng")) else 0,
                     .ranged = mt.int(r, "rangedtype") != 0,

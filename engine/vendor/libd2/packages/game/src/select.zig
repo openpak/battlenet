@@ -8,6 +8,49 @@ const std = @import("std");
 const unit = @import("unit.zig");
 const Unit = unit.Unit;
 
+/// Switch 0x5c6e90 measures the gap between unit footprints. Near
+/// offsets use a discrete table, including an explicit overlapping region.
+pub fn meleeDistance(dx: u32, dy: u32, a: i32, b: i32) i32 {
+    const near = [8][8]i8{
+        .{ -1, -1, -1, 0, 2, 4, 6, 8 },
+        .{ -1, -1, 0, 1, 2, 4, 6, 8 },
+        .{ -1, 0, 0, 2, 3, 5, 7, 8 },
+        .{ 0, 1, 2, 2, 4, 5, 7, 8 },
+        .{ 2, 2, 3, 4, 5, 6, 7, 9 },
+        .{ 4, 4, 5, 5, 6, 7, 8, 9 },
+        .{ 6, 6, 7, 7, 7, 8, 10, 10 },
+        .{ 8, 8, 8, 8, 9, 9, 10, 11 },
+    };
+    if (dx < 8 and dy < 8 and a <= 3 and b <= 3) {
+        const d: i32 = near[dy][dx];
+        if (d < 0) return 0;
+        const large: i32 = @intFromBool(a == 3 or b == 3);
+        const small: i32 = @intFromBool(a < 2 or b < 2);
+        return @max(0, d - large) + small;
+    }
+    const size = @divTrunc(a, 2) + @divTrunc(b, 2);
+    const x = @max(0, @as(i32, @intCast(dx)) - size);
+    const y = @max(0, @as(i32, @intCast(dy)) - size);
+    return 2 * @max(x, y) + @min(x, y);
+}
+
+test "melee distance handles overlapping, diagonal, large and distant units" {
+    for (0..12) |x| {
+        for (0..12) |y| {
+            const dx: u32 = @intCast(x);
+            const dy: u32 = @intCast(y);
+            try std.testing.expectEqual(meleeDistance(dx, dy, 3, 1), meleeDistance(dy, dx, 1, 3));
+        }
+    }
+    try std.testing.expectEqual(0, meleeDistance(2, 0, 2, 1));
+    try std.testing.expectEqual(1, meleeDistance(3, 1, 2, 2));
+    try std.testing.expectEqual(2, meleeDistance(3, 3, 2, 2));
+    try std.testing.expectEqual(1, meleeDistance(3, 3, 2, 3));
+    try std.testing.expectEqual(3, meleeDistance(3, 3, 2, 1));
+    try std.testing.expectEqual(11, meleeDistance(7, 7, 2, 2));
+    try std.testing.expectEqual(14, meleeDistance(8, 4, 2, 2));
+}
+
 /// Squared distance between two points (world subtiles). i64 avoids the i32 overflow a
 /// far-apart pair would hit.
 pub fn dist2(ax: i32, ay: i32, bx: i32, by: i32) i64 {

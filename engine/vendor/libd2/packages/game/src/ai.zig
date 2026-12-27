@@ -64,6 +64,12 @@ pub const AiAction = union(enum) {
 /// the host to execute. `.attack` is only returned when a swing is off cooldown — in reach
 /// but cooling down yields `.idle` (hold position, no swing), matching the game host.
 pub fn decideMonster(m: *const Unit, nearest_player: ?*const Unit, cfg: AiConfig, tick: u64, state: *MonsterAI) AiAction {
+    return decideInRange(m, nearest_player, cfg, tick, state, null);
+}
+
+/// Hosts with unit footprints supply the result of their contact and
+/// projectile checks. Standalone simulations can use the radius fallback.
+pub fn decideInRange(m: *const Unit, nearest_player: ?*const Unit, cfg: AiConfig, tick: u64, state: *MonsterAI, attackable: ?bool) AiAction {
     const tgt = nearest_player orelse {
         state.state = .idle;
         return .idle;
@@ -73,7 +79,7 @@ pub fn decideMonster(m: *const Unit, nearest_player: ?*const Unit, cfg: AiConfig
         state.state = .idle;
         return .idle;
     }
-    if (d2 <= sq(cfg.melee_range)) {
+    if (attackable orelse (d2 <= sq(cfg.melee_range))) {
         state.state = .attack;
         if (tick >= state.next_attack_tick) {
             state.next_attack_tick = tick + cfg.attack_interval;

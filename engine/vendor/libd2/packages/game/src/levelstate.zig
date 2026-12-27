@@ -333,9 +333,13 @@ pub const LevelState = struct {
     /// missile barrier on its own cell to do so — you still have to be able to click it to open it.
     /// The same goes for anything else whose footprint IS the thing being looked at.
     pub fn hasLineOfSight(self: *const LevelState, x0: i32, y0: i32, x1: i32, y1: i32) bool {
+        return self.clearTrace(x0, y0, x1, y1, pf.Colmask.missile_flight);
+    }
+
+    pub fn clearTrace(self: *const LevelState, x0: i32, y0: i32, x1: i32, y1: i32, mask: u16) bool {
         const lv = self.level orelse return true;
         const to = lv.fromWorld(.{ .x = x1, .y = y1 });
-        const t = lv.trace(lv.fromWorld(.{ .x = x0, .y = y0 }), to, pf.Colmask.missile_flight);
+        const t = lv.trace(lv.fromWorld(.{ .x = x0, .y = y0 }), to, mask);
         return !t.blocked or (t.at.x == to.x and t.at.y == to.y);
     }
 

@@ -2552,3 +2552,40 @@ func TestCouncilHydra(t *testing.T) {
 	}
 	t.Fatalf("no Hydra attack near Council at %d,%d, saw %d heads", x, y, len(heads))
 }
+
+func TestWeaponReach(t *testing.T) {
+	for _, code := range []string{"dir", "lsd"} {
+		t.Run(code, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Knight", Class: 4, Level: 35, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 100, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{152: 1}})
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: code, Quality: 2, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
+				t.Fatal("load weapon")
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var target uint32
+			for _, b := range collectGamePackets(t) {
+				if (encounterTarget{19, 5742, 5740}).matches(b) {
+					target = binary.LittleEndian.Uint32(b[1:])
+				}
+			}
+			if target == 0 {
+				t.Fatal("missing Fallen")
+			}
+			standNear(t, 555, 1, 2, 5738, 5740, 0)
+			engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || (s.Mana < 100) != (code == "lsd") {
+				t.Fatalf("unexpected melee cost for %s at four cells: %+v", code, s)
+			}
+			if code == "dir" {
+				standNear(t, 555, 1, 2, 5739, 5740, 0)
+				cmd := binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16([]byte{0x0b}, 5742), 5740)
+				engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
+				if s, ok = engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Mana >= 100 {
+					t.Fatal("controller strike failed at three cells")
+				}
+			}
+		})
+	}
+}

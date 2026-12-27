@@ -907,6 +907,32 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Melee contact in v0.18.124
+
+Melee reach now uses the primary working weapon's Weapons.txt rangeadder
+and the two units' sizes. Both hands share that reach. Monsters use
+MonStats2.MeleeRng. The controller cursor search still spans 14 subtiles,
+but a candidate must pass the same contact test as an entity cast before
+any cost. Follow-up strikes retest contact. Whirlwind checks from the
+nearest projected point on its path. Throws, bows and closing attacks
+keep their separate targeting rules.
+
+Switch 1.0.35.0 reads the 8 by 8 distance table at 0x1dae53c
+(0x5c6f80 4af11491, 0x5c6f88 497969b8). Size adjustments follow
+at 0x5c6fa0 (29010a4b) and 0x5c6fb8 (2001080b). The player path
+loads the item byte at +0x115 at 0x5ce494 (08554439). The check at
+0x5cf42c (16050011) adds one to the sum of reach and the caller's
+bonus. A positive gap within reach uses the 0x804 trace mask at
+0x5cf45c (82008152). The hosted check assumes zero extra bonus.
+The special base IDs 258 and 261 use the extended threshold for
+tentacle targets. See the [controller targeting analysis](https://github.com/Ali-Bueno/d2r-access/blob/main/docs/controller-targeting.md)
+and [primary weapon rules](https://theamazonbasin.com/wiki/index.php/Melee).
+
+TestWeaponReach compares a dirk and a long sword on the same Fallen.
+The engine tests cover diagonal distance, secondary targets, broken
+gear, barriers and rejected cast costs. Moving-target allowances and
+the exact Whirlwind hit cycle still need comparison.
+
 ### Monster pursuit and companion movement in v0.18.123
 
 Mobile summons and mercenaries use MonStats.Velocity, including chill
@@ -923,9 +949,8 @@ add their own size to MeleeRng. Companions add their target's size.
 The same reach now controls pursuit, blind awareness, the melee
 decision and a mercenary's follow-up Jab. A zombie closes from four
 subtiles to two before swinging. Ranged skills retain their own range.
-The server still uses a circular distance check. Exact diagonal
-boundaries, walk versus run selection and animation hit frames remain
-unverified. Player weapon reach is separate.
+The circular distance check was replaced in v0.18.124. Walk versus
+run selection and animation hit frames remain unverified.
 
 ### Corpse skills and blast damage in v0.18.122
 
@@ -2416,8 +2441,8 @@ C2S 0x05 and 0x0C resolve weapon strikes to a living hostile near the
 aim point. Entity casts (0x06 and 0x0D) carry the selected unit's current
 position into area effects, including curses. Both weapon paths check
 reach and line of sight before charging mana. Adjacent units have no
-intervening cell. The hosted reach limits of 14 subtiles for melee and
-40 for ranged or closing attacks are approximations.
+intervening cell. The original 14-subtile melee allowance was replaced in v0.18.124.
+The 40-subtile allowance for ranged or closing attacks is approximate.
 
 Double Swing, Frenzy, Double Throw and Dragon Claw require a suitable pair
 and roll each weapon separately. Weapon damage, attack rating and drain
