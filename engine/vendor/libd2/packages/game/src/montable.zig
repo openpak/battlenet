@@ -41,6 +41,8 @@ pub const MonCombat = struct {
     can_multishot: bool = false,
     switch_ai: bool = false,
     boss: bool = false,
+    corpse_selectable: bool = false,
+    revivable: bool = false,
     lesser_undead: bool = false,
     // Basic ranged attacks are independent of the Skill1..8 rotation.
     property: [32]u8 = @splat(0),
@@ -134,10 +136,10 @@ pub const Tables = struct {
         defer mt.deinit();
         var modes = try txt.Table.parse(gpa, d2data.file("MonStats2"));
         defer modes.deinit();
-        var attack_modes = std.StringHashMap(void).init(gpa);
-        defer attack_modes.deinit();
+        var mode_rows = std.StringHashMap(usize).init(gpa);
+        defer mode_rows.deinit();
         for (0..modes.rowCount()) |i| {
-            if (modes.int(i, "mA1") != 0) try attack_modes.put(modes.str(i, "Id"), {});
+            try mode_rows.put(modes.str(i, "Id"), i);
         }
 
         // Count monster rows (skip the "Expansion" divider) to size the array.
@@ -203,6 +205,7 @@ pub const Tables = struct {
                 const mode = if (secondary) "A2" else "A1";
                 const primary_effect = std.mem.eql(u8, mt.str(r, "El1Mode"), "A1");
                 const token = mt.str(r, "El1Type");
+                const mode_row = mode_rows.get(mt.str(r, "MonStatsEx"));
                 mon[out_i] = .{
                     .critical = @intCast(mt.int(r, "Crit")),
                     .cold_effect = triple(&mt, r, "coldeffect"),
@@ -219,7 +222,9 @@ pub const Tables = struct {
                     .no_ratio = mt.int(r, "noRatio") != 0,
                     .velocity = @intCast(mt.int(r, "Velocity")),
                     .ranged = mt.int(r, "rangedtype") != 0,
-                    .can_teleport = attack_modes.contains(mt.str(r, "MonStatsEx")),
+                    .can_teleport = if (mode_row) |idx| modes.int(idx, "mA1") != 0 else false,
+                    .corpse_selectable = if (mode_row) |idx| modes.int(idx, "corpseSel") != 0 else false,
+                    .revivable = if (mode_row) |idx| modes.int(idx, "revive") != 0 else false,
                     .can_multishot = mt.int(r, "isMelee") == 0 and mt.int(r, "nomultishot") == 0,
                     .switch_ai = mt.int(r, "switchai") != 0,
                     .boss = mt.int(r, "boss") != 0,

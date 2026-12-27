@@ -907,6 +907,26 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Corpse skills and blast damage in v0.18.122
+
+Raise Skeleton, Raise Skeletal Mage, Corpse Explosion, Poison Explosion,
+Revive and Grim Ward resolve a registered body before paying mana, using
+an item charge or starting a cooldown. A stale nonzero GUID fails. Only
+coordinate casts search nearby. Necromancer casts check MonStatsEx
+against MonStats2.corpseSel. Revive also checks the revive flag and
+excludes bosses, Champions and Uniques. It uses petmax, calc2 for expiry
+(4500 frames), calc1 and aurastatcalc1 for life and damage, and Param5
+for movement. Skeletons spawn at the consumed body's position.
+
+Player Corpse Explosion and Nihlathak use their own Skills rows. The
+damage roll uses the mean ordinary life at the corpse's level when
+available. We use the [documented Corpse Explosion radii](https://theamazonbasin.com/wiki/index.php/Corpse_Explosion)
+for the player skill. Divide aurarangecalc by two, rounding down for
+physical damage and up for fire. We infer the same units for Nihlathak
+from the shared server function. His exact boundaries still need a
+retail comparison. Suicide minion blasts now apply physical damage
+reduction after shield redirection.
+
 ### Monster healing and Council Hydras in v0.18.121
 
 Priests and overseers select visible wounded allies on their decision

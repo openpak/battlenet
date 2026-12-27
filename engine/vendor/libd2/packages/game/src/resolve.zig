@@ -162,7 +162,7 @@ pub fn resolve(
             else => null,
         };
         if (kind) |k| {
-            buf[0] = .{ .corpse_skill = .{ .x = target_x, .y = target_y, .skill_id = skill_id, .level = book.get(skill_id), .kind = k } };
+            buf[0] = .{ .corpse_skill = .{ .target_guid = target_guid, .skill_id = skill_id, .level = book.get(skill_id), .kind = k } };
             return buf[0..1];
         }
     }

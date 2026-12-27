@@ -4190,33 +4190,16 @@ pub const GameInstance = struct {
             },
             .corpse_skill => |csk| {
                 const sk = if (self.skills) |*s| s else return;
-                const corpse_guid = self.findCorpse(ls, csk.x, csk.y, 16) orelse return;
+                const corpse_guid = csk.target_guid;
+                if (!self.usableCorpse(ls, corpse_guid, csk.skill_id)) return;
                 const corpse = ls.units.getPtr(corpse_guid).?;
                 const cx = corpse.x;
                 const cy = corpse.y;
-                const cmaxhp = corpse.get(.maxhp);
-                const clvl = corpse.get(.level);
                 const cclass = corpse.class_id;
                 const caster_level = if (ls.units.getPtr(c.player_guid)) |u| @max(1, u.get(.level)) else 1;
                 const book = c.skillBook(sk);
                 switch (csk.kind) {
-                    .explode => {
-                        const hit = sim.skill.corpseExplosion(sk, book, csk.level, cmaxhp, caster_level, clvl, &self.combat_seed);
-                        const radius = sk.evalCalc(book, 0, csk.skill_id, csk.level, "aurarangecalc");
-                        const r2: i64 = @as(i64, radius) * radius;
-                        const half = @divTrunc(hit.rolled, 2);
-                        var uit = ls.units.valueIterator();
-                        while (uit.next()) |u| {
-                            if (!sim.select.isHostileMonster(u)) continue;
-                            const dx: i64 = u.x - cx;
-                            const dy: i64 = u.y - cy;
-                            if (dx * dx + dy * dy > r2) continue;
-                            const fire = sim.combat.incomingDamage(half, .fire, u);
-                            const phys = sim.combat.incomingDamage(hit.rolled - half, .none, u);
-                            if (fire + phys > 0) u.last_attacker = c.player_guid;
-                            sim.combat.applyToLife(u, fire + phys);
-                        }
-                    },
+                    .explode => self.blastCorpse(ls, ls.units.getPtr(c.player_guid) orelse return, corpse, csk.skill_id, csk.level, book),
                     .poison_ring => {
                         if (self.missile_data) |*md| {
                             var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
@@ -4236,18 +4219,23 @@ pub const GameInstance = struct {
                             const alive = if (ls.units.getPtr(c.revives.items[i])) |ru| ru.isAlive() else false;
                             if (alive) i += 1 else _ = c.revives.orderedRemove(i);
                         }
-                        const cap = sk.summonInfo(csk.skill_id, csk.level).count;
-                        while (cap > 0 and c.revives.items.len >= @as(usize, @intCast(cap))) {
-                            const old = c.revives.orderedRemove(0);
-                            removePet(ls, old);
-                        }
-                        if (self.spawnPet(ls, ls.level_id, @intCast(cclass), cx, cy, c.player_guid) catch null) |g| {
-                            c.revives.append(self.gpa, g) catch {};
-                        }
+                        const cap: usize = @intCast(@max(1, sk.evalCalc(book, caster_level, 95, csk.level, "petmax")));
+                        const frames = sk.evalCalc(book, caster_level, 95, csk.level, "calc2");
+                        if (frames <= 0) return;
+                        c.revives.ensureUnusedCapacity(self.gpa, 1) catch return;
+                        const g = self.spawnPet(ls, ls.level_id, @intCast(cclass), cx, cy, c.player_guid) catch return;
+                        const pet = ls.units.getPtr(g).?;
+                        pet.revive_until = self.tick_count + @as(u64, @intCast(frames));
+                        const hp = sim.combat.applyPercent(pet.get(.maxhp), 100 + sk.evalCalc(book, caster_level, 95, csk.level, "calc1"), 100);
+                        pet.set(.maxhp, hp);
+                        pet.setLife(hp);
+                        pet.stats.add(.damagepercent, sk.evalCalc(book, caster_level, 95, csk.level, "aurastatcalc1"));
+                        pet.stats.add(.velocitypercent, sk.param(95, 5));
+                        while (c.revives.items.len >= cap) removePet(ls, c.revives.orderedRemove(0));
+                        c.revives.appendAssumeCapacity(g);
                     },
                 }
-                _ = ls.units.remove(corpse_guid);
-                _ = ls.corpses.remove(corpse_guid);
+                removeUnit(ls, corpse_guid);
             },
             .weapon_area => |wa| {
                 const caster = ls.units.getPtr(c.player_guid) orelse return;
@@ -5787,6 +5775,24 @@ pub const GameInstance = struct {
         return null;
     }
 
+    fn usableCorpse(self: *GameInstance, ls: *LevelState, guid: u32, id: u16) bool {
+        if (!ls.corpses.contains(guid) or ls.npcs.contains(guid)) return false;
+        const u = ls.units.getPtr(guid) orelse return false;
+        if (u.unit_type != .monster or u.isAlive() or u.isPet()) return false;
+        if (id == 150) return true;
+        if (id == 95 and (u.quest_unique or u.super_unique_id != null or u.pack_rank == .unique or u.pack_rank.isChampion())) return false;
+        if (self.mon_combat) |*tables| {
+            const row = tables.combat(@intCast(u.class_id)) orelse return false;
+            return row.corpse_selectable and (id != 95 or (row.revivable and !row.boss));
+        }
+        return true;
+    }
+
+    fn castCorpse(self: *GameInstance, ls: *LevelState, target: CastTarget, id: u16) ?u32 {
+        if (target.guid != 0) return if (self.usableCorpse(ls, target.guid, id)) target.guid else null;
+        return self.nearestCorpse(ls, target.x, target.y, if (id == 150) 8 else 16, id);
+    }
+
     fn castSkill(self: *GameInstance, c: *Client, ls: *LevelState, skill_id: u16, target: CastTarget) void {
         const before = if (ls.units.getPtr(target.guid)) |victim| victim.life() else 0;
         defer if (ls.units.getPtr(target.guid)) |victim| {
@@ -5827,10 +5833,11 @@ pub const GameInstance = struct {
             break :blk enemy;
         } else null;
         // Resolve the corpse before charging mana or starting the cooldown.
-        const ward_corpse = if (skill_id == 150) blk: {
-            if (target.guid != 0 and ls.corpses.contains(target.guid)) break :blk target.guid;
-            break :blk self.findCorpse(ls, target.x, target.y, 8) orelse return;
-        } else 0;
+        const body = switch (skill_id) {
+            70, 74, 80, 83, 95, 150 => self.castCorpse(ls, target, skill_id) orelse return,
+            else => 0,
+        };
+        const ward_corpse = if (skill_id == 150) body else 0;
         const throwing = if (c.learned != null and thrownSkill(skill_id)) self.planThrow(c, ls, caster, skill_id, target.guid) orelse return else null;
         const bow = if (c.learned != null) self.launcher(c) else null;
         const shoot = c.learned != null and switch (skill_id) {
@@ -5968,6 +5975,15 @@ pub const GameInstance = struct {
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 if (sdd.is_summon) {
+                    if (skill_id == 70 or skill_id == 80) {
+                        const corpse = ls.units.getPtr(body) orelse return;
+                        const info = sk.summonInfo(skill_id, c.skillBook(sk).get(skill_id));
+                        const cls = sim.skill.monClassByName(self.gpa, info.monster) orelse return;
+                        _ = self.spawnPet(ls, ls.level_id, @intCast(cls), corpse.x, corpse.y, c.player_guid) catch return;
+                        enforcePetCap(ls, c.player_guid, cls, @max(1, info.count) + 1);
+                        removeUnit(ls, body);
+                        return;
+                    }
                     var ebuf: [4]sim.effect.Effect = undefined;
                     for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
                     return;
@@ -5999,13 +6015,13 @@ pub const GameInstance = struct {
         // to hostile monsters within aurarangecalc; Poison Explosion spawns the faithful 8-missile
         // poison ring from the corpse (each missile DoTs on hit). Either way the corpse is consumed.
         // Corpse skills (Corpse Explosion 55, Poison Explosion 63, Revive 58): resolve() emits a
-        // corpse_skill intent and applyEffect consumes the nearest corpse + runs the mechanic.
+        // corpse_skill intent and applyEffect consumes the selected corpse + runs the mechanic.
         if (self.skills) |*sk| {
             if (sk.byId(skill_id)) |sdd| {
                 switch (sdd.doFunc()) {
                     .corpse_explosion, .poison_explosion, .revive_corpse_check => {
                         var ebuf: [4]sim.effect.Effect = undefined;
-                        for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, target.guid, &ebuf)) |e| self.applyEffect(c, ls, e);
+                        for (sim.skill.resolve(sk, c.skillBook(sk), skill_id, caster.x, caster.y, target.x, target.y, body, &ebuf)) |e| self.applyEffect(c, ls, e);
                         return;
                     },
                     else => {},
@@ -7225,6 +7241,7 @@ pub const GameInstance = struct {
         // blocking the summoner it follows around.
         u.collision = self.world.?.monCollision(class_id, true);
         try ls.units.put(self.gpa, guid, u);
+        errdefer _ = ls.units.remove(guid);
         try ls.ai.put(self.gpa, guid, .{});
         ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
         ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
@@ -7290,7 +7307,7 @@ pub const GameInstance = struct {
             if (pet.influence) |fx| {
                 if (!liveCaster(ls, fx.caster)) ls.clearCurse(pet);
             }
-            if (pet.raven_attacks == 0) removePet(ls, pet.unit_id);
+            if (pet.raven_attacks == 0 or (pet.revive_until != 0 and self.tick_count >= pet.revive_until)) removePet(ls, pet.unit_id);
         }
         var it = ls.stationary.iterator();
         while (it.next()) |entry| {
@@ -7901,39 +7918,17 @@ pub const GameInstance = struct {
         return false;
     }
 
-    /// Nihlathak's corpse explosion (AI_Function1_Nihlathak @0x5ee5d0 -> Skill3, srvdofunc 127
-    /// @0x5d16a0): consume the nearest monster corpse within reach and blast his enemies (players +
-    /// their pets) around it. The damage is the engine's corpse-explosion model — a [calc1%, calc2%]
-    /// roll of the CORPSE's max life, dealt half fire / half physical inside the CE skill's
-    /// `aurarangecalc` — the same binary-faithful helper the player CE uses; the corpse is consumed.
+    /// Nihlathak uses his own damage and range row against players and their pets.
     /// The aip3 roll gate is applied only after a corpse is found (matching the binary's order).
     /// NOTE: mutates ls.units (corpse removed) — callers must not touch `m` after a true return.
     /// MonStats Skill3 uses NihlathakCorpseExplosion (srvdofunc 55, skill level 1).
     fn nihlathakCorpseExplode(self: *GameInstance, ls: *LevelState, m: *sim.Unit) bool {
         const sk = if (self.skills) |*s| s else return false;
         const ce_id = sk.idByName("NihlathakCorpseExplosion") orelse return false;
-        const corpse_guid = self.findCorpse(ls, m.x, m.y, NIH_CORPSE_RANGE) orelse return false;
+        const corpse_guid = self.nearestCorpse(ls, m.x, m.y, NIH_CORPSE_RANGE, ce_id) orelse return false;
         if (!sim.monai.nihlathakCorpseExplodes(true, &self.combat_seed, self.aip(@intCast(m.class_id), 3))) return false;
         const corpse = ls.units.getPtr(corpse_guid).?;
-        const cx = corpse.x;
-        const cy = corpse.y;
-        const clvl = corpse.get(.level);
-        const my_level = @max(1, m.get(.level));
-        const hit = sim.skill.corpseExplosionFor(sk, ce_id, .{}, 1, corpse.get(.maxhp), my_level, clvl, &self.combat_seed);
-        const radius = sk.evalCalc(.{}, 0, ce_id, 1, "aurarangecalc");
-        const r2: i64 = @as(i64, radius) * radius;
-        const half = @divTrunc(hit.rolled, 2);
-        var it = ls.units.valueIterator();
-        while (it.next()) |u| {
-            if (!sim.select.isMonsterEnemy(u)) continue; // players + their pets are his enemies
-            const dx: i64 = u.x - cx;
-            const dy: i64 = u.y - cy;
-            if (dx * dx + dy * dy > r2) continue;
-            const fire = sim.combat.incomingDamage(half, .fire, u);
-            const phys = sim.combat.incomingDamage(hit.rolled - half, .none, u);
-            if (fire + phys > 0) u.last_attacker = m.unit_id;
-            sim.combat.applyToLife(u, fire + phys);
-        }
+        self.blastCorpse(ls, m, corpse, ce_id, 1, .{});
         self.emitMonsterAction(ls, m, corpse, 10);
         removeUnit(ls, corpse_guid);
         return true;
@@ -7952,7 +7947,7 @@ pub const GameInstance = struct {
             const dx: i64 = u.x - m.x;
             const dy: i64 = u.y - m.y;
             if (dx * dx + dy * dy > r2) continue;
-            const dmg = sim.combat.redirectWhole(u, sim.combat.rollInclusive(&self.combat_seed, min, max), .none);
+            const dmg = sim.combat.incomingDamage(sim.combat.rollInclusive(&self.combat_seed, min, max), .none, u);
             if (dmg > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, dmg);
         }
@@ -9981,17 +9976,53 @@ pub const GameInstance = struct {
 
     /// The nearest CORPSE (a tracked dead monster) within `max_dist` subtiles of (x,y), for a
     /// corpse-consuming skill. Null if none in range.
+    fn blastCorpse(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, corpse: *const sim.Unit, id: u16, rank: i32, book: sim.skill.SkillBook) void {
+        const sk = &self.skills.?;
+        var hp = corpse.get(.maxhp);
+        if (self.world) |*world| {
+            if (corpse.level() > 0) {
+                if (world.monScaledHp(@intCast(corpse.class_id), corpse.level())) |bounds| {
+                    hp = bounds[0] + @divTrunc(bounds[1] - bounds[0], 2);
+                }
+            }
+        }
+        const hit = sim.skill.corpseExplosionFor(sk, id, book, rank, hp, @max(1, caster.level()), corpse.level(), &self.combat_seed);
+        const fire = sim.combat.applyPercent(hit.rolled, sk.evalCalc(book, 0, id, rank, "calc3"), 100);
+        // aurarangecalc counts half subtiles. Only fire reaches the odd outer ring.
+        const radius = sk.evalCalc(book, 0, id, rank, "aurarangecalc");
+        const inner: i64 = @divTrunc(radius, 2);
+        const outer: i64 = @divTrunc(radius + 1, 2);
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| {
+            if (id == 74) {
+                if (!sim.select.isHostileMonster(u)) continue;
+            } else if (!sim.select.isMonsterEnemy(u)) continue;
+            const dx: i64 = u.x - corpse.x;
+            const dy: i64 = u.y - corpse.y;
+            const d = dx * dx + dy * dy;
+            if (d > outer * outer) continue;
+            var damage = sim.combat.incomingDamage(fire, .fire, u);
+            if (d <= inner * inner) damage += sim.combat.incomingDamage(hit.rolled - fire, .none, u);
+            if (damage > 0) u.last_attacker = caster.unit_id;
+            sim.combat.applyToLife(u, damage);
+        }
+    }
+
     fn findCorpse(self: *GameInstance, ls: *LevelState, x: i32, y: i32, max_dist: i32) ?u32 {
-        _ = self;
+        return self.nearestCorpse(ls, x, y, max_dist, null);
+    }
+
+    fn nearestCorpse(self: *GameInstance, ls: *LevelState, x: i32, y: i32, max_dist: i32, skill: ?u16) ?u32 {
         var best: ?u32 = null;
         var best_d2: i64 = @as(i64, max_dist) * max_dist;
         var it = ls.corpses.iterator();
         while (it.next()) |e| {
+            if (skill) |id| if (!self.usableCorpse(ls, e.key_ptr.*, id)) continue;
             const u = ls.units.getPtr(e.key_ptr.*) orelse continue;
             const dx: i64 = u.x - x;
             const dy: i64 = u.y - y;
             const d2 = dx * dx + dy * dy;
-            if (d2 <= best_d2) {
+            if (d2 < best_d2 or (d2 == best_d2 and e.key_ptr.* < (best orelse 0xffffffff))) {
                 best_d2 = d2;
                 best = e.key_ptr.*;
             }
@@ -14199,13 +14230,16 @@ test "behavior: suicide detonation damages enemies in the blast and kills the ru
     defer ls.deinit(gpa);
     try ls.units.put(gpa, 1, testPlayer(1, 2, 0, 100)); // inside blast (dist^2 = 4 <= 25)
     try ls.units.put(gpa, 2, testPlayer(2, 50, 0, 100)); // outside blast
+    try ls.units.put(gpa, 4, testPlayer(4, 2, 0, 100));
+    ls.units.getPtr(4).?.set(.damageresist, 50);
     var m = testMonster(3, 0, 0, 40);
     m.set(.mindamage, 10);
     m.set(.maxdamage, 10); // fixed roll -> 10 damage
     gi.suicideDetonate(&ls, &m);
     try std.testing.expect(!m.isAlive()); // died in its own blast
     const near_life = ls.units.getPtr(1).?.life();
-    try std.testing.expect(near_life < 100 and near_life >= 88); // took ~10 (rolled 10..12) from the blast
+    try std.testing.expectEqual(90, near_life);
+    try std.testing.expectEqual(95, ls.units.getPtr(4).?.life());
     try std.testing.expectEqual(@as(i32, 100), ls.units.getPtr(2).?.life()); // too far, untouched
 }
 
@@ -15802,8 +15836,18 @@ test "srvdofunc coverage: every player active skill produces an observable serve
             if (ls.units.getPtr(9001)) |t| t.setLife(1_000_000) else handled = true;
             c.sequence = null; // A missed opening strike can still schedule a follow-up.
             const a0 = worldActivity(ls, c);
-            gi.castSkill(c, ls, id, .{ .guid = 9001, .x = mx, .y = my });
+            gi.castSkill(c, ls, id, .{ .guid = switch (id) {
+                70, 74, 80, 83, 95, 150 => 9002,
+                else => 9001,
+            }, .x = mx, .y = my });
             if (worldActivity(ls, c) != a0) handled = true;
+            if ((id == 70 or id == 80) and !ls.units.contains(9002)) {
+                // A summoned skeleton replaces one body, leaving the unit count unchanged.
+                var pets = ls.units.valueIterator();
+                while (pets.next()) |pet| {
+                    if (pet.owner_id == c.player_guid and pet.x == mx and pet.y == my + 1) handled = true;
+                }
+            }
             if (ls.units.getPtr(9001)) |t| {
                 if (t.life() < 1_000_000) handled = true;
             } else handled = true; // target destroyed
@@ -22221,4 +22265,82 @@ test "Overseer Whip gives Bloodlust or replaces a Minion without healing, corpse
     try std.testing.expect(buff and changed);
     try std.testing.expectEqual(0, ls.corpses.count());
     try std.testing.expectEqual(0, ls.ground_items.items.len);
+}
+
+test "corpse casts reject stale targets before spending and consume the selected body" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.revives.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 500));
+    ls.units.getPtr(1).?.set(.mana, 500);
+    gi.next_guid = 100;
+    c.learned.?.set(69, 2);
+    for (2..9) |id| {
+        var corpse = testMonster(@intCast(id), @intCast(10 + id), 10, 0);
+        corpse.class_id = 19;
+        try ls.units.put(gpa, @intCast(id), corpse);
+        try ls.corpses.put(gpa, @intCast(id), 500);
+    }
+    ls.units.getPtr(2).?.pack_rank = .champion;
+    for ([_]u16{ 70, 74, 80, 83, 95, 150 }) |id| {
+        c.learned.?.set(id, 1);
+        gi.castSkill(&c, &ls, id, .{ .guid = 99, .x = 12, .y = 10 });
+        try std.testing.expectEqual(500, ls.units.getPtr(1).?.get(.mana));
+        try std.testing.expectEqual(0, c.next_cast[id]);
+    }
+    gi.castSkill(&c, &ls, 95, .{ .guid = 2 });
+    try std.testing.expectEqual(500, ls.units.getPtr(1).?.get(.mana));
+    for ([_]u16{ 70, 74, 80, 83, 95, 95 }, 3..) |id, guid| {
+        gi.tick_count += 100;
+        gi.castSkill(&c, &ls, id, .{ .guid = @intCast(guid) });
+        try std.testing.expect(!ls.units.contains(@intCast(guid)) and ls.units.contains(2));
+        if (id == 95) try std.testing.expectEqual(1, c.revives.items.len);
+    }
+    try std.testing.expectEqual(5, ls.units.count());
+    const pet = c.revives.items[0];
+    const base = gi.buildMonsterUnit(200, 19, 18, 10, 2, false);
+    try std.testing.expectEqual(sim.combat.applyPercent(base.get(.maxhp), 310, 100), ls.units.getPtr(pet).?.get(.maxhp));
+    try std.testing.expectEqual(base.get(.damagepercent) + 20, ls.units.getPtr(pet).?.get(.damagepercent));
+    try std.testing.expectEqual(50, ls.units.getPtr(pet).?.get(.velocitypercent));
+    gi.tick_count += 4499;
+    gi.expireSummons(&ls);
+    try std.testing.expect(ls.units.contains(pet));
+    gi.tick_count += 1;
+    gi.expireSummons(&ls);
+    try std.testing.expect(!ls.units.contains(pet) and !ls.ai.contains(pet));
+}
+
+test "blast rings use ordinary life and only fire reaches the outer edge" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    const world = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var player = testPlayer(1, 10, 10, 500);
+    player.set(.level, 40);
+    var corpse = testMonster(2, 10, 10, 100000);
+    corpse.class_id = 19;
+    corpse.set(.level, 40);
+    corpse.pack_rank = .unique;
+    corpse.setLife(0);
+    for (3..6) |i| try ls.units.put(gpa, @intCast(i), testMonster(@intCast(i), @intCast(11 + i), 10, 100000));
+    gi.blastCorpse(&ls, &player, &corpse, 74, 2, .{});
+    const hp = world.monScaledHp(19, 40).?;
+    const base = @divTrunc(hp[0] + hp[1], 2);
+    const full = 100000 - ls.units.getPtr(3).?.life();
+    try std.testing.expect(full >= @divTrunc(base * 70, 100) and full <= @divTrunc(base * 120, 100));
+    try std.testing.expectEqual(@divTrunc(full, 2), 100000 - ls.units.getPtr(4).?.life());
+    try std.testing.expectEqual(100000, ls.units.getPtr(5).?.life());
 }
