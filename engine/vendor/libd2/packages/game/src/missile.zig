@@ -31,6 +31,7 @@ pub const MissileData = struct {
     id: u16 = 0,
     source_damage: i32 = 0,
     to_hit: bool = false,
+    no_multishot: bool = false,
     elem_len: i32 = 0,
     size: i32 = 1,
     /// Vel column — per-tick travel (subtiles, slice interpretation).
@@ -99,6 +100,7 @@ pub const Missiles = struct {
         const t = &self.table;
         return .{
             .id = @intCast(t.getInt(i32, row, "Id") orelse 0),
+            .no_multishot = (t.getInt(i32, row, "NoMultiShot") orelse 0) != 0,
             .to_hit = (t.getInt(i32, row, "ToHit") orelse 0) != 0,
             .elem_len = t.getInt(i32, row, "ELen") orelse 0,
             .source_damage = t.getInt(i32, row, "SrcDamage") orelse 0,

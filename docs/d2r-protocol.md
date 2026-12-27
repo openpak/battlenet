@@ -907,6 +907,31 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Unique volleys and escapes in v0.18.109
+
+[Multiple Shots](https://theamazonbasin.com/wiki/index.php/Multiple_Shots)
+uses MonUMod 29. Both MonStats isMelee and nomultishot must be clear.
+Missiles NoMultiShot excludes individual projectiles. Basic ranged attacks,
+aimed spells, fans and traveling waves release two flanking missiles per
+eligible shot. Each gets its own GUID and collision trace. The volley
+retains NextDelay and wave hit tracking. A single 0x6C action still
+drives the client. The side shots have server collision coverage, but
+their rendering depends on client modifier flags and remains unverified.
+
+[Teleportation](https://www.theamazonbasin.com/wiki/index.php/Teleportation)
+uses MonUMod 26. Moving classes need MonStats2 mA1, resolved via
+MonStatsEx. Below 30% life, or within four subtiles for rangedtype,
+the leader can retreat. Landings check the footprint, occupants,
+line of sight and distance. Failed attempts allow normal AI actions.
+A successful teleport sends 0x15 with flag 1 even inside the usual
+eight-subtile 0x67 walk threshold. The next ordinary step again uses 0x67.
+
+The fan angle (about 14 degrees per side), escape distances and timing
+are estimates. The server checks at most once per 25 frames, with a
+50% escape roll and eight frames of recovery. Injured leaders have a
+50% chance to regain 10% of maximum life on escape, subject to healing
+blocks. These values still need retail comparison.
+
 ### Unique attacks and monster movement in v0.18.108
 
 Random Unique leaders roll one, two or three different bonuses in

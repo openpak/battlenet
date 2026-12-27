@@ -958,9 +958,11 @@ pub const GameInstance = struct {
         const mana = 25;
         const spectral = 27;
         const stone = 28;
+        const teleport = 26;
+        const multishot = 29;
     };
 
-    fn uniqueRoll(self: *GameInstance, seed: *sim.Seed, base: i32, moving: bool, fixed: u8) [3]u8 {
+    fn uniqueRoll(self: *GameInstance, seed: *sim.Seed, base: i32, monster: *const sim.montable.MonCombat, fixed: u8) [3]u8 {
         const d: usize = @intCast(@backingInt(self.difficulty));
         var mods: [3]u8 = .{ fixed, 0, 0 };
         for (@as(usize, @intFromBool(fixed != 0))..d + 1) |slot| {
@@ -968,7 +970,9 @@ pub const GameInstance = struct {
             for (sim.monster_umods.rows()) |row| {
                 if (!row.enabled or row.champion or std.mem.indexOfScalar(u8, &mods, row.id) != null) continue;
                 switch (row.id) {
-                    Mod.fast => if (!moving) continue,
+                    Mod.fast => if (monster.velocity <= 0) continue,
+                    Mod.teleport => if (!monster.can_teleport or monster.velocity <= 0) continue,
+                    Mod.multishot => if (!monster.can_multishot) continue,
                     Mod.lightning => if (base == 78) continue, // sandleaper
                     Mod.strong, Mod.cursed, Mod.resistant, Mod.fire, Mod.cold, Mod.mana, Mod.spectral, Mod.stone => {},
                     else => continue,
@@ -1062,7 +1066,7 @@ pub const GameInstance = struct {
         } else if (spawn.unique) {
             self.promoteMonster(leader, .unique);
             var mod_seed = seed;
-            mods = self.uniqueRoll(&mod_seed, stats.base_id, row.velocity > 0, 0);
+            mods = self.uniqueRoll(&mod_seed, stats.base_id, row, 0);
             self.applyUniqueMods(leader, mods, stats.base_id);
         }
         var i: i32 = 1;
@@ -2315,7 +2319,8 @@ pub const GameInstance = struct {
                     const x = clampU16(u.x);
                     const y = clampU16(u.y);
                     if (x == last[0] and y == last[1]) continue;
-                    const walking = @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
+                    const teleported = if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
+                    const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
                     defer last.* = .{ x, y };
                     if (walking) {
                         // Switch 0x67 carries the destination, previous position and an optional path.
@@ -5267,7 +5272,6 @@ pub const GameInstance = struct {
         for (0..count) |i| {
             const dir = sim.skill.ringDir(i * 64 / count);
             var shot = sim.Missile.create(md, if (caster.isPet()) caster.owner_id else caster.unit_id, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
-            shot.guid = self.allocGuid();
             shot.wave_id = group;
             shot.range_left = md.range;
             shot.collide_radius = @max(1, md.size);
@@ -5275,7 +5279,7 @@ pub const GameInstance = struct {
             shot.caster_derived = true;
             if (id != 130) shot.elem_cast = cast.seal();
             if (target) |t| shot.setAllegiance(caster, t);
-            ls.missiles.appendAssumeCapacity(shot);
+            if (!self.appendVolley(ls, caster, md, shot)) return null;
         }
         return &ls.waves.items[ls.waves.items.len - 1];
     }
@@ -7140,7 +7144,8 @@ pub const GameInstance = struct {
                 const cls = sim.skill.monClassByName(self.gpa, BAAL_WAVE_CLASSES[n]) orelse return;
                 const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
                 var seed = sim.Seed.fromValue(self.seed ^ leader);
-                const mods = self.uniqueRoll(&seed, cls, true, online.waveMods[n]);
+                const row = self.mon_combat.?.combat(@intCast(cls)) orelse return;
+                const mods = self.uniqueRoll(&seed, cls, row, online.waveMods[n]);
                 if (ls.units.getPtr(leader)) |mob| {
                     self.promoteMonster(mob, .unique);
                     self.applyUniqueMods(mob, mods, cls);
@@ -7511,6 +7516,32 @@ pub const GameInstance = struct {
         return std.mem.sliceTo(&row.projectile, 0);
     }
 
+    fn hasUniqueMod(m: *const sim.Unit, id: u8) bool {
+        return m.pack_rank == .unique and sim.select.isHostileMonster(m) and std.mem.indexOfScalar(u8, &m.unique_mods, id) != null;
+    }
+
+    // One attack animation launches the whole volley. Keep each missile's
+    // sealed damage, allegiance, collision rules and any shared hit delay.
+    fn appendVolley(self: *GameInstance, ls: *LevelState, shooter: *const sim.Unit, data: sim.missile.MissileData, center: sim.Missile) bool {
+        const triple = !data.no_multishot and data.vel > 0 and hasUniqueMod(shooter, Mod.multishot);
+        ls.missiles.ensureUnusedCapacity(self.gpa, if (triple) 3 else 1) catch return false;
+        var shot = center;
+        if (triple and shot.next_delay > 0 and shot.release_group == 0) shot.release_group = self.allocGuid();
+        shot.guid = self.allocGuid();
+        ls.missiles.appendAssumeCapacity(shot);
+        if (triple) {
+            for ([_]i32{ -1, 1 }) |side| {
+                var flank = shot;
+                flank.guid = self.allocGuid();
+                // Approximate a symmetric fan in velocity space so even
+                // short-range and diagonal shots retain their speed.
+                flank.reaim(shot.x + 4 * shot.vx - side * shot.vy, shot.y + 4 * shot.vy + side * shot.vx);
+                ls.missiles.appendAssumeCapacity(flank);
+            }
+        }
+        return true;
+    }
+
     fn fireBasicShot(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
         const name = self.rangedAttackName(m);
         if (name.len == 0 or self.missile_data == null) return false;
@@ -7568,9 +7599,7 @@ pub const GameInstance = struct {
         }
         var shot = sim.Missile.launch(data, m, t, flight);
         shot.setAllegiance(m, t);
-        shot.guid = self.allocGuid();
-        ls.missiles.append(self.gpa, shot) catch return false;
-        return true;
+        return self.appendVolley(ls, m, data, shot);
     }
 
     fn knockPlayerBack(self: *GameInstance, ls: *LevelState, target: *sim.Unit, vx: i32, vy: i32) void {
@@ -7899,6 +7928,12 @@ pub const GameInstance = struct {
                 return;
             }
             if (!engaged) return;
+        }
+
+        if (!is_pet and !blind and !taunted and !redirected) {
+            if (tgt) |enemy| {
+                if (self.tryUniqueEscape(ls, m, enemy, st)) return;
+            }
         }
 
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
@@ -8232,6 +8267,57 @@ pub const GameInstance = struct {
     const SUICIDE_DETONATE_RANGE: i32 = 3;
     const SUICIDE_BLAST_RADIUS: i32 = 5;
 
+    fn relocateMonster(self: *GameInstance, ls: *LevelState, m: *sim.Unit, x: i32, y: i32) void {
+        const guid = m.unit_id;
+        _ = ls.targets.remove(guid);
+        m.x = x;
+        m.y = y;
+        ls.settle(guid, m);
+        if (ls.ai.getPtr(guid)) |state| state.last_teleport = self.tick_count;
+        ls.moved.put(self.gpa, guid, {}) catch {};
+    }
+
+    // A close ranged attacker can escape even at full life. A wounded
+    // leader can escape regardless of attack type. Test once per second
+    // at most, without delaying its normal attacks on a failed attempt.
+    fn tryUniqueEscape(self: *GameInstance, ls: *LevelState, m: *sim.Unit, enemy: *const sim.Unit, state: *MonsterAI) bool {
+        if (!hasUniqueMod(m, Mod.teleport) or self.tick_count < state.next_escape_check or self.tick_count < state.next_attack_tick) return false;
+        const lv = ls.level orelse return false;
+        const tables = if (self.mon_combat) |*t| t else return false;
+        const row = tables.combat(@intCast(m.class_id)) orelse return false;
+        if (!row.can_teleport or row.velocity <= 0) return false;
+        const hurt = @as(i64, m.life()) * 10 < @as(i64, m.get(.maxhp)) * 3;
+        const distance = sim.select.dist2(m.x, m.y, enemy.x, enemy.y);
+        if (!hurt and !(row.ranged and distance <= 16)) return false;
+        if (distance > MONSTER_CAST_RANGE * MONSTER_CAST_RANGE or !ls.hasLineOfSight(m.x, m.y, enemy.x, enemy.y)) return false;
+        state.next_escape_check = self.tick_count + 25;
+        if (self.combat_seed.pick(100) >= 50) return false;
+        const mask = MONSTER_MASK | pf.Colbit.monster | pf.Colbit.player | m.collision.path_mask;
+        const size = switch (m.collision.stamp) {
+            .shape => |shape| shape.footprint(),
+            .width => |width| width,
+            .box => return false,
+        };
+        const start = self.combat_seed.pick(64);
+        for (0..16) |i| {
+            const direction = sim.skill.ringDir(start + 4 * i);
+            const x = m.x + @divTrunc(direction[0], 4);
+            const y = m.y + @divTrunc(direction[1], 4);
+            const after = sim.select.dist2(x, y, enemy.x, enemy.y);
+            if (after <= distance or after > MONSTER_CAST_RANGE * MONSTER_CAST_RANGE) continue;
+            const at = lv.fromWorld(.{ .x = x, .y = y });
+            if (lv.blockedAt(at, if (size == .none) .point else size, mask) != 0 or !ls.hasLineOfSight(m.x, m.y, x, y)) continue;
+            self.relocateMonster(ls, m, x, y);
+            state.walk_until = self.tick_count + 8;
+            state.next_attack_tick = state.walk_until;
+            if (hurt and self.tick_count >= m.heal_blocked_until and m.wound == null and !ls.poison_dots.contains(m.unit_id) and self.combat_seed.pick(2) == 0) {
+                m.setLife(m.life() + @max(1, @divTrunc(m.get(.maxhp), 10)));
+            }
+            return true;
+        }
+        return false;
+    }
+
     /// Blink `u` next to (tx,ty): an instant reposition landing BOSS_TELEPORT_LANDING subtiles from the
     /// target on the boss's current side, snapped to a walkable cell when the path grid knows one. Marks
     /// the unit moved so the new position is broadcast. No ls.units realloc — `u` stays valid.
@@ -8252,10 +8338,8 @@ pub const GameInstance = struct {
                 return;
             }
         }
-        u.x = lx;
-        u.y = ly;
-        ls.settle(guid, u);
-        ls.moved.put(self.gpa, guid, {}) catch {};
+        std.debug.assert(guid == u.unit_id);
+        self.relocateMonster(ls, u, lx, ly);
     }
 
     /// Footprint radius (subtiles) of a persistent ground effect (Fire Wall / Blaze). The
@@ -8337,7 +8421,6 @@ pub const GameInstance = struct {
         const hostile = shooter.unit_type == .monster and !shooter.isPet();
         var fan: [24]sim.Missile = undefined;
         const n = sim.skill.castSpreadMissiles(sk, md, shooter.unit_id, sm.skill_id, sm.x, sm.y, sm.tx, sm.ty, @min(sm.count, fan.len), MISSILE_FAN_SPACING, cast, &fan);
-        ls.missiles.ensureUnusedCapacity(self.gpa, n) catch return false;
         const group = if (data.next_delay > 0) self.allocGuid() else 0;
         const before = ls.missiles.items.len;
         for (fan[0..n]) |*bolt| {
@@ -8346,10 +8429,9 @@ pub const GameInstance = struct {
                 bolt.release_group = group;
             }
             if (target) |t| bolt.setAllegiance(shooter, t);
-            bolt.guid = self.allocGuid();
             if (sm.homing) bolt.homing = true;
             bolt.weapon = shooter.weapon;
-            ls.missiles.appendAssumeCapacity(bolt.*);
+            if (!self.appendVolley(ls, shooter, data, bolt.*)) break;
         }
         return ls.missiles.items.len != before;
     }
@@ -8413,7 +8495,6 @@ pub const GameInstance = struct {
         const out = sim.skill.cast(&self.skills.?, &self.missile_data.?, m, cast_id, .{ .unit = t }, cast);
         if (out != .missile) return false;
         var bolt = out.missile;
-        bolt.guid = self.allocGuid();
         bolt.setAllegiance(m, t);
         if (m.isPet() and self.hireOwner(m) == null) bolt.owner_id = m.owner_id;
         if (self.missile_data.?.byId(bolt.id)) |md| {
@@ -8421,9 +8502,9 @@ pub const GameInstance = struct {
             if (md.vel > 1 and md.collide_type != 0 and (md.srv_do_func == 1 or (md.collide_kill and !md.pierce))) {
                 if (!self.spellFlight(ls, &bolt, md, !m.isPet(), cast_id, book)) return false;
             }
+            return self.appendVolley(ls, m, md, bolt);
         }
-        ls.missiles.append(self.gpa, bolt) catch return false;
-        return true;
+        return false;
     }
 
     /// Tick every active poison DoT one frame across all levels: deal its `per_frame` to the poisoned
@@ -19821,7 +19902,7 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
         defer gi.deinit();
         var seed = sim.Seed.fromValue(135);
         for (0..256) |_| {
-            const mods = gi.uniqueRoll(&seed, 9, true, 0);
+            const mods = gi.uniqueRoll(&seed, 9, &.{ .velocity = 6, .can_multishot = true, .can_teleport = true }, 0);
             for (mods, 0..) |id, i| {
                 try std.testing.expectEqual(i <= d, id != 0);
                 if (id == 0) continue;
@@ -19829,9 +19910,9 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
                 if (d == 0) try std.testing.expect(id != Mod.resistant);
                 seen[id] = true;
             }
-            const fixed = gi.uniqueRoll(&seed, 78, false, Mod.fire);
+            const fixed = gi.uniqueRoll(&seed, 78, &.{}, Mod.fire);
             try std.testing.expectEqual(Mod.fire, fixed[0]);
-            for (fixed) |id| try std.testing.expect(id != Mod.lightning and id != Mod.fast);
+            for (fixed) |id| try std.testing.expect(id != Mod.lightning and id != Mod.fast and id != Mod.teleport and id != Mod.multishot);
         }
         var leader = testMonster(2, 1, 1, 500);
         leader.pack_rank = .unique;
@@ -19860,7 +19941,7 @@ test "unique bonuses roll without replacement, transfer selectively and respect 
         try std.testing.expectEqual(50, tough.get(.damageresist));
         try std.testing.expectEqual(180, tough.get(.armorclass));
     }
-    for ([_]u8{ 5, 6, 7, 8, 9, 17, 18, 25, 27, 28 }) |id| try std.testing.expect(seen[id]);
+    for ([_]u8{ 5, 6, 7, 8, 9, 17, 18, 25, 26, 27, 28, 29 }) |id| try std.testing.expect(seen[id]);
 }
 
 test "unique attacks apply mana burn, curse, and persistent projectile bonuses" {
@@ -19942,4 +20023,171 @@ test "monster velocity and strike rates change once per viewer and recover after
     gi.diffStates(&c, &ls, &pw, &m);
     try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0, 200, 0, 0x9f, 68, 2, 0, 0, 0, 100, 0 }, pw.bytes()[31..47]);
     try std.testing.expectEqual(0xa9, pw.bytes()[47]);
+}
+
+test "Multiple Shots filters classes and missiles and sends a single ranged action" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    const tables = &gi.mon_combat.?;
+    for ([_][]const u8{ "quillrat1", "fallenshaman1", "vampire1", "skeleton1" }, 0..) |name, i| {
+        const id = sim.skill.monClassByName(gpa, name) orelse return error.MissingMonster;
+        try std.testing.expectEqual(i < 2, tables.combat(@intCast(id)).?.can_multishot);
+    }
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.known.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try c.known.put(gpa, 1, .{ 25, 20 });
+    try c.known.put(gpa, 2, .{ 5, 20 });
+    var rat = testMonster(2, 5, 20, 200);
+    rat.class_id = 63;
+    rat.set(.level, 5);
+    rat.pack_rank = .unique;
+    rat.unique_mods[0] = GameInstance.Mod.multishot;
+    try ls.units.put(gpa, 2, rat);
+    try ls.ai.put(gpa, 2, .{});
+    try ls.units.put(gpa, 1, testPlayer(1, 25, 20, 1000));
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(16, c.pending.items.len);
+    try std.testing.expectEqual(0x6c, c.pending.items[0]);
+    try std.testing.expectEqual(3, ls.missiles.items.len);
+    const shots = ls.missiles.items;
+    try std.testing.expectEqual(0, shots[0].vy);
+    try std.testing.expect(shots[1].vy < 0 and shots[2].vy == -shots[1].vy);
+    for (shots, 0..) |*shot, i| {
+        for (shots[0..i]) |earlier| try std.testing.expect(earlier.guid != shot.guid);
+        try std.testing.expectEqual(2, shot.owner_id);
+        try std.testing.expectEqual(7, shot.id);
+        shot.flight.?.check_accuracy = false;
+        shot.flight.?.attack.?.min_damage = 10;
+        shot.flight.?.attack.?.max_damage = 10;
+        shot.flight.?.attack.?.critical = 0;
+    }
+    // Both side shots have independent flight and collision. A wall
+    // intercepts just the upper one after the archer has fired.
+    try ls.units.put(gpa, 3, testPlayer(3, 25, 16, 1000));
+    try ls.units.put(gpa, 4, testPlayer(4, 25, 24, 1000));
+    for (15..19) |y| lv.cells[18 + y * 48] = pf.Colbit.wall;
+    for (0..45) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(990, ls.units.getPtr(1).?.life());
+    try std.testing.expectEqual(1000, ls.units.getPtr(3).?.life());
+    try std.testing.expectEqual(990, ls.units.getPtr(4).?.life());
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    const source = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    const blocked = gi.missile_data.?.byName("lightunique").?;
+    try std.testing.expect(blocked.no_multishot);
+    try std.testing.expect(gi.appendVolley(&ls, source, blocked, sim.Missile.launch(blocked, source, player, .{})));
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    ls.missiles.clearRetainingCapacity();
+    source.class_id = 58;
+    try std.testing.expect(gi.tryMonsterCast(&ls, source, player));
+    try std.testing.expectEqual(3, ls.missiles.items.len);
+    for (ls.missiles.items) |shot| try std.testing.expect(shot.elem_cast != null);
+    source.pack_rank = .minion;
+    ls.missiles.clearRetainingCapacity();
+    try std.testing.expect(gi.tryMonsterCast(&ls, source, player));
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+}
+
+test "Teleportation checks low life, range, blocked landings and short reposition packets" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    const suicide = sim.skill.monClassByName(gpa, "suicideminion1") orelse return error.MissingMonster;
+    try std.testing.expect(!gi.mon_combat.?.combat(@intCast(suicide)).?.can_teleport);
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.known.deinit(gpa);
+    defer c.known_states.deinit(gpa);
+    try c.known.put(gpa, 1, .{ 23, 20 });
+    try c.known.put(gpa, 2, .{ 20, 20 });
+    try ls.units.put(gpa, 1, testPlayer(1, 23, 20, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 20, 20, 100));
+    try ls.ai.put(gpa, 2, .{});
+    const m = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    c.last_hp = player.life();
+    c.last_mana = player.get(.mana);
+    c.last_stamina = player.get(.stamina);
+    const state = ls.ai.getPtr(2).?;
+    m.class_id = 0;
+    m.pack_rank = .unique;
+    m.unique_mods[0] = GameInstance.Mod.teleport;
+    m.setLife(30);
+    try std.testing.expect(!gi.tryUniqueEscape(&ls, m, player, state));
+    try std.testing.expectEqual(0, state.next_escape_check);
+    m.setLife(29);
+    @memset(lv.cells, pf.Colbit.monster);
+    for (0..12) |_| {
+        gi.tick_count += 25;
+        try std.testing.expect(!gi.tryUniqueEscape(&ls, m, player, state));
+    }
+    try std.testing.expectEqual(29, m.life());
+    @memset(lv.cells, 0);
+    m.heal_blocked_until = 10000;
+    for (0..32) |_| {
+        gi.tick_count += 25;
+        if (gi.tryUniqueEscape(&ls, m, player, state)) break;
+    }
+    try std.testing.expectEqual(gi.tick_count, state.last_teleport.?);
+    try std.testing.expectEqual(29, m.life());
+    try std.testing.expect(sim.select.dist2(m.x, m.y, player.x, player.y) > 9);
+    try std.testing.expect(!gi.tryUniqueEscape(&ls, m, player, state));
+    var packet: [128]u8 = undefined;
+    var pw = sc.PacketWriter.init(&packet);
+    gi.diffClient(&c, &ls, &pw);
+    try std.testing.expectEqual(11, pw.bytes().len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x15, 1, 2, 0, 0, 0 }, pw.bytes()[0..6]);
+    try std.testing.expectEqual(m.x, std.mem.readInt(u16, pw.bytes()[6..8], .little));
+    try std.testing.expectEqual(m.y, std.mem.readInt(u16, pw.bytes()[8..10], .little));
+    try std.testing.expectEqual(1, pw.bytes()[10]);
+    gi.tick_count += 10;
+    m.x += 1;
+    gi.diffClient(&c, &ls, &pw);
+    try std.testing.expectEqual(0x67, pw.bytes()[11]);
+    m.class_id = 63;
+    m.setLife(100);
+    player.x = m.x + 5;
+    player.y = m.y;
+    gi.tick_count += 25;
+    try std.testing.expect(!gi.tryUniqueEscape(&ls, m, player, state));
+    player.x = m.x + 2;
+    for (0..32) |_| {
+        gi.tick_count += 25;
+        if (gi.tryUniqueEscape(&ls, m, player, state)) break;
+    }
+    try std.testing.expectEqual(gi.tick_count, state.last_teleport.?);
+    try std.testing.expectEqual(100, m.life());
+    m.class_id = 0;
+    m.setLife(29);
+    m.heal_blocked_until = 0;
+    for (0..64) |_| {
+        m.x = 20;
+        m.y = 20;
+        player.x = 23;
+        player.y = 20;
+        gi.tick_count += 25;
+        _ = gi.tryUniqueEscape(&ls, m, player, state);
+        if (m.life() > 29) break;
+    }
+    try std.testing.expectEqual(39, m.life());
+    gi.tick_count += 25;
+    try std.testing.expect(!gi.tryUniqueEscape(&ls, m, player, state));
 }

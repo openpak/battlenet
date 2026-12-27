@@ -36,6 +36,9 @@ pub const MonCombat = struct {
     cold_effect: [3]i32 = @splat(0),
     melee_element: @import("spell.zig").Element = .none,
     velocity: i32 = 0,
+    ranged: bool = false,
+    can_teleport: bool = false,
+    can_multishot: bool = false,
     switch_ai: bool = false,
     boss: bool = false,
     lesser_undead: bool = false,
@@ -129,6 +132,13 @@ pub const Tables = struct {
     pub fn load(gpa: std.mem.Allocator) !Tables {
         var mt = try txt.Table.parse(gpa, d2data.file("MonStats"));
         defer mt.deinit();
+        var modes = try txt.Table.parse(gpa, d2data.file("MonStats2"));
+        defer modes.deinit();
+        var attack_modes = std.StringHashMap(void).init(gpa);
+        defer attack_modes.deinit();
+        for (0..modes.rowCount()) |i| {
+            if (modes.int(i, "mA1") != 0) try attack_modes.put(modes.str(i, "Id"), {});
+        }
 
         // Count monster rows (skip the "Expansion" divider) to size the array.
         var count: usize = 0;
@@ -208,6 +218,9 @@ pub const Tables = struct {
                     .elem_len = triple(&mt, r, "El1Dur"),
                     .no_ratio = mt.int(r, "noRatio") != 0,
                     .velocity = @intCast(mt.int(r, "Velocity")),
+                    .ranged = mt.int(r, "rangedtype") != 0,
+                    .can_teleport = attack_modes.contains(mt.str(r, "MonStatsEx")),
+                    .can_multishot = mt.int(r, "isMelee") == 0 and mt.int(r, "nomultishot") == 0,
                     .switch_ai = mt.int(r, "switchai") != 0,
                     .boss = mt.int(r, "boss") != 0,
                     .lesser_undead = mt.int(r, "lUndead") != 0,

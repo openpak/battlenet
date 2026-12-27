@@ -367,3 +367,23 @@ func TestShamanCastMode(t *testing.T) {
 	}
 	t.Fatalf("expected two shaman casts, first frame %d, seen %v", first, types)
 }
+
+func TestMonsterTeleportRoom(t *testing.T) {
+	// A short escape is still a position assignment. Make sure a viewer
+	// entering the destination room receives it before the new position.
+	snap := []byte{0x15, 1, 21, 0, 0, 0, 27, 0, 23, 0, 1}
+	room := []byte{0x07, 25, 0, 20, 0, 2}
+	for _, visible := range []bool{false, true} {
+		calls := 0
+		got := translateS2C114dToUPDGuarded(snap, 1, false, func(x, y uint16) ([]byte, bool) {
+			calls++
+			if x != 27 || y != 23 {
+				t.Fatalf("wrong landing cell %d,%d", x, y)
+			}
+			return room, visible
+		})
+		if calls != 1 || visible && !bytes.Equal(got, append(room, snap...)) || !visible && len(got) > 0 {
+			t.Fatalf("visible=%t checks=%d output=%x", visible, calls, got)
+		}
+	}
+}
