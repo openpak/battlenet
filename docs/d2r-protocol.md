@@ -2020,6 +2020,23 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Shared cursor ownership in v0.18.80
+
+The v0.18.79 manual deposit saved one item in the requested shared
+cell, but an extra image followed the cursor. In a fresh game, picking
+up that item hid it without enabling Place. The reservation persisted.
+
+A manual deposit closes the local cursor with a local container insert
+before removing the item and assigning it to the shared owner. For moves
+between shared pages, use a free backpack or personal stash cell for that
+display update when available. The only persisted change is the final move.
+
+On manual pickup, retire the tab instance and send 0x9C action 1 with
+destination 4 for the local cursor. The previous 0x9D action 5 addressed
+the shared owner. Keep the reservation until placement. The packet order,
+destination bits and ownership transitions are checked in
+`TestSharedStashEngine`. Quick transfers still use the separate 0x55 path.
+
 ### Manual shared stash transfers in v0.18.79
 
 In Switch 1.0.35.0, pressing A to place an item in Shared sent C2S 0x45

@@ -9229,8 +9229,16 @@ pub const GameInstance = struct {
             for (c.shared[tab].items) |it| {
                 if (it.guid != id or it.x != x or it.y != y) continue;
                 c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return;
+                // Action 5 picks up for its owner. A stash owner has no
+                // controller, so explicitly give the local player the cursor.
+                var body: [239]u8 = undefined;
+                const n = self.serializeItem(&body, &it, 4, 0, 0);
+                if (n == 0) return;
+                var buf: [255]u8 = undefined;
+                self.retireOwnedItem(c, id);
                 c.cursor = id;
-                self.emitForGuid(c, owner, false, 5, &it, 4, 0, 0, 5);
+                self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = id, .body = body[0..n] }).encode(&buf));
+                self.emitSocketContents(c, &it);
                 return;
             }
         } else if (c.cursor == id) {
@@ -9264,7 +9272,7 @@ pub const GameInstance = struct {
             else => return false,
         };
         dst.ensureUnusedCapacity(self.gpa, 1) catch return false;
-        c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, 15 * 255) catch return false;
         var moved = src.grid.orderedRemove(src.index);
         var committed = false;
         defer if (!committed) src.grid.insertAssumeCapacity(src.index, original);
@@ -9279,7 +9287,18 @@ pub const GameInstance = struct {
         dst.appendAssumeCapacity(moved);
         committed = true;
         c.cursor = null;
-        if (page >= 6) self.retireOwnedItem(c, moved.guid);
+        if (page >= 6) {
+            // Removing an item alone leaves the local cursor graphic alive.
+            // Close the selection in the vacated cell before changing owners.
+            if (src.page < 6) {
+                self.emitOwnedItemPage(c, 4, &original, 0, original.x, original.y, src.page + 1);
+            } else if (c.invFindSlot(moved.w, moved.h)) |slot| {
+                self.emitOwnedItemPage(c, 4, &moved, 0, slot[0], slot[1], 1);
+            } else if (c.storageSlot(4, moved, 255, 255)) |slot| {
+                self.emitOwnedItemPage(c, 4, &moved, 0, slot[0], slot[1], 5);
+            }
+            self.retireOwnedItem(c, moved.guid);
+        }
         self.emitForGuid(c, if (page >= 6) c.shared_ids[page - 6] else c.player_guid, false, 4, &moved, 0, x, y, if (page >= 6) 5 else @intCast(page + 1));
         if (moved.drop.isCharm()) self.refreshEquipmentSkills(c, player);
         return true;

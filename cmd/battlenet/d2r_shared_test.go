@@ -281,17 +281,50 @@ func TestSharedStashEngine(t *testing.T) {
 			t.Fatalf("manual move %x", op)
 		}
 	}
+	type action struct {
+		opcode, kind byte
+		owner        uint32
+	}
+	checkActions := func(want ...action) {
+		t.Helper()
+		var got []action
+		for _, pkt := range collectGamePackets(t) {
+			switch pkt[0] {
+			case 0x0a:
+				if pkt[1] == 4 && binary.LittleEndian.Uint32(pkt[2:]) == item {
+					got = append(got, action{0x0a, 4, 0})
+				}
+			case 0x9d:
+				if binary.LittleEndian.Uint32(pkt[4:]) == item {
+					got = append(got, action{0x9d, pkt[1], binary.LittleEndian.Uint32(pkt[9:])})
+				}
+			case 0x9c:
+				if binary.LittleEndian.Uint32(pkt[4:]) == item {
+					if readBitsLE(pkt[8:], 42, 3) != 4 {
+						t.Fatal("pickup did not target cursor")
+					}
+					got = append(got, action{0x9c, pkt[1], 0})
+				}
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("manual actions %v want %v", got, want)
+		}
+	}
+	collectGamePackets(t)
 	manual(0x19, item, 0, 0, 0)
 	manual(0x45, item, s.ids[2], 0) // occupied
 	manual(0x45, item, player, 8|7<<16)
 	manual(0x45, item, s.ids[0], 10)
 	manual(0x45, item, s.ids[0], 8|7<<16)
 	check(6)
+	checkActions(action{0x9d, 5, player}, action{0x9d, 4, player}, action{0x0a, 4, 0}, action{0x9d, 4, s.ids[0]})
 	manual(0x46, item, s.ids[0], 8|6<<16)
 	manual(0x46, item, s.ids[1], 8|7<<16)
 	manual(0x45, item, s.ids[1], 0)
 	check(6)
 	manual(0x46, item, s.ids[0], 8|7<<16)
+	checkActions(action{0x0a, 4, 0}, action{0x9c, 1, 0})
 	check(6) // cursor reservation survives a checkpoint
 	manual(0x45, item, s.ids[0], 8|7<<16)
 	manual(0x46, item, s.ids[0], 8|7<<16)
