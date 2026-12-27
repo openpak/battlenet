@@ -2020,6 +2020,26 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Shared item drops in v0.18.81
+
+In a Switch 1.0.35.0 expansion trial on v0.18.80, tapping Y on a
+shared scroll failed both in the grid and on the cursor. The engine
+only searched personal grids. It now resolves shared GUIDs against the
+current player's six possible tab owners within stash range.
+
+The 0x5C sender writes the source field at +5 (0x3b9e2c `f45200b8`),
+page at +9 and packed position at +13 (0x3b9e30 `e89200b8 f5d200b8`).
+Check the source owner when supplied and the original cell on page 4.
+A short 0x17 release requires a matching cursor reservation. Checkpoint
+drops with the character and attached tabs before releasing the tick
+gate. TestSharedStashEngine checks distance, stale cells, wrong owners,
+duplicate releases, ground visibility and pickup.
+
+A separate v0.18.80 Harbor test picked up five gold from a Blood Moor
+kill. Shared showed five after deposit and rejoin. Withdrawal restored
+five carried gold and zero shared. The database matched both displays.
+This covers one balance, not a transfer spanning multiple tabs.
+
 ### Shared cursor ownership in v0.18.80
 
 The v0.18.79 manual deposit saved one item in the requested shared

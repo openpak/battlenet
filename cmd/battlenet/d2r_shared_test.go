@@ -336,6 +336,37 @@ func TestSharedStashEngine(t *testing.T) {
 	if got, _ := findCharacter("owner", c.ID); len(got.Items) != 1 || got.Items[0].X != 9 || got.Items[0].Y != 3 {
 		t.Fatal("wrong manual withdrawal cell")
 	}
+	// The short release is only for a reserved item. Controller drops
+	// must identify the right owner and cell and be within stash range.
+	collectGamePackets(t)
+	manual(0x17, stored)
+	manual(0x5c, stored, s.ids[0], 4, 0)
+	manual(0x5c, stored, s.ids[2], 4, 1)
+	manual(0x5c, stored, s.ids[2], 0, 0)
+	engineClientPos(555, 1, x+65, y)
+	manual(0x5c, stored, s.ids[2], 4, 0)
+	check(0)
+	engineClientPos(555, 1, x+1, y)
+	manual(0x5c, stored, s.ids[2], 4, 0)
+	manual(0x5c, stored, s.ids[2], 4, 0)
+	checkDropPackets(t, stored)
+	if len(sharedTabs["owner"][s.mode].Items) != 0 {
+		t.Fatal("shared drop was not saved")
+	}
+	manual(0x16, 4, stored, 0, 0)
+	if got, _ := findCharacter("owner", c.ID); len(got.Items) != 2 {
+		t.Fatal("ground pickup failed")
+	}
+	manual(0x19, item, 9, 3, 0)
+	manual(0x45, item, s.ids[0], 8|7<<16)
+	manual(0x46, item, s.ids[0], 8|7<<16)
+	collectGamePackets(t)
+	manual(0x17, item)
+	manual(0x17, item)
+	checkDropPackets(t, item)
+	if len(sharedTabs["owner"][s.mode].Items) != 0 {
+		t.Fatal("shared cursor drop was not saved")
+	}
 }
 
 func TestSharedStashFullRejoin(t *testing.T) {

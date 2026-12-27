@@ -9959,6 +9959,30 @@ pub const GameInstance = struct {
                 if (it.guid == id) page = 4;
             }
         }
+        // A shared item remains in its owner's grid while the player
+        // holds it. Never interpret a private grid or equipment slot as
+        // a tab, and keep the original reservation on rejected drops.
+        if (c.shared_ids[0] != 0 and (page == 4 or c.cursor == id)) {
+            for (&c.shared, c.shared_ids) |*tab, owner| {
+                if (owner == 0) continue;
+                for (tab.items, 0..) |si, i| {
+                    if (si.guid != id) continue;
+                    if (!nearStash(ls, player)) return;
+                    if (packet.len == 17) {
+                        const source = std.mem.readInt(u32, packet[5..9], .little);
+                        const cell = std.mem.readInt(u32, packet[13..17], .little);
+                        if (source != owner and source != 0xffffffff and source != 0) return;
+                        if (page == 4) {
+                            if (cell != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
+                        } else if (page != 255 or c.cursor != id or cell != 0) return;
+                    }
+                    if (!self.publishDrop(c, ls, player, si)) return;
+                    _ = tab.orderedRemove(i);
+                    self.retireOwnedItem(c, id);
+                    return;
+                }
+            }
+        }
         if (page != 255 and c.cursor != id and !c.canAccessGrid(ls, page)) return;
         const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
         const grid = switch (page) {
