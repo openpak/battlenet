@@ -9288,20 +9288,29 @@ pub const GameInstance = struct {
         committed = true;
         c.cursor = null;
         if (page >= 6) {
-            // Removing an item alone leaves the local cursor graphic alive.
-            // Close the selection in the vacated cell before changing owners.
-            if (src.page < 6) {
-                self.emitOwnedItemPage(c, 4, &original, 0, original.x, original.y, src.page + 1);
-            } else if (c.invFindSlot(moved.w, moved.h)) |slot| {
-                self.emitOwnedItemPage(c, 4, &moved, 0, slot[0], slot[1], 1);
-            } else if (c.storageSlot(4, moved, 255, 255)) |slot| {
-                self.emitOwnedItemPage(c, 4, &moved, 0, slot[0], slot[1], 5);
-            }
+            self.closeLocalCursor(c, &original, src.page);
             self.retireOwnedItem(c, moved.guid);
         }
         self.emitForGuid(c, if (page >= 6) c.shared_ids[page - 6] else c.player_guid, false, 4, &moved, 0, x, y, if (page >= 6) 5 else @intCast(page + 1));
         if (moved.drop.isCharm()) self.refreshEquipmentSkills(c, player);
         return true;
+    }
+
+    // A remove or a new owner's insert cannot clear the local cursor
+    // graphic. Finish the selection before retiring the item. These
+    // messages never add a second item to the saved inventory.
+    fn closeLocalCursor(self: *GameInstance, c: *Client, it: *const StoredItem, source: u8) void {
+        if (source < 6) {
+            self.emitOwnedItemPage(c, 4, it, 0, it.x, it.y, source + 1);
+        } else if (c.invFindSlot(it.w, it.h)) |slot| {
+            self.emitOwnedItemPage(c, 4, it, 0, slot[0], slot[1], 1);
+        } else if (c.storageSlot(4, it.*, 255, 255)) |slot| {
+            self.emitOwnedItemPage(c, 4, it, 0, slot[0], slot[1], 5);
+        } else if (c.hasCube()) {
+            if (c.storageSlot(3, it.*, 255, 255)) |slot| {
+                self.emitOwnedItemPage(c, 4, it, 0, slot[0], slot[1], 4);
+            }
+        }
     }
 
     fn sharedMove(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
@@ -9963,7 +9972,7 @@ pub const GameInstance = struct {
         // holds it. Never interpret a private grid or equipment slot as
         // a tab, and keep the original reservation on rejected drops.
         if (c.shared_ids[0] != 0 and (page == 4 or c.cursor == id)) {
-            for (&c.shared, c.shared_ids) |*tab, owner| {
+            for (&c.shared, c.shared_ids, 6..) |*tab, owner, container| {
                 if (owner == 0) continue;
                 for (tab.items, 0..) |si, i| {
                     if (si.guid != id) continue;
@@ -9978,6 +9987,7 @@ pub const GameInstance = struct {
                     }
                     if (!self.publishDrop(c, ls, player, si)) return;
                     _ = tab.orderedRemove(i);
+                    if (c.cursor == id) self.closeLocalCursor(c, &si, @intCast(container));
                     self.retireOwnedItem(c, id);
                     return;
                 }
@@ -10011,6 +10021,7 @@ pub const GameInstance = struct {
             if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
             if (!self.publishDrop(c, ls, player, si)) return;
             _ = grid.orderedRemove(i);
+            if (c.cursor == id) self.closeLocalCursor(c, &si, @intCast(page));
             self.retireOwnedItem(c, id);
             if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
             return;
@@ -10019,7 +10030,7 @@ pub const GameInstance = struct {
 
     fn publishDrop(self: *GameInstance, c: *Client, ls: *LevelState, player: *const sim.Unit, si: StoredItem) bool {
         // Reserve both outputs before relinquishing ownership.
-        c.pending.ensureUnusedCapacity(self.gpa, 252) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, if (c.cursor == si.guid) 8 * 255 else 252) catch return false;
         ls.ground_items.append(self.gpa, .{ .guid = si.guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return false;
         return true;
     }

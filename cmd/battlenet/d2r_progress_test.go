@@ -272,11 +272,18 @@ func TestDeathReturn(t *testing.T) {
 // the ground must not produce a cursor pickup, even for a held item.
 func checkDropPackets(t *testing.T, guid uint32) {
 	t.Helper()
+	checkDropSequence(t, guid, "remove ground ")
+}
+
+func checkDropSequence(t *testing.T, guid uint32, want string) {
+	t.Helper()
 	var events string
 	for _, b := range collectGamePackets(t) {
 		switch {
 		case b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == guid:
 			events += "remove "
+		case b[0] == 0x9d && b[1] == 4 && binary.LittleEndian.Uint32(b[4:]) == guid:
+			events += "place "
 		case (b[0] == 0x9d || b[0] == 0x9c) && binary.LittleEndian.Uint32(b[4:]) == guid:
 			if b[0] != 0x9c || b[1] != 0 {
 				t.Fatalf("drop sent item action %x/%x", b[0], b[1])
@@ -284,7 +291,7 @@ func checkDropPackets(t *testing.T, guid uint32) {
 			events += "ground "
 		}
 	}
-	if events != "remove ground " {
+	if events != want {
 		t.Fatalf("drop order %q", events)
 	}
 }
@@ -722,7 +729,7 @@ func TestCursorAndControllerPickup(t *testing.T) {
 		t.Fatal("cursor lost on save")
 	}
 	engineClientCmd(555, 1, selectItemDrop(guid))
-	checkDropPackets(t, guid)
+	checkDropSequence(t, guid, "place remove ground ")
 	pickup := binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, guid)
 	engineClientCmd(555, 1, translateC2SUPDTo114d(pickup))
 	items, _, ok = engineQueryState(555, 1)

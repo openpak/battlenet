@@ -2020,6 +2020,21 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Cursor drops in v0.18.82
+
+On v0.18.81 the Switch client displayed the dropped scroll on the
+ground and removed it from the shared page. After a cursor drop, an
+extra scroll image still followed the pointer. Ground pickup restored
+one copy. A direct drop from the grid left the pointer clear.
+
+A held item now gets a local container update before removal and
+ground visibility. Use the original private cell or, for a shared
+item, a free cell in the backpack, personal stash or Cube. This update
+does not add the item to any saved grid. With all three grids full,
+the item still drops, but the cursor image may remain. Direct drops
+keep the removal and ground sequence. See TestCursorAndControllerPickup
+and TestSharedStashEngine.
+
 ### Shared item drops in v0.18.81
 
 In a Switch 1.0.35.0 expansion trial on v0.18.80, tapping Y on a

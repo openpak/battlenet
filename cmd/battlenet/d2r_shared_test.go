@@ -363,7 +363,7 @@ func TestSharedStashEngine(t *testing.T) {
 	collectGamePackets(t)
 	manual(0x17, item)
 	manual(0x17, item)
-	checkDropPackets(t, item)
+	checkDropSequence(t, item, "place remove ground ")
 	if len(sharedTabs["owner"][s.mode].Items) != 0 {
 		t.Fatal("shared cursor drop was not saved")
 	}
