@@ -175,6 +175,6 @@ func maybePushGameUpdate(s *gatewaySession) {
 		return
 	}
 	v := got.(versionVerdict)
-	s.send(d2rPush(gameVersionHash, gameUpdateRequired, 4, gameUpdateRequiredBody(v)))
+	s.send(s.d2rPush(gameVersionHash, gameUpdateRequired, gameUpdateRequiredBody(v)))
 	log.Printf("D2RSVC %s: pushed GameVersion.GameUpdateRequired (version %s, latest %s)", s.remote, v.Version, v.Latest)
 }

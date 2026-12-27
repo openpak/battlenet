@@ -1,5 +1,10 @@
 package main
 
+import (
+	"log"
+	"maps"
+)
+
 // Index in the saved waypoint bitmap, in Levels.txt Waypoint order.
 var waypointLevels = [...]uint16{
 	1, 3, 4, 5, 6, 27, 29, 32, 35,
@@ -93,22 +98,32 @@ func (p *gsPlayer) learnSkill(id uint16, engine bool) {
 	if points == 0 || rank >= 20 || !canTrain(class, id, level, rank) {
 		return
 	}
+	remaining := points - 1
+	var skills map[uint16]uint8
 	if engine {
 		// The high bit distinguishes skill ranks from core attribute IDs.
 		snap, ok := engineClientStat(p.world.gameID, p.connID, id|0x8000, uint16(rank)+1)
-		if !ok || snap.SkillPts != points-1 {
+		if !ok {
+			return
+		}
+		skills, remaining = snap.Skills, snap.SkillPts
+		if skills != nil && skills[id] != rank+1 || skills == nil && remaining != points-1 {
 			return
 		}
 	}
 	worldsMu.Lock()
-	if p.char.Skills == nil {
-		p.char.Skills = map[uint16]uint8{}
+	if skills == nil {
+		skills = make(map[uint16]uint8)
+		maps.Copy(skills, p.char.Skills)
+		skills[id] = rank + 1
 	}
-	p.char.SkillPts--
-	p.char.Skills[id] = rank + 1
+	p.char.Skills = skills
+	p.char.SkillPts = remaining
 	c := p.char
 	worldsMu.Unlock()
-	setCharacterSkill(p.subject, p.charID, id, rank+1, c.SkillPts)
+	if !setCharacterSkills(p.subject, p.charID, c.Skills, c.SkillPts) {
+		log.Print("skill save failed, retaining ranks for next checkpoint")
+	}
 	p.send(buildUpdateSkill21(p.id, id, rank+1))
 	p.send(buildCharacterStats(c))
 }

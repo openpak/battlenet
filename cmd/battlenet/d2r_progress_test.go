@@ -1837,3 +1837,61 @@ func TestUpdateStateLayout(t *testing.T) {
 		t.Fatalf("set and clear: %x", got)
 	}
 }
+
+func TestSkillCheckpointRecovery(t *testing.T) {
+	for _, mode := range []string{"engine", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			seedJoinRoster(t)
+			defer resetCharacters()
+			c, _ := addCharacter("owner", d2rCharacter{Name: "Learner", Class: 1, SkillPts: 2, StarterReceived: true})
+			eng := mode == "engine"
+			if eng {
+				startProgressGame(t, c)
+				if !engineLoadState(555, 1, nil, nil) {
+					t.Fatal("load")
+				}
+			}
+			w := &gsWorld{gameID: 555, engineBacked: eng}
+			p := gsPlayer{world: w, subject: "owner", charID: c.ID, connID: 1, char: c, class: 1, out: make(chan []byte, 8)}
+			path := charStorePath()
+			t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
+			p.learnSkill(36, eng)
+			if p.char.Skills[36] != 1 || p.char.SkillPts != 1 {
+				t.Fatal("skill was not learned")
+			}
+			if got, _ := findCharacter("owner", c.ID); got.SkillPts != 2 || got.Skills[36] != 0 {
+				t.Fatal("rejected save became visible")
+			}
+			t.Setenv("BATTLENET_CHARACTER_STORE", path)
+			p.leave()
+			resetCharacters()
+			loadCharacters()
+			if got, ok := findCharacter("owner", c.ID); !ok || got.SkillPts != 1 || got.Skills[36] != 1 {
+				t.Fatalf("after rejoin rank=%d points=%d", got.Skills[36], got.SkillPts)
+			}
+		})
+	}
+}
+
+func TestSkillSnapshotFraming(t *testing.T) {
+	for groups := 0; groups <= 2; groups++ {
+		end := 121 + 12*groups
+		frame := make([]byte, end+512)
+		frame[112] = 0x81 | byte(groups<<1)
+		frame[end+36] = 2
+		frame[end+511] = 1
+		s, ok := parseSnapshotFrame(frame)
+		if !ok || !s.WeaponSets.Alternate || (s.SharedGold != nil) != (groups > 0) || (s.PastGold != nil) != (groups == 2) || len(s.Skills) != 2 || s.Skills[36] != 2 || s.Skills[511] != 1 {
+			t.Fatalf("invalid snapshot with %d groups", groups)
+		}
+		for _, bad := range [][]byte{frame[:end], frame[:len(frame)-12], frame[:len(frame)-1], append(frame, 0)} {
+			if _, ok := parseSnapshotFrame(bad); ok {
+				t.Fatalf("accepted size %d with %d groups", len(bad), groups)
+			}
+		}
+		frame[112] = 1
+		if legacy, ok := parseSnapshotFrame(frame[:end]); !ok || legacy.Skills != nil {
+			t.Fatal("legacy snapshot must preserve learned ranks")
+		}
+	}
+}

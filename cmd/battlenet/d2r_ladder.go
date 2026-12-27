@@ -52,7 +52,7 @@ func pushSeasonInfo(s *gatewaySession) {
 	info := append(pbVarint(1, season), pbBytes(2, []byte(fmt.Sprintf("Season %d", season)))...)
 	// SetSeasonInfoRequest { 1: repeated SeasonInfo, 2: uint64 currentSeason }
 	req := append(pbBytes(1, info), pbVarint(2, season)...)
-	s.send(d2rPush(d2rLeaderboardHash, d2rLeaderboardSetSeason, 4, req))
+	s.send(s.d2rPush(d2rLeaderboardHash, d2rLeaderboardSetSeason, req))
 	log.Printf("D2RSVC %s: pushed SetSeasonInfo (season=%d)", s.remote, season)
 }
 

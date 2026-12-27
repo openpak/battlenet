@@ -439,6 +439,7 @@ func (p *gsPlayer) leave() {
 			XP:         p.char.XP,
 			StatPts:    p.char.StatPts,
 			SkillPts:   p.char.SkillPts,
+			Skills:     p.char.Skills,
 			CurrentAct: p.act,
 		}
 		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
@@ -757,6 +758,9 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 	p.char.XP = snap.XP
 	p.char.StatPts = snap.StatPts
 	p.char.SkillPts = snap.SkillPts
+	if snap.Skills != nil {
+		p.char.Skills = maps.Clone(snap.Skills)
+	}
 	p.char.CurrentAct = snap.CurrentAct
 }
 

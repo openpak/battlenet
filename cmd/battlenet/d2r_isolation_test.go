@@ -704,3 +704,38 @@ func TestCancelOnlyOwnUnclaimedGame(t *testing.T) {
 		t.Fatal("late cancel removed replacement")
 	}
 }
+
+func TestResumeSessionFrames(t *testing.T) {
+	seedJoinRoster(t, "100", "200")
+	defer resetCharacters()
+	for _, subject := range []string{"100", "200"} {
+		s := newGatewaySession("proxy")
+		seen := map[uint32]bool{}
+		for _, token := range []uint32{1, 25} {
+			if !handleD2RServices(s, d2rRequest(d2rServicesHash, d2rAuthSession, token, pbBytes(1, []byte(d2rSessionToken(subject))))) {
+				t.Fatal("auth")
+			}
+			frames := drain(s)
+			if len(frames) != 5 {
+				t.Fatal("missing session state")
+			}
+			for _, frame := range frames[1:] {
+				h, ok := parseD2RHeader(frame)
+				if h.token == 0 || seen[h.token] {
+					t.Error("missing or reused push token")
+				}
+				seen[h.token] = true
+				if !ok || !handleD2RServices(s, d2rResponse(h, nil)) {
+					t.Fatal("acknowledgement")
+				}
+			}
+			if n := len(drain(s)); n != 0 {
+				t.Errorf("%d duplicate replies to session acknowledgements", n)
+			}
+			ids := rosterIDs(t, d2rCall(t, s, characterHash, charReadList, nil))
+			if len(ids) != 1 || ids[0] != accountCharacters(subject)[0].ID {
+				t.Fatal("wrong roster after sign-in")
+			}
+		}
+	}
+}

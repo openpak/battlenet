@@ -38,7 +38,7 @@
 //!                        u16 str, u16 dex, u16 vit, u16 ene,
 //!                        u32 hp, u32 maxhp, u32 mana, u32 maxmana,
 //!                        u32 stamina, u32 maxstamina, u32 gold, u32 xp,
-//!                        u16 stat_pts, u16 skill_pts, u8 current_act, stages[48], completed[6], u32 stash_gold, weapon sets[9], optional 3 or 6 u32 balances
+//!                        u16 stat_pts, u16 skill_pts, u8 current_act, stages[48], completed[6], u32 stash_gold, weapon sets[9], optional 3 or 6 u32 balances, optional learned ranks[512]
 //!   0x89 TICK_DONE     : u32 game_id
 //!   0x8B PONG          : u32 version
 //!   0x90 S2C_PACKETS   : u32 game_id, u32 conn_id, raw 1.14d S2C bytes[]
@@ -634,7 +634,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
 }
 
 fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
-    var payload: [145]u8 = @splat(0);
+    var payload: [145 + 512]u8 = @splat(0);
     std.mem.writeInt(u32, payload[0..4], hg.game_id, .little);
     std.mem.writeInt(u32, payload[4..8], hc.conn_id, .little);
     var lvl: u8 = 1;
@@ -691,8 +691,15 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     }
     if (c.shared_ids[0] != 0) {
         for (c.shared_gold, 0..) |balance, i| std.mem.writeInt(u32, payload[121 + 4 * i ..][0..4], balance, .little);
-        writeFrame(REP_CLIENT_SNAP, payload[0..if (c.shared_ids[3] != 0) @as(usize, 145) else 133]);
-    } else writeFrame(REP_CLIENT_SNAP, payload[0..121]);
+    }
+    const groups: usize = if (c.shared_ids[0] == 0) 0 else if (c.shared_ids[3] != 0) 2 else 1;
+    const end = 121 + 12 * groups;
+    if (c.learned) |*book| {
+        // Mark the extension and encode the balance count to detect short frames.
+        payload[112] |= 0x80 | (@as(u8, @intCast(groups)) << 1);
+        for (book.levels, 0..) |rank, i| payload[end + i] = @intCast(std.math.clamp(rank, 0, 255));
+        writeFrame(REP_CLIENT_SNAP, payload[0 .. end + book.levels.len]);
+    } else writeFrame(REP_CLIENT_SNAP, payload[0..end]);
 }
 
 pub fn main() !void {

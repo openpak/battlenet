@@ -132,8 +132,9 @@ type gatewaySession struct {
 
 	// gameVersion is the D2R-services session's SetGameVersion string, used to
 	// list only games of the same version.
-	gameVersion string
-	createdGame *gameRecord // exact allocation cancellable by this session
+	gameVersion  string
+	d2rPushToken uint32
+	createdGame  *gameRecord // exact allocation cancellable by this session
 }
 
 func newGatewaySession(remote string) *gatewaySession {

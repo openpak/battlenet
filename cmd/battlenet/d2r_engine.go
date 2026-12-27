@@ -135,6 +135,7 @@ type charSnapshot struct {
 	XP           uint32
 	StatPts      uint16
 	SkillPts     uint16
+	Skills       map[uint16]uint8 // nil when the engine supplied no skill book
 	CurrentAct   byte
 	Stages       [48]byte
 	Completed    [6]byte
@@ -400,10 +401,26 @@ func parseLevelRoomsFrame(body []byte) (engineLevelRooms, bool) {
 }
 
 func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
+	var skills map[uint16]uint8
+	if len(body) >= 121 && body[112]&0x80 != 0 {
+		groups := int(body[112] >> 1 & 3)
+		end := 121 + 12*groups
+		if groups > 2 || body[112]&0x78 != 0 || len(body) != end+512 {
+			return nil, false
+		}
+		skills = make(map[uint16]uint8)
+		for id, rank := range body[end:] {
+			if rank > 0 {
+				skills[uint16(id)] = rank
+			}
+		}
+		body = body[:end]
+	}
 	if len(body) != 54 && len(body) != 108 && len(body) != 112 && len(body) != 121 && len(body) != 133 && len(body) != 145 {
 		return nil, false
 	}
 	snap := &charSnapshot{
+		Skills:     skills,
 		GameID:     binary.LittleEndian.Uint32(body[0:4]),
 		ConnID:     binary.LittleEndian.Uint32(body[4:8]),
 		Level:      uint64(body[8]),
@@ -438,11 +455,11 @@ func parseSnapshotFrame(body []byte) (*charSnapshot, bool) {
 		}
 	}
 	if len(body) >= 121 {
-		if body[112] > 1 {
+		if skills == nil && body[112] > 1 {
 			return nil, false
 		}
 		snap.WeaponSets = &weaponSets{
-			Alternate:    body[112] != 0,
+			Alternate:    body[112]&1 != 0,
 			ActiveLeft:   binary.LittleEndian.Uint16(body[113:115]),
 			ActiveRight:  binary.LittleEndian.Uint16(body[115:117]),
 			ReserveLeft:  binary.LittleEndian.Uint16(body[117:119]),

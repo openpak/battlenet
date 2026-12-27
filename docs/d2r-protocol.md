@@ -2020,6 +2020,26 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Session replies and skill checkpoints in v0.18.78
+
+The gateway consumes packets marked as responses (header field 9) without
+dispatching them or sending a second reply. Server push tokens advance per
+socket across repeated sign-ins. Client requests have their own token space.
+`TestResumeSessionFrames` covers both sign-ins, acknowledgements and roster
+reads. A client that never requests its roster can still show an empty list.
+
+For clients with a skill book, CLIENT_SNAP sets bit 7 of byte 112 and appends
+512 one-byte base ranks after any shared balances. Bit 0 selects the alternate
+weapon set. Bits 1–2 count groups of three balances (0, 1 or 2), giving exact
+frame sizes of 633, 645 or 657 bytes. Bits 3–6 are reserved. Gear bonuses
+are excluded. Older frames without ranks leave stored ranks unchanged.
+Deploy the gateway and engine together.
+
+Skill allocation saves the full learned set and remaining points together.
+If that write fails, a later successful checkpoint can recover both, including
+on exit in fallback mode. This requires the session to survive until storage
+recovers. See `TestSkillCheckpointRecovery` and `TestSkillSnapshotFraming`.
+
 ### Psychic Hammer and monster movement in v0.18.77
 
 Skill 253 accepts entity and location casts. The controller path uses

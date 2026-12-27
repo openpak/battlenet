@@ -103,6 +103,7 @@ func d2rBodyLoggable(service, method uint32) bool {
 
 type d2rHeader struct {
 	service, method, token uint32
+	response               bool
 	body                   []byte
 }
 
@@ -133,6 +134,8 @@ func parseD2RHeader(packet []byte) (d2rHeader, bool) {
 				h.method = uint32(v)
 			case 3:
 				h.token = uint32(v)
+			case 9:
+				h.response = v != 0
 			}
 			b = b[k:]
 			continue
@@ -165,7 +168,12 @@ func d2rResponse(h d2rHeader, body []byte) []byte {
 // d2rPush builds a server-initiated request (is_response omitted = 0):
 // service + method name the push, token is the server's request id, and
 // field 5 carries the body size so the client parses the payload.
-func d2rPush(service, method, token uint32, body []byte) []byte {
+func (s *gatewaySession) d2rPush(service, method uint32, body []byte) []byte {
+	s.d2rPushToken++
+	if s.d2rPushToken == 0 {
+		s.d2rPushToken++
+	}
+	token := s.d2rPushToken
 	header := pbVarint(1, uint64(service))
 	header = append(header, pbVarint(2, uint64(method))...)
 	header = append(header, pbVarint(3, uint64(token))...)
@@ -198,30 +206,28 @@ func authSessionResponseBody(sessionID string) []byte {
 func pushSessionState(s *gatewaySession, sessionID string) {
 	update := pbBytes(1, []byte(sessionID))
 	update = append(update, pbBytes(2, authSessionResponseBody(sessionID))...)
-	s.send(d2rPush(d2rServicesHash, d2rSessionUpdate, 1, update))
+	s.send(s.d2rPush(d2rServicesHash, d2rSessionUpdate, update))
 	log.Printf("D2RSVC %s: pushed SessionUpdate", s.remote)
 
 	cookie := pbBytes(1, []byte{})
-	s.send(d2rPush(d2rServicesHash, d2rCookieUpdate, 2, cookie))
+	s.send(s.d2rPush(d2rServicesHash, d2rCookieUpdate, cookie))
 	log.Printf("D2RSVC %s: pushed CookieUpdate", s.remote)
 
-	s.send(d2rPush(d2rServicesHash, d2rServerPing, 3, pbVarint(1, 0)))
+	s.send(s.d2rPush(d2rServicesHash, d2rServerPing, pbVarint(1, 0)))
 	log.Printf("D2RSVC %s: pushed ServerPing", s.remote)
 
 	pushSeasonInfo(s)
 }
 
-// handleD2RServices answers every request with status 0 (omitted). AuthSession
-// gets the full AuthSessionResponse skeleton (fields 9+10; 1-8 empty
-// defaults) followed by the SessionUpdate/CookieUpdate/ServerPing pushes;
-// GameVersion.SetGameVersion (response classic.protocol.Empty) and anything
-// else get an empty body — a SetGameVersion failure is only logged by the
-// client. Server pushes from the client (SessionDestroyed, CookieUpdate,
-// ServerPing responses) are logged and acked empty.
+// handleD2RServices dispatches client requests only. Acknowledgements of
+// server pushes can share a token with an unrelated client request.
 func handleD2RServices(s *gatewaySession, payload []byte) bool {
 	h, ok := parseD2RHeader(payload)
 	if !ok {
 		log.Printf("D2RSVC %s: unparsable frame (%d bytes)", s.remote, len(payload))
+		return true
+	}
+	if h.response {
 		return true
 	}
 	name := d2rMethodName(h.service, h.method)

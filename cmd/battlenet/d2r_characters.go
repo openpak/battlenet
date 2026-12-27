@@ -617,6 +617,9 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 				c.XP = snap.XP
 				c.StatPts = snap.StatPts
 				c.SkillPts = snap.SkillPts
+				if snap.Skills != nil {
+					c.Skills = maps.Clone(snap.Skills)
+				}
 			}
 			if snap.CurrentAct <= 4 {
 				if difficulty == 0 {
@@ -695,8 +698,8 @@ func markActClearedQuests(q *[96]byte, actCleared uint32) {
 	}
 }
 
-// setCharacterSkill persists an allocated skill rank and remaining skill points.
-func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, skillPts uint16) bool {
+// setCharacterSkills persists all allocated skill ranks and remaining skill points.
+func setCharacterSkills(subject string, id uint64, skills map[uint16]uint8, skillPts uint16) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -708,11 +711,7 @@ func setCharacterSkill(subject string, id uint64, skillID uint16, level uint8, s
 			continue
 		}
 		c := roster[i].withDefaults()
-		if c.Skills == nil {
-			c.Skills = map[uint16]uint8{}
-		}
-		c.Skills = maps.Clone(c.Skills)
-		c.Skills[skillID] = level
+		c.Skills = maps.Clone(skills)
 		c.SkillPts = skillPts
 		return commitRosterLocked(subject, i, c, nil)
 	}
