@@ -1951,6 +1951,29 @@ The console panel transitions still need a client trace.
   Exact roll order and retail prices remain unverified. See also
   [vendor discounts](https://theamazonbasin.com/wiki/index.php/Reduces_All_Vendor_Prices).
 
+### Melee weapon wear in v0.18.95
+
+Resolve [weapon durability](https://theamazonbasin.com/wiki/index.php/Durability)
+on the striking hand after a successful unblocked melee hit, including
+its leech and retaliation. Ordinary melee weapons roll 4% for a point.
+Throwing weapons used in melee roll 10% against the current unit in the
+stack. Impale uses Skills.txt calc2 for either type and takes one whole
+javelin on success. Missile hits, kicks, indestructible gear and hireling
+attacks do not wear the player's weapon.
+
+The same wear byte, 0x100 flag, repair handling and stat 252 timer used
+for armor now apply to nonstacking melee weapons. Stop queued strikes
+on breakage. Keep the broken item in its slot but omit it from damage,
+blocking, skill charges, mastery and set membership. A surviving weapon
+can still make ordinary attacks. With neither weapon available the hero
+uses unarmed damage. Preserve the broken state on a new join.
+
+TestBrokenWeaponRepair loads an ordinary axe and an ethereal alternate
+hand axe, then checks the 0x9D updates and snapshot after Repair All.
+TestWeaponCombat compares the same encounter unarmed and with a working
+or broken great axe. The engine tests cover every ordinary wear roll,
+hand selection, Impale ranks 1 and 20 and self-repair timing.
+
 ### Armor wear in v0.18.94
 
 After an unblocked monster melee hit that passes evasion, roll once

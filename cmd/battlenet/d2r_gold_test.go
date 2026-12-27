@@ -767,6 +767,15 @@ func TestPartyGold(t *testing.T) {
 }
 
 func TestBrokenArmorRepair(t *testing.T) {
+	checkBrokenRepair(t, "qui", 3, 20, "buc", 5, 7)
+}
+
+func TestBrokenWeaponRepair(t *testing.T) {
+	checkBrokenRepair(t, "axe", 4, 24, "hax", 11, 15)
+}
+
+func checkBrokenRepair(t *testing.T, code string, slot, wear uint8, ethCode string, ethSlot, ethWear uint8) {
+	t.Helper()
 	startProgressGame(t, d2rCharacter{Name: "Armorer", Level: 10, Gold: 1000, StarterReceived: true})
 	var smith uint32
 	var x, y uint16
@@ -777,8 +786,8 @@ func TestBrokenArmorRepair(t *testing.T) {
 		}
 	}
 	gear := []d2rSavedItem{
-		{Code: "qui", Quality: 2, ItemLevel: 1, Container: 1, BodyLoc: 3, Wear: 20},
-		{Code: "buc", Quality: 2, ItemLevel: 1, Container: 1, BodyLoc: 5, Wear: 7, Ethereal: true},
+		{Code: code, Quality: 2, ItemLevel: 1, Container: 1, BodyLoc: slot, Wear: wear},
+		{Code: ethCode, Quality: 2, ItemLevel: 1, Container: 1, BodyLoc: ethSlot, Wear: ethWear, Ethereal: true},
 	}
 	if smith == 0 || !engineLoadState(555, 1, gear, nil) {
 		t.Fatal("setup")
@@ -792,7 +801,7 @@ func TestBrokenArmorRepair(t *testing.T) {
 			}
 			flags := binary.LittleEndian.Uint32(b[13:])
 			if (flags&0x100 != 0) != broken || (!broken && flags&0x400000 != 0) {
-				t.Fatalf("unexpected armor flags %x", flags)
+				t.Fatalf("unexpected equipment flags %x", flags)
 			}
 			count++
 		}
@@ -814,7 +823,7 @@ func TestBrokenArmorRepair(t *testing.T) {
 		t.Fatal("snapshot")
 	}
 	for _, it := range items {
-		if it.Ethereal && it.Wear != 7 || !it.Ethereal && it.Wear != 0 {
+		if it.Ethereal && it.Wear != ethWear || !it.Ethereal && it.Wear != 0 {
 			t.Fatal(it)
 		}
 	}

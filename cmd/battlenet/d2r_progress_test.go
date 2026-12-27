@@ -910,10 +910,10 @@ func TestStorageCursor(t *testing.T) {
 
 func TestWeaponCombat(t *testing.T) {
 	// Keep the map, first target, stats and attack sequence identical across joins.
-	strikes := func(armed bool) int {
+	strikes := func(armed bool, wear uint8) int {
 		startProgressGame(t, d2rCharacter{Name: "Blade", Level: 5, Class: 4, Strength: 50, Dexterity: 90, HP: 500, MaxHP: 500, StarterReceived: true})
 		engineTickAll(555)
-		if armed && !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Quality: 2, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
+		if armed && !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Quality: 2, Wear: wear, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
 			t.Fatal("load axe")
 		}
 		engineClientWarp(555, 1, 2)
@@ -948,7 +948,10 @@ func TestWeaponCombat(t *testing.T) {
 		t.Fatal("no kill credit")
 		return 0
 	}
-	unarmed, armed := strikes(false), strikes(true)
+	unarmed, armed := strikes(false, 0), strikes(true, 0)
+	if broken := strikes(true, 50); broken != unarmed {
+		t.Fatalf("broken axe required %d strikes, unarmed %d", broken, unarmed)
+	}
 	if armed >= unarmed {
 		t.Fatalf("axe required %d strikes, unarmed %d", armed, unarmed)
 	}
