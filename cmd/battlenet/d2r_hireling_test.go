@@ -405,3 +405,38 @@ func TestHirelingWalk(t *testing.T) {
 		t.Fatalf("only %d Rogue steps", walks)
 	}
 }
+
+func TestHirelingAuraCredit(t *testing.T) {
+	hero := d2rCharacter{Name: "Guard", Level: 70, HP: 9999, MaxHP: 9999, StarterReceived: true, Flags: 0x20}
+	startProgressGame(t, hero)
+	guard := &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 11, Level: 60, Alive: true}
+	if !engineLoadState(555, 1, nil, guard) {
+		t.Fatal("load Holy Freeze guard")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 3)
+	found := false
+	for _, b := range collectGamePackets(t) {
+		if (encounterTarget{43, 5300, 5687}).matches(b) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("missing Cold Plains encounter")
+	}
+	engineClientPos(555, 1, 5304, 5687)
+	for tick := 3; tick < 50; tick++ {
+		engineTickAll(555)
+	}
+	before, ok := engineSnapshot(555, 1, engOpQuerySnap)
+	_, merc, loaded := engineQueryState(555, 1)
+	if !ok || !loaded || before.XP != 0 || merc == nil {
+		t.Fatal("expected no kills before the first pulse")
+	}
+	engineTickAll(555)
+	after, _, saved, ok := d2Engine.checkpoint(555, 1, true)
+	if !ok || saved == nil || after.XP != 93 || saved.XP != merc.XP+3 {
+		t.Fatalf("Holy Freeze rewards before %+v after %+v, hero %+v", merc, saved, after)
+	}
+}

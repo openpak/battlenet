@@ -2128,6 +2128,25 @@ Guard auras activate immediately. Jab resolves two hits on one tick.
 The exact attack cadence, spell presentation and profile availability
 with other data packs still need comparison with the update client.
 
+### Indirect kill attribution in v0.18.127
+
+The Desert Guard's Holy Freeze pulse now records the caster GUID.
+Reflected melee damage and spells triggered by hireling gear also
+preserve the hireling GUID. The death callback resolves that GUID to
+the player for party and quest rewards. The hireling receives the direct
+experience rate and its Magic Find and Gold Find add to the owner's
+when rolling treasure. Ordinary summons use the player GUID at launch,
+including Charged Bolt fans that can outlive the summon. Hostile missiles
+still keep conversion credit separate from collision ownership.
+
+TestHirelingAuraCredit uses seed 0x01403123 in area 3 with a level 60
+profile 11 guard. At frame 50 the first Holy Freeze pulse gives the
+level 70 player 93 XP and the guard 3 XP in the saved state. Previously
+the guard received zero. The engine tests also check reflected damage,
+triggered Frost Nova and Meteor, and Charged Bolt ownership. These tests
+exercise the hosted reward formula. Exact retail XP rounding and item
+roll order still need comparison.
+
 ### Mercenary progression and following in v0.18.29
 
 Only the killer's living mercenary receives credit, up to the owner's

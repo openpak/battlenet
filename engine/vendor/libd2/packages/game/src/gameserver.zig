@@ -5459,18 +5459,7 @@ pub const GameInstance = struct {
         const damaging = hit.damage > 0 or hit.poison_total > 0;
         if (!damaging and (wound_chance <= 0 or victim.life() >= victim.get(.maxhp) or victim.get(.hpregen) <= 0 or victim.wound != null or self.tick_count < victim.heal_blocked_until or ls.poison_dots.contains(victim.unit_id))) return;
         const physical = @min(victim.life(), @max(0, hit.damage - hit.elem_damage));
-        // Retain the finishing hireling for experience. The host resolves
-        // the owner for party and quest credit.
-        var credit = costs.credit orelse attacker.attackOwner();
-        if (attacker.isPet()) {
-            credit = attacker.owner_id;
-            for (self.clients.items) |cl| {
-                if (cl.merc_guid == attacker.unit_id) {
-                    credit = attacker.unit_id;
-                    break;
-                }
-            }
-        }
+        const credit = if (attacker.isPet()) self.damageSource(attacker) else costs.credit orelse attacker.attackOwner();
         const hand: u8 = if (costs.trigger_strike) costs.slot else 0;
         if ((attacker.unit_type == .player or attacker.isPet()) and sim.select.isHostileMonster(victim) and (!costs.ranged or costs.trigger_strike) and hit.damage < victim.life()) {
             if (damaging and prevent > 0 and attacker.unit_type == .player and (victim.class_id < 704 or victim.class_id > 709)) victim.heal_blocked_until = self.tick_count + 120000;
@@ -5759,7 +5748,7 @@ pub const GameInstance = struct {
         ls.waves.append(self.gpa, .{ .id = group, .remaining = md.range }) catch return null;
         for (0..count) |i| {
             const dir = sim.skill.ringDir(i * 64 / count);
-            var shot = sim.Missile.create(md, if (caster.isPet()) caster.owner_id else caster.unit_id, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
+            var shot = sim.Missile.create(md, self.damageSource(caster), center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
             shot.wave_id = group;
             shot.range_left = md.range;
             shot.collide_radius = @max(1, md.size);
@@ -6873,7 +6862,7 @@ pub const GameInstance = struct {
         var marker = sim.Missile{
             .guid = self.allocGuid(),
             .id = md.id,
-            .owner_id = if (caster.isPet()) caster.owner_id else caster.unit_id,
+            .owner_id = self.damageSource(caster),
             .x = x,
             .y = y,
             .elem_cast = cast,
@@ -8271,7 +8260,7 @@ pub const GameInstance = struct {
         if (reflected > 0) {
             const dealt = sim.combat.applyDamageComponent(reflected, .none, m).applied;
             if (dealt > 0) {
-                m.last_attacker = if (t.isPet()) t.owner_id else t.attackOwner();
+                m.last_attacker = if (t.isPet()) self.damageSource(t) else t.attackOwner();
                 sim.combat.applyToLife(m, dealt);
             }
         }
@@ -8450,6 +8439,14 @@ pub const GameInstance = struct {
             }
         }
         return best;
+    }
+
+    // A summon may vanish before impact. Keep the player as its source,
+    // but preserve a hireling's identity for direct XP and gear bonuses.
+    // Hostile missiles carry conversion credit separately in allegiance.
+    fn damageSource(self: *GameInstance, caster: *const sim.Unit) u32 {
+        if (caster.isPet() and self.hireOwner(caster) == null) return caster.owner_id;
+        return caster.unit_id;
     }
 
     fn hireOwner(self: *GameInstance, m: *const sim.Unit) ?*Client {
@@ -9200,7 +9197,7 @@ pub const GameInstance = struct {
         const data = md.byName(sk.byId(sm.skill_id).?.serverMissile()) orelse return false;
         const hostile = shooter.unit_type == .monster and !shooter.isPet();
         var fan: [24]sim.Missile = undefined;
-        const n = sim.skill.castSpreadMissiles(sk, md, shooter.unit_id, sm.skill_id, sm.x, sm.y, sm.tx, sm.ty, @min(sm.count, fan.len), MISSILE_FAN_SPACING, cast, &fan);
+        const n = sim.skill.castSpreadMissiles(sk, md, self.damageSource(shooter), sm.skill_id, sm.x, sm.y, sm.tx, sm.ty, @min(sm.count, fan.len), MISSILE_FAN_SPACING, cast, &fan);
         const group = if (data.next_delay > 0) self.allocGuid() else 0;
         const before = ls.missiles.items.len;
         for (fan[0..n]) |*bolt| {
@@ -9247,7 +9244,7 @@ pub const GameInstance = struct {
                 var syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
                 const cst = monsterSpell(m, sim.skill.castElemental(&self.skills.?, book, cast_id, lvl, &syn));
                 var ring: [8]sim.Missile = undefined;
-                const n = sim.skill.castRadialMissiles(&self.skills.?, &self.missile_data.?, if (m.isPet()) m.owner_id else m.unit_id, cast_id, m.x, m.y, 8, cst, &ring);
+                const n = sim.skill.castRadialMissiles(&self.skills.?, &self.missile_data.?, self.damageSource(m), cast_id, m.x, m.y, 8, cst, &ring);
                 for (ring[0..n]) |rm| {
                     var x = rm;
                     x.setAllegiance(m, t);
@@ -9265,7 +9262,7 @@ pub const GameInstance = struct {
                 }
                 var area_syn: [sim.spell.MAX_SYNERGIES]sim.spell.Synergy = undefined;
                 const area = monsterSpell(m, sim.skill.castElemental(&self.skills.?, book, cast_id, lvl, &area_syn));
-                _ = sim.skill.applyAreaOwned(area, t.x, t.y, MONSTER_AOE_RADIUS, tgts.items, &self.combat_seed, if (m.isPet()) m.owner_id else m.attackOwner(), .{ .gpa = self.gpa, .dots = &ls.poison_dots });
+                _ = sim.skill.applyAreaOwned(area, t.x, t.y, MONSTER_AOE_RADIUS, tgts.items, &self.combat_seed, if (m.isPet()) self.damageSource(m) else m.attackOwner(), .{ .gpa = self.gpa, .dots = &ls.poison_dots });
                 return true;
             }
         }
@@ -9280,7 +9277,7 @@ pub const GameInstance = struct {
         if (out != .missile) return false;
         var bolt = out.missile;
         bolt.setAllegiance(m, t);
-        if (m.isPet() and self.hireOwner(m) == null) bolt.owner_id = m.owner_id;
+        bolt.owner_id = self.damageSource(m);
         if (self.missile_data.?.byId(bolt.id)) |md| {
             if (md.srv_do_func == 15 and !self.configureOrb(&bolt, md, cast_id, !m.isPet())) return false;
             if (md.vel > 1 and md.collide_type != 0 and (md.srv_do_func == 1 or (md.collide_kill and !md.pierce))) {
@@ -9518,7 +9515,7 @@ pub const GameInstance = struct {
                                 while (it2.next()) |u| {
                                     if (sim.select.isHostileMonster(u)) tgts.append(self.gpa, u) catch {};
                                 }
-                                _ = sim.skill.castAreaOwned(sk, book, aura, lvl, caster.x, caster.y, radius, tgts.items, &self.combat_seed, c.player_guid, .{ .gpa = self.gpa, .dots = &ls.poison_dots });
+                                _ = sim.skill.castAreaOwned(sk, book, aura, lvl, caster.x, caster.y, radius, tgts.items, &self.combat_seed, caster.unit_id, .{ .gpa = self.gpa, .dots = &ls.poison_dots });
                             }
                         }
                     }
@@ -19973,6 +19970,15 @@ test "hireling weapon and casting rates, delayed Jab, and Charged Bolt ownership
     // The hostile version must use the opposite collision filter.
     for (0..100) |_| gi.stepMissiles(&ls);
     try std.testing.expectEqual(0, ls.missiles.items.len);
+    // A temporary summon can expire with its fan still in flight.
+    const beforeFan = foe.life();
+    var summon = merc.*;
+    summon.unit_id = 100;
+    try std.testing.expect(gi.castMonsterSkill(&ls, &summon, foe, 38, wolf.get(38), wolf));
+    for (ls.missiles.items) |bolt| try std.testing.expectEqual(owner.unit_id, bolt.credit());
+    for (0..100) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(foe.life() < beforeFan);
+    try std.testing.expectEqual(owner.unit_id, foe.last_attacker);
     const enemyLife = foe.life();
     try std.testing.expect(gi.castMonsterSkill(&ls, foe, owner, 38, wolf.get(38), wolf));
     try std.testing.expectEqual(@as(usize, @intCast(count)), ls.missiles.items.len);
@@ -22655,4 +22661,68 @@ test "weapon reach gains one only during an approaching step" {
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
     gi.relocateMonster(&ls, &mob, 14, 10);
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
+}
+
+test "indirect kill credit keeps a Desert Guard distinct from an ordinary summon" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .merc_guid = 2, .merc_alive = true, .merc_kind = 338, .merc_profile = 11, .merc_level = 45 };
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 9, 10, 500));
+    var guard = testMonster(2, 10, 10, 500);
+    guard.class_id = 338;
+    guard.owner_id = 1;
+    guard.set(.item_attackertakesdamage, 10);
+    try ls.units.put(gpa, 2, guard);
+    var enemy = testMonster(3, 11, 10, 1);
+    enemy.class_id = 19;
+    enemy.last_attacker = 1;
+    try ls.units.put(gpa, 3, enemy);
+    gi.next_guid = 10;
+    var attacker: u32 = 0;
+    gi.event_ctx = &attacker;
+    gi.on_monster_death = struct {
+        fn capture(ctx: ?*anyopaque, _: u16, _: i32, _: i32, _: i32, _: i32, id: u32, _: bool, _: u64) void {
+            const result: *u32 = @ptrCast(@alignCast(ctx.?));
+            result.* = id;
+        }
+    }.capture;
+    gi.tick_count = 0;
+    gi.tickAuras();
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(2, attacker);
+    gi.hireKillCredit(&c, &ls, 50, attacker, 45, 1024);
+    try std.testing.expectEqual(online.hireGain(11, 45, 45, 1024, true), c.merc_xp);
+
+    var pet = guard;
+    pet.unit_id = 4;
+    for ([_]*sim.Unit{ &guard, &pet }) |defender| {
+        var foe = enemy;
+        try std.testing.expect(gi.monsterMelee(&ls, &foe, defender, 1 << 8, false));
+        try std.testing.expect(!foe.isAlive());
+        try std.testing.expectEqual(if (defender == &guard) @as(u32, 2) else 1, foe.last_attacker);
+    }
+
+    // Triggered Frost Nova and Meteor must keep their source on launch.
+    var book = sim.skill.SkillBook{};
+    book.set(44, 5);
+    book.set(56, 5);
+    for ([_]*sim.Unit{ &guard, &pet }) |caster| {
+        const first = ls.missiles.items.len;
+        try std.testing.expect(gi.castMonsterSkill(&ls, caster, &enemy, 44, 5, book));
+        try std.testing.expect(ls.missiles.items.len > first);
+        try std.testing.expect(gi.castMonsterSkill(&ls, caster, &enemy, 56, 5, book));
+        for (ls.missiles.items[first..]) |shot| try std.testing.expectEqual(if (caster == &guard) @as(u32, 2) else 1, shot.credit());
+    }
 }
