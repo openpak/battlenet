@@ -9158,7 +9158,15 @@ pub const GameInstance = struct {
             dst.ensureUnusedCapacity(self.gpa, 1) catch return;
             c.pending.ensureUnusedCapacity(self.gpa, 8 * 255) catch return;
             var moved = src.orderedRemove(index);
-            self.emitForGuid(c, if (withdraw) owner else c.player_guid, false, 5, &moved, 0, it.x, it.y, @intCast(from + 1));
+            if (withdraw) {
+                self.emitForGuid(c, owner, false, 5, &moved, 0, it.x, it.y, @intCast(from + 1));
+            } else {
+                // Action 5 puts the item on the local cursor. An insert for a
+                // different owner cannot clear it. Retire the backpack or cube
+                // instance before creating the shared owner's copy.
+                var buf: [16]u8 = undefined;
+                self.queueToClient(c, (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = id }).encode(&buf));
+            }
             moved.x = x;
             moved.y = y;
             dst.appendAssumeCapacity(moved);

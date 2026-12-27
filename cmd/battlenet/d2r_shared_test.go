@@ -241,6 +241,24 @@ func TestSharedStashEngine(t *testing.T) {
 	send(s.ids[1], 0, 4, 0, 0)
 	send(s.ids[1], 0, 4, 0, 0)
 	check(7)
+	removed, placed := false, false
+	for _, b := range collectGamePackets(t) {
+		switch {
+		case b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == item:
+			if removed || placed {
+				t.Fatal("duplicate or late item removal")
+			}
+			removed = true
+		case b[0] == 0x9d && binary.LittleEndian.Uint32(b[4:]) == item:
+			if b[1] != 4 || binary.LittleEndian.Uint32(b[9:]) != s.ids[1] || !removed || placed {
+				t.Fatal("deposit must retire local item before shared insert without cursor pickup")
+			}
+			placed = true
+		}
+	}
+	if !placed {
+		t.Fatal("missing shared insert")
+	}
 	if got, _ := findCharacter("owner", c.ID); len(got.Items) != 0 {
 		t.Fatal("private copy retained")
 	}

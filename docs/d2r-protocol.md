@@ -2020,6 +2020,21 @@ Telekinesis now checks the Misc.txt belt flag for potions and scrolls.
 Matching a two-letter prefix also admitted the Military Pick (mpi).
 Gold retains its separate pickup path.
 
+### Shared deposit cursor in v0.18.71
+
+On v0.18.69, a Switch 1.0.35.0 expansion hero in a private game saw
+Move to Shared on page 1. Holding Y moved a tome into the account row.
+After a save and rejoin it appeared once on that page. Holding Y returned
+it to the backpack and cleared the account row. The deposit also left a
+second icon following the cursor, including after closing the stash.
+
+On deposit, remove the local item with 0x0A type 4 before sending 0x9D
+action 4 for the shared owner with the same item ID. Local action 5
+picks the item up onto the cursor, which the other owner's insert does
+not clear. Keep the existing withdrawal order. The packet regression
+asserts exactly one removal and one insert in that order. This does not
+verify other pages, previous seasons, gold or simultaneous transfers.
+
 ### New online characters in v0.18.70
 
 CreateCharacter persists the base kit and starter flag with the character.
