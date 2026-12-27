@@ -557,3 +557,25 @@ func TestBusyLifecycleDefersAutoReturn(t *testing.T) {
 		t.Error("return was not retried")
 	}
 }
+
+func TestResourceUpdate(t *testing.T) {
+	w := &gsWorld{gameID: 7724, engineBacked: true}
+	p := &gsPlayer{world: w, connID: 1, id: 1, ready: true, out: make(chan []byte, 2)}
+	w.byConn = map[uint32]*gsPlayer{1: p}
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	for _, pools := range [][3]uint32{{995, 616, 308}, {995, 0, 0}} {
+		raw := make([]byte, 15)
+		raw[0] = 0x18
+		binary.LittleEndian.PutUint64(raw[1:], uint64(pools[0])|uint64(pools[1])<<15|uint64(pools[2])<<30)
+		dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: 1, Raw114d: raw})
+		if p.dead || p.char.HP != pools[0] || p.char.Mana != pools[1] || p.char.Stamina != pools[2] {
+			t.Fatalf("wrong resource pools %d/%d/%d", p.char.HP, p.char.Mana, p.char.Stamina)
+		}
+		if len(p.out) != 1 || !bytes.Equal(<-p.out, append(raw, 0, 0, 0, 0)) {
+			t.Fatal("missing or corrupted resource update")
+		}
+	}
+}

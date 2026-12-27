@@ -907,6 +907,34 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Resource damage and shrine bonuses in v0.18.106
+
+MonStats El1Mode A1 now distinguishes mana and stamina damage from
+life damage. The attack uses El1Pct, the damage range and MonLvl DM.
+Nightmare and Hell apply the expansion or classic penalty, plus
+1/16 per additional Ladder player before that penalty. Critical hits
+do not double either drain. Mana loss heals the monster up to its life
+cap. Damage Taken Goes to Mana restores mana from direct attack damage
+before the drain. The gateway now tracks all three 15-bit pools in 0x18.
+
+Stamina recovers in 1/256 units per frame with half the base recovery
+while moving. Stamina potions and Stamina Shrines prevent stamina damage.
+Timed shrines read Shrines.txt bonuses and durations for armor, combat,
+four resistances, skills, mana recovery, stamina and experience. A new
+timed shrine replaces the previous one and clears curses. Monster curses
+can replace the shrine. Fade reduces its initial duration. State changes
+use 0xA7 and 0xA9 with states 128–137 and 180. Equipment recalculation
+includes the Skill Shrine without changing purchased ranks. Temporary
+bonuses are excluded from character snapshots.
+
+References include [mana damage](https://theamazonbasin.com/wiki/index.php/Mana_damage),
+[stamina damage](https://theamazonbasin.com/wiki/index.php/Stamina_damage),
+[recovery](https://theamazonbasin.com/wiki/index.php/Heal_Stamina) and
+[shrine effects](https://theamazonbasin.com/wiki/index.php/Shrine).
+Energy Shield interactions, continuous running costs, scripted special
+shrines and exact animation timing remain outside this coverage.
+No new database or configuration changes are required.
+
 ### Storage waits and multiplayer frames in v0.18.105
 
 The 25 Hz dispatcher previously waited for character saves. A slow

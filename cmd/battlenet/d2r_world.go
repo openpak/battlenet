@@ -1359,6 +1359,7 @@ func dispatchEngineS2C(msg engineS2C) {
 		case 0x18:
 			p.char.HP = readBitsLE(raw, 8, 15)
 			p.char.Mana = readBitsLE(raw, 23, 15)
+			p.char.Stamina = readBitsLE(raw, 38, 15)
 			if p.char.HP == 0 && !p.dead {
 				p.diedAt = time.Now()
 				p.deathFinal = false

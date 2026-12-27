@@ -280,6 +280,9 @@ pub const Client = struct {
     death_changed: bool = false,
     refunded: bool = false,
     mana_fraction: i64 = 0,
+    stamina_fraction: i64 = 0,
+    shrine: ?*const sim.shrines.Row = null,
+    shrine_until: u64 = 0,
     next_cast: [sim.skill.MAX_SKILLS]u64 = @splat(0),
     sequence: ?StrikeSequence = null,
     light_phase: u8 = 255,
@@ -345,7 +348,7 @@ pub const Client = struct {
     /// which the summon column identifies, so revives need their own tally.
     revives: std.ArrayListUnmanaged(u32) = .empty,
     known: std.AutoHashMapUnmanaged(u32, [2]u16) = .empty,
-    known_states: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    known_states: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     known_items: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_missiles: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_warps: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -1430,6 +1433,8 @@ pub const GameInstance = struct {
             const ls = self.levels.get(c.level_id) orelse continue;
             const u = ls.units.getPtr(c.player_guid) orelse continue;
             c.tickRemedies(u);
+            if (c.shrine != null and (!u.isAlive() or self.tick_count >= c.shrine_until)) self.clearShrine(c, u);
+            if (u.isAlive()) recoverStamina(c, u, ls.moved.contains(u.unit_id)) else c.stamina_fraction = 0;
             if (!u.isAlive()) {
                 c.life_potion = .{};
                 c.mana_potion = .{};
@@ -1952,30 +1957,30 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180 };
         const guid = u.unit_id;
-        var active: u32 = 0;
+        var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
         if (self.tick_count < (ls.frozen.get(guid) orelse 0)) active |= 1 << 29;
         if (u.conversion != null) active |= 1 << 15;
         if (self.tick_count < u.stunned_until) active |= 1 << 16;
         if (u.influence) |fx| active |= switch (fx.skill) {
-            77 => @as(u32, 1) << 11,
-            81 => @as(u32, 1) << 12,
-            86 => @as(u32, 1) << 13,
-            137 => @as(u32, 1) << 14,
+            77 => @as(u64, 1) << 11,
+            81 => @as(u64, 1) << 12,
+            86 => @as(u64, 1) << 13,
+            137 => @as(u64, 1) << 14,
             else => 0,
         };
         if (ls.curses.getPtr(guid)) |list| {
             if (list.isActive(310)) active |= 1 << 10;
             for ([_]u16{ 71, 264, 66, 72, 87, 91, 309 }, 0..) |skill, index| {
-                if (list.isActive(skill)) active |= @as(u32, 1) << @intCast(index);
+                if (list.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
             }
         }
         const aura_skills = [_]u16{ 8, 40, 98, 99, 103, 104, 108, 114 };
         if (ls.aura_debuffs.getPtr(guid)) |list| {
             for (aura_skills, 17..) |skill, index| {
-                if (list.isActive(skill)) active |= @as(u32, 1) << @intCast(index);
+                if (list.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
             }
         }
         if (self.hireOwner(u)) |owner| {
@@ -1989,13 +1994,22 @@ pub const GameInstance = struct {
         if (u.unit_type == .player) {
             for (self.clients.items) |owner| {
                 if (owner.player_guid != guid) continue;
-                if (u.isAlive()) active |= owner.set_effects.states;
+                if (u.isAlive()) {
+                    active |= owner.set_effects.states;
+                    if (owner.remedies[2].frames > 0) active |= 1 << 40;
+                    if (owner.shrine) |row| {
+                        const states = [_]sim.shrines.Effect{ .armor, .combat, .lightning, .fire, .cold, .poison, .skills, .recharge, .stamina, .experience };
+                        for (states, 30..) |effect, index| {
+                            if (row.effect == effect) active |= @as(u64, 1) << @intCast(index);
+                        }
+                    }
+                }
                 for (aura_skills[0..7], 17..) |skill, index| {
-                    if (owner.buffs.isActive(skill)) active |= @as(u32, 1) << @intCast(index);
+                    if (owner.buffs.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
                 }
                 if (owner.active_aura == 114 and u.isAlive()) active |= 1 << 25;
                 for ([_]u16{ 264, 258, 267 }, 7..) |skill, index| {
-                    if (owner.buffs.isActive(skill)) active |= @as(u32, 1) << @intCast(index);
+                    if (owner.buffs.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
                 }
                 break;
             }
@@ -2005,10 +2019,10 @@ pub const GameInstance = struct {
         var packet: [7]u8 = undefined;
         packet[1] = @backingInt(u.unit_type);
         std.mem.writeInt(u32, packet[2..6], guid, .little);
-        for ([_]u32{ previous & ~active, active & ~previous }, [_]u8{ 0xa9, 0xa7 }) |bits, op| {
+        for ([_]u64{ previous & ~active, active & ~previous }, [_]u8{ 0xa9, 0xa7 }) |bits, op| {
             packet[0] = op;
             for (ids, 0..) |state, index| {
-                if (bits & (@as(u32, 1) << @intCast(index)) == 0) continue;
+                if (bits & (@as(u64, 1) << @intCast(index)) == 0) continue;
                 packet[6] = state;
                 pw.appendBytes(&packet);
             }
@@ -3358,6 +3372,67 @@ pub const GameInstance = struct {
         return null;
     }
 
+    fn recoverStamina(c: *Client, player: *sim.Unit, moving: bool) void {
+        const maximum = player.get(.maxstamina);
+        if (player.get(.stamina) >= maximum) {
+            c.stamina_fraction = 0;
+            return;
+        }
+        const base = if (moving) @divTrunc(maximum, 2) else maximum;
+        const bonus = std.math.clamp(100 + player.get(.staminarecoverybonus), 0, 10000);
+        c.stamina_fraction += sim.combat.applyPercent(base, bonus, 100);
+        const gain: i32 = @intCast(@divTrunc(c.stamina_fraction, 256));
+        c.stamina_fraction = @rem(c.stamina_fraction, 256);
+        player.set(.stamina, @min(maximum, player.get(.stamina) + gain));
+    }
+
+    fn adjustShrine(player: *sim.Unit, row: *const sim.shrines.Row, sign: i32) void {
+        const value = @as(i32, @intCast(row.arg0)) * sign;
+        switch (row.effect) {
+            .armor => player.stats.add(.skill_armor_percent, value),
+            .combat => {
+                player.stats.add(.item_tohit_percent, value);
+                player.stats.add(.damagepercent, @as(i32, @intCast(row.arg1)) * sign);
+            },
+            .fire => player.stats.add(.fireresist, value),
+            .cold => player.stats.add(.coldresist, value),
+            .lightning => player.stats.add(.lightresist, value),
+            .poison => player.stats.add(.poisonresist, value),
+            .recharge => player.stats.add(.manarecoverybonus, value),
+            .experience => player.stats.add(.item_addexperience, value),
+            else => {},
+        }
+    }
+
+    fn clearShrine(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        const old = c.shrine orelse return;
+        c.shrine = null;
+        c.shrine_until = 0;
+        adjustShrine(player, old, -1);
+        if (old.effect == .skills) self.refreshEquipmentSkills(c, player);
+    }
+
+    fn activateShrine(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, effect: sim.shrines.Effect) void {
+        if (!player.isAlive()) return;
+        const grant = sim.shrines.grantFor(effect, player.get(.maxhp), player.get(.maxmana));
+        if (grant.life) |v| player.setLife(v);
+        if (grant.mana) |v| player.set(.mana, v);
+        const table = if (self.shrine_tables) |*t| t else return;
+        for (table.rows) |*row| {
+            if (row.effect != effect or row.duration_frames <= 0 or effect == .unhandled) continue;
+            const duration = sim.combat.applyPercent(@intCast(row.duration_frames), 100 - std.math.clamp(player.get(.curse_resistance), 0, 100), 100);
+            if (duration <= 0) return;
+            ls.clearCurse(player);
+            self.clearShrine(c, player);
+            c.shrine = row;
+            c.shrine_until = self.tick_count + @as(u64, @intCast(duration));
+            adjustShrine(player, row, 1);
+            if (effect == .skills) self.refreshEquipmentSkills(c, player);
+            if (effect == .stamina) player.set(.stamina, player.get(.maxstamina));
+            return;
+        }
+    }
+
     /// Apply one resolved Effect against live world state — the single mutation point shared by the
     /// object and (in progress) skill resolvers.
     fn applyEffect(self: *GameInstance, c: *Client, ls: *LevelState, e: sim.effect.Effect) void {
@@ -3377,10 +3452,7 @@ pub const GameInstance = struct {
             .roll_drops => |d| self.rollChestDrops(ls, d.x, d.y),
             .grant_shrine => |eff| {
                 if (ls.units.getPtr(c.player_guid)) |p| {
-                    ls.clearCurse(p);
-                    const g = sim.shrines.grantFor(eff, p.get(.maxhp), p.get(.maxmana));
-                    if (g.life) |v| p.setLife(v);
-                    if (g.mana) |v| p.set(.mana, v);
+                    self.activateShrine(c, ls, p, eff);
                 }
             },
             .schedule_reset => |r| {
@@ -6069,6 +6141,7 @@ pub const GameInstance = struct {
                     damage += effects.damage;
                     if (damage > 0) {
                         victim.last_attacker = m.credit();
+                        damageToMana(victim, damage);
                         sim.combat.applyToLife(victim, damage);
                         if (effects.chill > 0) self.gi.applyColdTimer(self.ls, victim, effects.chill, false);
                         if (flight.knockback) self.gi.knockPlayerBack(self.ls, victim, m.vx, m.vy);
@@ -7138,6 +7211,39 @@ pub const GameInstance = struct {
         return result;
     }
 
+    fn damageToMana(target: *sim.Unit, damage: i32) void {
+        const rate = target.get(.item_damagetomana);
+        if (rate <= 0 or damage <= 0 or target.unit_type != .player) return;
+        const gain = sim.combat.applyPercent(@min(damage, target.life()), rate, 100);
+        target.set(.mana, @min(target.get(.maxmana), target.get(.mana) +| gain));
+    }
+
+    // Mana and stamina damage are separate from life damage. Critical
+    // hits do not multiply them. Only mana actually lost heals the attacker.
+    fn drainResource(self: *GameInstance, m: *sim.Unit, t: *sim.Unit, row: *const sim.montable.MonCombat, amount: i32) void {
+        if (row.resource == .none or t.unit_type != .player or amount <= 0) return;
+        for (self.clients.items) |owner| {
+            if (owner.player_guid != t.unit_id) continue;
+            const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
+            const penalty = sim.resistPenalty(diff);
+            const extra = if (owner.ladder and self.difficulty != .normal) @min(7, self.clients.items.len - 1) else 0;
+            const scaled = sim.combat.applyPercent(amount, 16 + @as(i32, @intCast(extra)), 16);
+            const drain = sim.combat.applyPercent(scaled, 100 - (if (owner.expansion) penalty else @divTrunc(penalty, 2)), 100);
+            if (row.resource == .mana) {
+                const loss = @min(drain, @max(0, t.get(.mana)));
+                t.set(.mana, t.get(.mana) - loss);
+                if (loss > 0 and m.isAlive()) m.setLife(@min(m.get(.maxhp), m.life() +| loss));
+            } else {
+                if (owner.remedies[2].frames != 0) return;
+                if (owner.shrine) |active| {
+                    if (active.effect == .stamina) return;
+                }
+                t.set(.stamina, @max(0, t.get(.stamina) - drain));
+            }
+            return;
+        }
+    }
+
     fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, damage: i32, critical: bool) bool {
         if (self.evades(ls, t, false)) return false;
         self.trigger(ls, t, m, .struck, 0);
@@ -7154,9 +7260,11 @@ pub const GameInstance = struct {
         }
         const row = if (self.mon_combat) |*tables| tables.combat(@intCast(m.class_id)) else null;
         const element = if (row) |r| r.melee_element else .none;
-        const amount = if (element != .none) self.rollMonsterElement(m, row.?) orelse 0 else 0;
+        const amount = if (row != null and (element != .none or row.?.resource != .none)) self.rollMonsterElement(m, row.?) orelse 0 else 0;
         const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
         const effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
+        damageToMana(t, damage + effects.damage);
+        if (row) |r| self.drainResource(m, t, r, amount);
         extra += effects.damage;
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
@@ -7972,6 +8080,9 @@ pub const GameInstance = struct {
             const entry = ls.curses.getOrPut(self.gpa, u.unit_id) catch continue;
             if (!entry.found_existing) entry.value_ptr.* = .{};
             if (entry.value_ptr.isActive(id)) continue;
+            for (self.clients.items) |owner| {
+                if (owner.player_guid == u.unit_id) self.clearShrine(owner, u);
+            }
             entry.value_ptr.clearAll(u);
             entry.value_ptr.apply(u, sk, &ctx.isc, id, rank, duration);
             applied = true;
@@ -9094,6 +9205,9 @@ pub const GameInstance = struct {
         }
         c.charm_effects.apply(player, 1);
         const book = if (c.learned) |*b| b else return;
+        if (c.shrine) |row| {
+            if (row.effect == .skills) bonuses.all +|= @intCast(row.arg0);
+        }
         const ranks = bonuses.ranks(player.class_id, &book.levels);
         if (std.mem.eql(i16, &ranks, &book.equipment)) return;
         self.adjustPassives(player, book.*, -1);
@@ -9123,6 +9237,7 @@ pub const GameInstance = struct {
     /// Save base attributes. Equipped gear is reapplied separately on the next join.
     pub fn withoutEquipment(self: *GameInstance, c: *Client, unit: *const sim.Unit) sim.Unit {
         var base = unit.*;
+        if (c.shrine) |row| adjustShrine(&base, row, -1);
         var temporary = c.buffs;
         temporary.clearAll(&base);
         if (self.levels.get(c.level_id)) |ls| {
@@ -16185,6 +16300,135 @@ test "weapon combat piercing cannot hit an earlier victim again in a crowd" {
     try std.testing.expect(ctx.target(&shot) == null);
     shot.flight.?.pierced = 1;
     try std.testing.expectEqual(@as(u32, 12), ctx.target(&shot).?.unit_id);
+}
+
+test "timed shrines apply table values, replace one another and expire without persisting" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(1);
+    const c = try gi.addClient(1, "shrine", "hero");
+    const u = ls.units.getPtr(c.player_guid).?;
+    c.learned = .{};
+    c.learned.?.set(36, 1);
+    u.class_id = 1;
+    u.set(.maxstamina, 128);
+    u.set(.stamina, 0);
+    GameInstance.recoverStamina(c, u, false);
+    try std.testing.expectEqual(0, u.get(.stamina));
+    GameInstance.recoverStamina(c, u, false);
+    try std.testing.expectEqual(1, u.get(.stamina));
+    for (0..4) |_| GameInstance.recoverStamina(c, u, true);
+    try std.testing.expectEqual(2, u.get(.stamina));
+    gi.applyEffect(c, ls, .{ .grant_shrine = .stamina });
+    try std.testing.expectEqual(128, u.get(.stamina));
+    try std.testing.expectEqual(gi.tick_count + 4800, c.shrine_until);
+    var data: [64]u8 = undefined;
+    var writer = sc.PacketWriter.init(&data);
+    gi.diffStates(c, ls, &writer, u);
+    try std.testing.expectEqual(136, writer.bytes()[6]);
+    gi.applyEffect(c, ls, .{ .grant_shrine = .combat });
+    gi.diffStates(c, ls, &writer, u);
+    try std.testing.expectEqual(0xa9, writer.bytes()[7]);
+    try std.testing.expectEqual(136, writer.bytes()[13]);
+    try std.testing.expectEqual(0xa7, writer.bytes()[14]);
+    try std.testing.expectEqual(129, writer.bytes()[20]);
+    try std.testing.expectEqual(200, u.get(.damagepercent));
+    try std.testing.expectEqual(200, u.get(.item_tohit_percent));
+    try std.testing.expectEqual(0, gi.withoutEquipment(c, u).get(.damagepercent));
+    gi.applyEffect(c, ls, .{ .grant_shrine = .combat });
+    try std.testing.expectEqual(200, u.get(.damagepercent));
+    gi.applyEffect(c, ls, .{ .grant_shrine = .skills });
+    try std.testing.expectEqual(0, u.get(.damagepercent));
+    try std.testing.expectEqual(3, c.learned.?.get(36));
+    try std.testing.expectEqual(0, c.learned.?.get(37));
+    gi.refreshEquipmentSkills(c, u);
+    try std.testing.expectEqual(3, c.learned.?.get(36));
+    u.set(.curse_resistance, 25);
+    gi.applyEffect(c, ls, .{ .grant_shrine = .experience });
+    try std.testing.expectEqual(1, c.learned.?.get(36));
+    try std.testing.expectEqual(gi.tick_count + 2700, c.shrine_until);
+    try std.testing.expectEqual(150, online.scaleReward(100, u.get(.item_addexperience)));
+    const sink = struct {
+        fn write(_: i32, b: []const u8) isize {
+            return @intCast(b.len);
+        }
+    };
+    gi.tick_count = c.shrine_until - 1;
+    gi.tick(&sink.write);
+    try std.testing.expect(c.shrine == null);
+    try std.testing.expectEqual(0, u.get(.item_addexperience));
+    for ([_]sim.shrines.Effect{ .armor, .fire, .cold, .lightning, .poison, .recharge }, [_]sim.Stat{ .skill_armor_percent, .fireresist, .coldresist, .lightresist, .poisonresist, .manarecoverybonus }, [_]i32{ 100, 75, 75, 75, 75, 400 }) |effect, stat, bonus| {
+        const before = u.get(stat);
+        gi.applyEffect(c, ls, .{ .grant_shrine = effect });
+        try std.testing.expectEqual(before + bonus, u.get(stat));
+        gi.clearShrine(c, u);
+        try std.testing.expectEqual(before, u.get(stat));
+    }
+}
+
+test "monster mana and stamina damage affect the player resource and respect caps" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .hell);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .expansion = true };
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 5, 5, 1000));
+    const player = ls.units.getPtr(1).?;
+    player.set(.maxmana, 1000);
+    player.set(.mana, 1000);
+    player.set(.maxstamina, 500);
+    player.set(.stamina, 500);
+    var m = testMonster(2, 6, 5, 1000);
+    m.setLife(100);
+    m.set(.level, 85);
+    m.class_id = sim.skill.monClassByName(gpa, "wraith1") orelse return error.MissingWraith;
+    const row = &gi.mon_combat.?.mon[m.class_id];
+    try std.testing.expectEqual(40, row.chance[2]);
+    row.chance[2] = 100;
+    row.elem_max[2] = row.elem_min[2];
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 5, true));
+    try std.testing.expectEqual(616, player.get(.mana));
+    try std.testing.expectEqual(995, player.life());
+    try std.testing.expectEqual(484, m.life());
+    try std.testing.expectEqual(500, player.get(.stamina));
+    c.expansion = false;
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 0, false));
+    try std.testing.expectEqual(328, player.get(.mana));
+    player.set(.mana, 9);
+    m.setLife(999);
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 0, false));
+    try std.testing.expectEqual(0, player.get(.mana));
+    try std.testing.expectEqual(1000, m.life());
+    player.set(.item_damagetomana, 50);
+    m.setLife(100);
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 20, false));
+    try std.testing.expectEqual(110, m.life());
+    try std.testing.expectEqual(0, player.get(.mana));
+    player.setLife(995);
+    player.set(.item_damagetomana, 0);
+    m.class_id = sim.skill.monClassByName(gpa, "swarm1") orelse return error.MissingSwarm;
+    const swarm = &gi.mon_combat.?.mon[m.class_id];
+    swarm.elem_max[2] = swarm.elem_min[2];
+    c.expansion = true;
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 0, true));
+    try std.testing.expectEqual(308, player.get(.stamina));
+    try std.testing.expectEqual(995, player.life());
+    c.remedies[2].frames = 1;
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 0, false));
+    try std.testing.expectEqual(308, player.get(.stamina));
+    c.remedies[2].frames = 0;
+    try gi.ensureShrineTables();
+    gi.applyEffect(&c, &ls, .{ .grant_shrine = .stamina });
+    try std.testing.expect(gi.monsterMelee(&ls, &m, player, 0, false));
+    try std.testing.expectEqual(500, player.get(.stamina));
 }
 
 test "monster native melee damage, critical hits and difficulty-specific chill timing" {

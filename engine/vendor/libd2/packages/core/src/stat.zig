@@ -109,6 +109,7 @@ pub const Stat = enum(u16) {
     passive_cold_mastery = 331,
     passive_pois_mastery = 332,
     item_openwounds = 135,
+    item_damagetomana = 114,
     item_preventheal = 117,
     item_halffreezeduration = 118,
     item_cannotbefrozen = 153,

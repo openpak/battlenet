@@ -32,6 +32,7 @@ pub const Difficulty = enum(u2) { normal = 0, nightmare = 1, hell = 2 };
 pub const MonCombat = struct {
     no_ratio: bool = false,
     critical: i32 = 0,
+    resource: enum { none, mana, stamina } = .none,
     cold_effect: [3]i32 = @splat(0),
     melee_element: @import("spell.zig").Element = .none,
     velocity: i32 = 0,
@@ -190,10 +191,13 @@ pub const Tables = struct {
                 if (name.len > projectile.len) return error.InvalidMissileName;
                 @memcpy(projectile[0..name.len], name);
                 const mode = if (secondary) "A2" else "A1";
+                const primary_effect = std.mem.eql(u8, mt.str(r, "El1Mode"), "A1");
+                const token = mt.str(r, "El1Type");
                 mon[out_i] = .{
                     .critical = @intCast(mt.int(r, "Crit")),
                     .cold_effect = triple(&mt, r, "coldeffect"),
-                    .melee_element = if (std.mem.eql(u8, mt.str(r, "El1Mode"), "A1")) @import("spell.zig").Element.parse(mt.str(r, "El1Type")) else .none,
+                    .melee_element = if (primary_effect) @import("spell.zig").Element.parse(token) else .none,
+                    .resource = if (!primary_effect) .none else if (std.mem.eql(u8, token, "mana")) .mana else if (std.mem.eql(u8, token, "stam")) .stamina else .none,
                     .property = property,
                     .projectile = projectile,
                     .secondary = secondary,

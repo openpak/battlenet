@@ -12,7 +12,7 @@ const txt = @import("txt.zig");
 const d2data = @import("d2-data");
 const core = @import("d2-core");
 
-/// Frames per real-world minute at the 25fps server tick (1200 = 0x4b0). The reset timer is
+/// Each reset unit lasts 48 seconds at 25 frames per second. The reset timer is
 /// `reset time in minutes` * FRAMES_PER_MINUTE frames.
 pub const FRAMES_PER_MINUTE: u32 = 1200;
 
@@ -33,6 +33,18 @@ pub const EffectClass = enum(u8) {
 pub const Effect = enum {
     none,
     refill, // Recharge/Refill: instantly top current life + mana to max.
+    health,
+    mana,
+    armor,
+    combat,
+    fire,
+    cold,
+    lightning,
+    poison,
+    skills,
+    recharge,
+    stamina,
+    experience,
     unhandled,
 };
 
@@ -138,6 +150,10 @@ pub fn resetDelayFrames(reset_minutes: i64) u32 {
 fn classify(name: []const u8) Effect {
     if (name.len == 0 or std.mem.eql(u8, name, "None")) return .none;
     if (std.mem.eql(u8, name, "Refill")) return .refill;
+    const boosts = [_]Effect{ .health, .mana, .armor, .combat, .fire, .cold, .lightning, .poison, .skills, .recharge, .stamina, .experience };
+    for (boosts, [_][]const u8{ "Health Boost", "Mana Boost", "Armor Boost", "Combat Boost", "Resist Fire Boost", "Resist Cold Boost", "Resist Lightning Boost", "Resist Poison Boost", "Skill Boost", "Recharge Boost", "Stamina Boost", "Experience Boost" }) |effect, key| {
+        if (std.mem.eql(u8, name, key)) return effect;
+    }
     return .unhandled;
 }
 
@@ -148,15 +164,16 @@ pub const Grant = struct {
     mana: ?i32 = null,
 };
 
-/// Resolve what operating shrine `effect` grants a player with the given max pools. Only the
-/// instant-restore effects are ported here; timed boosts and scripted specials return an empty
-/// grant (the host still plays the Operating animation).
+/// Resolve what operating shrine `effect` grants a player with the given max pools. Timed
+/// boosts are applied by the host using the selected row.
 ///
 /// Refill (Shrines_RefillFunction @0x5828e0) adds the deficit `max - current` to hitpoints and
 /// mana — i.e. tops both pools to max. It ignores Arg0/Arg1 entirely (confirmed in the disasm).
 pub fn grantFor(effect: Effect, max_life: i32, max_mana: i32) Grant {
     return switch (effect) {
         .refill => .{ .life = max_life, .mana = max_mana },
+        .health => .{ .life = max_life },
+        .mana => .{ .mana = max_mana },
         else => .{},
     };
 }
