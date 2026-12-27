@@ -1407,7 +1407,7 @@ func TestTerrorRetreat(t *testing.T) {
 		{0, 5330, 5374}, {0, 5339, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
 		{0, 5278, 5342}, {6, 5227, 5328}, {15, 5381, 5299}, {6, 5330, 5374},
 		{53, 5270, 5333}, {0, 5267, 5315}, {0, 5295, 5355}, {53, 5316, 5324},
-		{0, 5283, 5302}, {160, 5322, 5325}, {15, 5288, 5351}, {160, 5244, 5373},
+		{0, 5283, 5302}, {160, 5322, 5324}, {15, 5288, 5351}, {160, 5244, 5373},
 	}
 	for seed := uint32(1); seed <= 24; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -1416,14 +1416,22 @@ func TestTerrorRetreat(t *testing.T) {
 			engineClientWarp(555, 1, 4)
 			var target uint32
 			var x, y int
+			// Seed 22 has a unique archer and four ordinary followers.
+			archers := map[uint32]bool{}
 			for _, b := range collectGamePackets(t) {
+				if seed == 22 && b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 160 {
+					archers[binary.LittleEndian.Uint32(b[1:])] = true
+				}
 				if !leader[seed-1].matches(b) {
 					continue
 				}
 				target = binary.LittleEndian.Uint32(b[1:])
 				x, y = int(binary.LittleEndian.Uint16(b[7:]))+1, int(binary.LittleEndian.Uint16(b[9:]))
 				engineClientPos(555, 1, uint16(x), uint16(y))
-				break
+			}
+			delete(archers, target)
+			if seed == 22 && len(archers) != 4 {
+				t.Fatalf("expected four archer minions, got %d", len(archers))
 			}
 			if target == 0 {
 				t.Fatal("missing enemy")
@@ -1437,11 +1445,16 @@ func TestTerrorRetreat(t *testing.T) {
 			// Three of the selected Stony Field targets are unique.
 			// Terror must leave them alone.
 			unique := seed == 6 || seed == 13 || seed == 22
-			afraid := false
+			afraid, followerAfraid := false, false
 			walks := 0
 			for range 100 {
 				for _, b := range collectGamePackets(t) {
-					if b[0] == 0xa7 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == target && b[6] == 56 {
+					if b[0] == 0xa7 && b[1] == 1 && b[6] == 56 {
+						id := binary.LittleEndian.Uint32(b[2:])
+						if id != target {
+							followerAfraid = followerAfraid || archers[id]
+							continue
+						}
 						if unique {
 							t.Fatal("unique monster affected by Terror")
 						}
@@ -1459,6 +1472,9 @@ func TestTerrorRetreat(t *testing.T) {
 						return
 					}
 				}
+			}
+			if seed == 22 && !followerAfraid {
+				t.Fatal("Terror did not affect any archer minion")
 			}
 			if !unique {
 				t.Fatalf("fear applied=%v, walks=%d", afraid, walks)

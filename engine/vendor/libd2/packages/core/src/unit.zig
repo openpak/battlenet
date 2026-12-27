@@ -226,6 +226,33 @@ pub const NO_OWNER: u32 = 0xFFFFFFFF;
 
 /// Clean-room unit for combat resolution.
 pub const Unit = struct {
+    pub const PackRank = enum {
+        ordinary, unique, minion, champion, berserker, fanatic, ghostly, possessed,
+
+        pub fn isChampion(self: PackRank) bool {
+            return switch (self) {
+                .ordinary, .unique, .minion => false,
+                else => true,
+            };
+        }
+
+        pub fn levelBonus(self: PackRank) i32 {
+            return switch (self) {
+                .ordinary => 0,
+                .unique, .minion, .berserker => 3,
+                else => 2,
+            };
+        }
+
+        pub fn xpMultiplier(self: PackRank) u64 {
+            return switch (self) {
+                .ordinary => 1,
+                .unique, .minion, .berserker => 5,
+                else => 3,
+            };
+        }
+    };
+
     unit_type: UnitType = .monster,
     unit_id: u32 = 0,
     class_id: u32 = 0, // char class (player) or monster type id
@@ -240,6 +267,7 @@ pub const Unit = struct {
     killing_hand: u8 = 0,
     heal_blocked_until: u64 = 0,
     wound: ?struct { owner: u32, hand: u8, rate: i32, expires: u64, fraction: i32 = 0 } = null,
+    pack_rank: PackRank = .ordinary,
     quest_unique: bool = false,
     /// Hostile resurrection preserves the original death's reward consumption.
     raised_by_monster: bool = false,

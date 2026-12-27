@@ -907,6 +907,32 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Random Unique and Champion packs in v0.18.102
+
+The host now distinguishes randomly selected elite groups from fixed
+map presets. A MonUMod chance roll selects two to four Champions or
+one Unique with three to six minions. Terrain can reduce these counts.
+One Champion slot can become a Berserker, Fanatic, Ghostly or Possessed
+monster. Fixed map presets do not receive random packs. Baal's five
+waves keep their own SuperUniques counts and use the leader and minion
+stat adjustments.
+
+The host applies MonUMod life multipliers to base life, recalculates
+regeneration, and looks up attack stats at the promoted level. Defense
+keeps its base level. Fanatics have reduced defense, Ghostly monsters
+have 80 physical resistance and Possessed monsters reject area curses.
+The gateway receives the scaled experience before party division and
+hireling credit. Uniques, their minions and Berserkers use five times
+base experience. Other Champions use three times base experience.
+Champion loot uses TreasureClass2. Ordinary minions keep TreasureClass1.
+
+See the [Unique](https://theamazonbasin.com/wiki/index.php/Unique_%28monster%29)
+and [Champion](https://www.theamazonbasin.com/wiki/index.php/Champion)
+mechanics tables. The pack seed and nearby placement are approximations.
+This does not implement every random or fixed boss modifier, Ghostly
+cold attacks or the client's elite name and appearance flags. No new
+data files, configuration or database migration are required.
+
 ### Monster groups and targets behind cover in v0.18.101
 
 For normal encounters the level generator supplies a class and minimum

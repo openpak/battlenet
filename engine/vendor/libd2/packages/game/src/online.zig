@@ -5,13 +5,19 @@ const Training = struct { owner: u8 = 255, page: u8 = 0, fire: bool = false, lev
 var training: [512]Training = @splat(.{});
 var thresholds: [100]u32 = @splat(0xffffffff);
 var xpBase: [256][3]u32 = @splat(@splat(0));
-const Loot = struct { normal: [64]u8 = @splat(0), unique: [64]u8 = @splat(0) };
+pub const TreasureRank = enum { normal, champion, unique };
+const Loot = struct { normal: [64]u8 = @splat(0), champion: [64]u8 = @splat(0), unique: [64]u8 = @splat(0) };
 var loot: [1024][3]Loot = @splat(@splat(.{}));
-pub fn treasureClass(level: u16, id: u32, diff: usize, unique: bool) []const u8 {
+pub fn treasureClass(level: u16, id: u32, diff: usize, rank: TreasureRank) []const u8 {
     if (id >= loot.len or diff >= 3) return "";
-    if (level == 25 and id == 45 and unique) return ([_][]const u8{ "Countess", "Countess (N)", "Countess (H)" })[diff];
+    if (level == 25 and id == 45 and rank == .unique) return ([_][]const u8{ "Countess", "Countess (N)", "Countess (H)" })[diff];
     const tc = &loot[@intCast(id)][diff];
-    return std.mem.sliceTo(if (unique and tc.unique[0] != 0) &tc.unique else &tc.normal, 0);
+    const selected = switch (rank) {
+        .normal => &tc.normal,
+        .champion => &tc.champion,
+        .unique => &tc.unique,
+    };
+    return std.mem.sliceTo(if (selected[0] != 0) selected else &tc.normal, 0);
 }
 var xpScale: [1024][3]u32 = @splat(@splat(0));
 pub const HireSkill = struct { id: u16 = 0, rank: i16 = 0, weight: u32 = 0 };
@@ -119,11 +125,13 @@ pub var gambleCount: usize = 0;
 
 pub var gambleTierRates: [3][2]i32 = @splat(.{ 90, 33 });
 pub var gambleOdds: [3][3]u32 = @splat(.{ 50, 100, 10000 });
+pub var championDamage: [3]i32 = .{ 90, 75, 66 };
 pub var waveSizes: [5]u8 = @splat(0);
 pub var beltSlots: [7]u8 = @splat(4);
 pub fn init(gpa: std.mem.Allocator) !void {
     var diffTbl = try data.open(gpa, "DifficultyLevels");
     defer diffTbl.deinit();
+    for (&championDamage, 0..) |*bonus, i| bonus.* = diffTbl.getInt(i32, i, "ChampionDamageBonus") orelse bonus.*;
     for (0..3) |i| for ([_][]const u8{ "GambleUnique", "GambleSet", "GambleRare" }, 0..) |key, j| {
         gambleOdds[i][j] = diffTbl.getInt(u32, i, key) orelse gambleOdds[i][j];
     };
@@ -219,13 +227,12 @@ pub fn init(gpa: std.mem.Allocator) !void {
         if (id >= xpScale.len) continue;
         inline for (.{ "", "(N)", "(H)" }, 0..) |suffix, i| {
             const tc = &loot[id][i];
-            @memset(&tc.normal, 0);
-            @memset(&tc.unique, 0);
-            const normal = monsters.get(row, "TreasureClass1" ++ suffix);
-            const unique = monsters.get(row, "TreasureClass3" ++ suffix);
-            if (normal.len >= tc.normal.len or unique.len >= tc.unique.len) return error.InvalidTreasureClass;
-            @memcpy(tc.normal[0..normal.len], normal);
-            @memcpy(tc.unique[0..unique.len], unique);
+            inline for (.{ "TreasureClass1", "TreasureClass2", "TreasureClass3" }, .{ &tc.normal, &tc.champion, &tc.unique }) |column, out| {
+                const value = monsters.get(row, column ++ suffix);
+                if (value.len >= out.len) return error.InvalidTreasureClass;
+                @memset(out, 0);
+                @memcpy(out[0..value.len], value);
+            }
         }
         for ([_][]const u8{ "Exp", "Exp(N)", "Exp(H)" }, 0..) |key, i| xpScale[id][i] = monsters.getInt(u32, row, key) orelse 0;
     }

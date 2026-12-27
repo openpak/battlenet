@@ -736,7 +736,7 @@ pub const GameInstance = struct {
 
     /// Optional hook fired whenever a monster dies (class_id, mlvl, level_id, x, y).
     on_den_cleared: ?*const fn (?*anyopaque, i32) void = null,
-    on_monster_death: ?*const fn (ctx: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32, unique: bool) void = null,
+    on_monster_death: ?*const fn (ctx: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32, unique: bool, base_xp: u64) void = null,
     event_ctx: ?*anyopaque = null,
 
     mutex: SpinLock = .{},
@@ -893,11 +893,63 @@ pub const GameInstance = struct {
         return true;
     }
 
+    const PackRank = sim.Unit.PackRank;
+
+    fn modConstant(index: u8, fallback: i32) i32 {
+        const row = sim.monster_umods.byId(index) orelse return fallback;
+        return row.constants;
+    }
+
+    // Life, defense and experience use the base level. Only attack stats
+    // and hit checks use the promoted level. Apply once, before visibility.
+    fn promoteMonster(self: *GameInstance, u: *sim.Unit, rank: PackRank) void {
+        if (rank == .ordinary or u.pack_rank != .ordinary) return;
+        const tables = if (self.mon_combat) |*t| t else return;
+        const d: u8 = @intCast(@backingInt(self.difficulty));
+        const champ = rank.isChampion();
+        u.pack_rank = rank;
+        u.quest_unique = rank != .minion;
+        const level = u.level() + rank.levelBonus();
+        u.set(.level, level);
+        if (tables.scaled(@intCast(u.class_id), level, @fromBackingInt(@intCast(d)))) |attack| {
+            u.set(.tohit, attack.attack_rating_a1);
+            u.set(.mindamage, attack.a1_min);
+            u.set(.maxdamage, attack.a1_max);
+        }
+        const start: u8 = if (champ) 4 else if (rank == .minion) 1 else 7;
+        const hp_bonus = modConstant(start + d, 0);
+        const hp_scale = if (rank == .possessed) @as(i32, 2) else 1;
+        const hp = @max(1, sim.combat.applyPercent(u.get(.maxhp), (100 + hp_bonus) * hp_scale, if (rank == .berserker) 400 else 100));
+        u.set(.maxhp, hp);
+        u.setLife(hp);
+        const regen = self.world.?.monDamageRegen(@intCast(u.class_id));
+        if (regen > 0) u.set(.hpregen, sim.combat.applyPercent(hp, regen, 16));
+        if (!champ) return;
+        const bonus = online.championDamage[d];
+        const ar = if (rank == .berserker) bonus * 3 else sim.combat.applyPercent(bonus, modConstant(10, 75), 100);
+        u.set(.item_tohit_percent, u.get(.item_tohit_percent) + ar);
+        u.set(.damagepercent, u.get(.damagepercent) + if (rank == .berserker) bonus * 3 else bonus);
+        switch (rank) {
+            .fanatic => {
+                u.set(.armorclass, sim.combat.applyPercent(u.get(.armorclass), 30, 100));
+                u.set(.velocitypercent, u.get(.velocitypercent) + 100);
+            },
+            .ghostly => u.set(.damageresist, 80),
+            .berserker => {},
+            else => u.set(.velocitypercent, u.get(.velocitypercent) + 20),
+        }
+    }
+
+    fn killExperience(self: *GameInstance, u: *const sim.Unit) u64 {
+        const base = online.experience(u.class_id, u.level() - u.pack_rank.levelBonus(), @backingInt(self.difficulty));
+        return @as(u64, base) * u.pack_rank.xpMultiplier();
+    }
+
     // Place companions only after all leaders have claimed their cells.
     // A group roll is local to this spawn and never advances the room,
     // combat or treasure stream. Companions do not roll packs themselves.
     fn populatePack(self: *GameInstance, ls: *LevelState, spawn: drlg.Spawn, guid: u32, index: usize) void {
-        if (spawn.unique or spawn.preset or ls.level == null) return;
+        if (spawn.preset or ls.level == null) return;
         const leader = ls.units.getPtr(guid) orelse return;
         if (!ls.ai.contains(guid)) return;
         const x = leader.x;
@@ -906,8 +958,15 @@ pub const GameInstance = struct {
         const row = self.mon_combat.?.combat(spawn.class_id) orelse return;
         var seed = sim.Seed.fromValue(self.seed +% (@as(u32, ls.level_id) << 16) +% @as(u32, @truncate(index)));
         const single = stats.base_id == 19 or stats.base_id == 91;
-        const size = if (single) 1 else seed.rollRange(spawn.count, stats.max_grp + 1);
-        const party = if (row.minion[0] < 0) 0 else seed.rollRange(row.party_min, row.party_max + 1);
+        const champions = spawn.unique and seed.pick(100) < @as(u32, @intCast(std.math.clamp(modConstant(0, 20), 0, 100)));
+        const size = if (champions) seed.rollRange(2, 5) else if (spawn.unique) seed.rollRange(4, 8) else if (single) 1 else seed.rollRange(spawn.count, stats.max_grp + 1);
+        const party = if (spawn.unique or row.minion[0] < 0) 0 else seed.rollRange(row.party_min, row.party_max + 1);
+        if (champions) {
+            const variants = [_]PackRank{ .champion, .berserker, .fanatic, .ghostly, .possessed };
+            self.promoteMonster(leader, variants[seed.pick(variants.len)]);
+        } else if (spawn.unique) {
+            self.promoteMonster(leader, .unique);
+        }
         var i: i32 = 1;
         while (i < size + party) : (i += 1) {
             const cls = if (i < size) spawn.class_id else if (row.minion[1] >= 0) row.minion[seed.pick(2)] else row.minion[0];
@@ -925,7 +984,10 @@ pub const GameInstance = struct {
             };
             const query = search{ .ls = ls, .x = x, .y = y, .mask = collision.path_mask | pf.Colbit.monster };
             const at = @import("d2-world").ringSearch(query, x, y, 8, search.accept) orelse continue;
-            _ = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
+            const member = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
+            if (spawn.unique) {
+                if (ls.units.getPtr(member)) |u| self.promoteMonster(u, if (champions) .champion else .minion);
+            }
         }
     }
 
@@ -3374,7 +3436,7 @@ pub const GameInstance = struct {
                     const dx: i64 = u.x - ca.x;
                     const dy: i64 = u.y - ca.y;
                     if (dx * dx + dy * dy > r2) continue;
-                    if (attracted(u)) continue;
+                    if (attracted(u) or u.pack_rank == .possessed) continue;
                     if (ca.skill_id == 77) {
                         self.influence(ls, u, c.player_guid, 77, ca.level);
                         continue;
@@ -6778,8 +6840,8 @@ pub const GameInstance = struct {
     /// The Throne of Destruction (Levels.txt Id 131) — where Baal's 5 minion waves spawn.
     const THRONE_LEVEL: u16 = 131;
     /// The 5 Baal wave bosses' base monster classes (SuperUniques.txt "Baal Subject 1-5" = Colenzo /
-    /// Achmel / Bartuc / Ventar / Lister). The superunique modifiers + MinGrp minion packs are a
-    /// documented follow-up; this spawns the wave boss itself in sequence.
+    /// Achmel / Bartuc / Ventar / Lister). Wave sizes come from SuperUniques.
+    /// Their fixed modifiers are separate from base leader and minion stats.
     const BAAL_WAVE_CLASSES = [sim.baal.NUM_WAVES][]const u8{
         "fallenshaman5", "unraveler5", "baalhighpriest", "venomlord", "baalminion1",
     };
@@ -6864,12 +6926,13 @@ pub const GameInstance = struct {
             .spawn_wave => |n| {
                 const cls = sim.skill.monClassByName(self.gpa, BAAL_WAVE_CLASSES[n]) orelse return;
                 const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
-                if (ls.units.getPtr(leader)) |mob| mob.quest_unique = true else return;
+                if (ls.units.getPtr(leader)) |mob| self.promoteMonster(mob, .unique) else return;
                 const minions = [_][]const u8{ "fallen5", "skeletonmage2", "baalhighpriest", "venomlord", "baalminion1" };
                 const follower = sim.skill.monClassByName(self.gpa, minions[n]) orelse cls;
                 for (0..online.waveSizes[n]) |i| {
                     const pt = objectivePoint(ls, i, MONSTER_MASK);
-                    _ = self.spawnHostileMonster(ls, ls.level_id, @intCast(follower), pt.x, pt.y);
+                    const member = self.spawnHostileMonster(ls, ls.level_id, @intCast(follower), pt.x, pt.y);
+                    if (ls.units.getPtr(member)) |mob| self.promoteMonster(mob, .minion);
                 }
                 ls.baal_wave = n + 1;
             },
@@ -8459,7 +8522,7 @@ pub const GameInstance = struct {
                         ls.summit_guardians[u.class_id - 540] = 0;
                         if (!ls.summitActive()) {
                             self.summit_cleared = true;
-                            if (self.on_monster_death) |cb| cb(self.event_ctx, 120, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, true);
+                            if (self.on_monster_death) |cb| cb(self.event_ctx, 120, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, true, 0);
                             self.setSummitObjects(ls, false);
                         }
                         removeUnit(ls, guid);
@@ -8482,7 +8545,7 @@ pub const GameInstance = struct {
                     const confused = if (u.influence) |fx| fx.skill == 81 else false;
                     if (!u.raised_by_monster and u.conversion == null and !confused) {
                         if (self.on_monster_death) |cb| {
-                            cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, u.quest_unique);
+                            cb(self.event_ctx, ls.level_id, @bitCast(u.class_id), u.get(.level), u.x, u.y, credit, u.quest_unique, self.killExperience(u));
                         }
                     }
                 }
@@ -8550,7 +8613,7 @@ pub const GameInstance = struct {
         }
         self.ensureItemTables() catch return;
         const mlvl = @max(1, m.get(.level));
-        const tc = online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), m.quest_unique);
+        const tc = online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), if (m.pack_rank.isChampion()) .champion else if (m.quest_unique) .unique else .normal);
         if (tc.len == 0) return;
         if (self.item_tables != null and self.tc_set != null) {
             if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{ .magic_find = mf })) |drops| {
@@ -13005,42 +13068,46 @@ test "behavior e2e: Baal's weighted action table eventually spawns a clone" {
 }
 
 test "behavior e2e: Baal's throne spawns 5 waves in sequence, then opens the chamber" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x1, 0, .normal);
     defer gi.deinit();
-    gi.ensureSkillTables() catch return;
-    gi.ensureMonCombat() catch return;
-    gi.world = drlg.World.init(gpa, 0x1, .normal) catch return; // spawnHostileMonster -> buildMonsterUnit
+    try online.init(gpa);
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 0x1, .normal);
     var ls = testLevelState();
     ls.level_id = GameInstance.THRONE_LEVEL; // Throne of Destruction
     defer ls.deinit(gpa);
 
-    var total_spawned: usize = 0;
-    // First wave: spawn it, then confirm a live wave blocks the next spawn.
-    gi.driveBaalWaves(&ls);
-    try std.testing.expectEqual(@as(u8, 1), ls.baal_wave);
-    if (ls.units.count() > 0) { // wave 0 spawned a live boss
-        total_spawned += ls.units.count();
-        gi.driveBaalWaves(&ls);
-        try std.testing.expectEqual(@as(u8, 1), ls.baal_wave); // blocked while the wave lives
-    }
-    // Waves 1..4: clear the room, then each drive spawns the next wave and advances the cursor.
-    var wave: u8 = 1;
-    while (wave < sim.baal.NUM_WAVES) : (wave += 1) {
-        var it = ls.units.valueIterator();
-        while (it.next()) |u| u.setLife(0);
-        const before = ls.units.count();
+    for ([_]usize{ 5, 3, 5, 8, 5 }, 0..) |expected, wave| {
         gi.driveBaalWaves(&ls);
         try std.testing.expectEqual(wave + 1, ls.baal_wave);
-        if (ls.units.count() > before) total_spawned += ls.units.count() - before;
+        var leaders: usize = 0;
+        var followers: usize = 0;
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| {
+            if (!u.isAlive()) continue;
+            if (u.pack_rank == .unique) {
+                leaders += 1;
+                u.setLife(0);
+            } else {
+                try std.testing.expectEqual(sim.Unit.PackRank.minion, u.pack_rank);
+                followers += 1;
+            }
+        }
+        try std.testing.expectEqual(1, leaders);
+        try std.testing.expectEqual(expected, followers);
+        gi.driveBaalWaves(&ls);
+        try std.testing.expectEqual(wave + 1, ls.baal_wave);
+        try std.testing.expect(!ls.baal_spawned);
+        var clear = ls.units.valueIterator();
+        while (clear.next()) |u| u.setLife(0);
     }
     // Clearing all five waves opens the chamber once.
-    var cit = ls.units.valueIterator();
-    while (cit.next()) |u| u.setLife(0);
     try std.testing.expect(!ls.baal_spawned);
     gi.driveBaalWaves(&ls);
     try std.testing.expect(ls.baal_spawned);
-    try std.testing.expect(total_spawned > 0); // waves actually spawned monsters
     try std.testing.expectEqual(@as(usize, 1), ls.objects.items.len);
     try std.testing.expectEqual(@as(u16, 132), ls.objects.items[0].portal_dest_level);
     gi.driveBaalWaves(&ls);
@@ -18619,7 +18686,7 @@ test "hostile resurrection grants kill credit and rolls treasure only on first d
     var credits: u32 = 0;
     gi.event_ctx = &credits;
     gi.on_monster_death = struct {
-        fn count(ctx: ?*anyopaque, _: u16, _: i32, _: i32, _: i32, _: i32, _: u32, _: bool) void {
+        fn count(ctx: ?*anyopaque, _: u16, _: i32, _: i32, _: i32, _: i32, _: u32, _: bool, _: u64) void {
             const total: *u32 = @ptrCast(@alignCast(ctx.?));
             total.* += 1;
         }
@@ -18830,9 +18897,9 @@ test "normal monster packs honor group and party bounds without duplicating pres
             for (0..48) |y| lv.cells[19 + y * 48] = pf.Colbit.wall;
             const id = gi.spawnHostileMonster(&ls, 3, 58, 20, 20);
             var spawn = drlg.Spawn{ .class_id = 58, .x = 20, .y = 20, .count = 1, .unique = true };
+            spawn.preset = true;
             gi.populatePack(&ls, spawn, id, index);
             spawn.unique = false;
-            spawn.preset = true;
             gi.populatePack(&ls, spawn, id, index);
             try std.testing.expectEqual(1, ls.units.count());
             spawn.preset = false;
@@ -18901,4 +18968,94 @@ test "Cube portal prefers open ground outside melee and retains a crowded exit" 
     const fallback = GameInstance.cubeArrival(&ls).?;
     try std.testing.expectEqual(20, fallback.x);
     try std.testing.expectEqual(20, fallback.y);
+}
+
+test "random elite packs contain a unique with followers or a company of champions" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    var saw_unique = false;
+    var saw_champions = false;
+    for (0..32) |index| {
+        var lv = try bareLevel(gpa, 48, 48);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        ls.level_id = 3;
+        const id = gi.spawnHostileMonster(&ls, 3, 9, 20, 20);
+        ls.units.getPtr(id).?.quest_unique = true;
+        const spawn = drlg.Spawn{ .class_id = 9, .x = 20, .y = 20, .count = 1, .unique = true };
+        gi.populatePack(&ls, spawn, id, index);
+        const count = ls.units.count();
+        try std.testing.expect(count >= 2);
+        var elites: usize = 0;
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| {
+            try std.testing.expect(u.isAlive() and ls.ai.contains(u.unit_id));
+            try std.testing.expectEqual(9, u.class_id);
+            if (u.quest_unique) elites += 1;
+        }
+        if (elites == 1) {
+            saw_unique = true;
+            try std.testing.expect(count >= 4 and count <= 7);
+        } else {
+            saw_champions = true;
+            try std.testing.expect(count <= 4);
+            try std.testing.expectEqual(count, elites);
+        }
+    }
+    try std.testing.expect(saw_unique and saw_champions);
+}
+
+test "pack rank uses base life defense and XP but elevated attack level" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |diff, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, diff);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        gi.world = try drlg.World.init(gpa, 1, diff);
+        const ordinary = gi.buildMonsterUnit(2, 9, 20, 20, 3, false);
+        const xp = gi.killExperience(&ordinary);
+        try std.testing.expect(xp > 0);
+        const Case = struct { rank: sim.Unit.PackRank, life: [3]i32, level: i32, xp: u64 };
+        for ([_]Case{
+            .{ .rank = .unique, .life = .{ 400, 300, 200 }, .level = 3, .xp = 5 },
+            .{ .rank = .minion, .life = .{ 200, 175, 150 }, .level = 3, .xp = 5 },
+            .{ .rank = .champion, .life = .{ 300, 250, 200 }, .level = 2, .xp = 3 },
+            .{ .rank = .possessed, .life = .{ 600, 500, 400 }, .level = 2, .xp = 3 },
+        }) |case| {
+            var mob = ordinary;
+            gi.promoteMonster(&mob, case.rank);
+            gi.promoteMonster(&mob, case.rank);
+            try std.testing.expectEqual(sim.combat.applyPercent(ordinary.life(), case.life[d], 100), mob.life());
+            try std.testing.expectEqual(mob.get(.maxhp), mob.life());
+            try std.testing.expectEqual(ordinary.level() + case.level, mob.level());
+            try std.testing.expectEqual(ordinary.get(.armorclass), mob.get(.armorclass));
+            try std.testing.expectEqual(xp * case.xp, gi.killExperience(&mob));
+            try std.testing.expectEqual(case.rank != .minion, mob.quest_unique);
+            if (case.rank.isChampion()) {
+                try std.testing.expectEqual(online.championDamage[d], mob.get(.damagepercent) - ordinary.get(.damagepercent));
+            }
+        }
+        var fanatic = ordinary;
+        gi.promoteMonster(&fanatic, .fanatic);
+        try std.testing.expectEqual(sim.combat.applyPercent(ordinary.get(.armorclass), 30, 100), fanatic.get(.armorclass));
+        var ghost = ordinary;
+        gi.promoteMonster(&ghost, .ghostly);
+        try std.testing.expectEqual(80, ghost.get(.damageresist));
+        var berserker = ordinary;
+        gi.promoteMonster(&berserker, .berserker);
+        try std.testing.expectEqual(ordinary.level() + 3, berserker.level());
+        try std.testing.expectEqual(xp * 5, gi.killExperience(&berserker));
+        const champ = online.treasureClass(3, 9, d, .champion);
+        try std.testing.expect(std.mem.indexOf(u8, champ, "Champ") != null);
+        try std.testing.expect(!std.mem.eql(u8, champ, online.treasureClass(3, 9, d, .unique)));
+        try std.testing.expect(!std.mem.eql(u8, champ, online.treasureClass(3, 9, d, .normal)));
+    }
 }

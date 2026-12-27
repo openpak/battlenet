@@ -357,7 +357,7 @@ fn denCleared(ctx: ?*anyopaque, conn: i32) void {
     if (hg.clients.getPtr(@intCast(conn))) |hc| completeQuest(hg, hc, 1);
 }
 
-fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32, unique: bool) void {
+fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32, x: i32, y: i32, attacker: u32, unique: bool, base: u64) void {
     if (isTownLevel(level_id)) return;
     const hg: *HostedGame = @ptrCast(@alignCast(ctx_opt orelse return));
     const ls = hg.gi.levels.get(level_id) orelse return;
@@ -389,7 +389,6 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
         count += 1;
         weights += @intCast(@max(1, u.get(.level)));
     }
-    const base: u64 = gs.online.experience(@bitCast(class_id), mlvl, @backingInt(hg.gi.difficulty));
     for (eligible[0..count]) |hc| {
         const player = ls.units.getPtr(hc.client.player_guid) orelse continue;
         const weight: u64 = @intCast(@max(1, player.get(.level)));
