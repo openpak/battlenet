@@ -66,6 +66,9 @@ const ThrowStats = struct {
 
 /// Owned item with its rolled identity, stack, footprint and grid position.
 pub const StoredItem = struct {
+    // Session only. After an interrupted pickup, require a held cursor or
+    // an explicit cell so delayed GUID-only releases cannot drop this item.
+    pickup_cancelled: bool = false,
     guid: u32,
     code: [4]u8,
     quantity: i32 = 1,
@@ -327,8 +330,6 @@ pub const Client = struct {
     life_potion: Recovery = .{},
     mana_potion: Recovery = .{},
     cursor: ?u32 = null,
-    // A GUID-only release cannot distinguish a cancelled pickup from a new drop.
-    cancelled_cursor: ?u32 = null,
     party: u16 = 0xffff,
     awake_level: u16 = 0,
     awake_x: i32 = 0,
@@ -3589,7 +3590,6 @@ pub const GameInstance = struct {
                     if (!c.canAccessGrid(ls, page - 1)) continue;
                     for (grid) |si| {
                         if (si.guid != guid) continue;
-                        if (c.cancelled_cursor == guid) c.cancelled_cursor = null;
                         c.cursor = guid;
                         if (si.drop.isCharm()) self.refreshEquipmentSkills(c, actor);
                         self.emitOwnedItemPage(c, 0x05, &si, 4, 0, 0, page);
@@ -15788,6 +15788,7 @@ pub const GameInstance = struct {
         c.cursor = null;
         const src = source orelse return;
         const it = &src.grid.items[src.index];
+        it.pickup_cancelled = true;
         // LoadAct replays the private grids. Shared tabs use a separate
         // owner and need an explicit handoff from the local cursor.
         if (src.page >= 6) {
@@ -15800,7 +15801,6 @@ pub const GameInstance = struct {
                 if (reason == .death) player.setLife(0);
             }
         }
-        c.cancelled_cursor = id;
     }
 
     fn placeSharedCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, src: Client.GridSource, page: u32, x: u8, y: u8) bool {
@@ -16569,7 +16569,6 @@ pub const GameInstance = struct {
         if (packet.len != 5 and packet.len != 17) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
         if (c.cursor != null and c.cursor != id) return;
-        if (packet.len == 5 and c.cursor == null and c.cancelled_cursor == id) return;
         const page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
         const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
         const source = if (packet.len == 17) std.mem.readInt(u32, packet[5..9], .little) else 0;
@@ -16613,6 +16612,7 @@ pub const GameInstance = struct {
         if (held) {
             if (source != 0 and source != 0xffffffff and source != c.player_guid) return;
         } else {
+            if (packet.len == 5 and si.pickup_cancelled) return;
             if (page != src.page) return;
             if (packet.len == 17 and pos != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
         }
@@ -16756,7 +16756,6 @@ pub const GameInstance = struct {
     // there is no subsequent local insert to clear that cursor. Remove the
     // client's item instance before the next visibility pass reuses its ID.
     fn retireOwnedItem(self: *GameInstance, c: *Client, id: u32) void {
-        if (c.cancelled_cursor == id) c.cancelled_cursor = null;
         if (c.cursor == id) c.cursor = null;
         var buf: [16]u8 = undefined;
         self.queueToClient(c, (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = id }).encode(&buf));

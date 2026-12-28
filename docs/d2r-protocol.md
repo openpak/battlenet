@@ -1208,6 +1208,17 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Repeated cursor cancellations in v0.18.194
+
+TestControllerCursorTravel interrupts a backpack key pickup on the
+outbound warp and a rune pickup on the return warp. On v0.18.193 the
+second cancellation displaced the first GUID, letting a delayed five-byte
+0x17 drop the key stack. Each restored StoredItem now carries its own
+session-only flag. Grid moves retain it. A matching held cursor or a
+validated explicit cell can still drop the item. The flag is absent from
+saves and ground records. The test checks both late requests, an explicit
+rune drop, the saved key count and a fresh held drop.
+
 ### Interrupted inventory moves in v0.18.193
 
 In a private Harbor game on v0.18.192, a regular character died while

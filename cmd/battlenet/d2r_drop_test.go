@@ -750,6 +750,33 @@ func TestControllerCursorTravel(t *testing.T) {
 			if restored != 1 {
 				t.Fatalf("original cell restored %d times", restored)
 			}
+			if page == 0 {
+				// Interrupt another pickup on the return trip before either release arrives.
+				send(0x19, other, 4, 1, 0)
+				picked := false
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == other {
+						picked = true
+					}
+				}
+				if !picked {
+					t.Fatal("second pickup missing")
+				}
+				engineClientWarp(555, 1, 1)
+				returned := map[uint32]int{}
+				for tick := 0; tick < 2; tick++ {
+					for _, b := range collectGamePackets(t) {
+						if b[0] == 0x9d && b[1] == 4 {
+							returned[binary.LittleEndian.Uint32(b[4:])]++
+						}
+					}
+				}
+				if returned[held] != 1 || returned[other] != 1 {
+					t.Fatalf("return placements %v", returned)
+				}
+				engineClientCmd(555, 1, selectItemDrop(other))
+				checkDropSequence(t, other, "")
+			}
 			send(0x5c, held, owner, 255, 0) // delayed release of the former selection
 			engineClientCmd(555, 1, selectItemDrop(held))
 			checkDropSequence(t, held, "")
