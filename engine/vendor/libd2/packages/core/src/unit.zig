@@ -299,6 +299,10 @@ pub const Unit = struct {
     /// True while a burrowing monster (SandRaider / SandMaggot) is UNDERGROUND: it cannot be targeted
     /// or hit until it surfaces (the server-side stand-in for its invulnerable submerged phase).
     submerged: bool = false,
+    /// High flight blocks new hits. Ordinary flying movers such as
+    /// Blood Hawks remain reachable throughout their approach.
+    airborne: bool = false,
+
     noncombatant: bool = false, // Town and quest NPCs use monster units on the wire.
     /// What this unit writes into the collision grid and what stops it when it moves. The engine
     /// assigns it once, when the unit's path is allocated, and reads it for the rest of the unit's
@@ -325,6 +329,10 @@ pub const Unit = struct {
         if (self.conversion) |effect| return effect.caster;
         if (self.attacksBothSides()) return self.influence.?.caster;
         return self.unit_id;
+    }
+
+    pub fn outOfReach(self: *const Unit) bool {
+        return self.submerged or self.airborne;
     }
 
     /// Only permanent summons use pet ownership and follow their owner on warp.

@@ -3464,3 +3464,52 @@ func checkBloodHawk(t *testing.T, seed uint32, base uint16) {
 	}
 	t.Fatalf("slow=%t fast=%t attack=%t escape=%t", slow, fast, attack, escape)
 }
+
+func TestVultureLanding(t *testing.T) {
+	id, x, y := startMonsterEncounterSeed(t, 41, 110, 110, 1)
+	standNear(t, 555, 1, 41, x+15, y, 6)
+	up, down := -1, -1
+	steps := 0
+	for tick := 0; tick < 450; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if (b[0] != 0x6c && b[0] != 0x67) || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+				t.Fatalf("changed action %x", b)
+			}
+			if b[0] == 0x67 {
+				if up >= 0 && down < 0 {
+					steps++
+				}
+				continue
+			}
+			switch b[5] {
+			case 13, 15:
+				if b[6] != 1 || binary.LittleEndian.Uint32(b[7:]) != id {
+					t.Fatalf("wrong flight target %x", b)
+				}
+				if b[5] == 13 {
+					if up >= 0 {
+						t.Fatal("duplicate takeoff")
+					}
+					up = tick
+					continue
+				}
+				if up < 0 || down >= 0 || tick <= up {
+					t.Fatalf("unexpected landing %d/%d/%d", up, down, tick)
+				}
+				down = tick
+			case 10:
+				if down < 0 || tick-down < 8 || b[6] != 0 || steps == 0 {
+					t.Fatalf("attack %x up=%d down=%d tick=%d steps=%d", b, up, down, tick, steps)
+				}
+				t.Logf("takeoff %d landing %d attack %d steps %d", up, down, tick, steps)
+				return
+			default:
+				t.Fatalf("unexpected action %x", b)
+			}
+		}
+	}
+	t.Fatalf("no attack up=%d down=%d steps=%d", up, down, steps)
+}

@@ -2678,7 +2678,7 @@ pub const GameInstance = struct {
         // The gateway initializes monster animation rates to 100 on assignment.
         // Match the movement and strike clocks before the next walk, including
         // restoring the default as slows expire and resending on re-entry.
-        if (sim.select.isHostileMonster(u)) {
+        if (u.airborne or sim.select.isHostileMonster(u)) {
             const frenzy = self.monsterFrenzyRate(ls, u);
             if (frenzy > 0) current.flags |= 1 << 47;
             current.other = @intCast(100 + frenzy);
@@ -3100,10 +3100,10 @@ pub const GameInstance = struct {
     // index. Keep this body opaque to the gateway's header translation.
     fn assignmentBody(self: *GameInstance, buf: *[16]u8, guid: u32, u: *const sim.Unit, hire: ?*Client) []const u8 {
         const rank = u.pack_rank;
-        if (u.isAlive() and rank == .ordinary and u.super_unique_id == null and hire == null and std.mem.allEqual(u8, &u.unique_mods, 0)) return "";
+        if (u.isAlive() and !u.airborne and rank == .ordinary and u.super_unique_id == null and hire == null and std.mem.allEqual(u8, &u.unique_mods, 0)) return "";
         @memset(buf, 0);
         var bits = sim.net.BitWriter.init(buf);
-        bits.write(if (u.isAlive()) 1 else 12, 4); // MonMode NU / DD
+        bits.write(if (!u.isAlive()) 12 else if (u.airborne) 8 else 1, 4); // DD / S1 / NU
         bits.write(0, 1); // default components
         bits.write(1, 1); // type block
         bits.write(@intFromBool(rank.isChampion()), 1);
@@ -4153,6 +4153,7 @@ pub const GameInstance = struct {
     }
 
     fn barrelDamage(self: *GameInstance, ls: *LevelState, victim: *sim.Unit) void {
+        if (victim.outOfReach()) return;
         // The blast rolls against the target's level, armor and dexterity.
         // Keep current life and the inclusive upper endpoint in 8.8 units.
         const level = @max(1, victim.get(.level));
@@ -5995,6 +5996,7 @@ pub const GameInstance = struct {
 
     // Account for each landed hit before a follow-up can overkill the target.
     fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, result: sim.combat.AttackResult, input: StrikeCosts) void {
+        if (victim.outOfReach()) return;
         var hit = result;
         var costs = input;
         const source = input.launch orelse attacker;
@@ -6478,7 +6480,7 @@ pub const GameInstance = struct {
         const caster = ls.units.getPtr(c.player_guid) orelse return;
         self.ensureSkillTables() catch return;
         if (ls.units.getPtr(target.guid)) |victim| {
-            if (victim.conversion != null and skill_id != 54) return;
+            if (victim.outOfReach() or (victim.conversion != null and skill_id != 54)) return;
         }
         if (!self.resolving_trigger and (c.sequence != null or self.tick_count < c.recovery_until)) return;
         if ((skill_id == 97 or skill_id == 117) and self.shieldDamage(c) == null) return;
@@ -10068,6 +10070,64 @@ pub const GameInstance = struct {
         return false;
     }
 
+    fn landVulture(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI) void {
+        m.airborne = false;
+        st.state = .idle;
+        st.approach_until = 0;
+        st.retreat_steps = 0;
+        st.observed_life = m.life();
+        const delay: u64 = @intCast(@max(1, self.aip(@intCast(m.class_id), 2)));
+        st.next_attack_tick = self.tick_count + delay;
+        self.emitMonsterAction(ls, m, m, 15);
+    }
+
+    // Only the high circling phase is out of reach. Keep the ground
+    // footprint throughout so every flight step is a legal landing.
+    fn vultureThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
+        const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
+        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+            if (m.airborne) self.landVulture(ls, m, st);
+            st.flight_until = 0;
+            st.state = .idle;
+            return;
+        }
+        if (self.tick_count < st.next_attack_tick) return;
+        const cls: i32 = @intCast(m.class_id);
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        const hurt = m.life() < st.observed_life and sim.monai.cowardFlees(m.life(), m.get(.maxhp), true, self.aip(cls, 3));
+        st.observed_life = m.life();
+        if (!m.airborne and ((st.flight_until == 0 and !contact) or hurt)) {
+            m.airborne = true;
+            st.flight_until = self.tick_count + 3 * interval;
+            st.approach_until = 0;
+            st.retreat_steps = if (hurt) 2 else 0;
+            st.state = .approach;
+            self.emitMonsterAction(ls, m, m, 13);
+            return;
+        }
+        if (m.airborne) {
+            if (self.tick_count >= st.flight_until) return self.landVulture(ls, m, st);
+            if (st.retreat_steps > 0) {
+                st.retreat_steps -= 1;
+                if (self.retreatStep(ls, m, t.x, t.y)) return;
+                st.retreat_steps = 0;
+            }
+            if (contact) return self.landVulture(ls, m, st);
+            if (self.tick_count >= st.approach_until) {
+                st.approach_until = self.tick_count + interval;
+                if (sim.monai.rollPasses(seed, self.aip(cls, 4)) and self.circleStep(ls, m, t, seed, .{})) return;
+                if (!sim.monai.rollPasses(seed, self.aip(cls, 5))) {
+                    st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, self.aip(cls, 2))));
+                    return;
+                }
+            }
+            _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+            return;
+        }
+        self.meleeThink(ls, m, t, st, .vulture, contact, interval);
+    }
+
     // Blood Hawks have WL and A1 but no RN mode. Keep a swoop decision
     // across collision steps, then break away after a single strike.
     fn hawkThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
@@ -10148,7 +10208,7 @@ pub const GameInstance = struct {
         // MonAI uses different columns for each script. Zombie's third
         // parameter is empty. Mummies put their awareness distance first.
         const stall_value = switch (script) {
-            .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
+            .vulture, .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
             .corrupt_lancer => p[2][diff],
             .abyss_knight => p[3][diff],
             .mummy => p[4][diff],
@@ -10188,6 +10248,7 @@ pub const GameInstance = struct {
                     else => 0,
                 };
                 const approach = switch (script) {
+                    .vulture => p[4][diff],
                     .zealot, .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
                     .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
@@ -10225,7 +10286,7 @@ pub const GameInstance = struct {
         const attack = switch (script) {
             .zombie, .aura_chill => 100,
             .sand_leaper, .corrupt_lancer => p[1][diff],
-            .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
+            .vulture, .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -10237,7 +10298,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
+            .vulture, .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .zealot => sim.monai.rollPasses(seed, p[1][diff]),
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
@@ -10285,6 +10346,8 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
+        if (m.airborne and (m.isPet() or m.conversion != null or m.influence != null or ls.sleeping.contains(guid) or
+            self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(guid) orelse 0))) return self.landVulture(ls, m, st);
         if (st.leap != null) return self.stepLeaperJump(ls, m, st);
         if (st.breath != null and (ls.sleeping.contains(guid) or self.tick_count < m.stunned_until or
             self.tick_count < (ls.frozen.get(guid) orelse 0) or m.influence != null or m.conversion != null or m.isPet())) st.breath = null;
@@ -10361,6 +10424,7 @@ pub const GameInstance = struct {
         const in_melee = if (tgt) |t| self.monsterContact(ls, m, t) else false;
         const redirected = m.conversion != null or m.attacksBothSides() or (if (tgt) |t| t.attacksBothSides() and !is_pet else false);
 
+        if (m.airborne and (blind or taunted or redirected or tgt == null)) return self.landVulture(ls, m, st);
         if (blind or taunted or redirected or tgt == null) {
             st.wisp_hidden = false;
             if (script == .blood_hawk) {
@@ -10412,7 +10476,7 @@ pub const GameInstance = struct {
 
         if (!is_pet and !blind and !taunted and !redirected) {
             if (tgt) |enemy| {
-                if (self.tryUniqueEscape(ls, m, enemy, st)) return;
+                if (!m.airborne and self.tryUniqueEscape(ls, m, enemy, st)) return;
             }
         }
 
@@ -10420,6 +10484,10 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .vulture => if (tgt) |enemy| {
+                self.vultureThink(ls, m, enemy, st, in_melee, pace.attack_interval);
+                return;
+            },
             .blood_hawk => if (tgt) |enemy| {
                 self.hawkThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
@@ -11875,6 +11943,7 @@ pub const GameInstance = struct {
             }
             // A newly dead monster (not yet a tracked corpse) rolls its drops once, then becomes a corpse.
             if (u.unit_type == .monster and !u.isAlive() and !ls.corpses.contains(e.key_ptr.*)) {
+                u.airborne = false;
                 newly.append(self.gpa, e.key_ptr.*) catch {};
             }
         }
@@ -28270,5 +28339,81 @@ test "hostile flying spawns require clear terrain but retain their flight mask" 
             count += 1;
         }
         try std.testing.expect(count > 0);
+    }
+}
+
+test "hostile Vultures are unreachable in flight and land before attacking" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 41, .outbuf = &.{} };
+        defer c.pending.deinit(gpa);
+        defer c.known.deinit(gpa);
+        try gi.clients.append(gpa, &c);
+        defer gi.clients.clearRetainingCapacity();
+        try c.known.put(gpa, 1, .{ 36, 20 });
+        try c.known.put(gpa, 2, .{ 20, 20 });
+        for ([_]i32{ 110, 111, 112, 113, 608 }) |cls| {
+            const row = &gi.mon_combat.?.mon[@intCast(cls)];
+            row.ai_params[0][d] = 100;
+            var ls = testLevelState();
+            ls.level_id = 41;
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 36, 20, 1000000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 41, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const target = ls.units.getPtr(1).?;
+            const m = ls.units.getPtr(2).?;
+            m.set(.maxhp, 10000);
+            m.setLife(10000);
+            var pet = testMonster(3, 21, 20, 100);
+            pet.owner_id = 1;
+            const bolt = sim.Missile.create(.{ .id = 58, .vel = 20, .range = 2, .collide_type = 3, .collide_kill = true }, 1, 20, 20, 100, 20, 3, 3);
+            c.pending.clearRetainingCapacity();
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(m.airborne);
+            try std.testing.expectEqual(13, c.pending.items[5]);
+            try std.testing.expect(!sim.select.isEnemyOfCaster(&pet, m));
+            try std.testing.expect(!GameInstance.canStrike(&ls, target, m, 30));
+            try std.testing.expect(!bolt.canHit(m));
+            const before = gi.combat_seed;
+            gi.barrelDamage(&ls, m);
+            try std.testing.expectEqualDeep(before, gi.combat_seed);
+            try std.testing.expectEqual(10000, m.life());
+            var body: [16]u8 = undefined;
+            try std.testing.expectEqual(8, gi.assignmentBody(&body, 2, m, null)[0] & 15);
+            target.x = 21;
+            gi.tick_count += 1;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(!m.airborne);
+            try std.testing.expectEqual(15, c.pending.items[21]);
+            try std.testing.expect(sim.select.isEnemyOfCaster(&pet, m));
+            try std.testing.expect(GameInstance.canStrike(&ls, target, m, 1));
+            try std.testing.expect(bolt.canHit(m));
+            try std.testing.expectEqual(gi.tick_count + 8, st.next_attack_tick);
+            gi.tick_count += 7;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(32, c.pending.items.len);
+            gi.tick_count += 1;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(10, c.pending.items[37]);
+            gi.tick_count = st.next_attack_tick;
+            m.setLife(row.ai_params[2][d] * 100 - 1);
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(m.airborne);
+            gi.tick_count += 1;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(19, m.x);
+            gi.tick_count = st.walk_until;
+            target.setLife(0);
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(!m.airborne);
+            try std.testing.expect(sim.select.isHostileMonster(m));
+        }
     }
 }

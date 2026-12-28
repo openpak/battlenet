@@ -20,6 +20,7 @@ pub const Seed = rng.Seed;
 /// MonStats.AI selects a decision routine. Families with the same
 /// parameter layout can share a routine while retaining their own rolls.
 pub const Script = enum {
+    vulture,
     blood_hawk,
     corrupt_rogue,
     corrupt_lancer,
@@ -99,6 +100,7 @@ pub const Script = enum {
     generic,
 
     pub fn fromName(name: []const u8) Script {
+        if (eq(name, "Vulture")) return .vulture;
         if (eq(name, "BloodHawk")) return .blood_hawk;
         if (eq(name, "CorruptRogue")) return .corrupt_rogue;
         if (eq(name, "CorruptLancer")) return .corrupt_lancer;
@@ -373,7 +375,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.ranged_kite, Script.fromName("SkeletonMage"));
     try testing.expectEqual(Script.frozen_horror, Script.fromName("FrozenHorror"));
     try testing.expectEqual(Script.spawner, Script.fromName("VileMother"));
-    try testing.expectEqual(Script.generic, Script.fromName("Vulture"));
+    try testing.expectEqual(Script.vulture, Script.fromName("Vulture"));
     try testing.expectEqual(Script.blood_raven, Script.fromName("BloodRaven"));
     try testing.expectEqual(Script.fetish_shaman, Script.fromName("FetishShaman"));
     try testing.expectEqual(Script.coward, Script.fromName("Vampire"));

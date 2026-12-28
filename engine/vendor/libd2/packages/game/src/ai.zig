@@ -95,6 +95,7 @@ pub const MonsterAI = struct {
     walk_rate: i32 = 0,
     step_percent: i32 = 100,
     swooping: bool = false,
+    flight_until: u64 = 0,
     walk_delta: [2]i32 = .{ 0, 0 },
     walk_remainder: i32 = 0,
 

@@ -1208,6 +1208,31 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Vulture flight and targeting in v0.18.170
+
+Vulture classes 110–113 and 608 approach in high flight, land before
+attacking and can lift off again after taking damage below the wounded
+threshold. MonAI aip1–5 control attack chance, stall time, wounded
+threshold, circling and movement chance. High flight excludes new melee,
+direct skill, pet, projectile and barrel hits. Existing damage over time
+can continue. The ground footprint stays reserved during flight, which
+limits routes to legal landing cells. Losing the target ends flight.
+Blood Hawks remain reachable throughout their approach.
+
+On Switch 1.0.35.0 the dispatch at 0x49f824 (8b000010 4c796978
+6b090c8b 60011fd6) uses jump entries at 0x1da79d2 and 0x1da79d6
+(both 8c00) leading to 0x49fa64 (fa1b40f9). The corresponding rows
+at 0x1da7cb4 and 0x1da7cc4 contain 0800000001000000 and
+0900000001000000. MonStats2 enables S1 and S2 movement. We infer
+0x6C selectors 13 and 15 for takeoff and landing, targeting the bird
+itself. A viewer entering mid-flight receives mode 8 in 0xAC. Steps
+still use 0x67 selector 1. The animation mapping, three-decision
+flight window and wounded retreat distance need client comparison.
+
+TestVultureLanding checks the translated sequence in Rocky Waste.
+Combat tests exercise all five classes on all difficulties, the eight
+frame landing delay, target loss, re-entry and hit eligibility.
+
 ### Blood Hawks and spawn clearance in v0.18.169
 
 Random population runs before final terrain is available. Random leaders
