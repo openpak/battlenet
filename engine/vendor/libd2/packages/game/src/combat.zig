@@ -563,7 +563,7 @@ pub fn applyToLife(u: *Unit, damage: i32) void {
 }
 
 pub fn recordStrike(u: *Unit) void {
-    if ((u.pack_rank == .unique or u.super_unique_id != null) and u.isAlive()) u.pending_strikes +|= 1;
+    if ((u.innate_bolts or u.pack_rank == .unique or u.super_unique_id != null) and u.isAlive()) u.pending_strikes +|= 1;
 }
 
 pub fn applyLifeLoss(u: *Unit, damage: i32) void {

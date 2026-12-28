@@ -1208,6 +1208,24 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Scarab Demons in v0.18.151
+
+All eight MonStats rows with AI Scarab have an innate strike reaction.
+[Blizzard's monster guide](https://classic.battle.net/diablo2exp/monsters/act5g-scarabdemon.shtml)
+describes the lightning response. We use one lightunique volley per
+damaging strike, including on ordinary scarabs. This shares the deferred
+queue below and grants no Unique resistances. Converted and player-owned
+scarabs cannot fire hostile volleys. Bolt count, damage and overlap
+with Lightning Enchanted use the existing Unique model as an estimate.
+
+MonAI labels aip1–4 as attack, A1/A2, stall time and Jab. The order of
+the rolls is inferred. Jab uses the class's Skill1 rank and Skills damage
+and accuracy bonuses. MonSeq seq_scarabjab has two attack events six
+rows apart. We use six ticks at base speed, scaling for attack speed
+and chill. The server sends 0x6C actions 10 and 16 and checks contact
+with the original target again on the second strike. Only A1 gets the
+MonStats lightning roll. Client animation and audio remain unverified.
+
 ### Elemental Unique reactions in v0.18.112
 
 [Lightning Enchanted](https://d2runewizard.com/articles/mechanics/monster-modifiers/lightning-enchanted)

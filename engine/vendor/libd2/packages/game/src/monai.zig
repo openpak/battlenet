@@ -26,6 +26,7 @@ pub const Seed = rng.Seed;
 /// "mode 7" is walk-to-unit/approach, not a flee), CorruptRogue (@0x5f0b00). Scripts get their own
 /// class here only when they add behavior the baseline lacks.
 pub const Script = enum {
+    scarab,
     /// AI_Function1_Fallen @0x5f02c0 — scatter from a fellow monster's corpse.
     fallen,
     /// AI_Function1_FallenShaman @0x5f1440 — flee / summon / revive dead fallen / bolt.
@@ -76,6 +77,7 @@ pub const Script = enum {
     generic,
 
     pub fn fromName(name: []const u8) Script {
+        if (eq(name, "Scarab")) return .scarab;
         if (eq(name, "Fallen")) return .fallen;
         if (eq(name, "FallenShaman")) return .fallen_shaman;
         // Skittish ranged: hold distance and shoot, retreating from melee (RE-confirmed retreat calls).

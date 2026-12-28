@@ -28,6 +28,7 @@ pub const State = enum { idle, approach, attack };
 pub const MonsterAI = struct {
     state: State = .idle,
     next_attack_tick: u64 = 0,
+    scarab_jab: ?struct { due: u64, target: u32 } = null,
     hydra_rank: i32 = 0,
     next_support_tick: u64 = 0,
     next_spawn_tick: ?u64 = null,

@@ -7729,6 +7729,7 @@ pub const GameInstance = struct {
         u.set(.dexterity, 20);
         const world = &self.world.?;
         u.quest_unique = unique;
+        u.innate_bolts = self.aiScript(class_id) == .scarab;
         if (class_id == 704) u.monster_aura = 123;
         u.collision = world.monCollision(class_id, false);
         // MonLvl-scaled HP (MONSTER_CalculateLevelScaledStats 0x6538a0): faithful HP for this
@@ -8715,6 +8716,10 @@ pub const GameInstance = struct {
     }
 
     fn monsterMelee(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, raw256: i32, critical: bool) bool {
+        return self.monsterMeleeMode(ls, m, t, raw256, critical, false);
+    }
+
+    fn monsterMeleeMode(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, raw256: i32, critical: bool, secondary: bool) bool {
         if (self.evades(ls, t, false)) return false;
         const damage = sim.combat.incomingPhysical(raw256, t);
         self.trigger(ls, t, m, .struck, 0);
@@ -8731,7 +8736,7 @@ pub const GameInstance = struct {
         }
         const row = if (self.mon_combat) |*tables| tables.combat(@intCast(m.class_id)) else null;
         const element = if (row) |r| r.melee_element else .none;
-        const amount = if (row != null and (element != .none or row.?.resource != .none)) self.rollMonsterElement(m, row.?) orelse 0 else 0;
+        const amount = if (!secondary and row != null and (element != .none or row.?.resource != .none)) self.rollMonsterElement(m, row.?) orelse 0 else 0;
         const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
         const bonuses = self.rollBonuses(m);
         var effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
@@ -9127,10 +9132,79 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn monsterSwing(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, secondary: bool, jab: bool) void {
+        var atk = sim.combat.monsterAttackFrom(m);
+        if (self.mon_combat) |*tables| {
+            const cls: i32 = @intCast(m.class_id);
+            if (secondary) {
+                const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
+                const scaled = tables.scaled(cls, m.level(), diff) orelse return;
+                atk.attack_rating = scaled.attack_rating_a2;
+                atk.min_damage = scaled.a2_min;
+                atk.max_damage = scaled.a2_max;
+                atk = sim.combat.adjustMonsterAttack(m, atk);
+            }
+            if (tables.combat(cls)) |row| atk.critical = row.critical;
+        }
+        if (jab) {
+            const sk = &self.skills.?;
+            const mc = self.monsterCaster(@intCast(m.class_id));
+            const row = sk.rowById(10) orelse return;
+            const rank = mc.levels[0];
+            const ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + (rank - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0);
+            const ed = sk.evalCalc(mc.book, m.level(), 10, rank, "calc1");
+            atk.attack_rating = sim.combat.applyPercent(atk.attack_rating, 100 + ar, 100);
+            atk.min_damage = sim.combat.applyPercent(atk.min_damage, 100 + ed, 100);
+            atk.max_damage = sim.combat.applyPercent(atk.max_damage, 100 + ed, 100);
+        }
+        const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
+        if (!res.hit or res.blocked or !self.monsterMeleeMode(ls, m, t, res.raw_damage256, res.monster_critical, secondary)) return;
+        if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
+            for (self.clients.items) |victim| {
+                if (victim.player_guid != t.unit_id) continue;
+                self.wearArmor(victim, t);
+                break;
+            }
+        }
+    }
+
+    fn scarabAttack(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, interval: u64) void {
+        if (self.tick_count < st.next_attack_tick) return;
+        const cls: i32 = @intCast(m.class_id);
+        if (!sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 1))) {
+            st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, self.aip(cls, 3))));
+            return;
+        }
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const jab = mc.count > 0 and mc.ids[0] == 10 and sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 4));
+        const secondary = !jab and !sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 2));
+        const speed: u64 = @intCast(std.math.clamp(100 + m.get(.attackrate) + m.get(.item_fasterattackrate) + self.chillEffect(ls, m), 15, 1000));
+        st.state = .attack;
+        st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+        if (jab) {
+            // MonSeq seq_scarabjab has A1 and A2 events six rows apart.
+            const due = self.tick_count + (600 + speed - 1) / speed;
+            st.scarab_jab = .{ .due = due, .target = t.unit_id };
+            st.next_attack_tick = @max(st.next_attack_tick, due + 1);
+        }
+        self.emitMonsterAction(ls, m, t, if (secondary) 16 else 10);
+        self.monsterSwing(ls, m, t, secondary, jab);
+    }
+
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
+        if (st.scarab_jab) |jab| {
+            if (self.tick_count < jab.due) return;
+            st.scarab_jab = null;
+            if (self.tick_count != jab.due or ls.sleeping.contains(guid) or self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(guid) orelse 0)) return;
+            const target = ls.units.getPtr(jab.target) orelse return;
+            if (m.isPet() or m.conversion != null or !sim.select.isEnemyOfCaster(m, target) or !self.monsterContact(ls, m, target)) return;
+            self.emitMonsterAction(ls, m, target, 16);
+            self.monsterSwing(ls, m, target, true, true);
+            return;
+        }
         if (ls.sleeping.contains(guid) or self.tick_count < st.walk_until) return;
 
         // A summoned PET (skeleton/golem/valkyrie) hunts the nearest HOSTILE monster; a hostile
@@ -9230,6 +9304,10 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .scarab => if (in_melee and self.skills != null) {
+                self.scarabAttack(ls, m, tgt.?, st, pace.attack_interval);
+                return;
+            },
             .fallen => {
                 // AI_Function1_Fallen: flee from a fellow's corpse — run directly away from the player.
                 if (sim.monai.fallenShouldFlee(self.monsterCorpseWithin(ls, m.x, m.y, sim.monai.FALLEN_CORPSE_FLEE_RANGE))) {
@@ -9486,20 +9564,7 @@ pub const GameInstance = struct {
                     const r = sim.combat.resolveAttack(m, t, &self.combat_seed, .{});
                     self.applyWeaponHit(ls, m, t, r, .{});
                 } else {
-                    var atk = sim.combat.monsterAttackFrom(m);
-                    if (self.mon_combat) |*tables| {
-                        if (tables.combat(@intCast(m.class_id))) |row| atk.critical = row.critical;
-                    }
-                    const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
-                    if (res.hit and !res.blocked and self.monsterMelee(ls, m, t, res.raw_damage256, res.monster_critical)) {
-                        if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
-                            for (self.clients.items) |victim| {
-                                if (victim.player_guid != t.unit_id) continue;
-                                self.wearArmor(victim, t);
-                                break;
-                            }
-                        }
-                    }
+                    self.monsterSwing(ls, m, t, false, false);
                 }
             },
         }
@@ -10476,7 +10541,8 @@ pub const GameInstance = struct {
             if (u.pending_strikes > 0) {
                 const hits = u.pending_strikes;
                 u.pending_strikes = 0;
-                if ((u.pack_rank == .unique or u.super_unique_id != null) and !u.isPet() and u.conversion == null and std.mem.indexOfScalar(u8, &u.unique_mods, Mod.lightning) != null) {
+                const enchanted = (u.pack_rank == .unique or u.super_unique_id != null) and std.mem.indexOfScalar(u8, &u.unique_mods, Mod.lightning) != null;
+                if ((u.innate_bolts or enchanted) and !u.isPet() and u.conversion == null) {
                     for (0..hits) |_| self.enchantedRing(ls, u, false);
                 }
             }
@@ -24899,4 +24965,87 @@ test "staff mods respect class, tier, quality and wire skill ranks" {
     _ = c.equipped.remove(4);
     gi.refreshEquipmentSkills(&c, &player);
     try std.testing.expectEqual(0, c.learned.?.equipment[36]);
+}
+
+test "scarab families release charged bolts on direct hits without borrowing unique stats" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    for ([_]i32{ 91, 92, 93, 94, 95, 654, 655, 718 }) |cls| {
+        const mob = gi.buildMonsterUnit(100, cls, 30, 30, 43, false);
+        try std.testing.expect(mob.innate_bolts and mob.pack_rank == .ordinary);
+        try std.testing.expectEqual(10, gi.monsterCaster(@intCast(cls)).ids[0]);
+        try ls.units.put(gpa, 100, mob);
+        const source = ls.units.getPtr(100).?;
+        sim.combat.applyLifeLoss(source, 1);
+        sim.combat.applyToLife(source, 0);
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        sim.combat.applyToLife(source, 1);
+        gi.sweepDeaths(&ls);
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(8, ls.missiles.items.len);
+        for (ls.missiles.items) |bolt| {
+            try std.testing.expectEqual(195, bolt.id);
+            try std.testing.expectEqual(100, bolt.credit());
+        }
+        source.pack_rank = .unique;
+        source.unique_mods[0] = GameInstance.Mod.lightning;
+        sim.combat.applyToLife(source, 1);
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(16, ls.missiles.items.len);
+        source.owner_id = 555;
+        sim.combat.applyToLife(source, 1);
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(16, ls.missiles.items.len);
+        ls.missiles.clearRetainingCapacity();
+    }
+    const skeleton = gi.buildMonsterUnit(101, 0, 30, 30, 43, false);
+    try std.testing.expect(!skeleton.innate_bolts);
+}
+
+test "scarab Jab follows the same target six frames later only in reach" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 100, gi.buildMonsterUnit(100, 91, 30, 30, 43, false));
+    try ls.units.put(gpa, 1, testPlayer(1, 31, 30, 100000));
+    try ls.ai.put(gpa, 100, .{});
+    const st = ls.ai.getPtr(100).?;
+    const player = ls.units.getPtr(1).?;
+    var landed: usize = 0;
+    var attempts: usize = 0;
+    for (0..256) |i| {
+        gi.tick_count += 100;
+        player.x = 31;
+        gi.aiThinkMonster(&ls, 100);
+        const jab = st.scarab_jab orelse continue;
+        attempts += 1;
+        try std.testing.expectEqual(gi.tick_count + 6, jab.due);
+        try std.testing.expect(st.next_attack_tick > jab.due);
+        const hp = player.life();
+        gi.tick_count = jab.due - 1;
+        gi.aiThinkMonster(&ls, 100);
+        try std.testing.expectEqual(hp, player.life());
+        if (i % 2 == 0) player.x = 60;
+        gi.tick_count = jab.due;
+        gi.aiThinkMonster(&ls, 100);
+        try std.testing.expect(st.scarab_jab == null);
+        if (i % 2 == 0) {
+            try std.testing.expectEqual(hp, player.life());
+        } else if (player.life() < hp) landed += 1;
+    }
+    try std.testing.expect(attempts > 10 and landed > 0);
 }

@@ -2705,3 +2705,27 @@ func TestBlessedHammer(t *testing.T) {
 		})
 	}
 }
+
+func TestScarabJab(t *testing.T) {
+	id, x, y := startMonsterEncounter(t, 41, 91, 91)
+	standNear(t, 555, 1, 41, x+1, y, 3)
+	first := -100
+	var target uint32
+	for tick := 0; tick < 600; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x6c || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			switch b[5] {
+			case 10:
+				first = tick
+				target = binary.LittleEndian.Uint32(b[7:])
+			case 16:
+				if tick-first == 6 && target != 0 && binary.LittleEndian.Uint32(b[7:]) == target {
+					return
+				}
+			}
+		}
+	}
+	t.Fatalf("no paired scarab strikes near (%d,%d), last primary at %d", x, y, first)
+}

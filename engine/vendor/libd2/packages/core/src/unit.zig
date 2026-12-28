@@ -273,6 +273,7 @@ pub const Unit = struct {
     pack_rank: PackRank = .ordinary,
     super_unique_id: ?u16 = null,
     unique_mods: [5]u8 = @splat(0),
+    innate_bolts: bool = false,
     pending_strikes: u8 = 0,
     monster_aura: u16 = 0,
     quest_unique: bool = false,
