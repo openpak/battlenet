@@ -1208,6 +1208,22 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Succubus and Stygian Fury attacks in v0.18.155
+
+Succubus and SuccubusWitch no longer cycle through incompatible curses.
+Both compare maximum mana with maximum life before selecting Blood Mana
+(310, state 114) or Defense Curse (309, state 113). They leave existing
+curses in place. Regular Succubi use the difficulty-specific curse chance,
+range and stalls before closing for melee. Stygian Furies can select
+Amplify Damage for wounded targets or Weaken when hurt and fire
+SuccubusBolt (345, missile 665). Casts use the assigned S2 selector (15).
+See [Blizzard's Stygian Fury guide](https://classic.battle.net/diablo2exp/monsters/act5-stygianfury.shtml).
+
+The order of decisions, threshold priorities and retreat timing are
+inferred from MonAI and MonStats. Tests exercise all 17 variants, the
+life cost of casts, defense restoration, melee damage and missile impact.
+The gateway encounter tests cover areas 113 and 128.
+
 ### Monster Frenzy in v0.18.154
 
 Blood Lords and Thorned Hulks use melee A2 for BloodLordFrenzy (328)

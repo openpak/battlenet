@@ -26,6 +26,8 @@ pub const Seed = rng.Seed;
 /// "mode 7" is walk-to-unit/approach, not a flee), CorruptRogue (@0x5f0b00). Scripts get their own
 /// class here only when they add behavior the baseline lacks.
 pub const Script = enum {
+    succubus,
+    stygian_fury,
     blood_lord,
     thorn_hulk,
     scarab,
@@ -83,6 +85,8 @@ pub const Script = enum {
     pub fn fromName(name: []const u8) Script {
         if (inAny(name, &.{ "ClawViper", "ClawViperEx" })) return .viper;
         if (eq(name, "ReanimatedHorde")) return .horde;
+        if (eq(name, "Succubus")) return .succubus;
+        if (eq(name, "SuccubusWitch")) return .stygian_fury;
         if (eq(name, "BloodLord")) return .blood_lord;
         if (eq(name, "ThornHulk")) return .thorn_hulk;
         if (eq(name, "Scarab")) return .scarab;
@@ -90,7 +94,7 @@ pub const Script = enum {
         if (eq(name, "FallenShaman")) return .fallen_shaman;
         // Skittish ranged: hold distance and shoot, retreating from melee (RE-confirmed retreat calls).
         if (inAny(name, &.{
-            "QuillRat",     "QuillMother", "SkeletonBow",  "SuccubusWitch", "CorruptArcher",
+            "QuillRat",     "QuillMother", "SkeletonBow",  "CorruptArcher",
             "SkeletonMage", "FingerMage",  "PantherJavelin", "Mosquito",
             "Imp",          "FetishBlowgun",
         })) return .ranged_kite;
@@ -321,7 +325,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     // Teleporting bosses; SuccubusWitch kites.
     try testing.expectEqual(Script.boss_teleport, Script.fromName("Mephisto"));
     try testing.expectEqual(Script.boss_teleport, Script.fromName("BaalCrab"));
-    try testing.expectEqual(Script.ranged_kite, Script.fromName("SuccubusWitch"));
+    try testing.expectEqual(Script.stygian_fury, Script.fromName("SuccubusWitch"));
     try testing.expectEqual(Script.aura_chill, Script.fromName("Duriel"));
     try testing.expectEqual(Script.burrower, Script.fromName("SandRaider"));
     // Wave-2 reclassifications (RE-verified, not name-guessed).
@@ -351,7 +355,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.generic, Script.fromName("Summoner"));
     try testing.expectEqual(Script.generic, Script.fromName("Diablo"));
     try testing.expectEqual(Script.generic, Script.fromName("Izual"));
-    try testing.expectEqual(Script.generic, Script.fromName("Succubus"));
+    try testing.expectEqual(Script.succubus, Script.fromName("Succubus"));
     // Town / neutral NPCs have no combat AI.
     try testing.expectEqual(Script.passive, Script.fromName("Towner"));
     try testing.expectEqual(Script.passive, Script.fromName("Vendor"));

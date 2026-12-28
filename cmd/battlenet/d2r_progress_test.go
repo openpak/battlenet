@@ -2466,7 +2466,11 @@ func TestIdleEncounterReturn(t *testing.T) {
 
 func startMonsterEncounter(t *testing.T, area, first, last uint16) (uint32, uint16, uint16) {
 	t.Helper()
-	startProgressGame(t, d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
+	hero := d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true}
+	if area >= 128 && area <= 132 {
+		hero.Quests[39*2] = 1 // Complete the Summit before entering the Keep.
+	}
+	startProgressGame(t, hero)
 	engineTickAll(555)
 	engineClientWarp(555, 1, area)
 	packets, rooms, _ := engineTickAll(555)
@@ -2878,6 +2882,46 @@ func TestMonsterFrenzy(t *testing.T) {
 				}
 			}
 			t.Fatalf("monster %d action=%v state=%v rates=%v", id, action, state, rates)
+		})
+	}
+}
+
+func TestSuccubusEncounter(t *testing.T) {
+	for _, tc := range []struct{ area, low, high uint16 }{{113, 469, 473}, {128, 474, 478}} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.low, tc.high)
+			standNear(t, 555, 1, tc.area, x+6, y, 5)
+			var curse, melee, spells int
+			for tick := 0; tick < 600; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xa7:
+						if b[1] == 0 && b[6] == 113 {
+							up := translateS2C114dToUPD(b, 1, false)
+							if len(up) != 8 || binary.LittleEndian.Uint16(up[2:]) != 113 {
+								t.Fatalf("defense curse %x", up)
+							}
+							curse++
+						}
+					case 0x6c:
+						if binary.LittleEndian.Uint32(b[1:]) != id || b[6] != 0 {
+							continue
+						}
+						switch b[5] {
+						case 10:
+							melee++
+						case 15:
+							spells++
+						default:
+							t.Fatalf("unexpected action %x", b)
+						}
+					}
+				}
+				if curse > 0 && ((tc.area == 113 && melee > 0) || (tc.area == 128 && spells >= 2)) {
+					return
+				}
+			}
+			t.Fatalf("monster %d curse=%d melee=%d spells=%d", id, curse, melee, spells)
 		})
 	}
 }

@@ -9457,6 +9457,10 @@ pub const GameInstance = struct {
             .horde, .viper => if (!in_melee and tgt != null and m.influence == null) {
                 if (self.startMonsterCharge(ls, m, tgt.?, st, script == .horde, pace.attack_interval)) return;
             },
+            .succubus, .stygian_fury => if (tgt != null and self.skills != null) {
+                self.succubusThink(ls, m, tgt.?, st, in_melee, script == .stygian_fury);
+                return;
+            },
             .thorn_hulk, .blood_lord => if (in_melee and self.skills != null) {
                 self.frenzyAttack(ls, m, tgt.?, st, pace.attack_interval, script == .thorn_hulk);
                 return;
@@ -9879,6 +9883,73 @@ pub const GameInstance = struct {
         return result;
     }
 
+    fn bloodManaTarget(t: *const sim.Unit) bool {
+        return t.unit_type == .player and t.get(.maxmana) > 0 and t.get(.maxmana) >= t.get(.maxhp);
+    }
+
+    fn succubusCurse(self: *GameInstance, m: *const sim.Unit, t: *const sim.Unit, fury: bool) u16 {
+        if (bloodManaTarget(t)) return 310;
+        if (fury) {
+            const cls: i32 = @intCast(m.class_id);
+            if (m.life() < sim.combat.applyPercent(m.get(.maxhp), self.aip(cls, 8), 100)) return 72;
+            if (t.life() < sim.combat.applyPercent(t.get(.maxhp), self.aip(cls, 7), 100)) return 66;
+        }
+        return 309;
+    }
+
+    fn castAssignedSkill(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, id: u16) bool {
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const slot = std.mem.indexOfScalar(u16, mc.ids[0..mc.count], id) orelse return false;
+        if (!self.castMonsterSkill(ls, m, t, id, mc.levels[slot], mc.book)) return false;
+        self.emitMonsterAction(ls, m, t, mc.actions[slot]);
+        return true;
+    }
+
+    fn succubusThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, melee: bool, fury: bool) void {
+        const cls: i32 = @intCast(m.class_id);
+        const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
+        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius or self.tick_count < st.next_attack_tick) return;
+        const distance = self.aip(cls, 4);
+        const range = if (fury) MONSTER_CAST_RANGE else distance;
+        if (d2 <= range * range and ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
+            const stall: u64 = @intCast(@max(1, self.aip(cls, if (melee and !fury) 5 else 6)));
+            if (fury and d2 < distance * distance and sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 3)) and
+                self.retreatStep(ls, m, t.x, t.y)) return;
+            const curse = self.succubusCurse(m, t, fury);
+            const active = if (ls.curses.getPtr(t.unit_id)) |list| list.anyActive() else false;
+            if (!active and (fury or sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 3))) and
+                self.castAssignedSkill(ls, m, t, curse))
+            {
+                st.state = .attack;
+                st.next_attack_tick = self.tick_count + stall;
+                return;
+            }
+            if (fury and sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 5)) and
+                self.castAssignedSkill(ls, m, t, 345))
+            {
+                st.state = .attack;
+                st.next_attack_tick = self.tick_count + stall;
+                return;
+            }
+            if (melee) {
+                const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
+                st.next_attack_tick = self.tick_count + @max(1, (stall * 100 + speed / 2) / speed);
+                if (sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 1))) {
+                    st.state = .attack;
+                    self.emitMonsterAction(ls, m, t, 10);
+                    self.monsterSwing(ls, m, t, false, 0);
+                }
+                return;
+            }
+            if (!sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 2))) {
+                st.next_attack_tick = self.tick_count + stall;
+                return;
+            }
+        }
+        st.state = .approach;
+        _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+    }
+
     fn monsterCurse(self: *GameInstance, ls: *LevelState, target: *const sim.Unit, id: u16, rank: i32) bool {
         const sk = &self.skills.?;
         const ctx = if (self.buff_ctx) |*b| b else return false;
@@ -9889,7 +9960,7 @@ pub const GameInstance = struct {
         var applied = false;
         while (victims.next()) |u| {
             if (!sim.select.isMonsterEnemy(u)) continue;
-            const blood = u.unit_type == .player and u.get(.maxmana) > 0 and u.get(.maxmana) >= u.get(.maxhp);
+            const blood = bloodManaTarget(u);
             if ((id == 310 and !blood) or (id == 309 and blood)) continue;
             const dx: i64 = u.x - target.x;
             const dy: i64 = u.y - target.y;
@@ -9912,7 +9983,7 @@ pub const GameInstance = struct {
     fn tryMonsterCast(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
         if (self.skills == null or self.missile_data == null) return false;
         const mc = self.monsterCaster(@intCast(@max(0, m.class_id)));
-        // Rotate through the monster's damaging skills: multi-skill casters (act bosses, Succubus, ...)
+        // Rotate through the monster's damaging skills: multi-skill casters (act bosses, ...)
         // cycle Skill1..N across casts instead of spamming the first. Single-skill monsters are unaffected.
         const rot = ls.cast_rotation.get(m.unit_id) orelse 0;
         const slot = mc.nextCastSlot(&self.skills.?, rot) orelse return false;
@@ -25651,5 +25722,101 @@ test "Blood Lord and Thorn Hulk Frenzy attacks land in melee across all variants
         try std.testing.expect(st.frenzy_until > gi.tick_count);
         try std.testing.expect(gi.monsterMoveRate(&ls, ls.units.getPtr(2).?) > 100);
         if (cls <= 130 or cls == 609) try std.testing.expectEqual(gi.tick_count + 7, ls.units.getPtr(1).?.stunned_until);
+    }
+}
+
+test "Succubus chooses by maximum resources and follows a curse with melee" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_]i32{ -50, -65, -85 }) |difficulty, penalty| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        for ([_]i32{ 469, 470, 471, 472, 473, 634, 635, 719 }) |cls| {
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 18, 10, 1000000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 10, 10, 113, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const t = ls.units.getPtr(1).?;
+            t.set(.maxmana, 999999);
+            t.setLife(900000);
+            for (0..40) |_| {
+                gi.aiThinkMonster(&ls, 2);
+                gi.tick_count = @max(gi.tick_count + 1, st.next_attack_tick);
+                if (ls.curses.contains(1)) break;
+            }
+            try std.testing.expect(ls.curses.getPtr(1).?.isActive(309));
+            if (cls == 469) try std.testing.expectEqual(penalty, t.get(.skill_armor_percent));
+            ls.cure(1);
+            try std.testing.expectEqual(0, t.get(.skill_armor_percent));
+            t.set(.maxmana, 1000000);
+            t.set(.mana, 100);
+            for (0..40) |_| {
+                gi.aiThinkMonster(&ls, 2);
+                gi.tick_count = @max(gi.tick_count + 1, st.next_attack_tick);
+                if (t.get(.skill_armor_percent) != 0 or (ls.curses.contains(1) and ls.curses.getPtr(1).?.isActive(310))) break;
+            }
+            try std.testing.expect(ls.curses.getPtr(1).?.isActive(310));
+            try std.testing.expect(GameInstance.spendCastCost(&ls, t, 30));
+            try std.testing.expectEqual(899970, t.life());
+            try std.testing.expectEqual(100, t.get(.mana));
+            const attacker = ls.units.getPtr(2).?;
+            t.x = attacker.x + 1;
+            t.y = attacker.y;
+            for (0..40) |_| {
+                gi.aiThinkMonster(&ls, 2);
+                gi.tick_count = @max(gi.tick_count + 1, st.next_attack_tick);
+                if (t.life() < 899970) break;
+            }
+            try std.testing.expect(t.life() < 899970);
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+        }
+    }
+}
+
+test "Stygian Fury selects curses from life thresholds then fires damaging bolts" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    for ([_]i32{ 474, 475, 476, 477, 478, 636, 637, 638, 720 }) |cls| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 1, testPlayer(1, 18, 10, 1000000));
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 10, 10, 128, false));
+        try ls.ai.put(gpa, 2, .{});
+        const m = ls.units.getPtr(2).?;
+        const t = ls.units.getPtr(1).?;
+        const st = ls.ai.getPtr(2).?;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expect(ls.curses.getPtr(1).?.isActive(309));
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        for (0..20) |_| {
+            gi.tick_count = @max(gi.tick_count + 1, st.next_attack_tick);
+            gi.aiThinkMonster(&ls, 2);
+            if (ls.missiles.items.len != 0) break;
+        }
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        try std.testing.expectEqual(665, ls.missiles.items[0].id);
+        for (0..80) |_| gi.stepMissiles(&ls);
+        try std.testing.expect(t.life() < 1000000);
+        ls.cure(1);
+        t.setLife(300000);
+        gi.tick_count = st.next_attack_tick;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expect(ls.curses.getPtr(1).?.isActive(66));
+        ls.cure(1);
+        m.setLife(1);
+        gi.tick_count = st.next_attack_tick;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expect(ls.curses.getPtr(1).?.isActive(72));
     }
 }
