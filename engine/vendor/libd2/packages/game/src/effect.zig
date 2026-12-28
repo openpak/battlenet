@@ -47,7 +47,7 @@ pub const Effect = union(enum) {
     set_aura: struct { skill_id: u16 },
     /// Spawn a summon of MonStats `monster` at (x,y), owned by the caster. `kind` picks the
     /// placement/cap rules; `count` is the pet cap (pet/trap kinds).
-    summon: struct { monster: []const u8, x: i32, y: i32, count: i32, kind: SummonKind },
+    summon: struct { skill: u16, monster: []const u8, x: i32, y: i32, count: i32, kind: SummonKind },
     /// Timed storm following the caster, identified by skill ID.
     storm: u16,
     /// Drop a lingering AoE at (x,y) that pulses `skill_id`'s elemental damage each frame for

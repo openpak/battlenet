@@ -37,7 +37,7 @@ pub fn resolve(
         if (info.monster.len == 0) return buf[0..0];
         if (sd.doFunc() == .hydra) { // three stationary heads at the cursor
             const off = [_]i32{ -1, 0, 1 };
-            for (off, 0..) |ox, i| buf[i] = .{ .summon = .{ .monster = info.monster, .x = target_x + ox, .y = target_y, .count = info.count, .kind = .hydra_head } };
+            for (off, 0..) |ox, i| buf[i] = .{ .summon = .{ .skill = skill_id, .monster = info.monster, .x = target_x + ox, .y = target_y, .count = info.count, .kind = .hydra_head } };
             return buf[0..3];
         }
         const is_golem = std.mem.indexOf(u8, info.monster, "Golem") != null;
@@ -45,7 +45,7 @@ pub fn resolve(
         const kind: effect_mod.SummonKind = if (is_golem) .golem else if (is_trap) .trap else .pet;
         const sx = if (is_trap) target_x else caster_x + 2;
         const sy = if (is_trap) target_y else caster_y;
-        buf[0] = .{ .summon = .{ .monster = info.monster, .x = sx, .y = sy, .count = info.count, .kind = kind } };
+        buf[0] = .{ .summon = .{ .skill = skill_id, .monster = info.monster, .x = sx, .y = sy, .count = info.count, .kind = kind } };
         return buf[0..1];
     }
     if (skill_id == 56 or skill_id == 59 or skill_id == 171) {

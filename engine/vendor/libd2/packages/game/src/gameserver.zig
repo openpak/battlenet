@@ -2754,7 +2754,7 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14, 12, 146, 110, 143, 26, 174, 20, 145 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14, 12, 146, 110, 143, 26, 174, 20, 145, 147, 148, 149, 163, 162, 161, 24 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
@@ -2794,8 +2794,14 @@ pub const GameInstance = struct {
             }
         }
         if (sim.select.isHostileMonster(u)) active |= auraSourceState(u.monster_aura);
+        if (u.isPet() and u.isAlive() and u.class_id >= 422 and u.class_id <= 424 and liveCaster(ls, u.owner_id))
+            active |= @as(u64, 1) << @intCast(60 + u.class_id - 422);
         const aura_skills = [_]u16{ 8, 40, 98, 99, 103, 104, 108, 114 };
         if (ls.aura_debuffs.getPtr(guid)) |list| {
+            for ([_]u16{ 296, 297, 298 }, 57..) |skill, index| {
+                if (list.isActive(skill)) active |= @as(u64, 1) << @intCast(index);
+            }
+            if (list.isActive(294)) active |= @as(u64, 1) << 63;
             if (list.isActive(295)) active |= 1 << 46;
             if (list.isActive(122)) active |= auraSourceState(122);
             if (list.isActive(123)) active |= auraSourceState(123);
@@ -3834,6 +3840,7 @@ pub const GameInstance = struct {
                 dst.settle(guid, &copy);
                 var transferred = src.ai.get(guid) orelse MonsterAI{};
                 transferred.walk_delta = .{ 0, 0 };
+                transferred.recycle = null;
                 dst.ai.putAssumeCapacity(guid, transferred);
                 self.moveEffects(src, dst, guid);
                 dst.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch unreachable;
@@ -5079,18 +5086,18 @@ pub const GameInstance = struct {
                 const pet_class = sim.skill.monClassByName(self.gpa, s.monster) orelse return;
                 switch (s.kind) {
                     .golem => {
-                        if (c.golem_guid != 0) {
-                            removePet(ls, c.golem_guid);
-                        }
-                        c.golem_guid = self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch 0;
+                        const g = self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch return;
+                        self.setupSummon(c, ls, g, s.skill);
+                        if (c.golem_guid != 0) removePet(ls, c.golem_guid);
+                        c.golem_guid = g;
                     },
                     .trap => self.placeTrap(c, ls, pet_class, s.x, s.y, s.count) catch return,
                     .pet, .hydra_head => {
                         // Six Hydras per owner, each summoned as three consecutive heads.
                         const cap = if (s.kind == .hydra_head) @as(i32, 6 * 3) else s.count;
-                        enforcePetCap(ls, c.player_guid, pet_class, cap);
                         if (self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch null) |g| {
-                            if (std.ascii.eqlIgnoreCase(s.monster, "druidhawk")) self.setupRaven(c, ls, g);
+                            self.setupSummon(c, ls, g, s.skill);
+                            if (cap > 0) enforcePetCap(ls, c.player_guid, pet_class, cap + 1);
                             if (s.kind == .hydra_head) {
                                 ls.ai.getPtr(g).?.hydra_rank = @max(1, c.skillBook(&self.skills.?).get(62));
                                 const end = self.tick_count + @as(u64, @intCast(@max(1, self.skills.?.param(62, 1))));
@@ -6897,7 +6904,8 @@ pub const GameInstance = struct {
                         const corpse = ls.units.getPtr(body) orelse return;
                         const info = sk.summonInfo(skill_id, c.skillBook(sk).get(skill_id));
                         const cls = sim.skill.monClassByName(self.gpa, info.monster) orelse return;
-                        _ = self.spawnPet(ls, ls.level_id, @intCast(cls), corpse.x, corpse.y, c.player_guid) catch return;
+                        const g = self.spawnPet(ls, ls.level_id, @intCast(cls), corpse.x, corpse.y, c.player_guid) catch return;
+                        self.setupSummon(c, ls, g, skill_id);
                         enforcePetCap(ls, c.player_guid, cls, @max(1, info.count) + 1);
                         removeUnit(ls, body);
                         return;
@@ -7429,6 +7437,11 @@ pub const GameInstance = struct {
         // Children join after compaction and start moving on the next tick.
         pub fn emit(self: HitCtx, m: *sim.Missile) void {
             switch (m.flight.?.pattern) {
+                .vine => |vine| {
+                    const maker = self.gi.missile_data.?.byId(m.id) orelse return;
+                    const age = maker.range - m.range_left;
+                    if (age > 0 and @mod(age, vine.interval) == 0) self.cloud(m, vine.radius, vine.duration);
+                },
                 .taunt => |*taunt| {
                     taunt.age += 1;
                     if (taunt.age < taunt.delay or @mod(taunt.age - taunt.delay, taunt.interval) != 0) return;
@@ -8345,9 +8358,168 @@ pub const GameInstance = struct {
         return guid;
     }
 
-    /// Enforce a summoner's pet cap for one summoned CLASS: if it already owns `cap` live pets of
-    /// `class_id`, remove the OLDEST (lowest guid) so the new summon replaces it — faithful to D2's
-    /// per-skill minion cap (skeletons roll off at the cap; a new golem replaces the old).
+    fn spreadVines(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, enemy: *sim.Unit, rank: i32) bool {
+        const sk = &self.skills.?;
+        const data = &self.missile_data.?;
+        const maker = data.byName((sk.byId(294) orelse return false).serverMissile()) orelse return false;
+        const trail = data.byName(maker.sub_missile1) orelse return false;
+        const count: usize = @intCast(std.math.clamp(sk.evalCalc(.{}, 0, 294, rank, "calc1"), 1, 24));
+        const poison = sk.byId(222) orelse return false;
+        const cast = sim.spell.Cast{ .skill_level = rank, .dmg = poison.dmg, .e_len = poison.duration(rank) };
+        const duration = trail.range + (rank - 1) * trail.lev_range;
+        ls.missiles.ensureUnusedCapacity(self.gpa, count) catch return false;
+        const entry = ls.aura_debuffs.getOrPut(self.gpa, enemy.unit_id) catch return false;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.apply(enemy, sk, &self.buff_ctx.?.isc, 294, rank, sk.evalCalc(.{}, 0, 294, rank, "calc4"));
+        // Share the first patch. Subsequent trails follow each moving vine.
+        const initial = HitCtx{ .gi = self, .ls = ls };
+        for (0..count) |i| {
+            const dir = sim.skill.ringDir(i * 64 / count);
+            var shot = sim.Missile.create(maker, pet.owner_id, enemy.x, enemy.y, enemy.x + dir[0], enemy.y + dir[1], 0, 0);
+            shot.guid = self.allocGuid();
+            shot.range_left = maker.range;
+            shot.elem_cast = cast;
+            shot.collide_type = 3;
+            shot.flight = .{ .skill = 294, .inactive_frames = maker.range, .spell_hostile = false, .pattern = .{ .vine = .{
+                .interval = @max(1, maker.param1), .duration = duration, .radius = trail.size,
+            } } };
+            if (i == 0) initial.cloud(&shot, trail.size, duration);
+            ls.missiles.appendAssumeCapacity(shot);
+        }
+        self.emitMonsterCastAt(ls, pet, 294, rank, enemy.x, enemy.y);
+        return true;
+    }
+
+    fn druidSupport(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, st: *MonsterAI) void {
+        const owner = ls.units.getPtr(pet.owner_id) orelse return;
+        if (!owner.isAlive() or !inRange(owner.x, owner.y, pet.x, pet.y)) {
+            st.recycle = null;
+            if (owner.isAlive()) _ = self.teleportMonsterNear(ls, pet, pet.unit_id, owner.x, owner.y);
+            return;
+        }
+        const distance = sim.select.dist2(pet.x, pet.y, owner.x, owner.y);
+        if (st.recycle == null and distance > 30 * 30) {
+            _ = self.moveUnitToward(ls, pet, pet.unit_id, owner.x, owner.y, 1, false);
+            return;
+        }
+        const cls: i32 = @intCast(pet.class_id);
+        const rank = st.summon_rank;
+        const sk = &self.skills.?;
+        if (cls == 425 and self.tick_count >= st.next_attack_tick) {
+            const reach: i64 = @max(1, self.aip(cls, 2));
+            if (visibleEnemy(ls, pet, null, reach * reach)) |enemy| {
+                if (self.spreadVines(ls, pet, enemy, rank)) st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, self.aip(cls, 3))));
+                return;
+            }
+        }
+        if (cls == 426 or cls == 427) {
+            const life = cls == 426;
+            const id: u16 = if (life) 307 else 325;
+            const max = owner.get(if (life) .maxhp else .maxmana);
+            const current = owner.get(if (life) .hitpoints else .mana);
+            if (st.recycle) |pending| {
+                if (self.tick_count < pending.due) return;
+                st.recycle = null;
+                if (current >= max or !self.usableCorpse(ls, pending.corpse, id)) return;
+                const body = ls.units.getPtr(pending.corpse).?;
+                const radius: i64 = sk.evalCalc(.{}, 0, id, rank, "aurarangecalc");
+                if (sim.select.dist2(pet.x, pet.y, body.x, body.y) > radius * radius or !ls.hasLineOfSight(pet.x, pet.y, body.x, body.y)) return;
+                const gain = sim.combat.applyPercent(max, sk.evalCalc(.{}, 0, id, rank, "calc1"), 100);
+                if (life) healBy(owner, gain) else owner.set(.mana, @min(max, current +| @max(1, gain)));
+                removeUnit(ls, pending.corpse);
+                return;
+            }
+            if (current < max and self.tick_count >= st.next_attack_tick) {
+                if (self.nearestCorpse(ls, pet.x, pet.y, self.aip(cls, 2), id)) |guid| {
+                    const body = ls.units.getPtr(guid).?;
+                    const radius: i64 = sk.evalCalc(.{}, 0, id, rank, "aurarangecalc");
+                    if (sim.select.dist2(pet.x, pet.y, body.x, body.y) > radius * radius) {
+                        _ = self.moveUnitToward(ls, pet, pet.unit_id, body.x, body.y, 1, false);
+                        return;
+                    }
+                    const delay = self.missile_data.?.byName((sk.byId(id) orelse return).serverMissile()) orelse return;
+                    st.recycle = .{ .corpse = guid, .due = self.tick_count + @as(u64, @intCast(delay.param1)) };
+                    st.next_attack_tick = self.tick_count + @as(u64, @intCast(delay.range));
+                    self.emitMonsterCastAt(ls, pet, id, rank, body.x, body.y);
+                    return;
+                }
+            }
+        }
+        if (distance > PET_FOLLOW_DIST * PET_FOLLOW_DIST) _ = self.moveUnitToward(ls, pet, pet.unit_id, owner.x, owner.y, 1, false);
+    }
+
+    fn tickSpirits(self: *GameInstance, ls: *LevelState) void {
+        var units = ls.units.valueIterator();
+        while (units.next()) |pet| {
+            if (!pet.isPet() or !pet.isAlive() or pet.class_id < 422 or pet.class_id > 424) continue;
+            const st = ls.ai.getPtr(pet.unit_id) orelse continue;
+            if (st.summon_rank <= 0 or !liveCaster(ls, pet.owner_id)) continue;
+            const owner = for (self.clients.items) |c| {
+                if (c.player_guid == pet.owner_id) break c;
+            } else continue;
+            const aura: u16 = @intCast(pet.class_id - 422 + 296);
+            const radius: i64 = self.skills.?.evalCalc(.{}, 0, aura, st.summon_rank, "aurarangecalc");
+            var targets = ls.units.valueIterator();
+            while (targets.next()) |u| {
+                if ((!u.isPet() and !sim.select.isLivePlayer(u)) or !u.isAlive() or ls.stationary.contains(u.unit_id)) continue;
+                if (sim.select.dist2(u.x, u.y, pet.x, pet.y) > radius * radius) continue;
+                const player = if (u.isPet()) u.owner_id else u.unit_id;
+                for (self.clients.items) |c| {
+                    if (c.player_guid == player and samePartyArea(owner, c)) break;
+                } else continue;
+                self.refreshAreaAura(ls, u, aura, st.summon_rank);
+            }
+        }
+    }
+
+    fn setupSummon(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, skill: u16) void {
+        const pet = ls.units.getPtr(guid) orelse return;
+        const owner = ls.units.getPtr(c.player_guid) orelse return;
+        const sk = &self.skills.?;
+        const row = sk.rowById(skill) orelse return;
+        const book = c.skillBook(sk);
+        const rank = @max(1, book.get(skill));
+        const st = ls.ai.getPtr(guid) orelse return;
+        st.summon_rank = rank;
+        // Let viewers receive the vine assignment before its first cast.
+        if (petFamily(pet.class_id) == 425) st.next_attack_tick = self.tick_count + 2;
+        const isc = &self.buff_ctx.?.isc;
+        inline for (.{ "1", "2", "3", "4", "5" }) |suffix| {
+            const name = sk.table.get(row, "passivestat" ++ suffix);
+            if (name.len != 0) {
+                if (sim.skill.statIdByName(isc, name)) |stat| {
+                    const key: sim.Stat = @fromBackingInt(stat);
+                    const value = if (skill == 62) owner.get(key) else sk.evalCalc(book, owner.level(), skill, rank, "passivecalc" ++ suffix);
+                    pet.stats.add(key, if (key == .maxhp) @divTrunc(value, 256) else value);
+                }
+            }
+        }
+        switch (skill) {
+            222, 226, 231, 236, 241, 246, 268, 279 => {
+                const shadow = skill == 268 or skill == 279;
+                const lvl = if (shadow) owner.level() else sk.evalCalc(book, owner.level(), skill, rank, "calc2");
+                pet.set(.level, @max(1, lvl));
+                const hp_pct = if (shadow) (rank - 1) * sk.param(skill, 1) else sk.evalCalc(book, owner.level(), skill, rank, "calc1");
+                const hp = if (self.world.?.monScaledHp(@intCast(pet.class_id), pet.level())) |bounds| bounds[1] else pet.get(.maxhp);
+                pet.set(.maxhp, @max(1, sim.combat.applyPercent(hp, 100 + hp_pct, 100)));
+                if (shadow) sim.skill.applyAuraTo(sk, pet, skill, rank, isc);
+            },
+            221 => self.setupRaven(c, ls, guid),
+            else => {},
+        }
+        pet.setLife(pet.get(.maxhp));
+    }
+
+    fn petFamily(cls: u32) u32 {
+        return switch (cls) {
+            417, 418 => 417, // shadowwarrior
+            422...424 => 422, // totem
+            425...427 => 425, // vine
+            else => cls,
+        };
+    }
+
+    // Called after successful placement. The threshold includes the new pet.
     fn enforcePetCap(ls: *LevelState, owner_guid: u32, class_id: u32, cap: i32) void {
         if (cap <= 0) return;
         var count: i32 = 0;
@@ -8355,7 +8527,7 @@ pub const GameInstance = struct {
         var it = ls.units.iterator();
         while (it.next()) |e| {
             const u = e.value_ptr;
-            if (u.owner_id == owner_guid and u.class_id == class_id and u.isAlive()) {
+            if (u.owner_id == owner_guid and petFamily(u.class_id) == petFamily(class_id) and u.isAlive()) {
                 count += 1;
                 if (oldest == 0 or e.key_ptr.* < oldest) oldest = e.key_ptr.*;
             }
@@ -8455,6 +8627,7 @@ pub const GameInstance = struct {
         try ls.traps.ensureUnusedCapacity(self.gpa, 1);
         try ls.stationary.ensureUnusedCapacity(self.gpa, 1);
         const id = try self.spawnPet(ls, ls.level_id, @intCast(cls), if (skill == 257) x else tx, if (skill == 257) y else ty, c.player_guid);
+        self.setupSummon(c, ls, id, skill);
         ls.traps.putAssumeCapacity(id, state);
         ls.stationary.putAssumeCapacity(id, expires);
         if (oldest != 0 and count >= @max(1, cap)) removePet(ls, oldest);
@@ -11697,6 +11870,7 @@ pub const GameInstance = struct {
 
         const is_pet = m.isPet();
         if (m.raven_attacks == 0 or self.tick_count < m.stunned_until) return;
+        if (is_pet and st.summon_rank > 0 and m.class_id >= 422 and m.class_id <= 427) return self.druidSupport(ls, m, st);
         if (catapult(m.class_id)) {
             if (self.tick_count >= st.next_attack_tick and m.influence == null and sim.select.isHostileMonster(m))
                 self.catapultThink(ls, m, st);
@@ -12842,6 +13016,7 @@ pub const GameInstance = struct {
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
             const ls = lp.*;
+            self.tickSpirits(ls);
             self.tickMonsterAuras(ls, false);
             var expired: [128]u32 = undefined;
             var ne: usize = 0;
@@ -13581,7 +13756,7 @@ pub const GameInstance = struct {
             if (skill) |id| if (!self.usableCorpse(ls, e.key_ptr.*, id)) continue;
             const u = ls.units.getPtr(e.key_ptr.*) orelse continue;
             if (u.corpse_denied) continue;
-            if ((skill == 214 or skill == 285) and !ls.hasLineOfSight(x, y, u.x, u.y)) continue;
+            if ((skill == 214 or skill == 285 or skill == 307 or skill == 325) and !ls.hasLineOfSight(x, y, u.x, u.y)) continue;
             const dx: i64 = u.x - x;
             const dy: i64 = u.y - y;
             const d2 = dx * dx + dy * dy;
@@ -19744,6 +19919,26 @@ test "srvdofunc coverage: every player active skill produces an observable serve
                 else => 9001,
             }, .x = mx, .y = my });
             if (worldActivity(ls, c) != a0) handled = true;
+            // One-slot families replace an existing unit without increasing
+            // the count. Require exactly one live member of the requested
+            // class, owned by this caster and created by this cast.
+            switch (id) {
+                222, 226, 231, 236, 241, 246, 268, 279 => {
+                    const info = skills.summonInfo(id, c.skillBook(skills).get(id));
+                    const cls = sim.skill.monClassByName(gpa, info.monster) orelse return error.MissingMonster;
+                    var pets = ls.units.valueIterator();
+                    var members: usize = 0;
+                    while (pets.next()) |pet| {
+                        if (pet.owner_id != c.player_guid or GameInstance.petFamily(pet.class_id) != GameInstance.petFamily(cls)) continue;
+                        try std.testing.expectEqual(cls, pet.class_id);
+                        try std.testing.expect(pet.unit_id >= first_new and pet.isAlive());
+                        members += 1;
+                    }
+                    try std.testing.expectEqual(1, members);
+                    handled = true;
+                },
+                else => {},
+            }
             if ((id == 70 or id == 80) and !ls.units.contains(9002)) {
                 // A summoned skeleton replaces one body, leaving the unit count unchanged.
                 var pets = ls.units.valueIterator();
@@ -31332,4 +31527,151 @@ test "hostile Assassin trap Death Sentry consumes a useful corpse once and credi
     for (0..12) |_| gi.stepMissiles(&ls);
     try std.testing.expect(ls.units.getPtr(2).?.life() < hp);
     try std.testing.expectEqual(1, ls.units.getPtr(2).?.last_attacker);
+}
+
+test "hostile summon family limits and party spirit effects stay out of saved stats" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .party = 3 };
+    var peer = Client{ .player_guid = 2, .conn = 2, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try gi.clients.appendSlice(gpa, &.{ &c, &peer });
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 100, 100, 1000));
+    try ls.units.put(gpa, 2, testPlayer(2, 100, 101, 1000));
+    for ([_]u16{ 226, 236, 246, 268, 279, 70, 69 }) |id| c.learned.?.set(id, 3);
+    const player = ls.units.getPtr(1).?;
+    player.set(.level, 40);
+    player.set(.mana, 1000);
+    gi.adjustPassives(player, c.learned.?, 1);
+    try std.testing.expectEqual(1000, player.get(.maxhp));
+    try std.testing.expectEqual(0, player.get(.poisonresist));
+    try std.testing.expectEqual(0, player.get(.fireresist));
+    gi.castSkill(&c, &ls, 226, .{});
+    gi.tickAuras();
+    try std.testing.expectEqual(1400, ls.units.getPtr(1).?.get(.maxhp));
+    try std.testing.expectEqual(1000, ls.units.getPtr(2).?.get(.maxhp));
+    try std.testing.expect(ls.units.getPtr(100).?.get(.poisonresist) >= 100);
+    peer.party = c.party;
+    gi.tickAuras();
+    try std.testing.expectEqual(1400, ls.units.getPtr(2).?.get(.maxhp));
+    ls.units.getPtr(1).?.stats.add(.maxhp, 100);
+    gi.tickAuras();
+    try std.testing.expectEqual(1540, ls.units.getPtr(1).?.get(.maxhp));
+    ls.units.getPtr(1).?.stats.add(.maxhp, -100);
+    gi.tickAuras();
+    ls.units.getPtr(1).?.setLife(1350);
+    const save = gi.withoutEquipment(&c, ls.units.getPtr(1).?);
+    try std.testing.expectEqual(1000, save.get(.maxhp));
+    try std.testing.expectEqual(1000, save.life());
+    try std.testing.expectEqual(1350, ls.units.getPtr(1).?.life());
+    ls.units.getPtr(2).?.x = 200;
+    gi.tickAuras();
+    try std.testing.expectEqual(1000, ls.units.getPtr(2).?.get(.maxhp));
+    gi.castSkill(&c, &ls, 236, .{});
+    gi.tickAuras();
+    try std.testing.expect(!ls.units.contains(100));
+    try std.testing.expectEqual(1000, ls.units.getPtr(1).?.life());
+    try std.testing.expectEqual(34, ls.units.getPtr(1).?.get(.damagepercent));
+    try std.testing.expectEqual(39, ls.units.getPtr(1).?.get(.item_tohit_percent));
+    gi.castSkill(&c, &ls, 246, .{});
+    gi.tickAuras();
+    try std.testing.expectEqual(0, ls.units.getPtr(1).?.get(.damagepercent));
+    try std.testing.expectEqual(70, ls.units.getPtr(1).?.get(.thorns_percent));
+    gi.castSkill(&c, &ls, 268, .{});
+    try std.testing.expectEqual(12, ls.units.getPtr(103).?.get(.fireresist));
+    gi.tick_count += 200;
+    gi.castSkill(&c, &ls, 279, .{});
+    try std.testing.expect(!ls.units.contains(103) and ls.units.contains(104) and ls.units.contains(102));
+    try std.testing.expect(ls.units.getPtr(104).?.get(.coldresist) > 0);
+    ls.units.getPtr(102).?.setLife(0);
+    gi.tickAuras();
+    try std.testing.expectEqual(0, ls.units.getPtr(1).?.get(.thorns_percent));
+}
+
+test "hostile summon family vines poison enemies or recycle one eligible corpse after the delay" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try ls.units.put(gpa, 1, testPlayer(1, 100, 100, 1000));
+    try ls.units.put(gpa, 2, testPlayer(2, 110, 100, 1000));
+    try ls.units.put(gpa, 3, testMonster(3, 110, 100, 5000));
+    ls.units.getPtr(1).?.set(.level, 40);
+    ls.units.getPtr(1).?.set(.mana, 1000);
+    ls.units.getPtr(1).?.set(.maxmana, 1000);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    for ([_]u16{ 222, 231, 241 }) |id| c.learned.?.set(id, 5);
+    gi.castSkill(&c, &ls, 222, .{});
+    try std.testing.expectEqual(35, ls.units.getPtr(100).?.level());
+    gi.tick_count += 2;
+    gi.aiThinkMonster(&ls, 100);
+    try std.testing.expectEqual(7, ls.missiles.items.len);
+    try std.testing.expectEqual(-100, ls.units.getPtr(3).?.get(.velocitypercent));
+    for (0..20) |_| gi.stepMissiles(&ls);
+    try std.testing.expectEqual(15, ls.ground_effects.items.len);
+    ls.tickGroundEffects(&gi.skills.?, &gi.combat_seed, 1, gpa);
+    try std.testing.expect(ls.poison_dots.contains(3) and !ls.poison_dots.contains(2));
+    for (0..100) |_| ls.tickPoison();
+    try std.testing.expect(ls.units.getPtr(3).?.life() < 5000);
+    try std.testing.expectEqual(1, ls.units.getPtr(3).?.last_attacker);
+    var previous: u32 = 100;
+    for ([_]u16{ 231, 241 }, [_]sim.Stat{ .hitpoints, .mana }) |skill, resource| {
+        gi.tick_count += 200;
+        const id = gi.next_guid;
+        gi.castSkill(&c, &ls, skill, .{});
+        try std.testing.expect(!ls.units.contains(previous) and ls.units.contains(id));
+        previous = id;
+        gi.tick_count += 2;
+        for (4..6) |index| {
+            const key: u32 = @intCast(index);
+            var corpse = testMonster(key, 103, 100, 1000);
+            corpse.setLife(0);
+            corpse.corpse_denied = index == 4;
+            try ls.units.put(gpa, key, corpse);
+            try ls.corpses.put(gpa, key, 100);
+        }
+        const u = ls.units.getPtr(1).?;
+        u.set(resource, 1000);
+        gi.aiThinkMonster(&ls, id);
+        try std.testing.expect(ls.ai.getPtr(id).?.recycle == null);
+        u.set(resource, 500);
+        gi.aiThinkMonster(&ls, id);
+        const pending = ls.ai.getPtr(id).?.recycle.?;
+        try std.testing.expectEqual(5, pending.corpse);
+        try std.testing.expectEqual(gi.tick_count + 45, pending.due);
+        gi.tick_count += 44;
+        gi.aiThinkMonster(&ls, id);
+        try std.testing.expectEqual(500, u.get(resource));
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, id);
+        try std.testing.expect(u.get(resource) > 500 and u.get(resource) <= 620);
+        try std.testing.expect(ls.corpses.contains(4) and !ls.units.contains(5));
+        ls.units.getPtr(4).?.corpse_denied = false;
+        gi.tick_count += 2;
+        gi.aiThinkMonster(&ls, id);
+        try std.testing.expect(ls.ai.getPtr(id).?.recycle != null);
+        GameInstance.removeUnit(&ls, 4);
+        const before = u.get(resource);
+        gi.tick_count += 45;
+        gi.aiThinkMonster(&ls, id);
+        try std.testing.expectEqual(before, u.get(resource));
+    }
 }

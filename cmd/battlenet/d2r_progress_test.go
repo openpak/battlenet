@@ -3975,3 +3975,114 @@ func TestAssassinTrapEncounter(t *testing.T) {
 		})
 	}
 }
+
+func TestSummonFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		class  byte
+		skills [][3]uint16
+	}{
+		{"spirits", 5, [][3]uint16{{226, 424, 149}, {236, 423, 148}, {246, 422, 147}}},
+		{"vines", 5, [][3]uint16{{222, 425, 0}, {231, 426, 0}, {241, 427, 0}}},
+		{"shadows", 6, [][3]uint16{{268, 417, 0}, {279, 418, 0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Grove", Class: uint64(tc.class), Level: 60, HP: 900, MaxHP: 900, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{}}
+			for _, s := range tc.skills {
+				hero.Skills[s[0]] = 5
+			}
+			j := startProgressMode(t, hero, 0x01403123, 0, 0)
+			engineTickAll(555)
+			var prior uint32
+			var prev uint16
+			for _, s := range tc.skills {
+				engineClientCmd(555, 1, []byte{0x3c, byte(s[0]), byte(s[0] >> 8), 0, 0, 255, 255, 255, 255})
+				cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, j.X+3)
+				engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, j.Y))
+				var pet uint32
+				removed, active, cleared := prior == 0, s[2] == 0, prev == 0
+				for frame := 0; frame < 6; frame++ {
+					for _, b := range collectGamePackets(t) {
+						switch b[0] {
+						case 0xac:
+							if binary.LittleEndian.Uint16(b[5:]) == s[1] {
+								pet = binary.LittleEndian.Uint32(b[1:])
+							}
+						case 0x0a:
+							if b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == prior {
+								removed = true
+							}
+						case 0xa7, 0xa9:
+							if b[1] != 0 || binary.LittleEndian.Uint32(b[2:]) != j.PlayerGUID {
+								continue
+							}
+							wire := translateS2C114dToUPD(b, j.PlayerGUID, false)
+							if len(wire) != 8 || binary.LittleEndian.Uint16(wire[2:]) != uint16(b[6]) {
+								t.Fatalf("bad spirit state %x", wire)
+							}
+							if b[0] == 0xa7 && uint16(b[6]) == s[2] {
+								active = true
+							}
+							if b[0] == 0xa9 && uint16(b[6]) == prev {
+								cleared = true
+							}
+						}
+					}
+				}
+				if pet == 0 || !removed || !active || !cleared {
+					t.Fatalf("skill %d pet %d removed %t active %t cleared %t", s[0], pet, removed, active, cleared)
+				}
+				if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.MaxHP != hero.MaxHP {
+					t.Fatal("summon changed saved base health")
+				}
+				prior, prev = pet, s[2]
+			}
+		})
+	}
+}
+
+func TestDruidSupport(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Creeper", Class: 5, Level: 45, HP: 2000, MaxHP: 2000, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{222: 5}})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac {
+			x = binary.LittleEndian.Uint16(b[7:])
+			y = binary.LittleEndian.Uint16(b[9:])
+			break
+		}
+	}
+	if x == 0 {
+		t.Fatal("no enemy")
+	}
+	standNear(t, 555, 1, 2, x-6, y, 6)
+	engineTickAll(555)
+	engineClientCmd(555, 1, []byte{0x3c, 222, 0, 0, 0, 255, 255, 255, 255})
+	cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, x)
+	engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, y))
+	var vine uint32
+	var cast, slowed bool
+	for frame := 0; frame < 80; frame++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				if binary.LittleEndian.Uint16(b[5:]) == 425 {
+					vine = binary.LittleEndian.Uint32(b[1:])
+				}
+			case 0x4d:
+				if binary.LittleEndian.Uint32(b[6:]) == 294 && vine != 0 && binary.LittleEndian.Uint32(b[2:]) == vine && b[10] == 5 && bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					cast = true
+				}
+			case 0xa7:
+				if b[1] == 1 && b[6] == 24 {
+					slowed = true
+				}
+			}
+		}
+		if slowed && cast {
+			return
+		}
+	}
+	t.Fatalf("vine %d cast %t slowed %t", vine, cast, slowed)
+}

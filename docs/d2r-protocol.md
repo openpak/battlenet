@@ -1208,6 +1208,34 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Summon families and Druid support in v0.18.182
+
+Carry the skill ID through summon resolution. Apply passivestat entries
+to the created unit and convert Skeleton Mastery life from 1/256 HP
+to whole points. Exclude summon rows from player passive adjustments.
+Apply the shadow skill’s attack, defense and attribute entries to the
+shadow. Classes 417–418, 422–424 and 425–427 form three separate
+one-slot families per player. Place the replacement before eviction.
+
+Spirits refresh skills 296–298 on nearby party members and their mobile
+pets. The strongest rank of each skill applies. Track Oak Sage’s extra
+maximum life as a reversible buff delta so equipment changes update the
+bonus and character snapshots omit it. Send recipient states 147–149
+and source states 163–161 respectively.
+
+Vines cast through 0x4D. Skill 294 slows the target with state 24 and
+launches radial missile 474 with poison patches from 475. Skills 307
+and 325 use the 45-frame activation in missiles 498 and 540. Recheck
+corpse availability, range, line of sight and missing life or mana at
+activation. Clear pending corpse targets during area transfer.
+
+TestSummonFamily and TestDruidSupport cover controller commands,
+replacement, spirit state changes, base life snapshots and the poison
+cast. Simulation tests cover party and range changes, resource caps,
+corpse contention and poison attribution. Vine movement, targeting
+and trail geometry are approximations. Shadow equipment and full
+skill selection remain unverified.
+
 ### Assassin traps in v0.18.181
 
 Group classes 410–413, 415 and 416 by the owner's assassintrap pet

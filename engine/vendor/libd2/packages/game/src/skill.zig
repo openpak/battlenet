@@ -777,6 +777,8 @@ pub fn adjustPassives(skills: *const Skills, u: *Unit, book: SkillBook, isc: *co
         const lvl = book.get(@intCast(id));
         if (lvl <= 0) continue;
         const row = skills.rowById(@intCast(id)) orelse continue;
+        // Summon passives belong to the created unit, never to its owner.
+        if (skills.table.get(row, "summon").len != 0) continue;
         // Cloak and the supplier's weapon bonuses require the active state.
         // Resist auras and Blessed Aim still grant their hard-point passives.
         if (id == 264 or id == 102 or id == 114 or id == 118 or id == 122) continue;

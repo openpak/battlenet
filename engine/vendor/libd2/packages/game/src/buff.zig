@@ -69,7 +69,11 @@ pub const BuffList = struct {
             }
             break;
         }
+        const life = u.life();
         self.applyWithBook(u, skills, isc, .{}, skill_id, level, 2, supplier);
+        // Several sources may compete in one tick. Clamp against the final
+        // strongest Oak Sage after all sources have been considered.
+        if (skill_id == 298 and life > u.life()) u.setLife(life);
     }
 
     fn applyWithBook(self: *BuffList, u: *Unit, skills: *const skillmod.Skills, isc: *const d2data.Table, book: skillmod.SkillBook, skill_id: u16, level: i32, duration_frames: i32, supplier: bool) void {
@@ -96,6 +100,13 @@ pub const BuffList = struct {
                 if (delta.id == 25) delta.value = skills.evalCalc(book, 0, skill_id, level, "passivecalc1");
             }
         }
+        // Oak Sage also changes the engine's whole-point life ceiling.
+        // Recording the delta keeps it out of saved base stats.
+        if (skill_id == 298 and b.n > 0) {
+            const extra = @divTrunc(@as(i64, u.get(.maxhp)) * b.deltas[0].value, 100);
+            b.deltas[b.n] = .{ .id = 7, .value = @intCast(extra) };
+            b.n += 1;
+        }
         // Holy Shield has no aurastat2 name. Its defense bonus is in
         // calc1, including the caster's hard points in Defiance.
         if (skill_id == 117 and u.unit_type == .player) {
@@ -119,7 +130,16 @@ pub const BuffList = struct {
         for (&self.buffs) |*b| {
             if (!b.active) continue;
             b.remaining -= frames;
-            if (b.remaining <= 0) self.deactivate(u, b);
+            if (b.remaining <= 0) {
+                self.deactivate(u, b);
+            } else if (b.skill_id == 298 and b.n == 2) {
+                // Equipment and level gains can change base life in range.
+                const base = @as(i64, u.get(.maxhp)) - b.deltas[1].value;
+                const extra: i32 = @intCast(@divTrunc(base * b.deltas[0].value, 100));
+                u.stats.add(.maxhp, extra - b.deltas[1].value);
+                b.deltas[1].value = extra;
+                if (u.life() > u.get(.maxhp)) u.setLife(@max(1, u.get(.maxhp)));
+            }
         }
     }
 
@@ -168,6 +188,7 @@ pub const BuffList = struct {
         if (u.influence) |control| {
             if (control.skill == b.skill_id) u.influence = null;
         }
+        if (b.skill_id == 298 and u.life() > u.get(.maxhp)) u.setLife(@max(1, u.get(.maxhp)));
         b.active = false;
         b.n = 0;
     }

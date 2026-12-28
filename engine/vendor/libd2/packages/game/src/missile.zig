@@ -322,6 +322,7 @@ pub const WeaponFlight = struct {
         spikes,
         taunt: struct { child: u16, delay: i32, interval: i32, radius: i32, poison: bool, seed: Seed, age: i32 = 0 },
         taunt_cloud,
+        vine: struct { interval: i32, radius: i32, duration: i32 },
         shell: struct { spotter: u16, launched: u64 },
         falling_spike: u16,
         ground_spike,
