@@ -1210,3 +1210,64 @@ func TestMalusReturn(t *testing.T) {
 		})
 	}
 }
+
+func TestStaffModsImbueAndRejoin(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+	resetCharacters()
+	defer resetCharacters()
+	hero := d2rCharacter{Name: "Gale", Class: 1, Flags: 32, StarterReceived: true}
+	hero.Quests[6] = 1
+	hero, _ = addCharacter("owner", hero)
+	hero.Level = 95
+	join := startProgressMode(t, hero, 0x01403123, 0, 0)
+	npc := talkToRewardNPC(t, join, 154)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "sst", Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var guid uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			guid = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if guid == 0 {
+		t.Fatal("missing staff")
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2e, 1, npc, guid, 0, 0)))
+	snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
+	if !ok || len(items) != 1 || snap.Stages[3]&128 == 0 {
+		t.Fatal("imbue", items)
+	}
+	got := items[0]
+	if got.Quality != 6 || got.ItemLevel != 99 || got.Ethereal || !got.fitsEngineRecord() {
+		t.Fatal(got)
+	}
+	for _, entry := range got.StaffMods {
+		if entry&511 < 46 || entry&511 > 65 {
+			t.Fatal("skill tier", got.StaffMods)
+		}
+	}
+	if !saveCharacterSnapshot("owner", hero.ID, snap, 0, &items, nil, 0) {
+		t.Fatal("save")
+	}
+	resetCharacters()
+	loadCharacters()
+	saved, ok := findCharacter("owner", hero.ID)
+	if !ok || len(saved.Items) != 1 || saved.Items[0] != got {
+		t.Fatal("roster", saved.Items)
+	}
+	if _, ok = engineAddClient(555, 1, saved.forDifficulty(0)); !ok || !engineLoadState(555, 1, saved.Items, nil) {
+		t.Fatal("restore")
+	}
+	for _, mods := range [][3]uint16{{66 | 512}, {36 | 512, 36 | 1024}, {0, 36 | 512}, {36 | 2048}} {
+		bad := got
+		bad.StaffMods = mods
+		if engineLoadState(555, 1, []d2rSavedItem{bad}, nil) {
+			t.Fatal("accepted", mods)
+		}
+	}
+	again, _, ok := engineQueryState(555, 1)
+	if !ok || len(again) != 1 || again[0] != got {
+		t.Fatal("changed on rejoin", again)
+	}
+}

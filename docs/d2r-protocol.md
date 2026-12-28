@@ -899,8 +899,8 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
 
 The Go gateway and Zig engine must ship together. The engine now receives
 learned skill ranks, starter grant status and party changes. Saved items use
-271-byte records including wear, modifiers, sockets, ethereal status,
-the personalization name and skill charge use. A successful load echoes the game and connection
+277-byte records including wear, modifiers, sockets, ethereal status,
+the personalization name, skill charge use and individual skill bonuses. A successful load echoes the game and connection
 IDs. The gateway rejects a missing acknowledgement and saves inventory, hireling
 and character stats together after transactions and on exit.
 
@@ -1788,6 +1788,23 @@ a ten-second rate limit. S2C 0xAC byte 11 uses the current 128-scale life
 fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
+
+### Individual skill bonuses in v0.18.150
+
+Eligible bases use the StaffMods class in ItemTypes. Drops, shop inventory
+and newly generated cube items roll up to three distinct skill IDs from
+the class's six groups. Charsi adds the item level to the count roll and
+half the item level to each rank roll. Imbuing retains ethereal status.
+[Staffmod rules](https://www.mannm.org/d2library/faqtoids/staffmods_eng.html)
+describe the thresholds. Retry order and the random sequence remain
+approximate for Switch 1.0.35.0.
+
+Each entry becomes stat 107 with the skill ID as its parameter. The skill's
+required level contributes to the equip check. The gateway and engine
+append three little-endian u16 entries at offset 271. Bits 0–8 hold the
+skill ID and bits 9–10 hold rank 1–3. Zero ends the list. Older JSON
+saves without `staff_mods` keep their existing stats. Restore rejects
+duplicates, holes, invalid ranks and mismatched item classes.
 
 ### Tools of the Trade in v0.18.149
 

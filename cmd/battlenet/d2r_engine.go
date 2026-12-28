@@ -823,7 +823,8 @@ func engineClientHeal(gameID, connID uint32) {
 const engineFillerSize = 32
 const engineNameOffset = 55 + 6*engineFillerSize
 const engineChargeOffset = engineNameOffset + 16
-const engineItemSize = engineChargeOffset + 8
+const engineStaffOffset = engineChargeOffset + 8
+const engineItemSize = engineStaffOffset + 6
 
 func putSocketFillers(buf []byte, fillers [6]socketFiller) {
 	for i, f := range fillers {
@@ -867,6 +868,20 @@ func readSocketFillers(buf []byte) (fillers [6]socketFiller) {
 func (it d2rSavedItem) fitsEngineRecord() bool {
 	if len(it.Code) == 0 || len(it.Code) > 4 || strings.IndexByte(it.Code, 0) >= 0 || it.Quality > 8 || it.Sockets > 6 || it.Quantity < 0 || len(it.Personalized) > 15 || strings.IndexByte(it.Personalized, 0) >= 0 {
 		return false
+	}
+	for i, entry := range it.StaffMods {
+		if entry == 0 {
+			continue
+		}
+		id, rank := entry&511, entry>>9
+		if it.Quality == 0 || it.Quality == 5 || it.Quality == 7 || rank == 0 || rank > 3 || id < 36 || id > 280 || (id > 155 && id < 221) {
+			return false
+		}
+		for _, previous := range it.StaffMods[:i] {
+			if previous == 0 || previous&511 == id {
+				return false
+			}
+		}
 	}
 	for i, f := range it.Fillers {
 		if f == (socketFiller{}) {
@@ -963,7 +978,10 @@ func engineLoadTabs(gameID, connID uint32, items []d2rSavedItem, merc *d2rMerc, 
 		binary.LittleEndian.PutUint16(rec[53:], it.Runeword)
 		putSocketFillers(rec[55:engineNameOffset], it.Fillers)
 		copy(rec[engineNameOffset:engineChargeOffset-1], it.Personalized)
-		copy(rec[engineChargeOffset:], it.ChargeUses[:])
+		copy(rec[engineChargeOffset:engineStaffOffset], it.ChargeUses[:])
+		for j, entry := range it.StaffMods {
+			binary.LittleEndian.PutUint16(rec[engineStaffOffset+j*2:], entry)
+		}
 		if it.Ethereal {
 			rec[49] |= 8
 		}
@@ -1091,7 +1109,11 @@ func (p *d2EngineProc) stateLocked(gameID, connID uint32) ([]d2rSavedItem, *d2rM
 		for j := range mods {
 			mods[j] = binary.LittleEndian.Uint16(rec[27+2*j:])
 		}
-		items = append(items, d2rSavedItem{Modifiers: mods, Runeword: binary.LittleEndian.Uint16(rec[53:]), Fillers: readSocketFillers(rec[55:engineNameOffset]), ChargeUses: [8]uint8(rec[engineChargeOffset:]), Personalized: string(bytes.TrimRight(rec[engineNameOffset:engineChargeOffset], "\x00")),
+		var staffMods [3]uint16
+		for j := range staffMods {
+			staffMods[j] = binary.LittleEndian.Uint16(rec[engineStaffOffset+j*2:])
+		}
+		items = append(items, d2rSavedItem{StaffMods: staffMods, Modifiers: mods, Runeword: binary.LittleEndian.Uint16(rec[53:]), Fillers: readSocketFillers(rec[55:engineNameOffset]), ChargeUses: [8]uint8(rec[engineChargeOffset:engineStaffOffset]), Personalized: string(bytes.TrimRight(rec[engineNameOffset:engineChargeOffset], "\x00")),
 			Container: rec[0],
 			BodyLoc:   rec[1],
 			X:         rec[2],

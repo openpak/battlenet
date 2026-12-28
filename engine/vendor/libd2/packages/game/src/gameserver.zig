@@ -11325,6 +11325,9 @@ pub const GameInstance = struct {
             level = @max(level, t.magic_suffix.int(id - 1, "levelreq"));
         }
         if (drop.quality == .crafted) level += 10 + 3 * affixes;
+        for (drop.staff_mods) |entry| {
+            if (entry != 0) level = @max(level, t.skills.int(entry & 511, "reqlevel"));
+        }
         level += drop.level_penalty;
         for (drop.fillers[0..drop.filled()]) |*f| {
             const part = f.drop();
@@ -11492,7 +11495,7 @@ pub const GameInstance = struct {
                 6...11, 216, 217 => rs.value * 256,
                 else => rs.value,
             };
-            if (si.drop.filled() != 0 and rs.stat != 204) {
+            if (rs.stat == 107 or (si.drop.filled() != 0 and rs.stat != 204)) {
                 for (it.stats[0..it.n_stats]) |*prev| {
                     if (prev.list == list and prev.id == rs.stat and prev.param == rs.layer) {
                         prev.value +|= wire_value;
@@ -11667,6 +11670,7 @@ pub const GameInstance = struct {
         x: u8,
         y: u8,
         code: [4]u8,
+        staff_mods: [3]u16 = @splat(0),
         w: u8 = 0,
         h: u8 = 0,
     };
@@ -11697,6 +11701,7 @@ pub const GameInstance = struct {
         var worn: u32 = 0;
         for (slots) |*slot| {
             const dims = self.item_tables.?.itemDims(std.mem.sliceTo(&slot.code, 0)) orelse return error.UnknownItem;
+            if (!items.item.validStaffMods(&self.item_tables.?, std.mem.sliceTo(&slot.code, 0), slot.staff_mods)) return error.InvalidStaffMods;
             slot.w = dims[0];
             slot.h = dims[1];
             var si = StoredItem{ .guid = 0, .code = slot.code, .x = slot.x, .y = slot.y, .w = slot.w, .h = slot.h };
@@ -11786,6 +11791,7 @@ pub const GameInstance = struct {
                 .quality = q,
                 .sockets = traits & 7,
                 .ethereal = traits & 8 != 0,
+                .staff_mods = slot.staff_mods,
                 .recharged = traits & 16 != 0,
                 .craft_recipe = recipe,
                 .personalized = personalized,
@@ -12931,7 +12937,7 @@ pub const GameInstance = struct {
             if (result.prefix != 0) output.drop.prefix_id = result.prefix;
             if (result.suffix != 0) output.drop.suffix_id = result.suffix;
             output.item_seed = output.drop.item_seed;
-        }
+        } else if (output.guid == 0 and !self.rollPlainStaffMods(output)) return true;
         if (result.sockets != 0) {
             const sides: u32 = if (result.roll) 2 else 6;
             output.drop.sockets = @intCast(@min(result.sockets, 1 + self.drop_seed.pick(sides)));
@@ -13793,7 +13799,7 @@ pub const GameInstance = struct {
                         si.drop.quality = .magic;
                         if (!self.rollMerchandise(&si.drop)) continue;
                         si.item_seed = si.drop.item_seed;
-                    }
+                    } else if (!self.rollPlainStaffMods(&si)) continue;
                     self.stockEntry(c, &grid, &si);
                 }
             }
@@ -13979,7 +13985,7 @@ pub const GameInstance = struct {
             1 => {
                 if (it.drop.sockets != 0 or it.drop.personalized[0] != 0 or @backingInt(it.drop.quality) > 3) return;
                 result.drop = .{ .kind = .item, .item_code = it.code, .quality = .rare, .item_level = @min(99, p.get(.level) + 4), .ethereal = it.drop.ethereal };
-                if (!self.rollMerchandise(&result.drop) or result.drop.quality != .rare) return;
+                if (!self.rollMerchandiseWithOptions(&result.drop, .{ .imbue = true }) or result.drop.quality != .rare) return;
                 result.item_seed = result.drop.item_seed;
                 result.wear = 0;
             },
@@ -14401,7 +14407,21 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn rollPlainStaffMods(self: *GameInstance, si: *StoredItem) bool {
+        const tables = &self.item_tables.?;
+        if (items.item.staffBase(tables, si.drop.code()) == null) return true;
+        var seeds = items.item.createItemSeeds(&self.drop_seed);
+        si.item_seed = seeds.item.low;
+        si.drop.item_seed = si.item_seed;
+        items.item.rollStaffMods(self.gpa, &seeds.item, tables, &si.drop, false) catch return false;
+        return true;
+    }
+
     fn rollMerchandise(self: *GameInstance, drop: *items.Drop) bool {
+        return self.rollMerchandiseWithOptions(drop, .{});
+    }
+
+    fn rollMerchandiseWithOptions(self: *GameInstance, drop: *items.Drop, opts: items.item.RollOpts) bool {
         const tables = &self.item_tables.?;
         const ratio = items.quality.Ratio{ .v = tables.ratioRow(1, 0, 0) orelse return false };
         const flags = items.item.itemFlags(tables, drop.code());
@@ -14412,7 +14432,7 @@ pub const GameInstance = struct {
             var candidate = original;
             var seeds = items.item.createItemSeeds(&self.drop_seed);
             candidate.item_seed = seeds.item.low;
-            items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, &candidate, flags, .{}, 0) catch return false;
+            items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, &candidate, flags, opts, 0) catch return false;
             switch (candidate.quality) {
                 .rare, .unique, .set, .magic, .crafted => {
                     drop.* = candidate;
@@ -24813,4 +24833,70 @@ test "Malus hand-in is atomic and credits eligible party members in the field" {
         try std.testing.expectEqual(8, member.completed_turnins);
     }
     try std.testing.expect(!young.quests.isDone(3) and !other.quests.isDone(3));
+}
+
+test "staff mods respect class, tier, quality and wire skill ranks" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureItemTables();
+    const t = &gi.item_tables.?;
+    var seed = items.rng.Seed.fromValue(123);
+    for ([_]*const [3]u8{ "sst", "wnd", "ob1", "scp", "ne1", "ba1", "dr1", "9tw" }, [_]u16{ 36, 66, 36, 96, 66, 126, 221, 251 }) |code, first| {
+        var d = items.Drop{ .kind = .item, .quality = .rare, .item_level = 99, .item_code = code.* ++ [_]u8{0} };
+        try std.testing.expectEqual(first, items.item.staffBase(t, code).?);
+        try items.item.rollStaffMods(gpa, &seed, t, &d, true);
+        try std.testing.expect(items.item.validStaffMods(t, code, d.staff_mods));
+        for (d.staff_mods) |entry| try std.testing.expect(entry & 511 >= first + 10);
+        d.item_level = 1;
+        var counts: [4]bool = @splat(false);
+        for (0..256) |_| {
+            try items.item.rollStaffMods(gpa, &seed, t, &d, false);
+            var count: usize = 0;
+            for (d.staff_mods) |entry| {
+                if (entry == 0) break;
+                try std.testing.expect(entry & 511 < first + 10);
+                count += 1;
+            }
+            counts[count] = true;
+        }
+        try std.testing.expect(std.mem.allEqual(bool, &counts, true));
+        d.quality = .unique;
+        try items.item.rollStaffMods(gpa, &seed, t, &d, true);
+        try std.testing.expect(std.mem.allEqual(u16, &d.staff_mods, 0));
+    }
+    try std.testing.expect(items.item.staffBase(t, "cap") == null);
+    const core = @import("d2-core");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try core.itemstatcost.install(arena.allocator());
+    defer core.itemstatcost.uninstall();
+    try core.itemtypes.install(arena.allocator());
+    defer core.itemtypes.uninstall();
+    const code = "sst".* ++ [_]u8{0};
+    var si = StoredItem{ .guid = 1, .code = code, .x = 0, .y = 0, .w = 1, .h = 3, .item_seed = 123 };
+    si.drop = .{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 99, .staff_mods = .{ 36 | (2 << 9), 65 | (3 << 9), 0 } };
+    try std.testing.expectEqual(@as(i64, 30), GameInstance.requiredItemLevel(t, &si.drop));
+    var buf: [128]u8 = @splat(0);
+    const n = gi.serializeItem(&buf, &si, 3, 10, 20);
+    var reader = items.WireBitReader.init(buf[0..n]);
+    const got = items.wire.parseV105(&reader);
+    for (si.drop.staff_mods[0..2]) |entry| {
+        for (got.stats[0..got.n_stats]) |stat| {
+            if (stat.id == 107 and stat.param == entry & 511 and stat.value == entry >> 9) break;
+        } else return error.MissingSkill;
+    }
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 1, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    var player = testPlayer(1, 10, 10, 500);
+    player.class_id = 1;
+    player.set(.level, 99);
+    try c.equipped.put(gpa, 4, si);
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(2, c.learned.?.equipment[36]);
+    try std.testing.expectEqual(3, c.learned.?.equipment[65]);
+    _ = c.equipped.remove(4);
+    gi.refreshEquipmentSkills(&c, &player);
+    try std.testing.expectEqual(0, c.learned.?.equipment[36]);
 }

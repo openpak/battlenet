@@ -120,6 +120,8 @@ type d2rSavedItem struct {
 	LevelPenalty uint8    `json:"levelPenalty,omitempty"`
 	ChargeUses   [8]uint8 `json:"charge_uses,omitzero"`
 	Recharged    bool     `json:"recharged,omitempty"`
+	// Packed skill IDs and ranks on eligible equipment.
+	StaffMods [3]uint16 `json:"staff_mods,omitzero"`
 	// Three rare prefixes, three suffixes, both name IDs, automagic, superior and low-quality IDs.
 	Modifiers    [11]uint16      `json:"modifiers,omitempty"`
 	Runeword     uint16          `json:"runeword,omitempty"`

@@ -594,6 +594,9 @@ pub fn rollDropStats(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(Rolled
             try applyProperty(gpa, out, seed, t, prop, param, lo, hi, ctx);
         }
     }
+    for (d.staff_mods) |entry| {
+        if (entry != 0) try emit(gpa, out, 107, entry & 511, entry >> 9);
+    }
     if (d.level_penalty != 0) try emit(gpa, out, 92, 0, d.level_penalty);
     // The automagic affix is independent of quality — it rides along on nearly every tier.
     try rollAffixStats(gpa, out, seed, t, &t.auto_magic, d.auto_prefix_id, ctx);

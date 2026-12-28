@@ -59,6 +59,7 @@ pub fn itemFlags(t: *const tables.Tables, code: []const u8) ItemFlags {
 }
 
 pub const RollOpts = struct {
+    imbue: bool = false,
     magic_find: i32 = 0,
     players: i32 = 1,
     is_expansion: bool = true,
@@ -241,7 +242,7 @@ pub fn applyQualityAndAffixes(
     }
 
     // Ethereal is rolled for every expansion item, whatever the quality landed on.
-    if (opts.is_expansion) rollEthereal(&seeds.item, d, flags, &types);
+    if (opts.is_expansion and !opts.imbue) rollEthereal(&seeds.item, d, flags, &types);
 
     // Sockets: low / normal / superior only.
     switch (d.quality) {
@@ -268,6 +269,79 @@ pub fn applyQualityAndAffixes(
         },
         else => {},
     };
+    try rollStaffMods(gpa, &seeds.item, t, d, opts.imbue);
+}
+
+/// StaffMods in ItemTypes selects a class, not the class wearing the item.
+/// Its thirty skills occupy six consecutive groups of five in Skills.txt.
+pub fn staffBase(t: *const tables.Tables, code: []const u8) ?u16 {
+    const ref = t.itemRef(code) orelse return null;
+    const tbl = t.itemTable(ref.table);
+    if (tbl.int(ref.row, "quest") != 0) return null;
+    const row = t.itypeRow(tbl.str(ref.row, "type")) orelse return null;
+    const owner = t.item_types.str(row, "StaffMods");
+    if (owner.len == 0) return null;
+    return switch (@import("statdesc.zig").classOfCode(owner) orelse return null) {
+        1 => 36,
+        2 => 66,
+        3 => 96,
+        4 => 126,
+        5 => 221,
+        6 => 251,
+        else => null,
+    };
+}
+
+pub fn validStaffMods(t: *const tables.Tables, code: []const u8, mods: [3]u16) bool {
+    if (std.mem.allEqual(u16, &mods, 0)) return true;
+    const first = staffBase(t, code) orelse return false;
+    for (mods, 0..) |entry, i| {
+        if (entry == 0) continue;
+        const id = entry & 511;
+        if (entry >> 9 == 0 or entry >> 9 > 3 or id < first or id >= first + 30) return false;
+        for (mods[0..i]) |earlier| if (earlier == 0 or earlier & 511 == id) return false;
+    }
+    return true;
+}
+
+pub fn rollStaffMods(gpa: std.mem.Allocator, seed: *rng.Seed, t: *const tables.Tables, d: *Drop, imbue: bool) !void {
+    d.staff_mods = @splat(0);
+    if (d.quality == .unique or d.quality == .set or d.quality == .invalid) return;
+    const first = staffBase(t, d.code()) orelse return;
+    const ilvl: u32 = @intCast(std.math.clamp(d.item_level, 1, 99));
+    const roll = seed.pick(100) + (if (imbue) ilvl else 0);
+    const count: usize = if (roll > 90) 3 else if (roll > 70) 2 else if (imbue or roll > 30) 1 else 0;
+    if (count == 0) return;
+    var types = try itemtype.typesForItem(gpa, t, d.code());
+    defer types.deinit(gpa);
+    const base: i32 = if (ilvl >= 37) 5 else if (ilvl >= 25) 4 else if (ilvl >= 19) 3 else if (ilvl >= 12) 2 else 1;
+    for (0..count) |index| {
+        const shift: i32 = switch (seed.pick(100)) {
+            0...10 => -2,
+            11...30 => -1,
+            31...80 => 0,
+            else => 1,
+        };
+        const tier = std.math.clamp(base + shift, 1, @as(i32, if (d.quality == .low) 4 else 6));
+        const start = first + @as(u16, @intCast((tier - 1) * 5));
+        // Retry weapon-restricted skills. Never select a duplicate even
+        // when all five skills in a group require another weapon type.
+        var id: u16 = start;
+        for (0..6) |attempt| {
+            id = start + @as(u16, @intCast(seed.pick(5)));
+            for (0..5) |_| {
+                for (d.staff_mods[0..index]) |prior| {
+                    if (prior & 511 == id) break;
+                } else break;
+                id = start + (id - start + 1) % 5;
+            }
+            const required = t.skills.str(id, "itypea1");
+            if (attempt == 5 or required.len == 0 or types.has(required)) break;
+        }
+        const rank_roll = seed.pick(100) + (if (imbue) ilvl / 2 else 0);
+        const rank: u16 = if (rank_roll >= 90) 3 else if (rank_roll >= 60) 2 else 1;
+        d.staff_mods[index] = id | (rank << 9);
+    }
 }
 
 /// One tier attempt. Returns false when the tier could not be applied, which is what makes the caller

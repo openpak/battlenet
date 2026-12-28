@@ -554,7 +554,8 @@ fn emitLevelRooms(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) vo
 
 const name_offset = 55 + 6 * 32;
 const charge_offset = name_offset + 16;
-const item_record_size = charge_offset + 8;
+const staff_offset = charge_offset + 8;
+const item_record_size = staff_offset + 6;
 fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), container: u8, body_loc: u8, si: *const gs.StoredItem) !void {
     var rec: [item_record_size]u8 = @splat(0);
     rec[26] = si.wear;
@@ -565,7 +566,8 @@ fn appendSerializedItem(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)
     rec[52] = d.level_penalty;
     std.mem.writeInt(u16, rec[53..55], d.runeword, .little);
     @memcpy(rec[name_offset..charge_offset], &d.personalized);
-    @memcpy(rec[charge_offset..], &d.charge_uses);
+    @memcpy(rec[charge_offset..staff_offset], &d.charge_uses);
+    for (d.staff_mods, 0..) |entry, j| std.mem.writeInt(u16, rec[staff_offset + j * 2 ..][0..2], entry, .little);
     for (d.fillers, 0..) |f, i| @memcpy(rec[55 + i * 32 ..][0..32], &f.bytes);
     const mods = d.rare_prefix_ids ++ d.rare_suffix_ids ++ [_]u16{ d.rare_prefix_name, d.rare_suffix_name, d.auto_prefix_id, d.quality_id, d.low_quality_id };
     for (mods, 0..) |id, j| std.mem.writeInt(u16, rec[27 + j * 2 ..][0..2], id, .little);
@@ -1247,6 +1249,7 @@ pub fn main() !void {
                         for (slots[0..expected], 0..) |*slot, i| {
                             const rec = body[count_off + 2 + i * item_record_size ..];
                             slot.* = .{ .container = rec[0], .body_loc = rec[1], .x = rec[2], .y = rec[3], .code = rec[4..8].* };
+                            for (&slot.staff_mods, 0..) |*entry, j| entry.* = std.mem.readInt(u16, rec[staff_offset + j * 2 ..][0..2], .little);
                         }
                         const with_merc = has_merc != 0 and std.mem.readInt(u16, body[off..][0..2], .little) != 0;
                         hg.gi.prepareRestore(hc.client, slots[0..expected], with_merc, tab_count) catch {
@@ -1294,7 +1297,7 @@ pub fn main() !void {
                                 rec[52],
                                 mods,
                                 rec[name_offset..charge_offset].*,
-                                rec[charge_offset..item_record_size].*,
+                                rec[charge_offset..staff_offset].*,
                                 fillers,
                                 std.mem.readInt(u16, rec[53..55], .little),
                             );

@@ -82,6 +82,8 @@ pub const Drop = struct {
     sockets: u8 = 0,
     craft_recipe: u16 = 0, // one-based CubeMain row for the fixed craft bonuses
     level_penalty: u8 = 0,
+    // Native class skill ID in bits 0..8, bonus rank in bits 9..10.
+    staff_mods: [3]u16 = @splat(0),
     recharged: bool = false,
     charge_uses: [8]u8 = @splat(0),
     /// ITEMFLAG_ETHEREAL — rolled for every expansion item by ITEM_ApplyEthereal.
