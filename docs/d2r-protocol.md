@@ -1208,6 +1208,28 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Self-resurrection and corpse visibility in v0.18.152
+
+MonStats 436–440 have Self-resurrect (293). We interpret aip8 as a
+30/22/15 percent roll on each eligible death. Row 698 has no aip8.
+The [Horde table](https://diablo2.diablowiki.net/Reanimated_Horde)
+gives the 1/1/2/2/3 limits and five to ten second delay. The roll
+interpretation, elite exclusions and 90-subtile living-player radius
+are estimates. Pending timers and corpse age pause out of range and
+during idle eviction. A consumed body cancels its own timer.
+
+S1 uses 0x6C selector 13 before removal. A successful placement creates
+a fresh ordinary monster with full life and the incremented return count.
+It can award [experience and loot again](https://classic.battle.net/diablo2exp/monsters/act5-reanimatedhorde.shtml).
+Caster-raised monsters retain their existing reward exclusion.
+
+Returning viewers receive a selectable body via 0xAC with zero HP
+and MonMode DD (12). The viewer cache suppresses a duplicate death.
+Frozen deaths and [Rest in Peace](https://theamazonbasin.com/wiki/index.php/Slain_Monsters_Rest_in_Peace)
+(stat 108 on lethal weapon hits and direct elemental missile hits)
+retain only the death transition. Indirect kills, other spell paths,
+chilled shattering and client presentation need further verification.
+
 ### Scarab Demons in v0.18.151
 
 All eight MonStats rows with AI Scarab have an innate strike reaction.

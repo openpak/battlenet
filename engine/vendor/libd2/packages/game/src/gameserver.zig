@@ -2285,12 +2285,14 @@ pub const GameInstance = struct {
                 start = rec.end;
                 const id = u.unit_id;
                 if (ls.corpses.getPtr(id)) |ttl| {
-                    if (elapsed >= ttl.*) {
+                    // A pending self-resurrection counts nearby frames only.
+                    const age = if (u.rise_frames == 0) elapsed else 0;
+                    if (age >= ttl.*) {
                         removeUnit(ls, id);
                         _ = ls.stationary.remove(id);
                         continue;
                     }
-                    ttl.* -= @intCast(elapsed);
+                    ttl.* -= @intCast(age);
                 } else if (u.isAlive()) {
                     gi.regenerateFrames(ls, &u, elapsed);
                 }
@@ -2818,9 +2820,17 @@ pub const GameInstance = struct {
         while (uit.next()) |e| {
             const guid = e.key_ptr.*;
             const u = e.value_ptr;
-            if (!u.isAlive()) continue;
             if (!c.visibleInTown(u) or !inRange(px, py, u.x, u.y)) continue;
             const known = c.known.contains(guid);
+            if (!u.isAlive()) {
+                // A returning viewer never saw this death. Assign the body
+                // directly in DD mode without replaying the killing blow.
+                if (!known and self.usableCorpse(ls, guid, 74)) {
+                    self.emitCreate(pw, guid, u);
+                    c.known.put(self.gpa, guid, .{ 0xffff, clampU16(u.y) }) catch {};
+                }
+                continue;
+            }
             if (!known) {
                 if (self.jade_carrier == null and !self.jade_dropped and jadeCandidate(ls, u)) self.jade_carrier = guid;
                 self.emitCreate(pw, guid, u);
@@ -3047,10 +3057,10 @@ pub const GameInstance = struct {
     // index. Keep this body opaque to the gateway's header translation.
     fn assignmentBody(self: *GameInstance, buf: *[16]u8, guid: u32, u: *const sim.Unit, hire: ?*Client) []const u8 {
         const rank = u.pack_rank;
-        if (rank == .ordinary and u.super_unique_id == null and hire == null and std.mem.allEqual(u8, &u.unique_mods, 0)) return "";
+        if (u.isAlive() and rank == .ordinary and u.super_unique_id == null and hire == null and std.mem.allEqual(u8, &u.unique_mods, 0)) return "";
         @memset(buf, 0);
         var bits = sim.net.BitWriter.init(buf);
-        bits.write(1, 4); // neutral
+        bits.write(if (u.isAlive()) 1 else 12, 4); // MonMode NU / DD
         bits.write(0, 1); // default components
         bits.write(1, 1); // type block
         bits.write(@intFromBool(rank.isChampion()), 1);
@@ -5051,7 +5061,7 @@ pub const GameInstance = struct {
                 const guid = if (target.guid != 0) target.guid else self.findCorpse(ls, player.x, player.y, 8) orelse return true;
                 if (!ls.corpses.contains(guid)) return true;
                 const corpse = ls.units.getPtr(guid) orelse return true;
-                if (corpse.isPet() or (corpse.class_id >= 704 and corpse.class_id <= 709) or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
+                if (corpse.corpse_denied or corpse.isPet() or (corpse.class_id >= 704 and corpse.class_id <= 709) or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
                 const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
                 const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
                 if (self.combat_seed.pick(100) < chance) {
@@ -5909,7 +5919,10 @@ pub const GameInstance = struct {
         if (hit.damage <= 0) return;
         victim.last_attacker = credit;
         sim.combat.applyLifeLoss(victim, hit.damage);
-        if (!victim.isAlive() and costs.trigger_strike) victim.killing_hand = costs.slot;
+        if (!victim.isAlive()) {
+            if (costs.trigger_strike) victim.killing_hand = costs.slot;
+            victim.corpse_denied = source.get(.item_restinpeace) > 0;
+        }
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
         var heal: i32 = 0;
@@ -6253,7 +6266,7 @@ pub const GameInstance = struct {
     fn usableCorpse(self: *GameInstance, ls: *LevelState, guid: u32, id: u16) bool {
         if (!ls.corpses.contains(guid) or ls.npcs.contains(guid)) return false;
         const u = ls.units.getPtr(guid) orelse return false;
-        if (u.unit_type != .monster or u.isAlive() or u.isPet()) return false;
+        if (u.corpse_denied or u.unit_type != .monster or u.isAlive() or u.isPet()) return false;
         if (id == 150) return true;
         if (id == 95 and (u.quest_unique or u.super_unique_id != null or u.pack_rank == .unique or u.pack_rank.isChampion())) return false;
         if (self.mon_combat) |*tables| {
@@ -7287,6 +7300,9 @@ pub const GameInstance = struct {
             const before = victim.life();
             defer if (victim.life() < before and m.elem_cast != null) {
                 victim.last_attacker = m.credit();
+                if (!victim.isAlive()) {
+                    if (self.ls.units.getPtr(m.owner_id)) |owner| victim.corpse_denied = owner.get(.item_restinpeace) > 0;
+                }
             };
             // A POISON missile (Poison Nova's ring, poison bolts) does NOT deal its damage instantly:
             // it registers a damage-over-time spread across the skill's ELen, refreshing rather than
@@ -7886,7 +7902,7 @@ pub const GameInstance = struct {
         var it = ls.corpses.keyIterator();
         while (it.next()) |cg| {
             const cu = ls.units.getPtr(cg.*) orelse continue;
-            if (cu.unit_type != .monster) continue;
+            if (cu.corpse_denied or cu.unit_type != .monster) continue;
             const dx: i64 = cu.x - x;
             const dy: i64 = cu.y - y;
             if (dx * dx + dy * dy <= r2) return true;
@@ -7925,7 +7941,7 @@ pub const GameInstance = struct {
             if (cu.unit_type != .monster) continue;
             const tables = self.mon_combat orelse return null;
             const row = tables.combat(@intCast(cu.class_id)) orelse continue;
-            if (row.boss or cu.isAlive() or cu.super_unique_id != null or cu.pack_rank == .unique or cu.pack_rank.isChampion()) continue;
+            if (cu.corpse_denied or row.boss or cu.isAlive() or cu.super_unique_id != null or cu.pack_rank == .unique or cu.pack_rank.isChampion()) continue;
             switch (family) {
                 .fallen => if (self.aiScript(@intCast(cu.class_id)) != .fallen) continue,
                 .undead => if (!row.lesser_undead) continue,
@@ -10532,6 +10548,51 @@ pub const GameInstance = struct {
         }
     }
 
+    fn planReanimation(self: *GameInstance, u: *sim.Unit) void {
+        // MonStats reanimatedhorde1..5. The guest row has no aip8 roll.
+        const limit: u8 = switch (u.class_id) {
+            436, 437 => 1,
+            438, 439 => 2,
+            440 => 3,
+            else => return,
+        };
+        if (u.reanimations >= limit or u.corpse_denied or u.raised_by_monster or u.isPet() or
+            u.quest_unique or u.super_unique_id != null or u.pack_rank == .unique or u.pack_rank.isChampion() or u.conversion != null) return;
+        const chance = self.aip(@intCast(u.class_id), 8);
+        if (chance > 0 and sim.monai.rollPasses(&self.combat_seed, chance)) {
+            u.rise_frames = @intCast(125 + self.combat_seed.pick(126));
+        }
+    }
+
+    fn nearLivingPlayer(self: *GameInstance, ls: *LevelState, body: *const sim.Unit) bool {
+        for (self.clients.items) |c| {
+            if (c.level_id != ls.level_id) continue;
+            const player = ls.units.getPtr(c.player_guid) orelse continue;
+            if (player.isAlive() and inRange(body.x, body.y, player.x, player.y)) return true;
+        }
+        return false;
+    }
+
+    fn riseFromCorpse(self: *GameInstance, ls: *LevelState, guid: u32) void {
+        const body = ls.units.getPtr(guid) orelse return;
+        if (body.corpse_denied or body.isAlive() or !ls.corpses.contains(guid)) return;
+        const count = body.reanimations;
+        const id = self.spawnHostileMonster(ls, ls.level_id, @intCast(body.class_id), body.x, body.y);
+        if (id == 0) {
+            // Retry blocked placements while the original body still exists.
+            if (ls.corpses.getPtr(guid)) |ttl| {
+                if (ttl.* > 25) body.rise_frames = 25 else body.rise_frames = 0;
+            }
+            return;
+        }
+        // A self-raised Horde is a new, reward-bearing monster. Reacquire
+        // pointers after spawn because inserting a unit may move the map.
+        ls.units.getPtr(id).?.reanimations = count + 1;
+        const old = ls.units.getPtr(guid).?;
+        self.emitMonsterAction(ls, old, old, 13); // Self-resurrect S1
+        removeUnit(ls, guid);
+    }
+
     fn sweepDeaths(self: *GameInstance, ls: *LevelState) void {
         var newly: std.ArrayListUnmanaged(u32) = .empty;
         defer newly.deinit(self.gpa);
@@ -10552,6 +10613,7 @@ pub const GameInstance = struct {
             }
         }
         for (newly.items) |guid| {
+            var corpse_ttl: i32 = CORPSE_TTL;
             var was_merc = false;
             for (self.clients.items) |cl| {
                 if (cl.merc_guid == guid) {
@@ -10594,6 +10656,11 @@ pub const GameInstance = struct {
                         continue;
                     }
                     if (ls.level_id == 8) ls.den_started = true;
+                    if (self.tick_count < (ls.frozen.get(guid) orelse 0)) u.corpse_denied = true;
+                    if (u.corpse_denied) corpse_ttl = 2; // publish death once before removal
+                    self.planReanimation(u);
+                    // The death sweep visits the new corpse once before the next frame.
+                    if (u.rise_frames != 0 and self.nearLivingPlayer(ls, u)) u.rise_frames += 1;
                     const credit = if (attracted(u) and !liveCaster(ls, u.last_attacker)) u.influence.?.caster else u.last_attacker;
                     if (ls.level_id == 108) {
                         for (ls.seal_bosses, 0..) |leader, i| {
@@ -10641,7 +10708,7 @@ pub const GameInstance = struct {
                 u.collision = u.collision.dead();
                 ls.settle(guid, u);
             }
-            ls.corpses.put(self.gpa, guid, CORPSE_TTL) catch {
+            ls.corpses.put(self.gpa, guid, corpse_ttl) catch {
                 // out of memory for the corpse table: fall back to the old reap-immediately behaviour
                 _ = ls.units.remove(guid);
             };
@@ -10652,11 +10719,24 @@ pub const GameInstance = struct {
         // Age corpses; reap the ones that decayed (or whose body was already consumed/removed).
         var expired: std.ArrayListUnmanaged(u32) = .empty;
         defer expired.deinit(self.gpa);
+        var rising: std.ArrayListUnmanaged(u32) = .empty;
+        defer rising.deinit(self.gpa);
         var cit = ls.corpses.iterator();
         while (cit.next()) |e| {
+            if (ls.units.getPtr(e.key_ptr.*)) |body| {
+                if (body.rise_frames != 0) {
+                    if (!self.nearLivingPlayer(ls, body)) continue;
+                    if (body.rise_frames == 1) {
+                        rising.append(self.gpa, e.key_ptr.*) catch continue;
+                        continue;
+                    }
+                    body.rise_frames -= 1;
+                }
+            }
             e.value_ptr.* -= 1;
             if (e.value_ptr.* <= 0 or ls.units.getPtr(e.key_ptr.*) == null) expired.append(self.gpa, e.key_ptr.*) catch {};
         }
+        for (rising.items) |guid| self.riseFromCorpse(ls, guid);
         for (expired.items) |guid| {
             _ = ls.units.remove(guid);
             _ = ls.corpses.remove(guid);
@@ -10709,6 +10789,7 @@ pub const GameInstance = struct {
         while (it.next()) |e| {
             if (skill) |id| if (!self.usableCorpse(ls, e.key_ptr.*, id)) continue;
             const u = ls.units.getPtr(e.key_ptr.*) orelse continue;
+            if (u.corpse_denied) continue;
             const dx: i64 = u.x - x;
             const dy: i64 = u.y - y;
             const d2 = dx * dx + dy * dy;
@@ -25048,4 +25129,169 @@ test "scarab Jab follows the same target six frames later only in reach" {
         } else if (player.life() < hp) landed += 1;
     }
     try std.testing.expect(attempts > 10 and landed > 0);
+}
+
+test "Horde reanimation waits for a nearby player, replaces one body and restores kill rewards" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try online.init(gpa);
+    try gi.ensureItemTables();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 122;
+    var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 122, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+    var credits: u32 = 0;
+    gi.event_ctx = &credits;
+    gi.on_monster_death = struct {
+        fn count(ctx: ?*anyopaque, _: u16, _: i32, _: i32, _: i32, _: i32, _: u32, _: bool, _: u64) void {
+            const total: *u32 = @ptrCast(@alignCast(ctx.?));
+            total.* += 1;
+        }
+    }.count;
+    gi.next_guid = 10;
+    var id = gi.spawnHostileMonster(&ls, 122, 440, 12, 10);
+    for (0..4) |death| {
+        try viewer.known.put(gpa, id, .{ 12, 10 });
+        const mob = ls.units.getPtr(id).?;
+        try std.testing.expectEqual(death, mob.reanimations);
+        try std.testing.expect(mob.life() == mob.get(.maxhp) and !mob.raised_by_monster);
+        mob.last_attacker = 1;
+        mob.setLife(0);
+        const seed = gi.drop_seed;
+        // Select a passing aip8 roll, including when checking the cap.
+        while (true) {
+            var probe = gi.combat_seed;
+            if (probe.pick(100) < 30) break;
+            gi.combat_seed = probe;
+        }
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(death + 1, credits);
+        try std.testing.expect(!std.meta.eql(seed, gi.drop_seed));
+        const frames = ls.units.getPtr(id).?.rise_frames;
+        if (death == 3) {
+            try std.testing.expectEqual(0, frames);
+            break;
+        }
+        try std.testing.expect(frames >= 125 and frames <= 250);
+        try std.testing.expect(gi.usableCorpse(&ls, id, 74));
+        ls.units.getPtr(1).?.x = 300;
+        for (0..600) |_| gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(frames, ls.units.getPtr(id).?.rise_frames);
+        ls.units.getPtr(1).?.x = 10;
+        for (1..frames) |_| gi.sweepDeaths(&ls);
+        try std.testing.expect(ls.corpses.contains(id));
+        const next = gi.next_guid;
+        gi.sweepDeaths(&ls);
+        try std.testing.expect(!ls.corpses.contains(id) and !ls.units.contains(id));
+        try std.testing.expect(ls.ai.contains(next));
+        try std.testing.expectEqual(13, viewer.pending.items[5]);
+        viewer.pending.clearRetainingCapacity();
+        id = next;
+    }
+}
+
+test "Horde eligibility, consumed bodies and Rest in Peace" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    for ([_]u32{ 436, 437, 438, 439, 440, 698 }, [_]u8{ 1, 1, 2, 2, 3, 0 }) |cls, limit| {
+        var body = testMonster(2, 3, 4, 100);
+        body.class_id = @intCast(cls);
+        body.setLife(0);
+        body.reanimations = limit;
+        for (0..64) |_| gi.planReanimation(&body);
+        try std.testing.expectEqual(0, body.rise_frames);
+        if (limit == 0) continue;
+        body.reanimations -= 1;
+        body.super_unique_id = 52;
+        for (0..64) |_| gi.planReanimation(&body);
+        try std.testing.expectEqual(0, body.rise_frames);
+        body.super_unique_id = null;
+        for (0..64) |_| {
+            gi.planReanimation(&body);
+            if (body.rise_frames > 0) break;
+        }
+        try std.testing.expect(body.rise_frames > 0);
+        try ls.units.put(gpa, 2, body);
+        try ls.corpses.put(gpa, 2, 500);
+        GameInstance.removeUnit(&ls, 2);
+        gi.riseFromCorpse(&ls, 2);
+        try std.testing.expectEqual(0, ls.units.count());
+    }
+    var player = testPlayer(1, 4, 4, 100);
+    player.set(.item_restinpeace, 1);
+    var mob = testMonster(2, 3, 4, 1);
+    mob.class_id = 438;
+    try ls.units.put(gpa, 2, mob);
+    gi.applyWeaponHit(&ls, &player, ls.units.getPtr(2).?, .{ .hit = true, .blocked = false, .raw_damage = 2, .damage = 2, .elem_damage = 0, .chance = 95, .ar = 100, .def = 1 }, .{});
+    gi.sweepDeaths(&ls);
+    try std.testing.expect(ls.units.getPtr(2).?.corpse_denied);
+    try std.testing.expect(!gi.usableCorpse(&ls, 2, 74) and gi.findCorpse(&ls, 3, 4, 10) == null);
+    gi.sweepDeaths(&ls);
+    try std.testing.expect(!ls.units.contains(2));
+}
+
+test "Horde corpses survive idle eviction and reenter view dead without replaying death" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    const area = 122;
+    const ls = try gi.ensureLevel(area);
+    const id = gi.spawnHostileMonster(ls, area, 438, ls.entry_x, ls.entry_y);
+    try std.testing.expect(id != 0);
+    ls.units.getPtr(id).?.setLife(0);
+    gi.sweepDeaths(ls);
+    ls.units.getPtr(id).?.rise_frames = 75;
+    gi.tick_count = 1;
+    gi.freeDungeons();
+    gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
+    gi.freeDungeons();
+    try std.testing.expect(!gi.levels.contains(area));
+    gi.tick_count += GameInstance.CORPSE_TTL + 1;
+    const back = try gi.ensureLevel(area);
+    const body = back.units.getPtr(id).?;
+    try std.testing.expectEqual(75, body.rise_frames);
+    try std.testing.expect(gi.usableCorpse(back, id, 74));
+
+    var view = testLevelState();
+    defer view.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.known.deinit(gpa);
+    defer c.known_states.deinit(gpa);
+    try c.known.put(gpa, 1, .{ 23, 20 });
+    const player = testPlayer(1, 23, 20, 100);
+    c.last_hp = player.life();
+    c.last_mana = player.get(.mana);
+    c.last_stamina = player.get(.stamina);
+    try view.units.put(gpa, 1, player);
+    var corpse = body.*;
+    corpse.unit_id = 2;
+    corpse.x = 20;
+    corpse.y = 20;
+    try view.units.put(gpa, 2, corpse);
+    try view.corpses.put(gpa, 2, 400);
+    var packet: [128]u8 = undefined;
+    var pw = sc.PacketWriter.init(&packet);
+    gi.diffClient(&c, &view, &pw);
+    const assigned = try sc.AssignMonster.decode(pw.bytes());
+    try std.testing.expectEqual(2, assigned.guid);
+    try std.testing.expectEqual(0, assigned.hp_pct);
+    try std.testing.expectEqual(12, assigned.body[0] & 15);
+    gi.diffClient(&c, &view, &pw);
+    try std.testing.expectEqual(assigned.wireLen(), pw.bytes().len);
 }

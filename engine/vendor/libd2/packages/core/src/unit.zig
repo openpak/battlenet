@@ -279,6 +279,9 @@ pub const Unit = struct {
     quest_unique: bool = false,
     /// Hostile resurrection preserves the original death's reward consumption.
     raised_by_monster: bool = false,
+    reanimations: u8 = 0,
+    rise_frames: u16 = 0,
+    corpse_denied: bool = false,
     revive_until: u64 = 0,
     raven_attacks: ?i32 = null,
     // These are temporary allegiances, separate from permanent pet ownership.

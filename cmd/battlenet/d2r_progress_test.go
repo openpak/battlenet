@@ -2729,3 +2729,59 @@ func TestScarabJab(t *testing.T) {
 	}
 	t.Fatalf("no paired scarab strikes near (%d,%d), last primary at %d", x, y, first)
 }
+
+func TestCorpseReentry(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Knight", Class: 4, Level: 80, Strength: 300, Dexterity: 200, HP: 9999, MaxHP: 9999, StarterReceived: true})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var id uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 19 {
+			id = binary.LittleEndian.Uint32(b[1:])
+			x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+			break
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing Fallen")
+	}
+	standNear(t, 555, 1, 2, x+1, y, 2)
+	dead := false
+	for i := 0; i < 200 && !dead; i++ {
+		engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{6, 1, 0, 0, 0}, id))
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x69 && b[5] == 8 && binary.LittleEndian.Uint32(b[1:]) == id {
+				dead = true
+			}
+		}
+	}
+	if !dead {
+		t.Fatal("target survived")
+	}
+	engineClientWarp(555, 1, 1)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	count := 0
+	for range 4 {
+		for _, b := range collectGamePackets(t) {
+			if len(b) < 6 || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			if b[0] == 0x69 && b[5] == 8 {
+				t.Fatal("replayed death")
+			}
+			if b[0] != 0xac {
+				continue
+			}
+			wire := translateS2C114dToUPD(b, 0, false)
+			if len(wire) < 14 || wire[11] != 0 || wire[13]&15 != 12 {
+				t.Fatalf("invalid corpse %x", wire)
+			}
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatal("corpse assignments", count)
+	}
+}
