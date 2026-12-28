@@ -751,6 +751,7 @@ func TestControllerCursorTravel(t *testing.T) {
 				t.Fatalf("original cell restored %d times", restored)
 			}
 			send(0x5c, held, owner, 255, 0) // delayed release of the former selection
+			engineClientCmd(555, 1, selectItemDrop(held))
 			checkDropSequence(t, held, "")
 			send(0x5c, other, 0xffffffff, 0, 4|1<<16)
 			checkDropPackets(t, other)
@@ -760,6 +761,12 @@ func TestControllerCursorTravel(t *testing.T) {
 			}
 			for _, it := range saved {
 				if it.Code == "key" && it.Container == page && it.X == 2 && it.Y == 1 && it.Quantity == 3 {
+					if page == 0 {
+						send(0x19, held, 2, 1, 0)
+						collectGamePackets(t)
+						engineClientCmd(555, 1, selectItemDrop(held))
+						checkDropSequence(t, held, "place remove ground ")
+					}
 					return
 				}
 			}

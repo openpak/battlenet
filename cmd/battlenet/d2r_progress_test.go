@@ -189,7 +189,7 @@ func TestDeathReturn(t *testing.T) {
 		t.Fatal("missing starter tome")
 	}
 	engineClientWarp(555, 1, 2)
-	placed, selected := false, false
+	placed, selected, restored := false, false, false
 	for i := 0; i < 500 && !p.dead; i++ {
 		for _, b := range collectGamePackets(t) {
 			if b[0] == 0xac && !placed {
@@ -202,6 +202,9 @@ func TestDeathReturn(t *testing.T) {
 			if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == tome {
 				selected = true
 			}
+			if selected && b[0] == 0x9d && b[1] == 4 && binary.LittleEndian.Uint32(b[4:]) == tome {
+				restored = true
+			}
 			if b[0] == 0x0d && b[6] == 8 {
 				p.id = binary.LittleEndian.Uint32(b[2:])
 			}
@@ -212,6 +215,9 @@ func TestDeathReturn(t *testing.T) {
 	}
 	if !selected {
 		t.Fatal("tome never selected before death")
+	}
+	if !restored {
+		checkDropSequence(t, tome, "place ") // pending item actions flush on the next tick
 	}
 	if !p.dead || p.id == 0 || p.diedAt.IsZero() {
 		t.Fatal("death missing")
@@ -291,6 +297,8 @@ func TestDeathReturn(t *testing.T) {
 	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x5c, tome, 0xffffffff, 255, 0)))
 	checkDropSequence(t, tome, "")
 	engineClientCmd(555, 1, selectItemDrop(tome))
+	checkDropSequence(t, tome, "")
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x5c, tome, 0xffffffff, 0, 0)))
 	checkDropPackets(t, tome)
 }
 

@@ -1208,6 +1208,25 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Interrupted inventory moves in v0.18.193
+
+In a private Harbor game on v0.18.192, a regular character died while
+holding a full Tome of Town Portal. After returning to camp and closing
+inventory, the tome appeared on the ground without pressing Y. Picking
+it up restored all 20 scrolls. The exact client request was not captured.
+
+The first death tick now cancels the cursor reservation and sends the
+original private grid cell with action 4. Travel still uses LoadAct for
+private grids. Shared selections return through their stash owner.
+The client record remembers the most recently cancelled GUID. A five-byte
+0x17 for that GUID with no selection is ambiguous and ignored. Selecting
+the item again or dropping it from its explicit cell remains valid.
+
+TestDeathReturn and TestControllerCursorTravel reproduced a remove and
+ground spawn on the old engine after a delayed five-byte release. They
+check restoration, stale cursor and GUID-only requests, and deliberate
+drops by cell or after a fresh selection.
+
 ### Shared cursor with full private storage in v0.18.192
 
 When no private grid had room for the held item, the server skipped the

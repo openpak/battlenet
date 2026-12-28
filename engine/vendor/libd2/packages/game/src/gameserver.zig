@@ -327,6 +327,8 @@ pub const Client = struct {
     life_potion: Recovery = .{},
     mana_potion: Recovery = .{},
     cursor: ?u32 = null,
+    // A GUID-only release cannot distinguish a cancelled pickup from a new drop.
+    cancelled_cursor: ?u32 = null,
     party: u16 = 0xffff,
     awake_level: u16 = 0,
     awake_x: i32 = 0,
@@ -2113,6 +2115,7 @@ pub const GameInstance = struct {
             if (!player.isAlive()) {
                 if (!c.death_triggered) {
                     c.death_triggered = true;
+                    self.cancelCursor(c, zone, player, .death);
                     self.trigger(zone, player, zone.units.getPtr(player.last_attacker) orelse player, .death, 0);
                     if (!c.hardcore and c.learned != null and !isTownLevelId(c.level_id)) self.playerDeath(c, player);
                 }
@@ -3586,6 +3589,7 @@ pub const GameInstance = struct {
                     if (!c.canAccessGrid(ls, page - 1)) continue;
                     for (grid) |si| {
                         if (si.guid != guid) continue;
+                        if (c.cancelled_cursor == guid) c.cancelled_cursor = null;
                         c.cursor = guid;
                         if (si.drop.isCharm()) self.refreshEquipmentSkills(c, actor);
                         self.emitOwnedItemPage(c, 0x05, &si, 4, 0, 0, page);
@@ -3833,7 +3837,7 @@ pub const GameInstance = struct {
 
         // A failed landing keeps the selection. Only a committed area
         // change restores the reserved cell and permits new selections.
-        self.releaseTravelCursor(c, src, player);
+        self.cancelCursor(c, src, player, .travel);
         const removed = src.units.fetchRemove(c.player_guid).?;
         c.sequence = null;
         c.recovery_until = 0;
@@ -15778,7 +15782,7 @@ pub const GameInstance = struct {
         return c.gridSource(ls, id);
     }
 
-    fn releaseTravelCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit) void {
+    fn cancelCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, reason: enum { travel, death }) void {
         const id = c.cursor orelse return;
         const source = cursorSource(c, ls, id);
         c.cursor = null;
@@ -15789,9 +15793,14 @@ pub const GameInstance = struct {
         if (src.page >= 6) {
             self.retireCursor(c, it, src.page);
             self.emitForGuid(c, c.shared_ids[src.page - 6], false, 4, it, 0, it.x, it.y, 5);
-        } else if (src.page == 0 and it.drop.isCharm()) {
-            self.refreshEquipmentSkills(c, player);
+        } else {
+            if (reason == .death) self.emitOwnedItemPage(c, 4, it, 0, it.x, it.y, src.page + 1);
+            if (src.page == 0 and it.drop.isCharm()) {
+                self.refreshEquipmentSkills(c, player);
+                if (reason == .death) player.setLife(0);
+            }
         }
+        c.cancelled_cursor = id;
     }
 
     fn placeSharedCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, src: Client.GridSource, page: u32, x: u8, y: u8) bool {
@@ -16560,6 +16569,7 @@ pub const GameInstance = struct {
         if (packet.len != 5 and packet.len != 17) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
         if (c.cursor != null and c.cursor != id) return;
+        if (packet.len == 5 and c.cursor == null and c.cancelled_cursor == id) return;
         const page = if (packet.len == 17) std.mem.readInt(u32, packet[9..13], .little) else 0;
         const pos = if (packet.len == 17) std.mem.readInt(u32, packet[13..17], .little) else 0;
         const source = if (packet.len == 17) std.mem.readInt(u32, packet[5..9], .little) else 0;
@@ -16746,6 +16756,7 @@ pub const GameInstance = struct {
     // there is no subsequent local insert to clear that cursor. Remove the
     // client's item instance before the next visibility pass reuses its ID.
     fn retireOwnedItem(self: *GameInstance, c: *Client, id: u32) void {
+        if (c.cancelled_cursor == id) c.cancelled_cursor = null;
         if (c.cursor == id) c.cursor = null;
         var buf: [16]u8 = undefined;
         self.queueToClient(c, (sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.item), .guid = id }).encode(&buf));
