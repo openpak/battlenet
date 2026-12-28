@@ -89,6 +89,7 @@ pub const Stat = enum(u16) {
     poisonlength = 59,
     velocitypercent = 67,
     attackrate = 68,
+    other_animrate = 69,
     item_knockback = 81,
     item_fasterattackrate = 93,
     item_fastercastrate = 105,

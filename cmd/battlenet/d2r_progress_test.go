@@ -2834,10 +2834,50 @@ func TestMonsterCharge(t *testing.T) {
 					}
 				}
 				if !active && tick%60 == 59 {
-					standNear(t, 555, 1, tc.area, x-7, y, 5)
+					// Seek another approach if terrain or the pack blocks this lane.
+					offsets := [...][2]int{{-10, 0}, {0, 10}, {10, 0}, {0, -10}}
+					d := offsets[(tick/60)%len(offsets)]
+					standNear(t, 555, 1, tc.area, uint16(int(x)+d[0]), uint16(int(y)+d[1]), 11)
 				}
 			}
 			t.Fatalf("no charge at %d,%d active=%t steps=%d hit=%t", x, y, active, steps, hit)
+		})
+	}
+}
+
+func TestMonsterFrenzy(t *testing.T) {
+	for _, tc := range []struct{ area, low, high uint16 }{{122, 506, 510}, {76, 127, 130}} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.low, tc.high)
+			standNear(t, 555, 1, tc.area, x+1, y, 3)
+			var action, state bool
+			rates := map[byte]bool{}
+			for tick := 0; tick < 600; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0x6c:
+						if binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 16 {
+							action = true
+						}
+					case 0x9f:
+						if binary.LittleEndian.Uint32(b[2:]) == id && binary.LittleEndian.Uint16(b[6:]) == 142 {
+							up := translateS2C114dToUPD(b, 0, false)
+							if len(up) != 9 || binary.LittleEndian.Uint16(up[7:]) != 142 {
+								t.Fatal("Frenzy rate", b)
+							}
+							rates[b[1]] = true
+						}
+					case 0xa7:
+						if binary.LittleEndian.Uint32(b[2:]) == id && b[6] == 103 {
+							state = true
+						}
+					}
+				}
+				if action && state && rates[statVelocityPercent] && rates[statAttackRate] && rates[statOtherAnimRate] {
+					return
+				}
+			}
+			t.Fatalf("monster %d action=%v state=%v rates=%v", id, action, state, rates)
 		})
 	}
 }

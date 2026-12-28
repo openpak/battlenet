@@ -200,7 +200,7 @@ const DeathGold = struct {
 /// outbound scratch buffer. `pending_loadact` flags a just-warped client so the next diff
 /// leads with a fresh LoadAct before re-populating its new surroundings.
 pub const Client = struct {
-    const VisibleState = struct { flags: u64 = 0, velocity: u16 = 100, attack: u16 = 100 };
+    const VisibleState = struct { flags: u64 = 0, velocity: u16 = 100, attack: u16 = 100, other: u16 = 100 };
     const stock_limit = 48;
     const Remedy = struct {
         frames: u32 = 0,
@@ -2571,7 +2571,7 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
@@ -2643,12 +2643,14 @@ pub const GameInstance = struct {
         // Match the movement and strike clocks before the next walk, including
         // restoring the default as slows expire and resending on re-entry.
         if (sim.select.isHostileMonster(u)) {
-            const chill = self.chillEffect(ls, u);
+            const frenzy = self.monsterFrenzyRate(ls, u);
+            if (frenzy > 0) current.flags |= 1 << 47;
+            current.other = @intCast(100 + frenzy);
             current.velocity = @intCast(self.monsterMoveRate(ls, u));
-            current.attack = @intCast(std.math.clamp(100 + u.get(.item_fasterattackrate) + u.get(.attackrate) + chill, 15, 1000));
+            current.attack = @intCast(self.monsterAttackRate(ls, u));
         }
         if (std.meta.eql(current, seen)) return;
-        for ([_]sim.Stat{ .velocitypercent, .attackrate }, [_]u16{ seen.velocity, seen.attack }, [_]u16{ current.velocity, current.attack }) |stat, before, after| {
+        for ([_]sim.Stat{ .velocitypercent, .attackrate, .other_animrate }, [_]u16{ seen.velocity, seen.attack, seen.other }, [_]u16{ current.velocity, current.attack, current.other }) |stat, before, after| {
             if (before == after) continue;
             var rate: [8]u8 = undefined;
             rate[0] = 0x9f;
@@ -2661,7 +2663,7 @@ pub const GameInstance = struct {
         var packet: [7]u8 = undefined;
         packet[1] = @backingInt(u.unit_type);
         std.mem.writeInt(u32, packet[2..6], guid, .little);
-        for ([_]u64{ previous & ~active, active & ~previous }, [_]u8{ 0xa9, 0xa7 }) |bits, op| {
+        for ([_]u64{ previous & ~current.flags, current.flags & ~previous }, [_]u8{ 0xa9, 0xa7 }) |bits, op| {
             packet[0] = op;
             for (ids, 0..) |state, index| {
                 if (bits & (@as(u64, 1) << @intCast(index)) == 0) continue;
@@ -8770,6 +8772,11 @@ pub const GameInstance = struct {
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
         if (effects.chill > 0) self.applyColdTimer(ls, t, effects.chill, false);
+        if (secondary and row != null and row.?.secondary_stun and frames > 0 and t.isAlive() and
+            sim.monai.rollPasses(&self.combat_seed, row.?.chance[@backingInt(self.difficulty)]))
+        {
+            t.stunned_until = @max(t.stunned_until, self.tick_count + @as(u64, @intCast(frames)));
+        }
         self.curseOnHit(ls, t, bonuses);
         var reflected = sim.combat.thornsReturn(t, damage);
         if (ls.curses.getPtr(m.unit_id)) |curse| {
@@ -9179,6 +9186,7 @@ pub const GameInstance = struct {
         }
         const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
         if (!res.hit or res.blocked or !self.monsterMeleeMode(ls, m, t, res.raw_damage256, res.monster_critical, secondary)) return;
+        if ((skill == 215 or skill == 328) and m.isAlive()) self.activateMonsterFrenzy(ls, m, skill);
         if (skill == 107 or skill == 352) self.knockPlayerBack(ls, t, t.x - m.x, t.y - m.y);
         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
             for (self.clients.items) |victim| {
@@ -9264,6 +9272,42 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn activateMonsterFrenzy(self: *GameInstance, ls: *LevelState, m: *sim.Unit, skill: u16) void {
+        const st = ls.ai.getPtr(m.unit_id) orelse return;
+        const sk = &self.skills.?;
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const rank = mc.book.get(skill);
+        if (rank <= 0) return;
+        const frames = sk.evalCalc(mc.book, m.level(), skill, rank, "auralencalc");
+        if (frames <= 0) return;
+        // Both monster Frenzy rows use the same formula for all three rates.
+        st.frenzy_speed = sk.evalCalc(mc.book, m.level(), skill, rank, "aurastatcalc1");
+        st.frenzy_until = self.tick_count + @as(u64, @intCast(frames));
+    }
+
+    fn frenzyAttack(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, interval: u64, hulk: bool) void {
+        if (self.tick_count < st.next_attack_tick) return;
+        const cls: i32 = @intCast(m.class_id);
+        const continuing = st.frenzy_hits_left > 0 and st.frenzy_target == t.unit_id;
+        if (!continuing and !sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 1))) {
+            st.next_attack_tick = self.tick_count + if (hulk) interval else @as(u64, @intCast(@max(1, self.aip(cls, 4))));
+            return;
+        }
+        const frenzy = continuing or sim.monai.rollPasses(&self.combat_seed, self.aip(cls, if (hulk) 4 else 3));
+        if (continuing) {
+            st.frenzy_hits_left -= 1;
+        } else if (hulk and frenzy) {
+            st.frenzy_target = t.unit_id;
+            st.frenzy_hits_left = @intCast(@max(1, self.aip(cls, 6)) - 1);
+        }
+        const secondary = frenzy or (hulk and !sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 2)));
+        st.state = .attack;
+        self.emitMonsterAction(ls, m, t, if (secondary) 16 else 10);
+        self.monsterSwing(ls, m, t, secondary, if (!frenzy) 0 else if (hulk) 215 else 328);
+        const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
+        st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+    }
+
     fn scarabAttack(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, interval: u64) void {
         if (self.tick_count < st.next_attack_tick) return;
         const cls: i32 = @intCast(m.class_id);
@@ -9274,7 +9318,7 @@ pub const GameInstance = struct {
         const mc = self.monsterCaster(@intCast(m.class_id));
         const jab = mc.count > 0 and mc.ids[0] == 10 and sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 4));
         const secondary = !jab and !sim.monai.rollPasses(&self.combat_seed, self.aip(cls, 2));
-        const speed: u64 = @intCast(std.math.clamp(100 + m.get(.attackrate) + m.get(.item_fasterattackrate) + self.chillEffect(ls, m), 15, 1000));
+        const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
         st.state = .attack;
         st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
         if (jab) {
@@ -9406,11 +9450,16 @@ pub const GameInstance = struct {
             }
         }
 
+        if (!in_melee or blind or taunted or redirected or tgt.?.unit_id != st.frenzy_target) st.frenzy_hits_left = 0;
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
             .horde, .viper => if (!in_melee and tgt != null and m.influence == null) {
                 if (self.startMonsterCharge(ls, m, tgt.?, st, script == .horde, pace.attack_interval)) return;
+            },
+            .thorn_hulk, .blood_lord => if (in_melee and self.skills != null) {
+                self.frenzyAttack(ls, m, tgt.?, st, pace.attack_interval, script == .thorn_hulk);
+                return;
             },
             .scarab => if (in_melee and self.skills != null) {
                 self.scarabAttack(ls, m, tgt.?, st, pace.attack_interval);
@@ -9654,8 +9703,7 @@ pub const GameInstance = struct {
                     return;
                 }
                 const casting = launched and !shot;
-                const chill = if (casting) 0 else self.chillEffect(ls, m);
-                const speed = if (casting) m.get(.item_fastercastrate) else m.get(.item_fasterattackrate) + m.get(.attackrate) + chill;
+                const speed = if (casting) m.get(.item_fastercastrate) else self.monsterAttackRate(ls, m) - 100;
                 if (hire != null) {
                     st.next_attack_tick = self.tick_count + self.hireInterval(ls, m, pace.attack_interval, launched and !shot);
                 } else if (speed != 0) {
@@ -10394,7 +10442,16 @@ pub const GameInstance = struct {
     /// The MonsterCaster for a monster class, built lazily off its MonStats row and cached per class.
     fn monsterCaster(self: *GameInstance, class_id: u16) sim.skill.MonsterCaster {
         if (self.monster_casters.get(class_id)) |mc| return mc;
-        const mc = sim.skill.casterForClass(self.gpa, &self.skills.?, class_id);
+        var mc = sim.skill.casterForClass(self.gpa, &self.skills.?, class_id);
+        // Pandemonium Event rows already specify their Hell ranks.
+        const bonus = if (class_id >= 704 and class_id <= 733) 0 else sim.difficulty.monsterSkillBonus(@fromBackingInt(@intCast(@backingInt(self.difficulty))));
+        if (bonus > 0) {
+            for (mc.ids[0..mc.count], 0..) |id, slot| {
+                if (mc.levels[slot] <= 0) continue;
+                mc.levels[slot] += bonus;
+                mc.book.set(id, @intCast(mc.levels[slot]));
+            }
+        }
         self.monster_casters.put(self.gpa, class_id, mc) catch {};
         return mc;
     }
@@ -10559,9 +10616,18 @@ pub const GameInstance = struct {
         return row.velocity;
     }
 
+    fn monsterFrenzyRate(self: *GameInstance, ls: *LevelState, u: *const sim.Unit) i32 {
+        const st = ls.ai.getPtr(u.unit_id) orelse return 0;
+        return if (self.tick_count < st.frenzy_until) st.frenzy_speed else 0;
+    }
+
+    fn monsterAttackRate(self: *GameInstance, ls: *LevelState, u: *const sim.Unit) i32 {
+        return std.math.clamp(100 + u.get(.item_fasterattackrate) + u.get(.attackrate) + self.chillEffect(ls, u) + self.monsterFrenzyRate(ls, u), 15, 1000);
+    }
+
     fn monsterMoveRate(self: *GameInstance, ls: *LevelState, u: *const sim.Unit) i32 {
         const bonus = if (ls.ai.getPtr(u.unit_id)) |st| if (st.charge) |rush| rush.bonus else 0 else 0;
-        return std.math.clamp(100 + bonus + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+        return std.math.clamp(100 + bonus + self.monsterFrenzyRate(ls, u) + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
     }
 
     fn recordStep(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, old_x: i32, old_y: i32, velocity: i32) void {
@@ -25522,5 +25588,68 @@ test "monster charge stops at an obstruction or interruption and cannot turn aft
         if (scenario == 3) try std.testing.expectEqual(20, m.x) else try std.testing.expect(m.x <= 12);
         try std.testing.expectEqual(@as(i32, if (scenario == 4) 0 else 1000), t.life());
         try std.testing.expectEqual(100, gi.monsterMoveRate(&ls, m));
+    }
+}
+
+test "monster Frenzy refreshes without stacking and restores all rates at expiry" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_]u16{ 142, 165, 179 }, [_]u64{ 200, 275, 375 }) |diff, rate, frames| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, diff);
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.ai.put(gpa, 2, .{});
+        var m = gi.buildMonsterUnit(2, 506, 10, 10, 122, false);
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{} };
+        defer c.known_states.deinit(gpa);
+        var bytes: [128]u8 = undefined;
+        var pw = sc.PacketWriter.init(&bytes);
+        gi.activateMonsterFrenzy(&ls, &m, 328);
+        try std.testing.expectEqual(frames, ls.ai.get(2).?.frenzy_until);
+        gi.diffStates(&c, &ls, &pw, &m);
+        gi.tick_count = frames - 1;
+        gi.activateMonsterFrenzy(&ls, &m, 328);
+        gi.tick_count = frames;
+        gi.diffStates(&c, &ls, &pw, &m);
+        try std.testing.expectEqual(31, pw.bytes().len);
+        for (0..3) |idx| try std.testing.expectEqual(rate, pw.bytes()[idx * 8 + 6]);
+        try std.testing.expectEqual(0xa7, bytes[24]);
+        try std.testing.expectEqual(103, bytes[30]);
+        gi.tick_count = 2 * frames - 1;
+        gi.diffStates(&c, &ls, &pw, &m);
+        try std.testing.expectEqual(62, pw.bytes().len);
+        for (0..3) |idx| try std.testing.expectEqual(100, bytes[31 + idx * 8 + 6]);
+        try std.testing.expectEqual(0xa9, bytes[55]);
+        try std.testing.expectEqual(103, bytes[61]);
+    }
+}
+
+test "Blood Lord and Thorn Hulk Frenzy attacks land in melee across all variants" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    for ([_]i32{ 127, 128, 129, 130, 609, 506, 507, 508, 509, 510, 652, 653 }) |cls| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 10, 10, 122, false));
+        try ls.units.put(gpa, 1, testPlayer(1, 11, 10, 100000));
+        try ls.ai.put(gpa, 2, .{});
+        const st = ls.ai.getPtr(2).?;
+        for (0..100) |_| {
+            gi.aiThinkMonster(&ls, 2);
+            if (st.frenzy_until > gi.tick_count) break;
+            gi.tick_count = @max(gi.tick_count + 1, st.next_attack_tick);
+        }
+        try std.testing.expect(st.frenzy_until > gi.tick_count);
+        try std.testing.expect(gi.monsterMoveRate(&ls, ls.units.getPtr(2).?) > 100);
+        if (cls <= 130 or cls == 609) try std.testing.expectEqual(gi.tick_count + 7, ls.units.getPtr(1).?.stunned_until);
     }
 }

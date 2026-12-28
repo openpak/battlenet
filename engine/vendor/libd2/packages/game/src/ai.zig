@@ -49,6 +49,10 @@ pub const MonsterAI = struct {
 
     state: State = .idle,
     next_attack_tick: u64 = 0,
+    frenzy_until: u64 = 0,
+    frenzy_speed: i32 = 0,
+    frenzy_hits_left: u8 = 0,
+    frenzy_target: u32 = 0,
     charge: ?Charge = null,
     next_charge_check: u64 = 0,
     scarab_jab: ?struct { due: u64, target: u32 } = null,

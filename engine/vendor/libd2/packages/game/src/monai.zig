@@ -26,6 +26,8 @@ pub const Seed = rng.Seed;
 /// "mode 7" is walk-to-unit/approach, not a flee), CorruptRogue (@0x5f0b00). Scripts get their own
 /// class here only when they add behavior the baseline lacks.
 pub const Script = enum {
+    blood_lord,
+    thorn_hulk,
     scarab,
     viper,
     horde,
@@ -81,13 +83,15 @@ pub const Script = enum {
     pub fn fromName(name: []const u8) Script {
         if (inAny(name, &.{ "ClawViper", "ClawViperEx" })) return .viper;
         if (eq(name, "ReanimatedHorde")) return .horde;
+        if (eq(name, "BloodLord")) return .blood_lord;
+        if (eq(name, "ThornHulk")) return .thorn_hulk;
         if (eq(name, "Scarab")) return .scarab;
         if (eq(name, "Fallen")) return .fallen;
         if (eq(name, "FallenShaman")) return .fallen_shaman;
         // Skittish ranged: hold distance and shoot, retreating from melee (RE-confirmed retreat calls).
         if (inAny(name, &.{
             "QuillRat",     "QuillMother", "SkeletonBow",  "SuccubusWitch", "CorruptArcher",
-            "SkeletonMage", "FingerMage",  "ThornHulk",    "PantherJavelin", "Mosquito",
+            "SkeletonMage", "FingerMage",  "PantherJavelin", "Mosquito",
             "Imp",          "FetishBlowgun",
         })) return .ranged_kite;
         if (eq(name, "GreaterMummy")) return .raiser;

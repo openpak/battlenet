@@ -1208,6 +1208,22 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Monster Frenzy in v0.18.154
+
+Blood Lords and Thorned Hulks use melee A2 for BloodLordFrenzy (328)
+and MonFrenzy (215). A successful unblocked hit refreshes state 103
+using Skills.txt auralencalc and aurastatcalc1. Movement and attack
+clocks use the bonus, and viewers receive stat changes 67, 68 and 69
+on activation and expiry. Thorned Hulk A2 also applies the MonStats
+stun timer. A player stun marker does not itself lock movement.
+
+Monster caster ranks include DifficultyLevels.MonsterSkillBonus
+(0/3/7), except the event rows 704–733. Rank-one Blood Lords gain
+42/65/79 percent for 200/275/375 frames. Attack selection and the
+spacing of repeated Hulk swings are approximations using the AI
+parameters. Player hit recovery and exact client animation timing
+remain unverified.
+
 ### Monster charges in v0.18.153
 
 ClawViper and ClawViperEx use MonAI aip1/2 for charge chance and range.
