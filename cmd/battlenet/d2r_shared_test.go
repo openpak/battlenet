@@ -679,3 +679,156 @@ func TestSharedStashTrial(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSharedCursorFull(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+	hero, _ := addCharacter("owner", d2rCharacter{Name: "Full", Field4: 2, StarterReceived: true})
+	s := acquireStash("owner", hero)
+	if s == nil {
+		t.Fatal("stash lease")
+	}
+	defer s.release()
+	player := startProgressMode(t, hero, 0x01403123, 0, 0).PlayerGUID
+	items := []d2rSavedItem{
+		{Code: "box", Quality: 2},
+		{Code: "cap", Quality: 2, Container: 4, X: 7, Y: 6, ItemLevel: 45, Sockets: 2, Fillers: [6]socketFiller{{Code: "r01"}}},
+		{Code: "cap", Quality: 2, Container: 6, ItemLevel: 10},
+	}
+	for _, grid := range []struct{ page, w, h byte }{{0, 10, 4}, {3, 3, 4}, {4, 10, 10}} {
+		for y := byte(0); y < grid.h; y++ {
+			for x := byte(0); x < grid.w; x++ {
+				if grid.page == 0 && x < 2 && y < 2 || grid.page == 4 && x >= 7 && x <= 8 && y >= 6 && y <= 7 {
+					continue
+				}
+				items = append(items, d2rSavedItem{Code: "r02", Quality: 2, Quantity: 1, Container: grid.page, X: x, Y: y})
+			}
+		}
+	}
+	if !engineLoadTabs(555, 1, items, nil, s) {
+		t.Fatal("load full grids")
+	}
+	var held, cover, child uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+		if b[0] != 0x9d {
+			continue
+		}
+		id, owner := binary.LittleEndian.Uint32(b[4:]), binary.LittleEndian.Uint32(b[9:])
+		switch {
+		case owner == s.ids[0] && b[1] == 4:
+			held = id
+		case owner == player && b[1] == 4 && readBitsLE(b[13:], 57, 3) == 5 && readBitsLE(b[13:], 49, 4) == 7 && readBitsLE(b[13:], 53, 4) == 6:
+			cover = id
+		case owner == cover && b[1] == 0x13:
+			child = id
+		}
+	}
+	if x == 0 || held == 0 || cover == 0 || child == 0 {
+		t.Fatalf("missing fixture %d %d %d %d", x, held, cover, child)
+	}
+	engineClientPos(555, 1, x+1, y)
+	before, _, ok := engineQueryState(555, 1)
+	if !ok || len(before) != len(items) {
+		t.Fatal("initial snapshot")
+	}
+	p := &gsPlayer{subject: "owner", charID: hero.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+	send := func(op byte, args ...uint32) {
+		t.Helper()
+		if !p.transferInventory(translateC2SUPDTo114d(goldRequest(op, args...))) {
+			t.Fatalf("transfer %x", op)
+		}
+	}
+	for _, action := range []string{"return", "travel", "drop"} {
+		drop := action == "drop"
+		send(0x46, held, s.ids[0], 0)
+		collectGamePackets(t)
+		if action == "travel" {
+			engineClientWarp(555, 1, 2)
+		} else if drop {
+			send(0x5c, held, s.ids[0], 255, 0)
+		} else {
+			send(0x45, held, s.ids[0], 0)
+		}
+		var events string
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x0a || b[0] == 0x9d || b[0] == 0x9c {
+				if !reflect.DeepEqual(b, translateS2C114dToUPD(b, player, false)) {
+					t.Fatalf("item packet changed %x", b)
+				}
+			}
+			switch b[0] {
+			case 0x0a:
+				if b[1] != 4 {
+					continue
+				}
+				switch binary.LittleEndian.Uint32(b[2:]) {
+				case cover:
+					events += "hide "
+				case held:
+					events += "retire "
+				default:
+					t.Fatal("unrelated removal")
+				}
+			case 0x9d:
+				id, owner := binary.LittleEndian.Uint32(b[4:]), binary.LittleEndian.Uint32(b[9:])
+				switch {
+				case id == child && owner == cover && b[1] == 0x13:
+					events += "socket "
+				case id == held && owner == s.ids[0] && b[1] == 4:
+					events += "return "
+				case (id == held || id == cover) && owner == player && b[1] == 4:
+					if readBitsLE(b[13:], 57, 3) != 5 || readBitsLE(b[13:], 49, 4) != 7 || readBitsLE(b[13:], 53, 4) != 6 {
+						t.Fatal("unexpected staging cell")
+					}
+					if id == held {
+						events += "place "
+					} else {
+						events += "restore "
+					}
+				default:
+					t.Fatalf("unexpected owned action %x", b)
+				}
+			case 0x9c:
+				if b[1] == 0 && binary.LittleEndian.Uint32(b[4:]) == held {
+					events += "ground "
+				}
+			}
+		}
+		want := "hide place retire restore socket "
+		if drop {
+			want += "ground "
+		} else {
+			want += "return "
+		}
+		if events != want {
+			t.Fatalf("%s events %q want %q", action, events, want)
+		}
+		saved, _, ok := engineQueryState(555, 1)
+		if drop {
+			for i, it := range before {
+				if it.Container == 6 {
+					before = append(before[:i], before[i+1:]...)
+					break
+				}
+			}
+		}
+		if !ok || !reflect.DeepEqual(before, saved) {
+			t.Fatalf("private state changed during %s", action)
+		}
+		got, ok := findCharacter("owner", hero.ID)
+		if !ok || len(got.Items) != len(items)-1 || len(sharedTabs["owner"][s.mode].Items) != len(saved)-len(got.Items) {
+			t.Fatal("wrong saved ownership")
+		}
+		if action == "travel" {
+			engineClientWarp(555, 1, 1)
+			engineTickAll(555)
+			engineTickAll(555)
+			engineClientPos(555, 1, x+1, y)
+		}
+	}
+}

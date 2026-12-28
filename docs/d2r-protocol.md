@@ -1208,6 +1208,25 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Shared cursor with full private storage in v0.18.192
+
+When no private grid had room for the held item, the server skipped the
+local action 4 that ends selection. A removal and a shared owner insert
+alone had previously left a cursor image on Switch. Keep the existing
+free-space path. Otherwise choose the first personal stash rectangle
+overlapping the fewest items. Send 0x0A for those items, the local
+0x9D action 4 for the held item, its removal, then the original personal
+items and their socket attachments. Reserve packet space before committing
+the operation. This sequence changes only the owner's display. It never
+moves the covered items in the engine or the saved character.
+
+TestSharedCursorFull fills all private grids. It checks returning an item
+to the shared tab, changing areas and dropping the item through the staged
+save path. It checks Switch translation, stable socket and host GUIDs,
+the original private cells, engine snapshots and saved ownership counts.
+The full-grid display still needs client confirmation. Shared tabs remain
+experimental and disabled by default.
+
 ### Cursor reservations after travel in v0.18.191
 
 LoadAct replayed a held item in its original grid while the server

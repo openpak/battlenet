@@ -3794,6 +3794,11 @@ pub const GameInstance = struct {
                 break;
             }
         }
+        if (c.cursor) |id| {
+            if (cursorSource(c, src, id)) |held| {
+                if (held.page >= 6) c.pending.ensureUnusedCapacity(self.gpa, cursorBytes(&held.grid.items[held.index])) catch return;
+            }
+        }
         // Reserve the entire group before removing anyone or their effects.
         // On a crowded destination even the last pet must have a valid landing.
         const player = src.units.getPtr(c.player_guid) orelse return;
@@ -15782,8 +15787,7 @@ pub const GameInstance = struct {
         // LoadAct replays the private grids. Shared tabs use a separate
         // owner and need an explicit handoff from the local cursor.
         if (src.page >= 6) {
-            self.closeLocalCursor(c, it, src.page);
-            self.retireOwnedItem(c, id);
+            self.retireCursor(c, it, src.page);
             self.emitForGuid(c, c.shared_ids[src.page - 6], false, 4, it, 0, it.x, it.y, 5);
         } else if (src.page == 0 and it.drop.isCharm()) {
             self.refreshEquipmentSkills(c, player);
@@ -15805,7 +15809,7 @@ pub const GameInstance = struct {
             else => return false,
         };
         dst.ensureUnusedCapacity(self.gpa, 1) catch return false;
-        c.pending.ensureUnusedCapacity(self.gpa, 15 * 255) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, cursorBytes(&original)) catch return false;
         var moved = src.grid.orderedRemove(src.index);
         var committed = false;
         defer if (!committed) src.grid.insertAssumeCapacity(src.index, original);
@@ -15821,28 +15825,69 @@ pub const GameInstance = struct {
         committed = true;
         c.cursor = null;
         if (page >= 6) {
-            self.closeLocalCursor(c, &original, src.page);
-            self.retireOwnedItem(c, moved.guid);
+            self.retireCursor(c, &original, src.page);
         }
         self.emitForGuid(c, if (page >= 6) c.shared_ids[page - 6] else c.player_guid, false, 4, &moved, 0, x, y, if (page >= 6) 5 else @intCast(page + 1));
         if (moved.drop.isCharm()) self.refreshEquipmentSkills(c, player);
         return true;
     }
 
-    // A remove or a new owner's insert cannot clear the local cursor
-    // graphic. Finish the selection before retiring the item. These
-    // messages never add a second item to the saved inventory.
-    fn closeLocalCursor(self: *GameInstance, c: *Client, it: *const StoredItem, source: u8) void {
+    fn cursorBytes(it: *const StoredItem) usize {
+        // Two owner placements plus a removal. Each covered cell can
+        // displace at most one item with up to six socket children.
+        return (15 + 8 * @as(usize, it.w) * it.h) * 255;
+    }
+
+    fn coversCellRange(other: *const StoredItem, it: *const StoredItem, x: u8, y: u8) bool {
+        return x < other.x + other.w and other.x < x + it.w and y < other.y + other.h and other.y < y + it.h;
+    }
+
+    // Only the local owner's container insert clears the cursor graphic.
+    // Prefer a free slot. If none fits, temporarily hide the fewest items
+    // on the personal stash page. Never mutate the saved grid.
+    fn retireCursor(self: *GameInstance, c: *Client, it: *const StoredItem, source: u8) void {
         if (source < 6) {
             self.emitOwnedItemPage(c, 4, it, 0, it.x, it.y, source + 1);
-        } else if (c.invFindSlot(it.w, it.h)) |slot| {
+            return self.retireOwnedItem(c, it.guid);
+        }
+        if (c.invFindSlot(it.w, it.h)) |slot| {
             self.emitOwnedItemPage(c, 4, it, 0, slot[0], slot[1], 1);
-        } else if (c.storageSlot(4, it.*, 255, 255)) |slot| {
+            return self.retireOwnedItem(c, it.guid);
+        }
+        if (c.storageSlot(4, it.*, 255, 255)) |slot| {
             self.emitOwnedItemPage(c, 4, it, 0, slot[0], slot[1], 5);
-        } else if (c.hasCube()) {
+            return self.retireOwnedItem(c, it.guid);
+        }
+        if (c.hasCube()) {
             if (c.storageSlot(3, it.*, 255, 255)) |slot| {
                 self.emitOwnedItemPage(c, 4, it, 0, slot[0], slot[1], 4);
+                return self.retireOwnedItem(c, it.guid);
             }
+        }
+
+        // The shared grid and personal stash have identical dimensions.
+        var best: usize = c.stash.items.len + 1;
+        var col: u8 = 0;
+        var row: u8 = 0;
+        for (0..STASH_H - it.h + 1) |y| {
+            for (0..STASH_W - it.w + 1) |x| {
+                var count: usize = 0;
+                for (c.stash.items) |*other| {
+                    if (coversCellRange(other, it, @intCast(x), @intCast(y))) count += 1;
+                }
+                if (count >= best) continue;
+                best = count;
+                col = @intCast(x);
+                row = @intCast(y);
+            }
+        }
+        for (c.stash.items) |*other| {
+            if (coversCellRange(other, it, col, row)) self.retireOwnedItem(c, other.guid);
+        }
+        self.emitOwnedItemPage(c, 4, it, 0, col, row, 5);
+        self.retireOwnedItem(c, it.guid);
+        for (c.stash.items) |*other| {
+            if (coversCellRange(other, it, col, row)) self.emitOwnedItemPage(c, 4, other, 0, other.x, other.y, 5);
         }
     }
 
@@ -16534,8 +16579,7 @@ pub const GameInstance = struct {
                     if (!held and (page != 4 or pos != (@as(u32, si.x) | (@as(u32, si.y) << 16)))) return;
                     if (!self.publishDrop(c, ls, player, si)) return;
                     _ = tab.orderedRemove(i);
-                    if (c.cursor == id) self.closeLocalCursor(c, &si, @intCast(container));
-                    self.retireOwnedItem(c, id);
+                    if (c.cursor == id) self.retireCursor(c, &si, @intCast(container)) else self.retireOwnedItem(c, id);
                     return;
                 }
             }
@@ -16565,14 +16609,13 @@ pub const GameInstance = struct {
         if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
         if (!self.publishDrop(c, ls, player, si)) return;
         _ = src.grid.orderedRemove(src.index);
-        if (c.cursor == id) self.closeLocalCursor(c, &si, src.page);
-        self.retireOwnedItem(c, id);
+        if (c.cursor == id) self.retireCursor(c, &si, src.page) else self.retireOwnedItem(c, id);
         if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
     }
 
     fn publishDrop(self: *GameInstance, c: *Client, ls: *LevelState, player: *const sim.Unit, si: StoredItem) bool {
         // Reserve both outputs before relinquishing ownership.
-        c.pending.ensureUnusedCapacity(self.gpa, if (c.cursor == si.guid) 8 * 255 else 252) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, if (c.cursor == si.guid) cursorBytes(&si) else 252) catch return false;
         ls.ground_items.append(self.gpa, .{ .guid = si.guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return false;
         if (ls.level_id == 109 and si.drop.item_level == self.questItemLevel() and
             (std.mem.eql(u8, si.code[0..3], "ice") or std.mem.eql(u8, si.code[0..3], "tr2"))) c.malah_ground = si.guid;
@@ -16604,8 +16647,7 @@ pub const GameInstance = struct {
     // cursor there before retiring its GUID or reusing it as a socket child.
     fn consumeGridItem(self: *GameInstance, c: *Client, source: Client.GridSource) void {
         const item = source.grid.orderedRemove(source.index);
-        if (c.cursor == item.guid) self.closeLocalCursor(c, &item, source.page);
-        self.retireOwnedItem(c, item.guid);
+        if (c.cursor == item.guid) self.retireCursor(c, &item, source.page) else self.retireOwnedItem(c, item.guid);
     }
 
     fn mergeStacks(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
