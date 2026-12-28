@@ -4086,3 +4086,57 @@ func TestDruidSupport(t *testing.T) {
 	}
 	t.Fatalf("vine %d cast %t slowed %t", vine, cast, slowed)
 }
+
+func TestWolfCompanion(t *testing.T) {
+	hero := d2rCharacter{Name: "Grove", Class: 5, Level: 60, HP: 900, MaxHP: 900, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{227: 5, 237: 5, 247: 5}}
+	j := startProgressMode(t, hero, 0x01403123, 0, 0)
+	engineTickAll(555)
+	live := map[uint32]uint16{}
+	for _, tc := range []struct {
+		skill, class uint16
+		limit        int
+	}{{227, 420, 5}, {237, 421, 3}, {247, 428, 1}} {
+		var first uint32
+		for i := 0; i <= tc.limit; i++ {
+			engineClientCmd(555, 1, []byte{0x3c, byte(tc.skill), 0, 0, 0, 255, 255, 255, 255})
+			cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, j.X+3)
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, j.Y))
+			var added uint32
+			for frame := 0; frame < 6; frame++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == tc.class {
+						added = binary.LittleEndian.Uint32(b[1:])
+						live[added] = tc.class
+					} else if b[0] == 0x0a && b[1] == 1 {
+						delete(live, binary.LittleEndian.Uint32(b[2:]))
+					}
+				}
+			}
+			if added == 0 || live[added] != tc.class {
+				t.Fatalf("skill %d cast %d missing assignment", tc.skill, i)
+			}
+			if i == 0 {
+				first = added
+			}
+		}
+		if live[first] != 0 {
+			t.Fatalf("oldest %d still present", tc.class)
+		}
+	}
+	counts := map[uint16]int{}
+	for _, cls := range live {
+		counts[cls]++
+	}
+	if counts[420] != 5 || counts[421] != 3 || counts[428] != 1 {
+		t.Fatalf("summons %v", counts)
+	}
+	for _, skill := range []uint32{292, 314, 326} {
+		cast := make([]byte, 21)
+		cast[0], cast[1], cast[10] = 0x4d, 1, 1
+		binary.LittleEndian.PutUint32(cast[2:], 100)
+		binary.LittleEndian.PutUint32(cast[6:], skill)
+		if len(translateS2C114dToUPD(cast, j.PlayerGUID, false)) == 0 {
+			t.Fatalf("dropped cast %d", skill)
+		}
+	}
+}

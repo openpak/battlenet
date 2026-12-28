@@ -1208,6 +1208,31 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Druid wolf and bear companions in v0.18.183
+
+Skills 227, 237 and 247 use the caster level and skill damage tiers.
+The Dire Wolf life bonus and Grizzly damage bonus use the summon-time
+skill book. Elemental resistances rise by five points per rank after
+the first, capped at 85 from the summon skill. Life uses the upper
+MonStats bound. The separate limits remain five, three and one.
+
+Spirit Wolf converts physical damage to cold before resistance and
+applies a resist-adjusted chill. A Dire Wolf outside melee can pursue
+a visible selectable corpse. Feeding removes it once and starts skill
+314 for 500 ticks (+100 damage percentage points). State 138 uses the
+first additional bit of the widened internal visibility mask. The wire
+layout for state add and removal stays unchanged. Grizzly can select
+rank-one BearSmite (326) and apply displacement and stun to non-boss,
+non-quest targets. The Switch gateway forwards monster 0x4D casts for
+292, 314 and 326. Idle wolves use a checked landing near their owner.
+
+The hostile wolf companion simulation covers scaling, recall, corpse
+eligibility, state expiry, physical immunity and stun. TestWolfCompanion
+checks command-driven replacement across all three pools and cast
+translation. Recall distance, feeding cadence, Smite selection and
+50-frame base chill are estimates. Client rendering and retail timing
+remain unverified.
+
 ### Summon families and Druid support in v0.18.182
 
 Carry the skill ID through summon resolution. Apply passivestat entries

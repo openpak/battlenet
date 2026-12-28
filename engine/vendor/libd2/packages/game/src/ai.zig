@@ -99,6 +99,7 @@ pub const MonsterAI = struct {
     scarab_jab: ?struct { due: u64, target: u32 } = null,
     hydra_rank: i32 = 0,
     summon_rank: i32 = 0,
+    rage_until: u64 = 0,
     recycle: ?struct { corpse: u32, due: u64 } = null,
     next_support_tick: u64 = 0,
     next_spawn_tick: ?u64 = null,
