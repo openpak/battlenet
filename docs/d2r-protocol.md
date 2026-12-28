@@ -5017,6 +5017,26 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Shared belt transfers in v0.18.199
+
+With experimental shared tabs attached, page 4 on 0x53 and 0x5E uses
+the same character and stash transaction as a shared grid move. The
+gateway holds placement updates until both saves commit. Page 255 on
+0x5E still uses the staged ground drop path.
+
+Interpret a registered tab ID at +5 as the shared owner. This extends
+the private packet layout below. A live Switch trace for this particular
+shared shortcut is still missing. No shared tab is activated by this change.
+
+At stash range, 0x53 can take a belt-compatible item from its exact
+tab cell into an empty belt slot. The tab sends action 5 before the
+player sends action 14. For 0x5E verify the belt shifts, reject past
+tabs, check shareability and require the exact destination. Remove the
+local item and shift the column before action 4 under the tab owner.
+Reject missing owners, out-of-range moves and replays without changing
+either grid. TestSharedBeltTransfer checks owner packets and restored
+character and tab contents, including a previous-season withdrawal.
+
 ### Belt drops and quick transfers in v0.18.64
 
 Keep all 33 bytes of Switch C2S 0x5E and all 24 bytes of 0x24 through
@@ -5025,7 +5045,7 @@ the inferred fields are owner at +5, packed u16 x/y at +9, destination
 page at +13 and belt index at +14. The page 255 drop uses zero coordinates.
 Pages 0, 3 and 4 require the exact free cell in the backpack, Cube or
 personal stash. Only the all-ones owner sentinel or the current player
-on page 4 is accepted. Shared tab ownership remains unresolved.
+on page 4 is accepted. For shared owners see v0.18.199 above.
 
 The drop sender calls the column builder at 0x3b9988 (75de0294), sets
 0x5E at 0x3b9990 (c80b8052), writes the sentinel and zero cell at

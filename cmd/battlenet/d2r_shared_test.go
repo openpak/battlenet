@@ -832,3 +832,126 @@ func TestSharedCursorFull(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedBeltTransfer(t *testing.T) {
+	c := seedPast(t)
+	c.Level, c.Strength = 50, 80
+	sharedTabs["owner"]["0:7"].Items[0].Code = "hp2"
+	s := acquireStash("owner", c)
+	defer s.release()
+	if s == nil || s.past == nil {
+		t.Fatal("missing previous season")
+	}
+	player := startProgressMode(t, c, 0x01403123, 0, 0).PlayerGUID
+	p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+	if !engineLoadTabs(555, 1, []d2rSavedItem{
+		{Code: "hbl", Quality: 2, Container: 1, BodyLoc: 8},
+		{Code: "hp1", Quality: 2, Container: 2, X: 1},
+		{Code: "mp1", Quality: 2, Container: 2, X: 5},
+		{Code: "r01", Quality: 2, Container: 7},
+		{Code: "hp2", Quality: 2, Container: 9, Quantity: 1},
+	}, nil, s) {
+		t.Fatal("load")
+	}
+	var x, y uint16
+	var potion, next, rune, past uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+		if b[0] != 0x9d {
+			continue
+		}
+		id := binary.LittleEndian.Uint32(b[4:])
+		if b[1] == 14 {
+			switch readBitsLE(b[13:], 49, 4) {
+			case 1:
+				potion = id
+			case 5:
+				next = id
+			}
+		}
+		if b[1] == 4 && binary.LittleEndian.Uint32(b[9:]) == s.past.ids[0] {
+			past = binary.LittleEndian.Uint32(b[4:])
+		}
+		if b[1] == 4 && binary.LittleEndian.Uint32(b[9:]) == s.ids[1] {
+			rune = id
+		}
+	}
+	if x == 0 || potion == 0 || next == 0 || rune == 0 || past == 0 {
+		t.Fatal("missing stash or supplies")
+	}
+	send := func(pkt []byte) {
+		t.Helper()
+		raw := translateC2SUPDTo114d(pkt)
+		if !isStashBeltMove(raw) || !p.transferInventory(raw) {
+			t.Fatal("transfer")
+		}
+	}
+	check := func(page, col, row, other uint8) {
+		t.Helper()
+		hero, ok := findCharacter("owner", c.ID)
+		if !ok {
+			t.Fatal("missing character")
+		}
+		items, ok := s.restore(hero)
+		if !ok || len(items) != 5 {
+			t.Fatal("lost items")
+		}
+		want := map[string][3]byte{"hbl": {1, 0, 0}, "hp1": {page, col, row}, "mp1": {2, other, 0}, "r01": {7, 0, 0}, "hp2": {2, 3, 0}}
+		for _, it := range items {
+			pos, exists := want[it.Code]
+			if !exists || pos != [3]byte{it.Container, it.X, it.Y} {
+				t.Fatalf("%s at %d/%d/%d want %v", it.Code, it.Container, it.X, it.Y, pos)
+			}
+			delete(want, it.Code)
+		}
+	}
+	const cell = 3 | 4<<16
+	owner := s.ids[1]
+	deposit := func(tab, pos uint32) []byte {
+		b := append(goldRequest(0x5e, potion, tab, pos), 4, 1)
+		b = binary.LittleEndian.AppendUint32(b, next)
+		return append(b, 5, 1, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0)
+	}
+	engineClientPos(555, 1, x+1, y)
+	send(goldRequest(0x53, past, s.past.ids[0], 4, 0, 3))
+	send(deposit(s.past.ids[0], cell))
+	check(2, 1, 0, 5)
+	engineClientPos(555, 1, x+65, y)
+	send(deposit(owner, cell))
+	check(2, 1, 0, 5)
+	engineClientPos(555, 1, x+1, y)
+	send(deposit(owner, 0))
+	send(deposit(owner, 10))
+	send(deposit(0, cell))
+	stale := deposit(owner, cell)
+	stale[20] = 2
+	send(stale)
+	check(2, 1, 0, 5)
+	send(deposit(owner, cell))
+	send(deposit(owner, cell))
+	check(7, 3, 4, 1)
+	verify := func(action byte, expected uint32) {
+		t.Helper()
+		var seen int
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9d && b[1] == action && binary.LittleEndian.Uint32(b[4:]) == potion && binary.LittleEndian.Uint32(b[9:]) == expected {
+				seen++
+			}
+		}
+		if seen != 1 {
+			t.Fatalf("placement count %d", seen)
+		}
+	}
+	verify(4, owner)
+	send(goldRequest(0x53, rune, owner, 4, 0, 2))
+	send(goldRequest(0x53, potion, owner, 4, cell, 1))
+	send(goldRequest(0x53, potion, s.ids[0], 4, cell, 2))
+	send(goldRequest(0x53, potion, owner, 4, cell+1, 2))
+	check(7, 3, 4, 1)
+	send(goldRequest(0x53, potion, owner, 4, cell, 2))
+	send(goldRequest(0x53, potion, owner, 4, cell, 2))
+	check(2, 2, 0, 1)
+	verify(14, player)
+}

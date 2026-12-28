@@ -350,6 +350,13 @@ func saveStashesDB(subject string, c d2rCharacter, writes []stashWrite) error {
 	return tx.Commit(ctx)
 }
 
+// Both private and shared tabs use page 4. Let the engine validate
+// the registered owner while the gateway holds back placement packets.
+func isStashBeltMove(raw []byte) bool {
+	return (len(raw) == 21 && raw[0] == 0x53 && binary.LittleEndian.Uint32(raw[9:]) == 4) ||
+		(len(raw) == 33 && raw[0] == 0x5e && raw[13] == 4)
+}
+
 func isGroundDrop(raw []byte) bool {
 	return len(raw) > 0 && (raw[0] == 0x17 || raw[0] == 0x47 || (raw[0] == 0x5e && len(raw) == 33 && raw[13] == 255))
 }

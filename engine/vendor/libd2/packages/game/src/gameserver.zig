@@ -16042,16 +16042,7 @@ pub const GameInstance = struct {
             0x4e => self.arrangeGrid(c, ls, cmd),
             0x5d => self.fillBelt(c, ls, cmd),
             0x24, 0x5e => self.takeFromBelt(c, ls, player, cmd),
-            0x53 => {
-                if (cmd.len != 21) return;
-                const id = std.mem.readInt(u32, cmd[1..5], .little);
-                const src = c.gridSource(ls, id) orelse return;
-                if (src.page != std.mem.readInt(u32, cmd[9..13], .little)) return;
-                if (!personalGridOwner(c, src.page, std.mem.readInt(u32, cmd[5..9], .little))) return;
-                const item = src.grid.items[src.index];
-                if (item.x != std.mem.readInt(u16, cmd[13..15], .little) or item.y != std.mem.readInt(u16, cmd[15..17], .little)) return;
-                self.placeBelt(c, ls, id, 0, std.mem.readInt(u32, cmd[17..21], .little));
-            },
+            0x53 => self.quickBelt(c, ls, cmd),
             else => {},
         }
     }
@@ -16478,6 +16469,46 @@ pub const GameInstance = struct {
         return owner == 0xffffffff or (page == 4 and owner == c.player_guid);
     }
 
+    fn sharedBeltTab(c: *Client, ls: *LevelState, page: u32, owner: u32) ?usize {
+        if (page != 4 or owner == 0 or owner == 0xffffffff or !c.canAccessGrid(ls, 4)) return null;
+        return std.mem.indexOfScalar(u32, &c.shared_ids, owner);
+    }
+
+    fn quickBelt(self: *GameInstance, c: *Client, ls: *LevelState, cmd: []const u8) void {
+        if (cmd.len != 21) return;
+        const id = std.mem.readInt(u32, cmd[1..5], .little);
+        const owner = std.mem.readInt(u32, cmd[5..9], .little);
+        const page = std.mem.readInt(u32, cmd[9..13], .little);
+        const x = std.mem.readInt(u16, cmd[13..15], .little);
+        const y = std.mem.readInt(u16, cmd[15..17], .little);
+        const slot = std.mem.readInt(u32, cmd[17..21], .little);
+        if (page <= 4 and personalGridOwner(c, @intCast(page), owner)) {
+            const src = c.gridSource(ls, id) orelse return;
+            const item = src.grid.items[src.index];
+            if (src.page != page or item.x != x or item.y != y) return;
+            return self.placeBelt(c, ls, id, 0, slot);
+        }
+        // Previous-season tabs can supply the belt but never receive items.
+        const tab = sharedBeltTab(c, ls, page, owner) orelse return;
+        self.ensureItemTables() catch return;
+        if (slot >= self.beltCapacity(c)) return;
+        for (c.belt.items) |other| if (other.x == slot) return;
+        const grid = &c.shared[tab];
+        for (grid.items, 0..) |item, i| {
+            if (item.guid != id) continue;
+            if (item.x != x or item.y != y or !self.beltEligible(item)) return;
+            c.belt.ensureUnusedCapacity(self.gpa, 1) catch return;
+            c.pending.ensureUnusedCapacity(self.gpa, 2 * 255) catch return;
+            var moved = grid.orderedRemove(i);
+            self.emitForGuid(c, owner, false, 5, &moved, 0, x, y, 5);
+            moved.x = @intCast(slot);
+            moved.y = 0;
+            c.belt.appendAssumeCapacity(moved);
+            self.emitOwnedItemPage(c, 14, &moved, 2, moved.x, 0, 0);
+            return;
+        }
+    }
+
     fn takeFromBelt(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
         const quick = cmd[0] == 0x5e;
         if (cmd.len != @as(usize, if (quick) 33 else 24)) return;
@@ -16497,8 +16528,26 @@ pub const GameInstance = struct {
         const x = std.math.cast(u8, std.mem.readInt(u16, cmd[9..11], .little)) orelse return;
         const y = std.math.cast(u8, std.mem.readInt(u16, cmd[11..13], .little)) orelse return;
         const page = cmd[13];
-        if (!personalGridOwner(c, page, owner)) return;
         const item = c.belt.items[index];
+        if (!personalGridOwner(c, page, owner)) {
+            const tab = sharedBeltTab(c, ls, page, owner) orelse return;
+            if (tab >= 3) return;
+            self.ensureItemTables() catch return;
+            if (!self.shareable(&item)) return;
+            const cell = c.storageSlot(@intCast(6 + tab), item, x, y) orelse return;
+            if (cell[0] != x or cell[1] != y) return;
+            const grid = &c.shared[tab];
+            grid.ensureUnusedCapacity(self.gpa, 1) catch return;
+            // Retire the local item before inserting under another owner.
+            // The column shifts were checked against the original belt.
+            self.consumeOwned(c, true, index);
+            var moved = item;
+            moved.x = x;
+            moved.y = y;
+            grid.appendAssumeCapacity(moved);
+            self.emitForGuid(c, owner, false, 4, &moved, 0, x, y, 5);
+            return;
+        }
         if (page == 255) {
             if (x != 0 or y != 0 or !self.publishDrop(c, ls, player, item)) return;
             self.consumeOwned(c, true, index);
