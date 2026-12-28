@@ -877,7 +877,7 @@ pub fn main() !void {
                         u.set(.maxmana, @intCast(@max(1, maxmana)));
                         u.set(.mana, @intCast(@min(mana, maxmana)));
                         u.set(.maxstamina, @intCast(@max(1, maxstamina)));
-                        u.set(.stamina, @intCast(@max(1, @min(stamina, maxstamina))));
+                        u.set(.stamina, @intCast(@min(stamina, maxstamina)));
                         hg.gi.adjustPassives(u, cl.learned.?, 1);
                     }
                 }

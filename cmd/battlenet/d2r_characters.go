@@ -176,9 +176,15 @@ func classStartingItems(class uint64) []d2rSavedItem {
 		items = append(items, d2rSavedItem{Code: code, Container: container, BodyLoc: loc, X: x, Y: y, Quantity: 1, Quality: 2, ItemLevel: 1})
 	}
 	add(weapons[class], 1, 4, 0, 0)
-	if class == 0 {
-		items[0].Quantity = 60
-	} // Weapons.txt spawnstack
+	// CharStats StartSkill belongs to the weapon, not the hero's learned skills.
+	switch class {
+	case 0:
+		items[0].Quantity = 60 // Weapons.txt spawnstack
+	case 1:
+		items[0].StaffMods[0] = 1<<9 | 36 // Fire Bolt
+	case 2:
+		items[0].StaffMods[0] = 1<<9 | 70 // Raise Skeleton
+	}
 	if class != 1 && class != 2 {
 		add("buc", 1, 5, 0, 0)
 	}
@@ -220,16 +226,23 @@ func (c d2rCharacter) withDefaults() d2rCharacter {
 	} else if c.HP == 0 || c.HP > c.MaxHP {
 		c.HP = c.MaxHP
 	}
+	// A saved maximum distinguishes an empty pool from an uninitialized one.
 	if c.MaxMana == 0 {
 		c.MaxMana = uint32(row[5])
+		if c.Mana == 0 {
+			c.Mana = c.MaxMana
+		}
 	}
-	if c.Mana == 0 || c.Mana > c.MaxMana {
+	if c.Mana > c.MaxMana {
 		c.Mana = c.MaxMana
 	}
 	if c.MaxStamina == 0 {
 		c.MaxStamina = uint32(row[6])
+		if c.Stamina == 0 {
+			c.Stamina = c.MaxStamina
+		}
 	}
-	if c.Stamina == 0 || c.Stamina > c.MaxStamina {
+	if c.Stamina > c.MaxStamina {
 		c.Stamina = c.MaxStamina
 	}
 	if c.Waypoints[0] == 0 && c.Waypoints[1] == 0 {

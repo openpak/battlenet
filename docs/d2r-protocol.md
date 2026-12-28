@@ -1208,6 +1208,23 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Character resources and starter skills in v0.18.195
+
+A positive saved maximum means the corresponding mana or stamina pool
+was initialized. Preserve zero through roster load, difficulty selection
+and AddClient. Without a saved maximum, use the class default and fill
+an unspecified current value. Clamp excess to the maximum. Health and
+death handling are unchanged. TestResourceRejoin checks a level-one
+Sorceress before the first regeneration tick, including a file reload.
+
+The opt-in starter kit stores CharStats StartSkill on the equipped
+weapon. Fire Bolt (36) on the Sorceress short staff and Raise Skeleton
+(70) on the Necromancer wand use rank one in the existing StaffMods
+format. TestStartingWeaponSkills checks selection and removal, then
+queries the backpack item. The default portal tome and existing saves
+are unchanged. Keep class kits isolated pending a fresh Switch client
+join with the corrected belt actions and starter items together.
+
 ### Repeated cursor cancellations in v0.18.194
 
 TestControllerCursorTravel interrupts a backpack key pickup on the

@@ -540,3 +540,87 @@ func TestBeltWire(t *testing.T) {
 		}
 	}
 }
+
+func TestStartingWeaponSkills(t *testing.T) {
+	for _, tc := range []struct {
+		class  uint64
+		weapon string
+		skill  uint16
+	}{{1, "sst", 36}, {2, "wnd", 70}} {
+		t.Run(tc.weapon, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Starter", Class: tc.class, Field4: 2, StarterReceived: true, Items: classStartingItems(tc.class)}
+			startProgressGame(t, hero.withDefaults())
+			if !engineLoadState(555, 1, hero.Items, nil) {
+				t.Fatal("load kit")
+			}
+			var source uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 6 && readBitsLE(b[13:], 45, 4) == 4 {
+					source = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if source == 0 {
+				t.Fatal("missing weapon")
+			}
+			checkSelection := func(want bool) {
+				t.Helper()
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x3c, uint32(tc.skill), 0xffffffff)))
+				selected := false
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x23 && binary.LittleEndian.Uint16(b[7:]) == tc.skill {
+						selected = true
+					}
+				}
+				if selected != want {
+					t.Fatalf("skill %d selectable %t, want %t", tc.skill, selected, want)
+				}
+			}
+			checkSelection(true)
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, source, 0, 0, 4, 0)))
+			collectGamePackets(t)
+			checkSelection(false)
+			items, _, ok := engineQueryState(555, 1)
+			if !ok {
+				t.Fatal("query")
+			}
+			for _, it := range items {
+				if it.Code == tc.weapon && it.Container == 0 && it.StaffMods == [3]uint16{1<<9 | tc.skill} {
+					return
+				}
+			}
+			t.Fatal("missing weapon skill on saved backpack item")
+		})
+	}
+}
+
+func TestResourceRejoin(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	resetCharacters()
+	defer resetCharacters()
+	hero, _ := addCharacter("spent", d2rCharacter{Name: "Spent", Class: 1})
+	if hero.Mana != 35 || hero.Stamina != 74 {
+		t.Fatal("missing class defaults")
+	}
+	snap := &charSnapshot{Level: 1, HP: 40, MaxHP: 40, MaxMana: 35, MaxStamina: 74}
+	if !saveCharacterSnapshot("spent", hero.ID, snap, 0, nil, nil, 0) {
+		t.Fatal("save")
+	}
+	resetCharacters()
+	loadCharacters()
+	saved, ok := findCharacter("spent", hero.ID)
+	if !ok {
+		t.Fatal("missing character")
+	}
+	saved = saved.forDifficulty(0)
+	if saved.Mana != 0 || saved.Stamina != 0 {
+		t.Errorf("roster refilled mana %d stamina %d", saved.Mana, saved.Stamina)
+	}
+	startProgressGame(t, saved)
+	got, ok := engineSnapshot(555, 1, engOpQuerySnap)
+	if !ok {
+		t.Fatal("snapshot")
+	}
+	if got.Mana != 0 || got.Stamina != 0 || got.MaxMana != 35 || got.MaxStamina != 74 {
+		t.Fatalf("joined with mana %d/%d stamina %d/%d", got.Mana, got.MaxMana, got.Stamina, got.MaxStamina)
+	}
+}
