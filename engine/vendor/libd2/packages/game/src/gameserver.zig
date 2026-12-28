@@ -488,14 +488,8 @@ pub const Client = struct {
                 self.finish(4, 128);
             },
             154 => self.finish(3, 1),
-            254 => {
-                self.finish(17, 1);
-                self.finish(20, 2);
-            },
+            254 => self.finish(17, 1),
             255 => self.finish(19, 3),
-            264 => if (self.stages[20] & 1 != 0) {
-                self.advance(20, 2);
-            },
             513 => {
                 if (self.stages[37] & 1 != 0) self.advance(37, 2);
                 self.finish(37, 4);
@@ -731,6 +725,8 @@ pub const GameInstance = struct {
     shrine_tables: ?sim.shrines.Table = null,
     tc_set: ?items.TCSet = null,
     torch_dropped: bool = false,
+    jade_carrier: ?u32 = null,
+    jade_dropped: bool = false,
     summit_cleared: bool = false,
     object_seed: sim.Seed = .{},
     drop_seed: items.rng.Seed = .{},
@@ -2689,6 +2685,7 @@ pub const GameInstance = struct {
             if (!c.visibleInTown(u) or !inRange(px, py, u.x, u.y)) continue;
             const known = c.known.contains(guid);
             if (!known) {
+                if (self.jade_carrier == null and !self.jade_dropped and jadeCandidate(ls, u)) self.jade_carrier = guid;
                 self.emitCreate(pw, guid, u);
                 c.known.put(self.gpa, guid, .{ clampU16(u.x), clampU16(u.y) }) catch {};
             }
@@ -3584,6 +3581,12 @@ pub const GameInstance = struct {
         } else return;
         const gi = ls.ground_items.items[idx];
         if (std.mem.eql(u8, gi.code[0..3], "box") and c.hasCube()) return;
+        const jade = std.mem.eql(u8, gi.code[0..3], "j34");
+        const bird = std.mem.eql(u8, gi.code[0..3], "g34");
+        if (jade or bird) {
+            if (!player.isAlive() or c.quests.isDone(20) or c.stages[20] & 4 != 0 or gi.drop.item_level != self.questItemLevel()) return;
+            if (self.hasBirdItem(c)) return;
+        }
 
         // Beyond the controller reach, ordinary pickup queues a walk.
         const dx = player.x - gi.x;
@@ -3652,6 +3655,7 @@ pub const GameInstance = struct {
                 .drop = gi.drop, // carry the rolled identity so the item is equippable with its stats
                 .item_seed = gi.drop.item_seed,
             }) catch return;
+            if (jade or bird) c.advance(20, bird_items | @as(u8, if (jade) 1 else 3));
             if (gi.drop.isCharm()) self.refreshEquipmentSkills(c, player);
 
             var body: [239]u8 = @splat(0);
@@ -10346,6 +10350,8 @@ pub const GameInstance = struct {
                         if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.fire) != null) self.fireEnchanted(ls, u);
                         if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.cold) != null) self.enchantedRing(ls, u, true);
                     }
+                    if (self.jade_carrier == guid) self.jade_carrier = null;
+                    if (!self.jade_dropped and self.jade_carrier == null and jadeCandidate(ls, u)) self.dropJade(ls, u);
                     if (!u.raised_by_monster and !(seal_clear and ls.sleeping.contains(guid))) self.rollMonsterDrops(ls, u.*, credit);
                     if (ls.level_id == 136 and !self.torch_dropped and (u.class_id == 704 or u.class_id == 705 or u.class_id == 709)) {
                         var bosses = ls.units.valueIterator();
@@ -12765,7 +12771,7 @@ pub const GameInstance = struct {
         if (from_belt and si.x >= self.beltCapacity(c)) return;
         if (c.cursor == guid) return;
         const code = std.mem.sliceTo(&si.code, 0);
-        for ([_]u6{ 9, 37 }) |slot| {
+        for ([_]u6{ 9, 20, 37 }) |slot| {
             if (!std.mem.eql(u8, code, rewardCode(slot))) continue;
             if (!from_belt) self.useQuestReward(c, ls, i, slot);
             return;
@@ -13798,6 +13804,82 @@ pub const GameInstance = struct {
         c.claimReward(slot);
     }
 
+    // Stages 1 and 3 were saved without inventory objects before v0.18.144.
+    const bird_items = 32;
+
+    fn questItemLevel(self: *const GameInstance) i32 {
+        return 1 + @as(i32, @backingInt(self.difficulty));
+    }
+
+    fn jadeCandidate(ls: *const LevelState, u: *const sim.Unit) bool {
+        return ls.level_id >= 76 and ls.level_id <= 102 and u.unit_type == .monster and
+            !u.isPet() and !u.raised_by_monster and u.conversion == null and
+            (u.pack_rank.isChampion() or u.pack_rank == .unique or u.super_unique_id != null);
+    }
+
+    fn dropJade(self: *GameInstance, ls: *LevelState, u: *const sim.Unit) void {
+        for (self.clients.items) |peer| {
+            if (!peer.quests.isDone(20) and peer.stages[20] & 4 == 0 and !self.hasBirdItem(peer)) break;
+        } else return;
+        self.ensureItemTables() catch return;
+        const at = ls.freeNear(u.x, u.y, PLAYER_MASK, 8) orelse return;
+        const before = ls.ground_items.items.len;
+        self.spawnItemDrop(ls, at.x, at.y, .{ .kind = .item, .quality = .normal, .item_code = .{ 'j', '3', '4', 0 }, .item_level = self.questItemLevel() });
+        self.jade_dropped = ls.ground_items.items.len > before;
+    }
+
+    fn hasBirdItem(self: *const GameInstance, c: *const Client) bool {
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+            for (grid) |item| {
+                if (item.drop.item_level != self.questItemLevel()) continue;
+                if (std.mem.eql(u8, item.code[0..3], "j34") or std.mem.eql(u8, item.code[0..3], "g34")) return true;
+            }
+        }
+        return false;
+    }
+
+    fn goldenBird(self: *GameInstance, c: *Client, npc: u32) void {
+        if (npc != 264 and npc != 254) return;
+        if (c.quests.isDone(20)) {
+            if (npc == 254) self.issueConsumable(c, 20);
+            return;
+        }
+        const stage = c.stages[20];
+        if (stage & 4 != 0) {
+            if (npc == 254) c.finish(20, 4);
+            return;
+        }
+        const meshif = npc == 264;
+        const expected: u8 = if (meshif) 1 else 3;
+        if (stage & expected != expected) return;
+        const code = if (meshif) "j34" else "g34";
+        const ilvl = self.questItemLevel();
+        if (stage & bird_items == 0 and !self.hasBirdItem(c)) {
+            if (stage & 3 != expected) return;
+            if (!self.grantQuestItem(c, code, ilvl)) return;
+            c.advance(20, bird_items);
+        }
+        for (c.inventory.items, 0..) |*item, i| {
+            if (item.drop.item_level != ilvl or !std.mem.eql(u8, item.code[0..3], code)) continue;
+            if (c.cursor == item.guid) return;
+            if (meshif) {
+                // Both quest objects occupy 1x2. Exchange in place even in a full pack.
+                const id = "g34".* ++ [_]u8{0};
+                self.retireOwnedItem(c, item.guid);
+                item.* = .{ .guid = self.allocGuid(), .x = item.x, .y = item.y, .w = 1, .h = 2, .code = id, .drop = .{ .kind = .item, .quality = .normal, .item_code = id, .item_level = ilvl } };
+                self.emitOwnedItemPage(c, 4, item, 0, item.x, item.y, 1);
+                c.advance(20, bird_items | 2);
+            } else {
+                self.consumeOwned(c, false, i);
+                c.advance(20, bird_items | 4);
+                for (self.clients.items) |peer| {
+                    if (peer != c and samePartyArea(c, peer) and !self.hasBirdItem(peer)) peer.advance(20, bird_items | 7);
+                }
+            }
+            return;
+        }
+    }
+
     // Earlier saves already received the bonus on completion. Only a
     // newly earned reward may be collected again after losing its item.
     const reward_issued = 8;
@@ -13806,6 +13888,7 @@ pub const GameInstance = struct {
     fn rewardCode(slot: u6) *const [3]u8 {
         return switch (slot) {
             9 => "ass",
+            20 => "xyz",
             37 => "tr2",
             else => unreachable,
         };
@@ -13814,7 +13897,7 @@ pub const GameInstance = struct {
     fn issueConsumable(self: *GameInstance, c: *Client, slot: u6) void {
         if (c.stages[slot] & (reward_issued | reward_used) != reward_issued) return;
         const code = rewardCode(slot);
-        const ilvl: i32 = 1 + @as(i32, @backingInt(self.difficulty));
+        const ilvl = self.questItemLevel();
         for ([_][]const StoredItem{ c.inventory.items, c.stash.items, c.cube.items }) |grid| {
             for (grid) |it| {
                 if (std.mem.eql(u8, it.code[0..3], code) and it.drop.item_level == ilvl) return;
@@ -13826,11 +13909,16 @@ pub const GameInstance = struct {
     fn useQuestReward(self: *GameInstance, c: *Client, ls: *LevelState, index: usize, slot: u6) void {
         if (!c.quests.isDone(slot) or c.stages[slot] & (reward_issued | reward_used) != reward_issued) return;
         const item = c.inventory.items[index];
-        if (item.drop.item_level != 1 + @as(i32, @backingInt(self.difficulty))) return;
+        if (item.drop.item_level != self.questItemLevel()) return;
         const player = ls.units.getPtr(c.player_guid) orelse return;
         if (!player.isAlive()) return;
         switch (slot) {
             9 => c.skill_pts = std.math.add(u16, c.skill_pts, 1) catch return,
+            20 => {
+                const hp = std.math.add(i32, player.get(.maxhp), 20) catch return;
+                player.set(.maxhp, hp);
+                player.setLife(player.life() + 20);
+            },
             37 => for ([_]sim.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| {
                 player.stats.add(stat, 10);
             },
@@ -13843,6 +13931,7 @@ pub const GameInstance = struct {
     }
 
     fn townReward(self: *GameInstance, c: *Client, ls: *LevelState, npc: u32, p: *sim.Unit) void {
+        if (ls.level_id == 75) self.goldenBird(c, npc);
         if (npc == 176 and ls.level_id == 40 and c.quests.isDone(9)) self.issueConsumable(c, 9);
         if (npc == 513 and ls.level_id == 109 and c.quests.isDone(37)) self.issueConsumable(c, 37);
         if (ls.level_id == 103 and (npc == 246 or npc == 265) and c.stages[27] & 4 == 0 and (c.stages[27] & 2 != 0 or c.quests.isDone(22))) {
@@ -13898,7 +13987,8 @@ pub const GameInstance = struct {
             ls.ground_items.ensureUnusedCapacity(self.gpa, count) catch return false;
         }
         switch (slot) {
-            9, 37 => {
+            9, 20, 37 => {
+                if (slot == 20 and c.stages[20] & 4 == 0) return false;
                 if (c.quests.isDone(slot)) return false;
                 c.advance(@intCast(slot), reward_issued);
                 self.issueConsumable(c, @intCast(slot));
@@ -23955,4 +24045,105 @@ test "quest consumables wait for backpack space and ignore old completions" {
     try std.testing.expect(!GameInstance.questKill(49, &mob));
     mob.super_unique_id = 10;
     try std.testing.expect(GameInstance.questKill(49, &mob));
+}
+
+test "Golden Bird hand-in requires a carried item and shares only the potion step in town" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 2, .normal);
+    defer gi.deinit();
+    gi.setLevel(75);
+    const c = try gi.addClient(-1, "", "");
+    const ally = try gi.addClient(-2, "", "");
+    const away = try gi.addClient(-3, "", "");
+    const other = try gi.addClient(-4, "", "");
+    c.party = 7;
+    ally.party = 7;
+    away.party = 7;
+    gi.warpClient(away, 76);
+    try std.testing.expectEqual(76, away.level_id);
+    const ls = gi.levels.get(75).?;
+    const player = ls.units.getPtr(c.player_guid).?;
+    const base = c.inventory.items.len;
+    const code = "j34".* ++ [_]u8{0};
+    const drop = items.Drop{ .kind = .item, .quality = .normal, .item_code = code, .item_level = 1 };
+    try gi.ensureItemTables();
+    gi.spawnItemDrop(ls, player.x, player.y, drop);
+    const id = ls.ground_items.items[ls.ground_items.items.len - 1].guid;
+    const cmd = cs.PickUpItem{ .guid = id, .unit_type = 4 };
+    other.quests.setDone(20, true);
+    gi.pickUpItem(other, ls, cmd);
+    try std.testing.expectEqual(id, ls.ground_items.items[ls.ground_items.items.len - 1].guid);
+    try c.inventory.append(gpa, .{ .guid = 99999, .code = .{ 'b', 'o', 'x', 0 }, .x = 0, .y = 0, .w = 10, .h = 4 });
+    gi.pickUpItem(c, ls, cmd);
+    try std.testing.expectEqual(0, c.stages[20]);
+    _ = c.inventory.pop();
+    gi.pickUpItem(c, ls, cmd);
+    try std.testing.expectEqual(33, c.stages[20]);
+    const jade = c.inventory.pop().?;
+    try c.stash.append(gpa, jade);
+    gi.goldenBird(c, 264);
+    try std.testing.expectEqual(33, c.stages[20]);
+    try c.inventory.append(gpa, c.stash.pop().?);
+    c.inventory.items[base].drop.item_level = 2;
+    gi.goldenBird(c, 264);
+    try std.testing.expectEqual(33, c.stages[20]);
+    c.inventory.items[base].drop.item_level = 1;
+    c.cursor = jade.guid;
+    gi.goldenBird(c, 264);
+    try std.testing.expectEqual(33, c.stages[20]);
+    c.cursor = null;
+    gi.goldenBird(c, 264);
+    try std.testing.expectEqual(35, c.stages[20]);
+    try std.testing.expectEqualStrings("g34", c.inventory.items[base].code[0..3]);
+    // A previous exchange is durable even if the bird was left on the
+    // ground. A new game's figurine can replace the lost bird.
+    _ = c.inventory.pop();
+    gi.spawnItemDrop(ls, player.x, player.y, drop);
+    const replacement = ls.ground_items.items[ls.ground_items.items.len - 1].guid;
+    gi.pickUpItem(c, ls, .{ .guid = replacement, .unit_type = 4 });
+    try std.testing.expectEqual(base + 1, c.inventory.items.len);
+    gi.goldenBird(c, 264);
+    try std.testing.expectEqualStrings("g34", c.inventory.items[base].code[0..3]);
+    gi.goldenBird(c, 254);
+    try std.testing.expectEqual(base, c.inventory.items.len);
+    try std.testing.expectEqual(39, c.stages[20]);
+    try std.testing.expectEqual(39, ally.stages[20]);
+    try std.testing.expectEqual(0, away.stages[20]);
+    try std.testing.expectEqual(0, other.stages[20]);
+    try std.testing.expectEqual(0, c.pending_quests);
+    gi.goldenBird(c, 254);
+    gi.goldenBird(ally, 254);
+    try std.testing.expectEqual(@as(u64, 1) << 20, c.pending_quests);
+    try std.testing.expectEqual(c.pending_quests, ally.pending_quests);
+    gi.goldenBird(other, 254);
+    try std.testing.expectEqual(0, other.inventory.items.len);
+}
+
+test "Golden Bird has one carrier and one drop even when multiple elites die" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 2, .normal);
+    defer gi.deinit();
+    gi.setLevel(83);
+    const c = try gi.addClient(-1, "", "");
+    const ls = gi.levels.get(83).?;
+    const ids = [_]u32{
+        gi.spawnHostileMonster(ls, 83, 345, c.x + 5, c.y),
+        gi.spawnHostileMonster(ls, 83, 345, c.x + 6, c.y),
+        gi.spawnHostileMonster(ls, 83, 345, c.x + 7, c.y),
+    };
+    gi.jade_carrier = ids[1];
+    for (ids, 0..) |id, i| {
+        const mob = ls.units.getPtr(id) orelse return error.MissingElite;
+        mob.pack_rank = if (i == 1) .champion else .unique;
+        mob.last_attacker = c.player_guid;
+        mob.setLife(0);
+        gi.sweepDeaths(ls);
+        var count: usize = 0;
+        for (ls.ground_items.items) |it| {
+            if (std.mem.eql(u8, it.code[0..3], "j34")) count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(i != 0)), count);
+    }
 }

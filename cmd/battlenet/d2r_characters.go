@@ -597,8 +597,15 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 				c.Energy = snap.Energy
 			}
 			if snap.MaxHP > 0 {
-				c.MaxHP = snap.MaxHP
-				c.HP = snap.HP
+				// Keep the Potion of Life bonus paired with its removal. A
+				// progress-only save can still record level and vitality gains.
+				c.MaxHP, c.HP = snap.MaxHP, snap.HP
+				if items == nil && difficulty <= 2 && snap.Stages[20]&16 != 0 && c.QuestStages[difficulty][20]&16 == 0 {
+					c.MaxHP = max(21, c.MaxHP) - 20
+					if c.HP > 0 {
+						c.HP = min(c.MaxHP, max(21, c.HP)-20)
+					}
+				}
 				if c.Flags&4 != 0 && snap.HP == 0 && snap.Level > 0 {
 					c.Flags |= 8
 				}

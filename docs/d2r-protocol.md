@@ -1789,6 +1789,28 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Golden Bird in v0.18.144
+
+Act III areas 76–102 select the first Champion, Unique or Super Unique
+assigned to a viewer. A qualifying death before the first assignment
+can also supply the drop. This approximates spawn order because the
+server populates whole levels. One Jade Figurine (`j34`) can drop per
+game. Completed characters cannot pick it up. Pickup requires backpack
+space and the original difficulty. Meshif (264) exchanges it for the
+Golden Bird (`g34`) in the same 1×2 space. Alkor (254) takes the bird
+and credits party members in Kurast Docks who have no bird or figurine
+of their own. The exact retail party boundary remains unverified.
+
+Slot 20 tracks pickup (1), exchange (2), hand-in (4), eligibility for
+the Potion of Life (8), use (16) and physical item tracking (32).
+Legacy unfinished saves with stages 1 or 3 can recover their missing
+object at the matching NPC. Completed legacy saves retain their old
+bonus. Speaking to Alkor again issues or replaces the unused potion
+(`xyz`). Inventory use adds 20 current and maximum life once per
+difficulty. A progress-only write excludes the bonus until a full
+inventory checkpoint records consumption. The difficulty marker uses
+the same item level convention as Radament and Malah.
+
 ### Radament and Malah consumables in v0.18.143
 
 Only SuperUniques row 10 in area 49 grants Radament credit. Eligible

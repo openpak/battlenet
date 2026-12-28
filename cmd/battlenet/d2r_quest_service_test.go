@@ -380,14 +380,17 @@ func TestQuestConsumables(t *testing.T) {
 		code      string
 		slot, act byte
 		npc       uint16
-	}{{"ass", 9, 1, 176}, {"tr2", 37, 4, 513}} {
+	}{{"ass", 9, 1, 176}, {"xyz", 20, 2, 254}, {"tr2", 37, 4, 513}} {
 		t.Run(tc.code, func(t *testing.T) {
 			t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
 			resetCharacters()
 			defer resetCharacters()
-			hero := d2rCharacter{Name: "Reward", Level: 40, StarterReceived: true, SkillPts: 3, Field4: 2}
+			hero := d2rCharacter{Name: "Reward", Level: 40, HP: 80, MaxHP: 100, StarterReceived: true, SkillPts: 3, Field4: 2}
 			hero.HigherQuests[0][tc.slot*2] = 1
 			hero.QuestStages[1][tc.slot] = 8
+			if tc.slot == 20 {
+				hero.QuestStages[1][20] |= 39
+			}
 			if tc.slot == 37 {
 				hero.QuestStages[1][37] |= 7 | 128
 			}
@@ -438,6 +441,18 @@ func TestQuestConsumables(t *testing.T) {
 			if !ok || len(items) != 0 || snap.SkillPts != want || snap.Stages[tc.slot]&24 != 24 {
 				t.Fatalf("immediate snapshot %+v %+v", snap, items)
 			}
+			if tc.slot == 20 {
+				if snap.MaxHP != 120 || snap.HP != 100 {
+					t.Fatal("potion must grant life once", snap)
+				}
+				if !saveCharacterSnapshot("owner", hero.ID, snap, 0, nil, nil, 1) {
+					t.Fatal("progress save")
+				}
+				partial := reload()
+				if partial.MaxHP != 100 || partial.HP != 80 || len(partial.Items) != 1 || partial.QuestStages[1][20]&16 != 0 {
+					t.Fatal("partial save duplicated potion credit")
+				}
+			}
 			_, _, events := engineTickAll(555)
 			notified := false
 			for _, e := range events {
@@ -454,6 +469,9 @@ func TestQuestConsumables(t *testing.T) {
 			view = reload()
 			if len(view.Items) != 0 || view.SkillPts != want || (view.anyaRewards == 1) != (tc.slot == 37) || view.QuestStages[0][tc.slot] != 0 {
 				t.Fatal("incorrect saved bonus")
+			}
+			if tc.slot == 20 && (view.MaxHP != 120 || view.HP != 100) {
+				t.Fatal("missing saved life bonus")
 			}
 			if _, ok = engineRemoveClient(555, 1); !ok {
 				t.Fatal("leave")
@@ -580,5 +598,101 @@ func TestBookPartialSave(t *testing.T) {
 	saved, _ = findCharacter("owner", c.ID)
 	if saved.SkillPts != 2 || saved.Skills[36] != 1 || saved.QuestStages[1][9] != 24 {
 		t.Fatal("lost book credit")
+	}
+}
+
+func TestGoldenBirdDrop(t *testing.T) {
+	hero := d2rCharacter{Name: "Figurine", Level: 80, Class: 4, Strength: 60000, Dexterity: 60000, HP: 60000, MaxHP: 60000, StarterReceived: true}
+	startProgressMode(t, hero, 0x01403123, 0, 2)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Container: 1, BodyLoc: 4, Quality: 2}}, nil) {
+		t.Fatal("gear")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 83)
+	pkts, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 {
+		t.Fatal("Travincal")
+	}
+	var guid uint32
+	var x, y uint16
+	for i := -1; i < len(rooms[0].Rooms) && guid == 0; i++ {
+		if i >= 0 {
+			r := rooms[0].Rooms[i]
+			engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+			pkts, _, _ = engineTickAll(555)
+		}
+		for _, b := range splitGamePackets(t, pkts) {
+			if b[0] == 0xac && len(b) > 14 && readBitsLE(b[13:], 6, 2) != 0 {
+				guid = binary.LittleEndian.Uint32(b[1:])
+				x = binary.LittleEndian.Uint16(b[7:])
+				y = binary.LittleEndian.Uint16(b[9:])
+				break
+			}
+		}
+	}
+	if guid == 0 {
+		t.Fatal("no elite")
+	}
+	standNear(t, 555, 1, 83, x+1, y, 4)
+	for range 120 {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, guid)))
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x9c || b[1] != 0 || readBitsLE(b[8:], 77, 24) != 0x34336a {
+				continue
+			}
+			snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || snap.Stages[20] != 0 {
+				t.Fatal("credit before pickup")
+			}
+			id := binary.LittleEndian.Uint32(b[4:])
+			engineClientCmd(555, 1, goldRequest(0x16, 4, id, 0))
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.Stages[20] != 33 {
+				t.Fatal("pickup", snap, items)
+			}
+			for _, item := range items {
+				if item.Code == "j34" && item.ItemLevel == 1 {
+					return
+				}
+			}
+			t.Fatal("missing figurine", items)
+		}
+	}
+	t.Fatal("no Jade Figurine", guid, x, y)
+}
+
+func TestGoldenBirdExchange(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "carried"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Bird", Level: 40, StarterReceived: true, HP: 80, MaxHP: 100}
+			hero.QuestStages[0][20] = 1
+			if !legacy {
+				hero.QuestStages[0][20] |= 32
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, 2)
+			if !legacy && !engineLoadState(555, 1, []d2rSavedItem{{Code: "j34", Quality: 2, ItemLevel: 1, X: 7, Y: 2}}, nil) {
+				t.Fatal("load jade")
+			}
+			talkToRewardNPC(t, join, 264)
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok || snap.Stages[20] != 35 || len(items) != 1 || items[0].Code != "g34" || (!legacy && (items[0].X != 7 || items[0].Y != 2)) {
+				t.Fatal("exchange", snap, items)
+			}
+			hero.QuestStages[0] = snap.Stages
+			join, ok = engineAddClient(555, 1, hero)
+			if !ok || !engineLoadState(555, 1, items, nil) {
+				t.Fatal("rejoin")
+			}
+			talkToRewardNPC(t, join, 254)
+			engineTickAll(555)
+			snap, items, _, ok = d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.Stages[20] != 47 || snap.Completed[2]&16 == 0 || snap.MaxHP != 100 || len(items) != 1 || items[0].Code != "xyz" {
+				t.Fatal("potion", snap, items)
+			}
+		})
 	}
 }

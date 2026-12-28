@@ -293,14 +293,6 @@ fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
     };
     hc.client.skill_pts +|= points;
     if (slot == 17) hc.stat_pts +|= 5;
-    if (slot == 20) {
-        if (hg.gi.levels.get(hc.client.level_id)) |zone| {
-            if (zone.units.getPtr(hc.client.player_guid)) |p| {
-                p.set(.maxhp, p.get(.maxhp) + 20);
-                if (p.isAlive()) p.setLife(p.life() + 20);
-            }
-        }
-    }
     emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.client.skill_pts);
 }
 
@@ -405,7 +397,6 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             client.advance(27, 2);
             _ = hg.gi.questIngredient(client, 27, "mss");
         }
-        if (level_id >= 76 and level_id <= 102 and unique) client.advance(20, 1);
         if (level_id == 78 and class_id == 143 and client.stages[19] & 1 != 0 and unique) client.advance(19, 2);
         if (level_id == 83 and class_id >= 345 and class_id <= 347 and unique) {
             // The Council may already be dead when the player frees bag space.
