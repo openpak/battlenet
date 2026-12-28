@@ -8407,6 +8407,17 @@ pub const GameInstance = struct {
         return if (u.influence) |fx| fx.skill == 86 else false;
     }
 
+    // Attract supplies credit only for an otherwise uncontrolled kill.
+    // Keep the actual hireling ID for direct experience and equipment rolls.
+    fn killSource(ls: *LevelState, victim: *const sim.Unit) u32 {
+        const id = victim.last_attacker;
+        if (!attracted(victim)) return id;
+        if (ls.units.getPtr(id)) |source| {
+            if (sim.select.isLivePlayer(source) or (source.isPet() and liveCaster(ls, source.owner_id))) return id;
+        }
+        return victim.influence.?.caster;
+    }
+
     fn influence(self: *GameInstance, ls: *LevelState, target: *sim.Unit, caster: u32, skill: u16, rank: i32) void {
         const sk = &self.skills.?;
         const scale: i32 = switch (self.difficulty) {
@@ -14389,7 +14400,7 @@ pub const GameInstance = struct {
                     self.planReanimation(u);
                     // The death sweep visits the new corpse once before the next frame.
                     if (u.rise_frames != 0 and self.nearLivingPlayer(ls, u)) u.rise_frames += 1;
-                    const credit = if (attracted(u) and !liveCaster(ls, u.last_attacker)) u.influence.?.caster else u.last_attacker;
+                    const credit = killSource(ls, u);
                     if (ls.level_id == 108) {
                         for (ls.seal_bosses, 0..) |leader, i| {
                             if (guid == leader) ls.seal_kills |= @as(u3, 1) << @intCast(i);
@@ -27751,7 +27762,7 @@ test "weapon reach gains one only during an approaching step" {
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
 }
 
-test "indirect kill credit keeps a Desert Guard distinct from an ordinary summon" {
+test "indirect pet kill credit distinguishes a Desert Guard from a summon even under Attract" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     try online.init(gpa);
@@ -27775,6 +27786,8 @@ test "indirect kill credit keeps a Desert Guard distinct from an ordinary summon
     try ls.units.put(gpa, 2, guard);
     var enemy = testMonster(3, 11, 10, 1);
     enemy.class_id = 19;
+    try ls.units.put(gpa, 8, testPlayer(8, 10, 9, 500));
+    enemy.influence = .{ .skill = 86, .caster = 8 };
     enemy.last_attacker = 1;
     try ls.units.put(gpa, 3, enemy);
     gi.next_guid = 10;
@@ -27788,6 +27801,7 @@ test "indirect kill credit keeps a Desert Guard distinct from an ordinary summon
     }.capture;
     gi.tick_count = 0;
     gi.tickAuras();
+    try std.testing.expectEqual(2, ls.units.getPtr(3).?.last_attacker);
     gi.sweepDeaths(&ls);
     try std.testing.expectEqual(2, attacker);
     gi.hireKillCredit(&c, &ls, 50, attacker, 45, 1024);
@@ -27812,6 +27826,19 @@ test "indirect kill credit keeps a Desert Guard distinct from an ordinary summon
         try std.testing.expect(ls.missiles.items.len > first);
         try std.testing.expect(gi.castMonsterSkill(&ls, caster, &enemy, 56, 5, book));
         for (ls.missiles.items[first..]) |shot| try std.testing.expectEqual(if (caster == &guard) @as(u32, 2) else 1, shot.credit());
+    }
+
+    // Direct player damage wins too. A hostile monster has no player
+    // owner, so the caster still gets credit when it strikes the victim.
+    try ls.units.put(gpa, 5, testMonster(5, 12, 10, 500));
+    for ([_]u32{ 1, 5 }, [_]u32{ 1, 8 }, 6..) |source, want, id| {
+        enemy.unit_id = @intCast(id);
+        enemy.last_attacker = source;
+        enemy.setLife(0);
+        try ls.units.put(gpa, enemy.unit_id, enemy);
+        attacker = 0;
+        gi.sweepDeaths(&ls);
+        try std.testing.expectEqual(want, attacker);
     }
 }
 

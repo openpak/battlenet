@@ -461,3 +461,57 @@ func TestHirelingAuraCredit(t *testing.T) {
 		t.Fatalf("Holy Freeze victims=%v before %+v after %+v, hero %+v", dead, merc, saved, after)
 	}
 }
+func TestAttractHirelingCredit(t *testing.T) {
+	hero := d2rCharacter{Name: "Guard", Level: 70, HP: 9999, MaxHP: 9999, StarterReceived: true, Flags: 0x20}
+	startProgressGame(t, hero)
+	guard := &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 11, Level: 60, XP: 26352000, Alive: true}
+	if !engineLoadState(555, 1, nil, guard) {
+		t.Fatal("load Holy Freeze guard")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 3)
+	var target uint32
+	for _, b := range collectGamePackets(t) {
+		if (encounterTarget{43, 5287, 5772}).matches(b) {
+			target = binary.LittleEndian.Uint32(b[1:])
+		}
+	}
+	if target == 0 {
+		t.Fatal("no target")
+	}
+	engineClientPos(555, 1, 5303, 5688)
+	for tick := 3; tick <= 46; tick++ {
+		engineTickAll(555)
+	}
+	if _, ok := engineAddClient(555, 2, d2rCharacter{Name: "Caster", Class: 2, Level: 40, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{86: 1}}); !ok {
+		t.Fatal("join")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 2, 3)
+	engineTickAll(555)
+	standNear(t, 555, 2, 3, 5287, 5772, 2)
+	engineClientCmd(555, 2, []byte{0x3c, 86, 0, 0, 0, 255, 255, 255, 255})
+	engineClientCmd(555, 2, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
+	// The two players are outside each other's party. Both see the curse
+	// on frame 49 and the victim die on the guard's frame 50 pulse.
+	var cursed, dead int
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xa7 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == target && b[6] == 57 {
+			cursed++
+		}
+	}
+	before, ok := engineSnapshot(555, 1, engOpQuerySnap)
+	if !ok || before.XP != 31 || cursed != 2 {
+		t.Fatalf("before pulse hero=%+v curse reports=%d", before, cursed)
+	}
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x69 && b[5] == 8 && binary.LittleEndian.Uint32(b[1:]) == target {
+			dead++
+		}
+	}
+	owner, _, merc, ok := d2Engine.checkpoint(555, 1, false)
+	caster, _, _, joined := d2Engine.checkpoint(555, 2, false)
+	if dead != 2 || !ok || !joined || owner.XP != 62 || merc == nil || merc.XP != guard.XP+2 || caster.XP != 0 {
+		t.Fatalf("death reports=%d owner=%+v guard=%+v caster=%+v", dead, owner, merc, caster)
+	}
+}

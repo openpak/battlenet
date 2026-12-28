@@ -3666,6 +3666,23 @@ Guard auras activate immediately. Jab resolves two hits on one tick.
 The exact attack cadence, spell presentation and profile availability
 with other data packs still need comparison with the update client.
 
+### Attract and mercenary kills in v0.18.198
+
+Attract (86) falls back to the curse caster for a kill by a hostile
+monster. For a direct player kill or a pet with a living player owner
+in the area, keep the attacker's ID. The death callback resolves the
+owner for party and quest credit. A mercenary's own ID is needed for
+direct mercenary XP and its Magic Find and Gold Find bonuses.
+
+TestAttractHirelingCredit runs two unpartied players in the Cold Plains.
+Both receive state 57 for the same target at frame 49 and see it die
+to Holy Freeze at frame 50. On v0.18.197 each player ended with 31 XP.
+The fixed checkpoints show 62 XP for the owner, zero for the caster
+and 26352002 for the Desert Guard, up from 26352000 over two kills.
+The engine test covers a direct player and a hostile monster landing
+the final hit as well. This verifies hosted credit routing. Exact retail
+reward amounts and loot distribution remain unverified.
+
 ### Indirect kill attribution in v0.18.127
 
 The Desert Guard's Holy Freeze pulse now records the caster GUID.
