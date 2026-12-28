@@ -1036,12 +1036,16 @@ pub const GameInstance = struct {
     // Resolve each spawn against walls and previously placed units before
     // sending its first position. Never move a blocked spawn during a walk.
     fn placeMonster(ls: *LevelState, u: *sim.Unit) bool {
+        return placeSpawn(ls, u, 0);
+    }
+
+    fn placeSpawn(ls: *LevelState, u: *sim.Unit, spawn_mask: u16) bool {
         const lv = ls.level orelse return true;
         const origin = lv.fromWorld(.{ .x = u.x, .y = u.y });
         // Use the same footprint the occupancy grid paints when the unit settles.
         // A clear center alone can leave a shoulder inside a wall or a packmate.
         const size = monsterFootprint(u.collision) orelse return false;
-        const at = lv.nearestFree(origin.x, origin.y, size, u.collision.path_mask, 32) orelse return false;
+        const at = lv.nearestFree(origin.x, origin.y, size, u.collision.path_mask | spawn_mask, 32) orelse return false;
         const pos = lv.toWorld(at);
         u.x = pos.x;
         u.y = pos.y;
@@ -1393,7 +1397,8 @@ pub const GameInstance = struct {
         var i: i32 = 1;
         while (i < size + party) : (i += 1) {
             const cls = if (i < size) spawn.class_id else if (row.minion[1] >= 0) row.minion[seed.pick(2)] else row.minion[0];
-            const collision = self.world.?.monCollision(cls, false);
+            var collision = self.world.?.monCollision(cls, false);
+            collision.path_mask |= self.world.?.spawnMask(cls);
             const at = companionSpot(ls, x, y, collision, 8) orelse continue;
             const member = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
             if (spawn.unique) {
@@ -1452,13 +1457,14 @@ pub const GameInstance = struct {
             const town_guard = level_id == 75 and spawn.class_id == 359;
             u.noncombatant = town_guard or self.aiScript(spawn.class_id) == .passive;
             if (!u.noncombatant) {
-                if (!placeMonster(ls, &u)) {
+                const spawn_mask = if (spawn.preset) 0 else world.spawnMask(spawn.class_id);
+                if (!placeSpawn(ls, &u, spawn_mask)) {
                     // Keep unique encounters even if their preset is
                     // outside the playable map.
                     if (!spawn.unique) continue;
                     u.x = ls.entry_x;
                     u.y = ls.entry_y;
-                    if (!placeMonster(ls, &u)) continue;
+                    if (!placeSpawn(ls, &u, spawn_mask)) continue;
                 }
             }
             try ls.units.put(self.gpa, guid, u);
@@ -9343,11 +9349,17 @@ pub const GameInstance = struct {
         return dx == 0 or dy == 0 or (monsterCellClear(ls, x + dx, y, size, mask) and monsterCellClear(ls, x, y + dy, size, mask));
     }
 
+    const StepSpeed = struct {
+        run_velocity: i32 = 0,
+        percent: i32 = 100,
+    };
+
     fn retreatStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32) bool {
-        return self.retreatAtSpeed(ls, m, from_x, from_y, 0);
+        return self.retreatAtSpeed(ls, m, from_x, from_y, .{});
     }
 
-    fn retreatAtSpeed(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32, run_velocity: i32) bool {
+    fn retreatAtSpeed(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32, speed: StepSpeed) bool {
+        const run_velocity = speed.run_velocity;
         const x = m.x;
         const y = m.y;
         const mask = m.collision.path_mask;
@@ -9369,7 +9381,7 @@ pub const GameInstance = struct {
         if (best < 0) return false;
         m.x = goal[0];
         m.y = goal[1];
-        self.recordStep(ls, m, m.unit_id, x, y, if (run_velocity > 0) run_velocity else self.walkVelocity(m));
+        self.recordStep(ls, m, m.unit_id, x, y, if (run_velocity > 0) run_velocity else self.walkVelocity(m), speed.percent);
         if (run_velocity > 0) {
             if (ls.ai.getPtr(m.unit_id)) |state| state.last_run_step = self.tick_count;
         }
@@ -9557,7 +9569,7 @@ pub const GameInstance = struct {
         st.state = .approach;
         m.x = nx;
         m.y = ny;
-        self.recordStep(ls, m, m.unit_id, x, y, self.walkVelocity(m));
+        self.recordStep(ls, m, m.unit_id, x, y, self.walkVelocity(m), 100);
         return true;
     }
 
@@ -9876,9 +9888,9 @@ pub const GameInstance = struct {
 
     // Rotate the escape direction by a quarter turn. Use the same
     // footprint, occupancy and diagonal checks as a retreat.
-    fn circleStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, seed: *sim.Seed) bool {
+    fn circleStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, seed: *sim.Seed, speed: StepSpeed) bool {
         const side: i32 = if (sim.monai.rollPasses(seed, 50)) 1 else -1;
-        return self.retreatStep(ls, m, m.x + side * (m.y - t.y), m.y - side * (m.x - t.x));
+        return self.retreatAtSpeed(ls, m, m.x + side * (m.y - t.y), m.y - side * (m.x - t.x), speed);
     }
 
     fn beginBreath(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, id: u16, interval: u64) bool {
@@ -9959,7 +9971,7 @@ pub const GameInstance = struct {
                     self.monsterSwing(ls, m, t, false, 0);
                     return;
                 }
-                if (!cold and sim.monai.rollPasses(seed, self.aip(cls, 5)) and self.circleStep(ls, m, t, seed)) return;
+                if (!cold and sim.monai.rollPasses(seed, self.aip(cls, 5)) and self.circleStep(ls, m, t, seed, .{})) return;
             }
             if (contact or !sim.monai.rollPasses(seed, self.aip(cls, if (cold) 2 else 4))) {
                 st.state = .idle;
@@ -10039,7 +10051,7 @@ pub const GameInstance = struct {
             }
             st.approach_until = self.tick_count + interval;
             st.state = .approach;
-            if (sim.monai.rollPasses(seed, self.aip(cls, 2)) and self.circleStep(ls, m, t, seed)) return;
+            if (sim.monai.rollPasses(seed, self.aip(cls, 2)) and self.circleStep(ls, m, t, seed, .{})) return;
         }
         st.state = .approach;
         _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
@@ -10054,6 +10066,57 @@ pub const GameInstance = struct {
             if (c.level_id == ls.level_id and c.player_guid == player) return c.quests.isDone(18);
         }
         return false;
+    }
+
+    // Blood Hawks have WL and A1 but no RN mode. Keep a swoop decision
+    // across collision steps, then break away after a single strike.
+    fn hawkThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
+        if (sim.select.dist2(m.x, m.y, t.x, t.y) > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+            st.approach_until = 0;
+            st.retreat_steps = 0;
+            st.swooping = false;
+            st.state = .idle;
+            return;
+        }
+        if (self.tick_count < st.next_attack_tick) return;
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        const cls: i32 = @intCast(m.class_id);
+        const cruise = StepSpeed{ .percent = @max(1, self.aip(cls, 4)) };
+        const rush = StepSpeed{ .percent = @max(1, self.aip(cls, 5)) };
+        if (st.retreat_steps > 0) {
+            if (self.retreatAtSpeed(ls, m, t.x, t.y, rush)) {
+                st.retreat_steps -= 1;
+                st.state = .idle;
+                return;
+            }
+            st.retreat_steps = 0;
+        }
+        if (contact) {
+            st.approach_until = 0;
+            if (st.swooping or sim.monai.rollPasses(seed, self.aip(cls, 3)) or !self.retreatAtSpeed(ls, m, t.x, t.y, rush)) {
+                st.state = .attack;
+                st.swooping = false;
+                st.retreat_steps = 6;
+                const rate: u64 = @intCast(self.monsterAttackRate(ls, m));
+                st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + rate / 2) / rate);
+                self.emitMonsterAction(ls, m, t, 10);
+                self.monsterSwing(ls, m, t, false, 0);
+            } else {
+                st.retreat_steps = 2;
+                st.state = .idle;
+            }
+            return;
+        }
+        st.state = .approach;
+        if (self.tick_count >= st.approach_until) {
+            st.approach_until = self.tick_count + interval;
+            st.swooping = sim.monai.rollPasses(seed, self.aip(cls, 1));
+            if (!st.swooping and sim.monai.rollPasses(seed, self.aip(cls, 2))) {
+                if (self.circleStep(ls, m, t, seed, cruise)) return;
+            }
+        }
+        _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, if (st.swooping) rush else cruise);
     }
 
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
@@ -10077,7 +10140,7 @@ pub const GameInstance = struct {
             if (freed or sim.monai.cowardFlees(m.life(), m.get(.maxhp), true, p[2][diff])) {
                 st.approach_until = 0;
                 st.state = .idle;
-                if (self.retreatAtSpeed(ls, m, t.x, t.y, row.run_velocity)) return;
+                if (self.retreatAtSpeed(ls, m, t.x, t.y, .{ .run_velocity = row.run_velocity })) return;
                 // A cornered, freed Zealot waits for an exit.
                 if (freed) return;
             }
@@ -10099,7 +10162,7 @@ pub const GameInstance = struct {
             if (self.tick_count >= st.approach_until) {
                 if (script == .sand_leaper) {
                     if (sim.monai.rollPasses(seed, p[0][diff]) and self.startLeaperJump(ls, m, t, st)) return;
-                    if (sim.monai.rollPasses(seed, p[3][diff]) and self.circleStep(ls, m, t, seed)) {
+                    if (sim.monai.rollPasses(seed, p[3][diff]) and self.circleStep(ls, m, t, seed, .{})) {
                         st.approach_until = self.tick_count + interval;
                         st.state = .approach;
                         return;
@@ -10144,7 +10207,7 @@ pub const GameInstance = struct {
                     else => false,
                 };
                 st.approach_until = self.tick_count + interval;
-                if (script == .baboon and sim.monai.rollPasses(seed, p[1][diff]) and self.circleStep(ls, m, t, seed)) {
+                if (script == .baboon and sim.monai.rollPasses(seed, p[1][diff]) and self.circleStep(ls, m, t, seed, .{})) {
                     st.state = .approach;
                     return;
                 }
@@ -10152,8 +10215,7 @@ pub const GameInstance = struct {
             st.state = .approach;
             if (st.run_pursuit) {
                 const percent = if (script == .corrupt_rogue) @max(1, p[3][diff]) else 100;
-                const velocity = @max(1, sim.combat.applyPercent(row.run_velocity, percent, 100));
-                _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, velocity);
+                _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, .{ .run_velocity = row.run_velocity, .percent = percent });
             } else {
                 _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
             }
@@ -10301,6 +10363,10 @@ pub const GameInstance = struct {
 
         if (blind or taunted or redirected or tgt == null) {
             st.wisp_hidden = false;
+            if (script == .blood_hawk) {
+                st.swooping = false;
+                st.approach_until = 0;
+            }
             st.burst_count = 0;
             st.retreat_steps = 0;
             st.roost_until = 0;
@@ -10354,6 +10420,10 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .blood_hawk => if (tgt) |enemy| {
+                self.hawkThink(ls, m, enemy, st, in_melee, pace.attack_interval);
+                return;
+            },
             .regurgitator => if (tgt) |enemy| {
                 self.regurgitatorThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
@@ -10735,6 +10805,7 @@ pub const GameInstance = struct {
             state.leap = null;
             state.last_teleport = self.tick_count;
             state.walk_rate = 0;
+            state.step_percent = 100;
             state.walk_delta = .{ 0, 0 };
         }
         ls.moved.put(self.gpa, guid, {}) catch {};
@@ -11573,10 +11644,11 @@ pub const GameInstance = struct {
     }
 
     fn advanceUnit(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32) bool {
-        return self.advanceAtSpeed(ls, u, guid, tx, ty, step_in, is_player, standoff, 0);
+        return self.advanceAtSpeed(ls, u, guid, tx, ty, step_in, is_player, standoff, .{});
     }
 
-    fn advanceAtSpeed(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32, run_velocity: i32) bool {
+    fn advanceAtSpeed(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32, speed: StepSpeed) bool {
+        const run_velocity = speed.run_velocity;
         // Walking monsters use the same modifier in recordStep instead.
         var step = step_in;
         if (ls.chilled.get(guid)) |end| {
@@ -11620,7 +11692,7 @@ pub const GameInstance = struct {
             break :checked u.x == goal_x and u.y == goal_y;
         } else u.stepToward(goal_x, goal_y, step);
         if (old_x != u.x or old_y != u.y) {
-            self.recordStep(ls, u, guid, old_x, old_y, velocity);
+            self.recordStep(ls, u, guid, old_x, old_y, velocity, speed.percent);
             if (run_velocity > 0) {
                 if (ls.ai.getPtr(guid)) |state| state.last_run_step = self.tick_count;
             }
@@ -11645,11 +11717,17 @@ pub const GameInstance = struct {
     }
 
     fn monsterMoveRate(self: *GameInstance, ls: *LevelState, u: *const sim.Unit) i32 {
-        const bonus = if (ls.ai.getPtr(u.unit_id)) |st| if (st.charge) |rush| rush.bonus else 0 else 0;
-        return std.math.clamp(100 + bonus + self.monsterFrenzyRate(ls, u) + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+        const percent = if (ls.ai.getPtr(u.unit_id)) |st| if (self.tick_count < st.walk_until) st.step_percent else 100 else 100;
+        return self.scaledMoveRate(ls, u, percent);
     }
 
-    fn recordStep(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, old_x: i32, old_y: i32, velocity: i32) void {
+    fn scaledMoveRate(self: *GameInstance, ls: *LevelState, u: *const sim.Unit, percent: i32) i32 {
+        const bonus = if (ls.ai.getPtr(u.unit_id)) |st| if (st.charge) |rush| rush.bonus else 0 else 0;
+        const base = std.math.clamp(100 + bonus + self.monsterFrenzyRate(ls, u) + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+        return std.math.clamp(sim.combat.applyPercent(base, percent, 100), 1, 300);
+    }
+
+    fn recordStep(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, old_x: i32, old_y: i32, velocity: i32, percent: i32) void {
         if (ls.chilled.get(guid)) |end| {
             if (self.tick_count >= end) _ = ls.chilled.remove(guid);
         }
@@ -11658,7 +11736,10 @@ pub const GameInstance = struct {
                 // At 25 Hz a diagonal subtile costs one yard, an axial
                 // subtile about 0.707 yards. Sum movement modifiers before capping.
                 const dist: i32 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
-                const rate = velocity * self.monsterMoveRate(ls, u);
+                // Keep the full base velocity. The same percentage drives
+                // the step clock and each viewer's velocity stat.
+                state.step_percent = percent;
+                const rate = velocity * self.scaledMoveRate(ls, u, percent);
                 state.last_run_step = null;
                 state.walk_delta = .{ u.x - old_x, u.y - old_y };
                 state.scheduleStep(self.tick_count, dist, rate);
@@ -20049,7 +20130,7 @@ test "monster native melee damage, critical hits and difficulty-specific chill t
     try ls.chilled.put(gpa, 2, gi.tick_count + 40);
     gi.difficulty = .hell;
     try std.testing.expectEqual(-25, gi.chillEffect(&ls, &m));
-    gi.recordStep(&ls, &m, 2, 4, 5, 2);
+    gi.recordStep(&ls, &m, 2, 4, 5, 2, 100);
     try std.testing.expectEqual(gi.tick_count + 12, ls.ai.get(2).?.walk_until);
     m.class_id = sim.skill.monClassByName(gpa, "andariel") orelse return error.MissingBoss;
     try std.testing.expectEqual(0, gi.chillEffect(&ls, &m));
@@ -24749,14 +24830,14 @@ test "continuous monster walks preserve diagonal and axial timing across a chase
         const y = mob.y;
         mob.x += 1;
         if (i % 2 == 0) mob.y += 1;
-        gi.recordStep(&ls, &mob, 2, mob.x - 1, y, 5);
+        gi.recordStep(&ls, &mob, 2, mob.x - 1, y, 5, 100);
         gi.tick_count = state.walk_until;
     }
     try std.testing.expectEqual(85, state.walk_until);
     mob.set(.velocitypercent, 200);
     for (0..10) |_| {
         mob.x += 1;
-        gi.recordStep(&ls, &mob, 2, mob.x - 1, mob.y, 13);
+        gi.recordStep(&ls, &mob, 2, mob.x - 1, mob.y, 13, 100);
         try std.testing.expectEqual(gi.tick_count + 1, state.walk_until);
         gi.tick_count += 1;
     }
@@ -24992,11 +25073,11 @@ test "weapon reach gains one only during an approaching step" {
     try ls.ai.put(gpa, 2, .{});
     const fists = GameInstance.StrikeReach{ .melee = 0 };
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
-    gi.recordStep(&ls, &mob, 2, 13, 10, 5);
+    gi.recordStep(&ls, &mob, 2, 13, 10, 5, 100);
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
-    gi.recordStep(&ls, &mob, 2, 14, 11, 5);
+    gi.recordStep(&ls, &mob, 2, 14, 11, 5, 100);
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
-    gi.recordStep(&ls, &mob, 2, 15, 10, 5);
+    gi.recordStep(&ls, &mob, 2, 15, 10, 5, 100);
     try std.testing.expect(gi.playerCanStrike(&ls, &player, &mob, fists));
     lv.cells[12 + 10 * 32] = pf.Colbit.door;
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
@@ -25006,7 +25087,7 @@ test "weapon reach gains one only during an approaching step" {
     gi.tick_count = ls.ai.get(2).?.walk_until;
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
     mob.y = 12;
-    gi.recordStep(&ls, &mob, 2, 15, 12, 5);
+    gi.recordStep(&ls, &mob, 2, 15, 12, 5, 100);
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
     gi.relocateMonster(&ls, &mob, 14, 10);
     try std.testing.expect(!gi.playerCanStrike(&ls, &player, &mob, fists));
@@ -28098,5 +28179,96 @@ test "hostile Zealots honor individual Orb progress, companion ownership and wou
             try std.testing.expectEqual(19, m.x);
             try std.testing.expectEqual(gi.tick_count, st.last_run_step.?);
         }
+    }
+}
+
+test "hostile Blood Hawks circle, swoop, strike and retreat with matching viewer speed" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        for ([_]i32{ 15, 16, 17, 18, 590, 591, 592, 593, 43 }) |cls| {
+            const row = &gi.mon_combat.?.mon[@intCast(cls)];
+            const rogue = cls == 43;
+            row.ai_params[0][d] = if (rogue) 100 else 0;
+            if (rogue) row.ai_params[4][d] = 100 else row.ai_params[1][d] = 100;
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 4, false));
+            try ls.units.put(gpa, 1, testPlayer(1, 40, 20, 1000000));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const target = ls.units.getPtr(1).?;
+            const m = ls.units.getPtr(2).?;
+            var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+            defer c.known_states.deinit(gpa);
+            var bytes: [128]u8 = undefined;
+            var pw = sc.PacketWriter.init(&bytes);
+            gi.aiThinkMonster(&ls, 2);
+            const percent = row.ai_params[3][d];
+            try std.testing.expectEqual((if (rogue) row.run_velocity else row.velocity) * percent, st.walk_rate);
+            try std.testing.expectEqual(rogue, st.last_run_step != null);
+            gi.diffStates(&c, &ls, &pw, m);
+            gi.diffStates(&c, &ls, &pw, m);
+            if (percent != 100) try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0, @intCast(percent), 0 }, pw.bytes());
+            gi.tick_count = st.walk_until;
+            gi.diffStates(&c, &ls, &pw, m);
+            if (percent != 100) try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0, 100, 0 }, pw.bytes()[8..]);
+            if (rogue) continue;
+            try std.testing.expectEqual(20, m.x);
+            try std.testing.expectEqual(1, @abs(m.y - 20));
+            gi.tick_count = @max(gi.tick_count, st.approach_until);
+            row.ai_params[0][d] = 100;
+            row.ai_params[2][d] = 0;
+            target.y = m.y;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(st.swooping);
+            try std.testing.expectEqual(21, m.x);
+            try std.testing.expectEqual(row.velocity * row.ai_params[4][d], st.walk_rate);
+            target.x = 22;
+            gi.tick_count = st.walk_until;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(.attack, st.state);
+            try std.testing.expect(!st.swooping);
+            gi.tick_count = st.next_attack_tick;
+            for (0..6) |_| {
+                const x = m.x;
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expectEqual(x - 1, m.x);
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expectEqual(x - 1, m.x);
+                gi.tick_count = st.walk_until;
+            }
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(16, m.x);
+        }
+    }
+}
+
+test "hostile flying spawns require clear terrain but retain their flight mask" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]u32{ 3, 5, 6 }) |seed| {
+        var gi = GameInstance.init(gpa, 1, seed, 0, .normal);
+        defer gi.deinit();
+        const ls = try gi.ensureLevel(4);
+        const lv = ls.level.?;
+        const mask = gi.world.?.spawnMask(15);
+        try std.testing.expectEqual(0x3c01, mask);
+        var it = ls.units.valueIterator();
+        var count: usize = 0;
+        while (it.next()) |m| {
+            if (m.class_id != 15 or m.unit_type != .monster) continue;
+            try std.testing.expectEqual(0x1804, m.collision.path_mask);
+            const at = lv.fromWorld(.{ .x = m.x, .y = m.y });
+            const size = GameInstance.monsterFootprint(m.collision).?;
+            // Check terrain only. Other units and objects can settle later.
+            try std.testing.expectEqual(0, lv.blockedAt(at, size, pf.Colbit.wall));
+            count += 1;
+        }
+        try std.testing.expect(count > 0);
     }
 }

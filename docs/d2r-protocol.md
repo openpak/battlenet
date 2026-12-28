@@ -1208,6 +1208,30 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Blood Hawks and spawn clearance in v0.18.169
+
+Random population runs before final terrain is available. Random leaders
+and their companions now check MonStats2 spawnCol in addition to the live
+path mask at placement. Blood Hawks use 0x3c01 for spawning and retain
+0x1804 for movement. Preset and summoned units keep their own placement
+rules. In generated Stony Field seeds 3 and 5, the first crow previously
+started beyond a barrier at x=5300. Both now close on the player, strike
+and fly away.
+
+BloodHawk uses MonAI aip1–5 for charge, wandering, contact attack,
+cruising speed and swoop speed. MonStats2 supplies WL and A1 without RN,
+so the server sends selector 1 on 0x67 and 10 on 0x6C. The step clock
+and 0x9F stat 67 now share a percentage of the modified base rate. This
+also fixes Corrupt Rogue runs that previously rounded the base velocity
+and omitted the factor from viewer updates. The scale expires at the end
+of the step and resets on relocation.
+
+TestBloodHawk covers all three generated encounters (3, 5 and 6),
+including Extra Fast and gateway stat widening. Combat tests cover
+classes 15–18 and 590–593 across all difficulties. The decision order,
+duration of each swoop and six-step retreat are estimates. Client
+animation and sound still need observation.
+
 ### Zakarum Zealots in v0.18.168
 
 ZakarumZealot uses difficulty-specific MonStats aip1–4 for attack,

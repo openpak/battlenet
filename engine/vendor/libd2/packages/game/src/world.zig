@@ -591,6 +591,13 @@ pub const World = struct {
         return wd.UnitCollision.monster(ms.size_x, pet, .{ .flying = ms.flying, .opendoors = ms.opendoors });
     }
 
+    /// Outdoor population runs before terrain is available. The final
+    /// placement must also satisfy the original spawnCol probe.
+    pub fn spawnMask(self: *World, class_id: i32) u16 {
+        const ms = self.montbl.stat(class_id) orelse return 0;
+        return realdrlg.monpop.spawnColMask(ms.spawn_col);
+    }
+
     /// What an object of `class_id` writes into the collision grid, and over which rectangle:
     /// `GetCollisionType` (0x6209d0) reading Objects.txt IsDoor/BlocksVis/BlockMissile/SubClass,
     /// stamped over SizeX x SizeY. Null when the object has no collision in its neutral state.

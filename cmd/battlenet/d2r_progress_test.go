@@ -1409,9 +1409,9 @@ func TestMonsterControl(t *testing.T) {
 func TestTerrorRetreat(t *testing.T) {
 	leader := [...]encounterTarget{
 		{160, 5304, 5372}, {6, 5261, 5373}, {0, 5356, 5332}, {6, 5228, 5335},
-		{15, 5303, 5285}, {53, 5262, 5334}, {15, 5306, 5392}, {0, 5338, 5372},
+		{15, 5303, 5285}, {53, 5262, 5334}, {15, 5286, 5373}, {0, 5338, 5372},
 		{0, 5329, 5372}, {0, 5339, 5332}, {160, 5305, 5359}, {0, 5329, 5358},
-		{0, 5277, 5342}, {6, 5261, 5361}, {15, 5381, 5299}, {6, 5330, 5372},
+		{0, 5277, 5342}, {6, 5261, 5361}, {15, 5357, 5290}, {6, 5330, 5372},
 		{53, 5268, 5333}, {0, 5268, 5314}, {0, 5295, 5355}, {53, 5316, 5323},
 		{0, 5283, 5302}, {160, 5323, 5324}, {15, 5288, 5351}, {160, 5244, 5372},
 	}
@@ -1440,7 +1440,7 @@ func TestTerrorRetreat(t *testing.T) {
 				case 10:
 					x, y = 5338, 5332
 				case 15:
-					x, y = 5374, 5291
+					x, y = 5359, 5291
 				}
 				x, y = standNear(t, 555, 1, 4, uint16(x), uint16(y), 0)
 			}
@@ -3167,7 +3167,16 @@ func TestBoneArmor(t *testing.T) {
 
 func TestKnightEncounter(t *testing.T) {
 	id, x, y := startMonsterEncounterSeed(t, 107, 311, 311, 3)
+	// The eastern approach is behind a wall. Move into the clear northern lane.
 	standNear(t, 555, 1, 107, x+12, y, 4)
+	for range 12 {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 13 {
+				t.Fatal("cast through wall")
+			}
+		}
+	}
+	standNear(t, 555, 1, 107, x, y-12, 0)
 	for tick := 0; tick < 300; tick++ {
 		for _, b := range collectGamePackets(t) {
 			if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 13 && b[6] == 0 {
@@ -3391,4 +3400,67 @@ func TestZealotOrb(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBloodHawk(t *testing.T) {
+	// Seeds 3 and 5 previously placed the first hawk beyond the wall.
+	// Seed 3 also applies the Extra Fast modifier.
+	for _, tc := range []struct {
+		seed uint32
+		base uint16
+	}{{3, 200}, {5, 100}, {6, 100}} {
+		t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
+			checkBloodHawk(t, tc.seed, tc.base)
+		})
+	}
+}
+
+func checkBloodHawk(t *testing.T, seed uint32, base uint16) {
+	t.Helper()
+	id, x, y := startMonsterEncounterSeed(t, 4, 15, 15, seed)
+	px, py := standNear(t, 555, 1, 4, x-18, y, 6)
+	distance := func(b []byte) int {
+		dx := int(binary.LittleEndian.Uint16(b)) - px
+		dy := int(binary.LittleEndian.Uint16(b[2:])) - py
+		return dx*dx + dy*dy
+	}
+	rate := uint16(100)
+	var slow, fast, attack, escape bool
+	for tick := 0; tick < 600; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9f && b[1] == 67 && binary.LittleEndian.Uint32(b[2:]) == id {
+				rate = binary.LittleEndian.Uint16(b[6:])
+				upd := translateS2C114dToUPD(b, 1, false)
+				if len(upd) != 9 || binary.LittleEndian.Uint16(upd[1:]) != 67 || binary.LittleEndian.Uint32(upd[3:]) != id || binary.LittleEndian.Uint16(upd[7:]) != rate {
+					t.Fatalf("rate %x -> %x", b, upd)
+				}
+			}
+			if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			if b[0] == 0x6c {
+				if b[5] != 10 || rate != base {
+					t.Fatalf("attack %x at %d", b, rate)
+				}
+				attack = true
+				continue
+			}
+			if b[5] != 1 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+				t.Fatalf("flight %x", b)
+			}
+			for _, axis := range []int{6, 8} {
+				delta := int(binary.LittleEndian.Uint16(b[axis:])) - int(binary.LittleEndian.Uint16(b[axis+4:]))
+				if delta < -1 || delta > 1 {
+					t.Fatalf("jump %x", b)
+				}
+			}
+			slow = slow || rate == base/2
+			fast = fast || rate == base && distance(b[6:]) < distance(b[10:])
+			escape = escape || attack && rate == base && distance(b[6:]) > distance(b[10:])
+			if slow && fast && escape {
+				return
+			}
+		}
+	}
+	t.Fatalf("slow=%t fast=%t attack=%t escape=%t", slow, fast, attack, escape)
 }
