@@ -3348,7 +3348,50 @@ pub const GameInstance = struct {
         dst.ai.ensureUnusedCapacity(self.gpa, mobile) catch return;
         dst.curses.ensureUnusedCapacity(self.gpa, mobile + 1) catch return;
         dst.timers.immediate[@backingInt(sim.UnitType.monster)].ensureUnusedCapacity(self.gpa, 2 * mobile) catch return;
-        const removed = src.units.fetchRemove(c.player_guid) orelse return;
+        var dest_x = target_x orelse dst.entry_x;
+        var dest_y = target_y orelse dst.entry_y;
+        if (target_x == null or target_y == null) {
+            // Prefer the waypoint pad over the level entrance.
+            for (dst.objects.items) |o| {
+                if (o.operate_fn != 23) continue;
+                dest_x = o.x;
+                dest_y = o.y;
+                break;
+            }
+        }
+        // Reserve the entire group before removing anyone or their effects.
+        // On a crowded destination even the last pet must have a valid landing.
+        const player = src.units.getPtr(c.player_guid) orelse return;
+        if (dst.level) |lv| {
+            const landing = dst.freeNear(dest_x, dest_y, PLAYER_MASK, 32) orelse return;
+            dest_x = landing.x;
+            dest_y = landing.y;
+            var ready = false;
+            defer if (!ready) {
+                dst.unsettle(c.player_guid);
+                var undo = src.units.valueIterator();
+                while (undo.next()) |pet| {
+                    if (pet.isPet() and pet.owner_id == c.player_guid) dst.unsettle(pet.unit_id);
+                }
+            };
+            lv.units.placeUnit(c.player_guid, lv.fromWorld(landing), player.collision) catch return;
+            const center = lv.fromWorld(.{ .x = dest_x + 2, .y = dest_y + 2 });
+            // Leave narrow openings for smaller summons.
+            for ([_]bool{ true, false }) |large| {
+                var arrivals = src.units.valueIterator();
+                while (arrivals.next()) |pet| {
+                    if (!pet.isPet() or pet.owner_id != c.player_guid or !pet.isAlive() or src.stationary.contains(pet.unit_id)) continue;
+                    const size = monsterFootprint(pet.collision) orelse return;
+                    if ((size == .big) != large) continue;
+                    const mask = MONSTER_MASK | pet.collision.path_mask | pf.Colbit.monster | pf.Colbit.player;
+                    const pos = lv.nearestFree(center.x, center.y, size, mask, 32) orelse return;
+                    lv.units.placeUnit(pet.unit_id, pos, pet.collision) catch return;
+                }
+            }
+            ready = true;
+        }
+
+        const removed = src.units.fetchRemove(c.player_guid).?;
         c.sequence = null;
         _ = src.targets.remove(c.player_guid);
         _ = src.moved.remove(c.player_guid);
@@ -3359,47 +3402,10 @@ pub const GameInstance = struct {
             var effects = entry.value;
             effects.clearAll(&u);
         }
-        var dest_x = target_x orelse dst.entry_x;
-        var dest_y = target_y orelse dst.entry_y;
-        if (target_x != null and target_y != null) {
-            if (dst.freeNear(dest_x, dest_y, PLAYER_MASK, 10)) |free| {
-                dest_x = free.x;
-                dest_y = free.y;
-            }
-        } else {
-            // Prefer spawning on a verified walkable tile at/near the destination level's
-            // Waypoint object (operate_fn == 23) so waypoint travel lands on the pad without
-            // clipping into brazier/pillar collision (e.g. Catacombs Level 2).
-            var found_wp = false;
-            for (dst.objects.items) |o| {
-                if (o.operate_fn == 23) {
-                    found_wp = true;
-                    if (dst.freeNear(o.x, o.y, PLAYER_MASK, 12)) |free| {
-                        dest_x = free.x;
-                        dest_y = free.y;
-                    } else {
-                        dest_x = o.x;
-                        dest_y = o.y;
-                    }
-                    break;
-                }
-            }
-            if (!found_wp) {
-                if (dst.freeNear(dest_x, dest_y, PLAYER_MASK, 12)) |free| {
-                    dest_x = free.x;
-                    dest_y = free.y;
-                }
-            }
-        }
         u.x = dest_x;
         u.y = dest_y;
         if (!u.isAlive()) u.setLife(u.get(.maxhp));
-        dst.units.put(self.gpa, c.player_guid, u) catch {
-            // Put it back on failure so the player isn't lost.
-            src.units.put(self.gpa, c.player_guid, u) catch {};
-            src.settle(c.player_guid, src.units.getPtr(c.player_guid).?);
-            return;
-        };
+        dst.units.putAssumeCapacity(c.player_guid, u);
         dst.settle(c.player_guid, dst.units.getPtr(c.player_guid).?);
 
         if (removed.value.isAlive()) {
@@ -3421,9 +3427,14 @@ pub const GameInstance = struct {
                     var effects = entry.value;
                     effects.clearAll(&copy);
                 }
-                const free = dst.freeNear(dest_x + 2, dest_y + 2, PLAYER_MASK, 10);
-                copy.x = if (free) |p| p.x else dest_x;
-                copy.y = if (free) |p| p.y else dest_y;
+                if (dst.level) |lv| {
+                    const pos = lv.toWorld(lv.units.get(guid).?.at);
+                    copy.x = pos.x;
+                    copy.y = pos.y;
+                } else {
+                    copy.x = dest_x;
+                    copy.y = dest_y;
+                }
                 dst.units.putAssumeCapacity(guid, copy);
                 dst.settle(guid, &copy);
                 var transferred = src.ai.get(guid) orelse MonsterAI{};
@@ -7354,13 +7365,12 @@ pub const GameInstance = struct {
         const x = victim.x + dx;
         const y = victim.y + dy;
         const guid = victim.unit_id;
+        const size = monsterFootprint(victim.collision) orelse return;
+        ls.unsettle(guid);
         defer ls.settle(guid, victim);
-        if (ls.level) |lv| {
-            if (lv.units.get(guid) != null) lv.units.lift(guid);
-            const mask = victim.collision.path_mask;
-            if (!ls.passable(x, y, mask)) return;
-            if (dx != 0 and dy != 0 and (!ls.passable(x, victim.y, mask) or !ls.passable(victim.x, y, mask))) return;
-        }
+        if (!monsterStepClear(ls, victim.x, victim.y, dx, dy, size, victim.collision.path_mask)) return;
+        if (ls.detours.getPtr(guid)) |route| route.clear();
+        _ = ls.targets.remove(guid);
         victim.x = x;
         victim.y = y;
         if (ls.ai.getPtr(guid)) |state| state.walk_delta = .{ 0, 0 };
@@ -8888,9 +8898,14 @@ pub const GameInstance = struct {
 
     // A chase stops short of its target. A retreat must actually increase
     // separation, even when the threat is already in melee range.
-    fn retreatClear(ls: *const LevelState, x: i32, y: i32, size: sim.collision.Size, mask: u16) bool {
+    fn monsterCellClear(ls: *const LevelState, x: i32, y: i32, size: sim.collision.Size, mask: u16) bool {
         const lv = ls.level orelse return true;
         return lv.blockedAt(lv.fromWorld(.{ .x = x, .y = y }), size, mask) == 0;
+    }
+
+    fn monsterStepClear(ls: *const LevelState, x: i32, y: i32, dx: i32, dy: i32, size: sim.collision.Size, mask: u16) bool {
+        if (!monsterCellClear(ls, x + dx, y + dy, size, mask)) return false;
+        return dx == 0 or dy == 0 or (monsterCellClear(ls, x + dx, y, size, mask) and monsterCellClear(ls, x, y + dy, size, mask));
     }
 
     fn retreatStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32) bool {
@@ -8908,8 +8923,7 @@ pub const GameInstance = struct {
             const dx, const dy = dir;
             const diagonal = dx != 0 and dy != 0;
             const score = ((x - from_x) * dx + (y - from_y) * dy) * @as(i32, if (diagonal) 71 else 100);
-            if (score <= best or !retreatClear(ls, x + dx, y + dy, size, mask)) continue;
-            if (diagonal and (!retreatClear(ls, x + dx, y, size, mask) or !retreatClear(ls, x, y + dy, size, mask))) continue;
+            if (score <= best or !monsterStepClear(ls, x, y, dx, dy, size, mask)) continue;
             best = score;
             goal = .{ x + dx, y + dy };
         }
@@ -23745,4 +23759,68 @@ test "long pursuit detours keep moving around a live barrier and check new occup
         mob.y = next.y;
         if (mob.x == 110 and mob.y == 96) break;
     } else return error.PursuitStalled;
+}
+
+test "forced movement checks monster shoulders and both sides of diagonal knockback" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 24, 24);
+    defer lv.deinit();
+    var ls = testLevelState();
+    ls.level = &lv;
+    defer ls.deinit(gpa);
+    var m = testMonster(2, 10, 10, 100);
+    m.collision = pf.UnitCollision.monster(3, false, .{});
+    ls.settle(2, &m);
+    var caster = testPlayer(1, 8, 10, 100);
+    lv.cells[12 + 9 * 24] = pf.Colbit.wall;
+    gi.knockMonsterBack(&ls, &caster, &m);
+    try std.testing.expect(m.x == 10 and m.y == 10 and !ls.moved.contains(2));
+    caster.y = 8;
+    gi.knockMonsterBack(&ls, &caster, &m);
+    try std.testing.expect(m.x == 10 and m.y == 10 and lv.units.get(2).?.at.x == 10);
+    lv.cells[12 + 9 * 24] = 0;
+    gi.knockMonsterBack(&ls, &caster, &m);
+    try std.testing.expect(m.x == 11 and m.y == 11 and ls.moved.contains(2));
+    try std.testing.expectEqual(11, lv.units.get(2).?.at.x);
+}
+
+test "forced movement reserves distinct pet landings before changing areas" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+    gi.setLevel(29);
+    defer gi.deinit();
+    _ = try gi.generateLevel();
+    const c = try gi.addClient(-1, "", "");
+    const src = gi.levels.get(29).?;
+    const dst = try gi.ensureLevel(30);
+    var lv = try bareLevel(gpa, 40, 40);
+    defer lv.deinit();
+    const original = dst.level;
+    dst.level = &lv;
+    defer dst.level = original;
+    const pets = [_]u32{ try gi.spawnPet(src, 29, 289, c.x, c.y, c.player_guid), try gi.spawnPet(src, 29, 289, c.x, c.y, c.player_guid) };
+    for (pets) |id| src.units.getPtr(id).?.collision = pf.UnitCollision.monster(3, true, .{});
+    try src.chilled.put(gpa, pets[0], 40);
+    @memset(lv.cells, pf.Colbit.wall);
+    lv.cells[10 + 10 * 40] = 0;
+    lv.cells[12 + 12 * 40] = 0;
+    for (14..17) |y| @memset(lv.cells[y * 40 + 14 .. y * 40 + 17], 0);
+    gi.warpClientTo(c, 30, 10, 10);
+    try std.testing.expectEqual(29, c.level_id);
+    try std.testing.expect(src.units.contains(c.player_guid) and src.chilled.contains(pets[0]));
+    try std.testing.expectEqual(0, lv.units.occupants.count());
+    for (pets) |id| try std.testing.expect(src.units.contains(id) and !dst.units.contains(id));
+    for (20..23) |y| @memset(lv.cells[y * 40 + 20 .. y * 40 + 23], 0);
+    gi.warpClientTo(c, 30, 10, 10);
+    try std.testing.expectEqual(30, c.level_id);
+    try std.testing.expectEqual(40, dst.chilled.get(pets[0]).?);
+    var sum: i32 = 0;
+    for (pets) |id| {
+        const pos = lv.units.get(id).?.at;
+        try std.testing.expect(pos.x == pos.y and (pos.x == 15 or pos.x == 21));
+        sum += pos.x;
+    }
+    try std.testing.expectEqual(36, sum);
 }

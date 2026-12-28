@@ -1789,6 +1789,28 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Knockback and companion travel in v0.18.142
+
+Monster knockback checks the unit's collision shape against the destination
+and both side cells of a diagonal, just like retreat. On success it clears
+the previous pursuit route and walk delta. A blocked push preserves the
+unit's occupancy and does not send a movement update.
+
+On a level change with terrain loaded, resolve the player landing near the
+requested location, waypoint or entry. Reserve the player's position and
+then mobile companions, large first. Each companion checks up to 32
+subtiles from the preferred offset (+2, +2), including live monsters,
+players and earlier arrivals. If any reservation fails, release all
+reservations and keep the original group, timers and effects in place.
+Stationary traps are removed only after successful travel.
+
+A synthetic group of eight companions crossed levels 2, 4, 18, 25, 43,
+113 and 1 on each of four Normal seeds (0x01403123, 1, 3, 7). After
+lifting each companion, 224 of 224 footprints conflicted with terrain or
+other units on v0.18.141 and zero of 224 on v0.18.142. This checks
+landing clearance. It does not measure subsequent movement or establish
+retail landing order or search radius.
+
 ### Monster movement clearance in v0.18.141
 
 Monster and pet paths use the same collision shape as placement. The
