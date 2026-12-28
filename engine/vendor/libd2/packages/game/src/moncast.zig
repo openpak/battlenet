@@ -19,12 +19,13 @@ pub const MonsterCaster = struct {
     pub const MeleeSequence = struct {
         length: u16 = 0,
         count: u8 = 0,
-        hits: [3]struct { frame: u16, secondary: bool } = undefined,
+        hits: [4]struct { frame: u16, secondary: bool } = undefined,
     };
     smite: MeleeSequence = .{},
     jab: MeleeSequence = .{},
     dig: MeleeSequence = .{},
     leap: MeleeSequence = .{},
+    whirlwind: MeleeSequence = .{},
 
     book: SkillBook = .{},
     ids: [monskill.MAX_SKILLS]u16 = undefined,
@@ -122,13 +123,15 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         var jab: MonsterCaster.MeleeSequence = .{};
         var dig: MonsterCaster.MeleeSequence = .{};
         var leap: MonsterCaster.MeleeSequence = .{};
+        var whirlwind: MonsterCaster.MeleeSequence = .{};
         for (buf[0..n]) |*ms| {
             if (!std.ascii.startsWithIgnoreCase(ms.mode, "seq_")) continue;
             const timeline = switch (skills.idByName(ms.name) orelse 0) {
                 97 => &smite,
                 10 => &jab,
                 308 => &dig,
-                132 => &leap,
+                132, 143 => &leap,
+                151 => &whirlwind,
                 else => null,
             };
             var first: ?[]const u8 = null;
@@ -140,8 +143,8 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
                 const action = actionFor(mode);
                 if (timeline) |track| {
                     // Animation frame numbers can skip and restart. Count
-                    // sequence rows, retaining only attack events.
-                    if (event == 1 and (action == 10 or action == 16) and track.count < track.hits.len) {
+                    // sequence rows. Ancient Leap Attack uses S1 throughout.
+                    if (event == 1 and (action == 10 or action == 16 or (action == 13 and track == &leap)) and track.count < track.hits.len) {
                         track.hits[track.count] = .{ .frame = track.length, .secondary = action == 16 };
                         track.count += 1;
                     }
@@ -162,6 +165,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         caster.jab = jab;
         caster.dig = dig;
         caster.leap = leap;
+        caster.whirlwind = whirlwind;
         return caster;
     }
     return resolveMonsterCaster(skills, buf[0..n]);

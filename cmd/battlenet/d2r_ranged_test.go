@@ -599,8 +599,16 @@ func TestPeerMelee(t *testing.T) {
 	}
 }
 
-func TestSandLeaperRooms(t *testing.T) {
-	cast := []byte{0x4d, 1, 7, 0, 0, 0, 132, 0, 0, 0, 1, 26, 0, 20, 0, 18, 0, 20, 0, 0, 0}
+func TestSandLeaperRooms(t *testing.T) { checkMonsterMoveRooms(t, 132) }
+
+func TestSummitRooms(t *testing.T) {
+	checkMonsterMoveRooms(t, 143)
+	checkMonsterMoveRooms(t, 151)
+}
+
+func checkMonsterMoveRooms(t *testing.T, skill byte) {
+	t.Helper()
+	cast := []byte{0x4d, 1, 7, 0, 0, 0, skill, 0, 0, 0, 1, 26, 0, 20, 0, 18, 0, 20, 0, 0, 0}
 	for _, valid := range []bool{false, true} {
 		calls := 0
 		got := translateS2C114dToUPDGuarded(append(cast, 2), 1, false, func(x, y uint16) ([]byte, bool) {

@@ -254,8 +254,9 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 		case 0x4C, 0x4D:
 			// Switch cast handlers synchronize the caster position before
 			// dispatching the animation. Never reposition the local player.
-			leap := op == 0x4d && pkt[1] == 1 && binary.LittleEndian.Uint32(pkt[6:]) == 132 && pkt[10] > 0
-			if !leap && (pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID) {
+			skill := binary.LittleEndian.Uint32(pkt[6:])
+			monsterMove := op == 0x4d && pkt[1] == 1 && (skill == 132 || skill == 143 || skill == 151) && pkt[10] > 0
+			if !monsterMove && (pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID) {
 				continue
 			}
 			if ensureRoom != nil {
@@ -265,7 +266,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 					continue
 				}
 				out = append(out, add...)
-				if leap {
+				if monsterMove {
 					landing, valid := ensureRoom(binary.LittleEndian.Uint16(pkt[11:]), binary.LittleEndian.Uint16(pkt[13:]))
 					if !valid {
 						continue

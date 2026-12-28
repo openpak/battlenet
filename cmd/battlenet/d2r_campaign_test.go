@@ -715,3 +715,64 @@ func TestSummitEncounter(t *testing.T) {
 		})
 	}
 }
+
+func TestSummitAttacks(t *testing.T) {
+	hero := d2rCharacter{Name: "Summit", Level: 80, Class: 4, HP: 30000, MaxHP: 30000, StarterReceived: true}
+	startProgressMode(t, hero, 0x01403123, 0, 4)
+	engineClientWarp(555, 1, 120)
+	var altar uint32
+	var x, y uint16
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 546 {
+			altar = binary.LittleEndian.Uint32(b[2:])
+			x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+		}
+	}
+	if altar == 0 {
+		t.Fatal("missing altar")
+	}
+	standNear(t, 555, 1, 120, x, y, 5)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x41, altar, 0, 0)))
+	classes := map[uint32]uint16{}
+	var spin, leap, shout, axe, spinning bool
+	for frame := 0; frame < 600; frame++ {
+		for _, raw := range collectGamePackets(t) {
+			if raw[0] == 0xac {
+				classes[binary.LittleEndian.Uint32(raw[1:])] = binary.LittleEndian.Uint16(raw[5:])
+				continue
+			}
+			b := translateS2C114dToUPD(raw, 1, false)
+			if len(b) < 7 {
+				continue
+			}
+			switch b[0] {
+			case 0x4d:
+				if b[1] != 1 {
+					continue
+				}
+				cls := classes[binary.LittleEndian.Uint32(b[2:])]
+				skill := binary.LittleEndian.Uint32(b[6:])
+				spin = spin || cls == 540 && skill == 151 && b[10] == 15
+				leap = leap || cls == 542 && skill == 143 && b[10] == 5
+			case 0xa7:
+				if len(b) != 8 {
+					t.Fatalf("bad state %x", b)
+				}
+				cls := classes[binary.LittleEndian.Uint32(b[4:])]
+				state := binary.LittleEndian.Uint16(b[2:])
+				shout = shout || cls == 541 && state == 26
+				spinning = spinning || cls == 540 && state == 174
+			case 0x6c:
+				axe = axe || classes[binary.LittleEndian.Uint32(b[1:])] == 541 && b[5] == 10
+			}
+		}
+		if spin && leap && shout && axe && spinning {
+			return
+		}
+		if frame%70 == 69 {
+			off := [4][2]int{{10, 0}, {0, -10}, {-10, 0}, {0, 10}}[(frame/70)%4]
+			standNear(t, 555, 1, 120, uint16(int(x)+off[0]), uint16(int(y)+off[1]), 6)
+		}
+	}
+	t.Fatalf("guardians %v spin=%t leap=%t shout=%t axe=%t spinning=%t", classes, spin, leap, shout, axe, spinning)
+}

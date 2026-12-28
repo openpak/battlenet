@@ -1208,6 +1208,38 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Arreat Summit combat in v0.18.173
+
+The altar in area 120 starts the existing guardian encounter. MonStats
+AI Ancient now dispatches by skill. Each guardian uses a local decision
+seed and the difficulty bonus from the monster skill book.
+
+* Class 540 uses Whirlwind (151, state 174). The server checks a straight
+  path past either shoulder, then rechecks each step for new obstructions.
+  While moving it repeats the eight-row MonSeq sequence with hit checks
+  at offsets 3 and 7 against a visible enemy in weapon reach.
+* Class 541 uses the A1 throwing axe (525) and Shout (138, state 26).
+  Normal rank 5 adds 140 percent defense for 1,500 frames. The bonus
+  applies to nearby living guardians and expires independently of the
+  caster. Expiry preserves other skill defense modifiers.
+* Class 542 uses Leap Attack (143). The server reads S1 sequence events,
+  checks the landing again at offset 11 and resolves one swing at offset
+  13 if the original target is still in reach. A blocked landing cancels
+  the hit. Offsets scale with attack speed.
+
+The Switch translator accepts monster 0x4D coordinate casts for 132,
+143 and 151 with positive rank. Both origin and destination must pass
+the room guard. TestSummitRooms covers rejection and stream alignment.
+TestSummitAttacks activates the altar and checks translated casts,
+states and the axe action. TestSummitEncounter checks the party reward
+and reset on all three difficulties. Combat tests cover stat expiry,
+missile damage, obstruction and dodging.
+
+The MonAI columns are unlabeled for Ancient. Decision probabilities,
+Shout radius, lateral offsets, Whirlwind targeting and the meaning of
+the individual leap events are estimates. Client rendering and exact
+retail timing remain unverified.
+
 ### Siege Beasts and Imp riders in v0.18.172
 
 SiegeBeast uses MonStats aip2 for melee chance, aip4 for delay,
