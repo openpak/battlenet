@@ -1208,6 +1208,33 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Corrupt Rogue and Lancer pursuit in v0.18.161
+
+MonStats2 mRN gates running. The server uses MonStats Run for a run
+and Velocity for a walk, with the same fractional timing, collision
+checks and one-cell limit. CorruptRogue uses parameters 1–5 for approach,
+stall, attack, run velocity percentage and run chance. Only the Countess
+keeps the spell path on her shared class row. CorruptLancer uses approach,
+attack, stall, run chance and a distance threshold. The interpretation
+of the threshold as a minimum distance for guaranteed running, the
+percentage scale and the duration of a pursuit decision are estimates.
+
+Switch 1.0.35.0 main 7e0f7c70e61b, module-relative offsets. The table
+lookup at 0x49f80c (49c80090 29313191 2fcd388b) selects eight-byte rows.
+Selector 1 at 0x1da7c54 contains 0200000000000000 and selector 23 at
+0x1da7d04 contains 0f00000000000000. MonMode identifies 2 as WL and
+15 as RN. Both jump entries at 0x1da79ba and 0x1da79e6 contain bd00.
+The dispatch at 0x49f828 (4c796978 6b090c8b 60011fd6) reaches
+0x49fb28 (fa1b40f9). We infer that both accept the same coordinates
+in 0x67. The area 5 test verifies both selectors and movement bounds
+through the gateway. Client playback still needs observation.
+
+Rows 615–617 and 723 assign Jab. We interpret aip6 as its selection
+chance. MonSeq seq_crlancerjab has 23 rows with A1 impacts at zero-based
+rows 7, 11 and 15. Each impact checks reach against the original target.
+Tests cover the four sequences and pursuit for all 15 Rogue and Lancer
+rows at three difficulties.
+
 ### Monster Smite and Duriel Jab in v0.18.160
 
 PinHead uses MonAI parameters 1–5 for attack, melee stall, approach,
@@ -2776,9 +2803,11 @@ including Charged Bolt fans that can outlive the summon. Hostile missiles
 still keep conversion credit separate from collision ownership.
 
 TestHirelingAuraCredit uses seed 0x01403123 in area 3 with a level 60
-profile 11 guard. At frame 50 the first Holy Freeze pulse gives the
-level 70 player 93 XP and the guard 3 XP in the saved state. Previously
-the guard received zero. The engine tests also check reflected damage,
+profile 11 guard. With v0.18.161 pursuit the player and guard have
+31 and 1 XP of credit before the first pulse. The pulse kills one
+enemy at frame 50 and two more at frame 100. The checkpoint must
+contain 124 XP for the player and 4 XP gained by the guard.
+The engine tests also check reflected damage,
 triggered Frost Nova and Meteor, and Charged Bolt ownership. These tests
 exercise the hosted reward formula. Exact retail XP rounding and item
 roll order still need comparison.

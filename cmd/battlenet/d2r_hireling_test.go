@@ -431,14 +431,33 @@ func TestHirelingAuraCredit(t *testing.T) {
 	}
 	before, ok := engineSnapshot(555, 1, engOpQuerySnap)
 	_, merc, loaded := engineQueryState(555, 1)
-	// With the wider pursuit path the guard reaches one enemy before
-	// the first pulse. The pulse must award the other two kills.
+	// One kill precedes the pulse. Count the actual victims on both
+	// pulses so a change in pursuit cannot mask missing or duplicate XP.
 	if !ok || !loaded || before.XP != 31 || merc == nil || merc.XP != guard.XP+1 {
 		t.Fatalf("unexpected pre-pulse credit: hero %+v guard %+v", before, merc)
 	}
-	engineTickAll(555)
+	dead := make(map[uint32]bool)
+	for tick := 50; tick <= 100; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x69 || b[5] != 8 {
+				continue
+			}
+			id := binary.LittleEndian.Uint32(b[1:])
+			if dead[id] || tick%50 != 0 {
+				t.Fatalf("unexpected death at tick %d for %d", tick, id)
+			}
+			dead[id] = true
+		}
+		if tick == 50 {
+			first, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			_, current, loaded := engineQueryState(555, 1)
+			if !ok || !loaded || len(dead) != 1 || first.XP != 62 || current == nil || current.XP != merc.XP+1 {
+				t.Fatalf("first pulse victims=%v hero=%+v guard=%+v", dead, first, current)
+			}
+		}
+	}
 	after, _, saved, ok := d2Engine.checkpoint(555, 1, true)
-	if !ok || saved == nil || after.XP != 93 || saved.XP != merc.XP+2 || saved.XP != guard.XP+3 {
-		t.Fatalf("Holy Freeze rewards before %+v after %+v, hero %+v", merc, saved, after)
+	if !ok || len(dead) != 3 || saved == nil || after.XP != 124 || saved.XP != merc.XP+3 || saved.XP != guard.XP+4 {
+		t.Fatalf("Holy Freeze victims=%v before %+v after %+v, hero %+v", dead, merc, saved, after)
 	}
 }

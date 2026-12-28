@@ -3088,3 +3088,43 @@ func TestMonsterSmite(t *testing.T) {
 	}
 	t.Fatalf("missing Smite impact, last attack=%d stun=%v push=%v", last, stun, push)
 }
+
+func TestLancerPursuit(t *testing.T) {
+	id, x, y := startMonsterEncounter(t, 5, 166, 166)
+	standNear(t, 555, 1, 5, x+23, y, 5)
+	runs, walks := 0, 0
+	for tick := 0; tick < 600; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+				t.Fatalf("changed Lancer packet %x", b)
+			}
+			if b[0] == 0x6c {
+				if b[5] != 10 || b[6] != 0 {
+					t.Fatalf("unexpected melee packet %x", b)
+				}
+				if runs > 0 && walks > 0 {
+					return
+				}
+				continue
+			}
+			switch b[5] {
+			case 23:
+				runs++
+			case 1:
+				walks++
+			default:
+				t.Fatalf("unexpected movement %x", b)
+			}
+			for _, axis := range []int{6, 8} {
+				delta := int(binary.LittleEndian.Uint16(b[axis:])) - int(binary.LittleEndian.Uint16(b[axis+4:]))
+				if delta < -1 || delta > 1 {
+					t.Fatalf("oversized step %x", b)
+				}
+			}
+		}
+	}
+	t.Fatalf("missing pursuit and attack, runs=%d walks=%d", runs, walks)
+}

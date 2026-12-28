@@ -2871,7 +2871,9 @@ pub const GameInstance = struct {
                         var move: [22]u8 = @splat(0);
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
-                        move[5] = 1; // Coordinate walk action selects monster mode WL (2).
+                        // Coordinate actions for RN (15) and WL (2).
+                        const ran = if (ls.ai.getPtr(guid)) |ai| ai.last_run_step == self.tick_count else false;
+                        move[5] = if (ran) 23 else 1;
                         std.mem.writeInt(u16, move[6..8], x, .little);
                         std.mem.writeInt(u16, move[8..10], y, .little);
                         std.mem.writeInt(u16, move[10..12], last[0], .little);
@@ -9612,7 +9614,8 @@ pub const GameInstance = struct {
         // MonAI uses different columns for each script. Zombie's third
         // parameter is empty. Mummies put their awareness distance first.
         const stall_value = switch (script) {
-            .skeleton, .single_swing, .fetish => p[1][diff],
+            .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
+            .corrupt_lancer => p[2][diff],
             .mummy => p[4][diff],
             .minion, .pinhead => if (contact) p[1][diff] else p[3][diff],
             else => 0,
@@ -9639,15 +9642,27 @@ pub const GameInstance = struct {
                     st.next_attack_tick = self.tick_count + stall;
                     return;
                 }
+                st.run_pursuit = row.run_velocity > 0 and switch (script) {
+                    .corrupt_rogue => sim.monai.rollPasses(seed, p[4][diff]),
+                    .corrupt_lancer => (p[4][diff] > 0 and d2 >= p[4][diff] * p[4][diff]) or sim.monai.rollPasses(seed, p[3][diff]),
+                    else => false,
+                };
                 st.approach_until = self.tick_count + interval;
             }
             st.state = .approach;
-            _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+            if (st.run_pursuit) {
+                const percent = if (script == .corrupt_rogue) @max(1, p[3][diff]) else 100;
+                const velocity = @max(1, sim.combat.applyPercent(row.run_velocity, percent, 100));
+                _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, velocity);
+            } else {
+                _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+            }
             return;
         }
         st.approach_until = 0;
         const attack = switch (script) {
             .zombie, .aura_chill => 100,
+            .corrupt_lancer => p[1][diff],
             .minion, .pinhead, .baal_minion => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
@@ -9660,7 +9675,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .single_swing, .fetish, .pinhead, .aura_chill => false,
+            .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue => false,
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .zombie => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
@@ -9670,10 +9685,18 @@ pub const GameInstance = struct {
         const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
         st.state = .attack;
         st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
-        if (self.skills != null and (script == .pinhead or script == .aura_chill)) {
-            const duriel = script == .aura_chill;
-            const use_smite = sim.monai.rollPasses(seed, if (duriel) p[1][diff] else p[4][diff]);
-            if (use_smite or (duriel and sim.monai.rollPasses(seed, p[2][diff]))) {
+        if (self.skills != null) {
+            const use_smite = switch (script) {
+                .pinhead => sim.monai.rollPasses(seed, p[4][diff]),
+                .aura_chill => sim.monai.rollPasses(seed, p[1][diff]),
+                else => false,
+            };
+            const use_jab = switch (script) {
+                .aura_chill => !use_smite and sim.monai.rollPasses(seed, p[2][diff]),
+                .corrupt_lancer => p[5][diff] > 0 and sim.monai.rollPasses(seed, p[5][diff]),
+                else => false,
+            };
+            if (use_smite or use_jab) {
                 const mc = self.monsterCaster(@intCast(m.class_id));
                 const track = if (use_smite) mc.smite else mc.jab;
                 if (track.count > 0) {
@@ -9827,6 +9850,15 @@ pub const GameInstance = struct {
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
             .regurgitator => if (tgt) |enemy| {
                 self.regurgitatorThink(ls, m, enemy, st, in_melee, pace.attack_interval);
+                return;
+            },
+            .corrupt_rogue, .corrupt_lancer => if (tgt) |enemy| {
+                // The Countess shares a base row with ordinary Dark Stalkers.
+                if (m.super_unique_id == 6 and self.tick_count >= st.next_attack_tick and self.tryMonsterCast(ls, m, enemy)) {
+                    st.next_attack_tick = self.tick_count + pace.attack_interval;
+                    return;
+                }
+                self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
             .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
@@ -11015,6 +11047,10 @@ pub const GameInstance = struct {
     }
 
     fn advanceUnit(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32) bool {
+        return self.advanceAtSpeed(ls, u, guid, tx, ty, step_in, is_player, standoff, 0);
+    }
+
+    fn advanceAtSpeed(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, step_in: i32, is_player: bool, standoff: i32, run_velocity: i32) bool {
         // Walking monsters use the same modifier in recordStep instead.
         var step = step_in;
         if (ls.chilled.get(guid)) |end| {
@@ -11043,7 +11079,7 @@ pub const GameInstance = struct {
         }
         // A walking monster advances one cell, then waits for that move to
         // finish before choosing another action. Never bank time while idle.
-        const velocity = if (is_player) 0 else self.walkVelocity(u);
+        const velocity = if (is_player) 0 else if (run_velocity > 0) run_velocity else self.walkVelocity(u);
         const old_x = u.x;
         const old_y = u.y;
         if (velocity > 0) step = 1;
@@ -11059,6 +11095,9 @@ pub const GameInstance = struct {
         } else u.stepToward(goal_x, goal_y, step);
         if (old_x != u.x or old_y != u.y) {
             self.recordStep(ls, u, guid, old_x, old_y, velocity);
+            if (run_velocity > 0) {
+                if (ls.ai.getPtr(guid)) |state| state.last_run_step = self.tick_count;
+            }
             ls.settle(guid, u);
         }
         return reached;
@@ -11094,6 +11133,7 @@ pub const GameInstance = struct {
                 // subtile about 0.707 yards. Sum movement modifiers before capping.
                 const dist: i32 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
                 const rate = velocity * self.monsterMoveRate(ls, u);
+                state.last_run_step = null;
                 state.walk_delta = .{ u.x - old_x, u.y - old_y };
                 state.scheduleStep(self.tick_count, dist, rate);
             }
@@ -26779,4 +26819,108 @@ test "monster Smite checks accuracy and block before stun and knockback" {
         if (missed and blocked and landed) return;
     }
     return error.IncompleteSmiteCoverage;
+}
+
+test "Corrupt Lancer and Rogue pursuit respects run speed, walk fallback and contact" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        for ([_]i32{ 43, 44, 45, 46, 47, 721, 165, 166, 167, 168, 169, 615, 616, 617, 723 }) |cls| {
+            const rogue = cls <= 47 or cls == 721;
+            const row = &gi.mon_combat.?.mon[@intCast(cls)];
+            try std.testing.expect(row.run_velocity >= row.velocity and row.velocity > 0);
+            const chance: usize = if (rogue) 4 else 3;
+            row.ai_params[0][d] = 100;
+            row.ai_params[chance][d] = if (rogue) 100 else 0;
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 5, false));
+            try ls.units.put(gpa, 1, testPlayer(1, 45, 20, 100000));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const target = ls.units.getPtr(1).?;
+            const m = ls.units.getPtr(2).?;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(21, m.x);
+            try std.testing.expectEqual(gi.tick_count, st.last_run_step.?);
+            try std.testing.expectEqual(row.run_velocity * 100, st.walk_rate);
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(21, m.x);
+            gi.tick_count = st.approach_until;
+            row.ai_params[chance][d] = 0;
+            target.x = 29;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(22, m.x);
+            try std.testing.expect(st.last_run_step == null);
+            try std.testing.expectEqual(row.velocity * 100, st.walk_rate);
+            gi.tick_count = st.walk_until;
+            target.x = 23;
+            row.ai_params[if (rogue) 2 else 1][d] = 0;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(gi.tick_count + @as(u64, @intCast(row.ai_params[if (rogue) 1 else 2][d])), st.next_attack_tick);
+            gi.tick_count = st.next_attack_tick;
+            row.ai_params[if (rogue) 2 else 1][d] = 100;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(.attack, st.state);
+        }
+    }
+}
+
+test "Corrupt Lancer Jab resolves three impacts on the original target and stops on escape" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    for ([_]i32{ 615, 616, 617, 723 }) |cls| {
+        const mc = gi.monsterCaster(@intCast(cls));
+        try std.testing.expectEqual(3, mc.book.get(10));
+        try std.testing.expectEqual(23, mc.jab.length);
+        try std.testing.expectEqual(3, mc.jab.count);
+        const row = &gi.mon_combat.?.mon[@intCast(cls)];
+        row.ai_params[1][0] = 100;
+        row.ai_params[5][0] = 100;
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 133, false));
+        try ls.units.put(gpa, 1, testPlayer(1, 21, 20, 100000));
+        try ls.ai.put(gpa, 2, .{});
+        const st = ls.ai.getPtr(2).?;
+        const target = ls.units.getPtr(1).?;
+        target.set(.level, 1);
+        ls.units.getPtr(2).?.set(.tohit, 100000);
+        var hits: usize = 0;
+        for (0..10) |attempt| {
+            gi.tick_count += 100;
+            const start = gi.tick_count;
+            target.x = 21;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(10, st.melee_sequence.?.skill);
+            try std.testing.expect(st.next_attack_tick >= start + 23);
+            for ([_]u64{ 7, 11, 15 }, 0..) |frame, index| {
+                try std.testing.expectEqual(frame, mc.jab.hits[index].frame);
+                try std.testing.expect(!mc.jab.hits[index].secondary);
+                const hp = target.life();
+                gi.tick_count = start + frame - 1;
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expectEqual(hp, target.life());
+                if (attempt == 0 and index == 1) target.x = 50;
+                gi.tick_count += 1;
+                gi.aiThinkMonster(&ls, 2);
+                if (target.x == 50) {
+                    try std.testing.expectEqual(hp, target.life());
+                    try std.testing.expect(st.melee_sequence == null);
+                } else if (target.life() < hp) hits += 1;
+            }
+            try std.testing.expect(st.melee_sequence == null);
+        }
+        try std.testing.expect(hits >= 20);
+    }
 }
