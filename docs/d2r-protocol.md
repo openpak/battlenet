@@ -1208,6 +1208,32 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Baal’s throne and chamber in v0.18.179
+
+In area 131, use seated Baal (543) as the encounter origin. The
+entrance can be over 200 subtiles away. Check for a living player
+and blocking hostiles within 40 subtiles at the interval in AIParam1.
+Exclude the seated actor, allies and stationary scenery. Spawn the five
+named groups in front of the throne. While enemies remain, Baal can
+consume a nearby corpse (285) or curse a visible player with Decrepify
+(87), Defense Curse (309) or Blood Mana (310). Forward these casts
+through 0x4D. Skill 285 uses the percentages in Param1 and Param2.
+
+After the last group, replace 543 with the departing actor (559).
+Open object 563 in mode 2 when the actor reaches the stairs or after
+50 frames if blocked. Gate all transfers to area 132 on that transition
+and the existing Keep eligibility check. Object 569 leads back to 563.
+Use Objects.txt Id for population metadata and Switch 0x51 visibility
+and mode checks. The Expansion divider shifts row numbers and previously
+caused the gateway to discard the chamber portal and frozen Anya.
+
+Generated area tests exercise both directions on all three difficulties
+with seed 0x01403123, clearing nearby enemies programmatically between
+waves. TestThroneEncounter checks the closed portal and Baal’s cast on
+approach. TestExpansionObjectIDs checks the gateway against the data
+table. Room radius, cast priorities, pack positions and departure timing
+are approximations. These tests do not establish client animation timing.
+
 ### Outdoor siege markers and field allies in v0.18.178
 
 Use the assembled level's monster markers in areas 110, 111, 112 and

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/csv"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -3759,4 +3762,93 @@ func TestActGuard(t *testing.T) {
 			t.Fatalf("missing attack from %d at %d,%d", id, x, y)
 		})
 	}
+}
+
+func TestExpansionObjectIDs(t *testing.T) {
+	dir := os.Getenv("BATTLENET_D2_DATA_DIR")
+	if dir == "" {
+		t.Skip("requires object table")
+	}
+	f, err := os.Open(filepath.Join(dir, "excel", "Objects.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := csv.NewReader(f)
+	r.Comma = '\t'
+	r.FieldsPerRecord = -1
+	r.LazyQuotes = true
+	rows, err := r.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := map[string]int{}
+	for i, h := range rows[0] {
+		col[h] = i
+	}
+	seen := map[int]bool{}
+	for _, row := range rows[1:] {
+		id, err := strconv.Atoi(row[col["Id"]])
+		if err != nil || id < 1 || id > 572 {
+			continue
+		}
+		raw := []byte{0x51, 2, 1, 0, 0, 0, 0, 0, 10, 0, 20, 0, 0, 0}
+		binary.LittleEndian.PutUint16(raw[6:], uint16(id))
+		got := translateS2C114dToUPD(raw, 1, false)
+		if row[col["Draw"]] != "1" {
+			if len(got) != 0 {
+				t.Errorf("placeholder %d visible", id)
+			}
+			continue
+		}
+		mode := byte(0)
+		if row[col["Mode0"]] != "1" {
+			mode = 2
+		}
+		if len(got) != 14 || got[12] != mode {
+			t.Errorf("object %d expected mode %d, got %x", id, mode, got)
+		}
+		seen[id] = true
+	}
+	if !seen[558] || !seen[563] || !seen[569] {
+		t.Fatal("missing expansion objects")
+	}
+}
+
+func TestThroneEncounter(t *testing.T) {
+	hero := d2rCharacter{Name: "Throne", Level: 90, HP: 60000, MaxHP: 60000, StarterReceived: true}
+	hero.Quests[39*2] = 1
+	startProgressMode(t, hero, 0x01403123, 0, 4)
+	engineClientWarp(555, 1, 131)
+	var actor, caster uint32
+	var portal bool
+	for frame := 0; frame < 80; frame++ {
+		if frame == 0 {
+			standNear(t, 555, 1, 131, 15090, 5056, 4)
+		}
+		if frame == 3 {
+			standNear(t, 555, 1, 131, 15090, 5021, 4)
+		}
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				if binary.LittleEndian.Uint16(b[5:]) == 543 {
+					actor = binary.LittleEndian.Uint32(b[1:])
+				}
+			case 0x51:
+				if binary.LittleEndian.Uint16(b[6:]) == 563 {
+					up := translateS2C114dToUPD(b, 1, false)
+					portal = len(up) == 14 && up[12] == 0
+				}
+			case 0x4d:
+				if binary.LittleEndian.Uint32(b[6:]) == 87 && len(translateS2C114dToUPD(b, 1, false)) > 0 {
+					caster = binary.LittleEndian.Uint32(b[2:])
+				}
+			}
+		}
+		if actor != 0 && actor == caster && portal {
+			return
+		}
+	}
+	t.Fatalf("throne actor %d, caster %d, closed portal %v", actor, caster, portal)
 }

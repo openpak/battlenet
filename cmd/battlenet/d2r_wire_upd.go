@@ -258,7 +258,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			taunt := skill == 284 && binary.LittleEndian.Uint32(pkt[11:]) == binary.LittleEndian.Uint32(pkt[15:])
 			allowed := taunt
 			switch skill {
-			case 44, 47, 55, 72, 132, 143, 151, 170, 188, 193, 194, 195, 197, 198, 199, 349:
+			case 44, 47, 55, 72, 87, 132, 143, 151, 170, 188, 193, 194, 195, 197, 198, 199, 285, 309, 310, 349:
 				allowed = true
 			}
 			monsterCast := op == 0x4d && pkt[1] == 1 && allowed && pkt[10] > 0
@@ -827,13 +827,12 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 	return nil
 }
 
-// isServerOnlyObject reports whether an Objects.txt class ID has Draw=0
-// (server-only placeholder/dummy such as 269 gold placeholder) and must not be
-// sent to the D2R client via S2C 0x51.
+// isServerOnlyObject filters Draw=0 placeholders from S2C 0x51.
+// Use Objects.txt Id since the Expansion divider is not an object.
 func isServerOnlyObject(cid uint16) bool {
 	switch cid {
 	case 45, 61, 65, 66, 71, 72, 76, 78, 255, 269, 321,
-		351, 352, 353, 369, 385, 410, 474, 543, 544, 558, 562, 563, 568:
+		351, 352, 353, 369, 385, 473, 542, 543, 557, 561, 562, 567:
 		return true
 	default:
 		return false
@@ -845,7 +844,7 @@ func isServerOnlyObject(cid uint16) bool {
 // triggers a client assertion; these start in mode 2 (OBJMODE_OPENED).
 func objectRequiresNonZeroMode(cid uint16) bool {
 	switch cid {
-	case 59, 60, 131, 160, 161, 162, 189, 566, 567:
+	case 59, 60, 131, 160, 161, 162, 189, 565, 566:
 		return true
 	default:
 		return false

@@ -1490,7 +1490,14 @@ pub const GameInstance = struct {
             // Placed Iron Wolves guard Kurast. Only a recruited instance
             // has an owner and uses the hireling combat and movement logic.
             const town_guard = level_id == 75 and spawn.class_id == 359;
-            const scenery = self.aiScript(spawn.class_id) == .illusion;
+            const scenery = switch (self.aiScript(spawn.class_id)) {
+                .illusion, .baal_throne, .baal_stairs => true,
+                else => spawn.class_id == 574,
+            };
+            if (level_id == THRONE_LEVEL and spawn.class_id == 543) {
+                if (ls.throne_guid != 0) continue;
+                ls.throne_guid = guid;
+            }
             u.noncombatant = town_guard or scenery or self.aiScript(spawn.class_id) == .passive;
             if (!u.noncombatant) {
                 const spawn_mask = if (spawn.preset) 0 else world.spawnMask(spawn.class_id);
@@ -1603,6 +1610,17 @@ pub const GameInstance = struct {
         self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
+        if (level_id == THRONE_LEVEL) try self.prepareThrone(ls);
+        if (level_id == 132) {
+            for (ls.objects.items) |*o| {
+                if (o.class_id != 569) continue;
+                o.portal_dest_level = THRONE_LEVEL;
+                break;
+            } else {
+                const pt = objectivePoint(ls, 0, PLAYER_MASK);
+                try ls.objects.append(self.gpa, .{ .guid = self.allocGuid(), .class_id = 569, .x = pt.x, .y = pt.y, .portal_dest_level = THRONE_LEVEL });
+            }
+        }
         // Loading neighboring terrain must not start a fight between
         // field troops and monsters before any player reaches the area.
         switch (level_id) {
@@ -3610,6 +3628,10 @@ pub const GameInstance = struct {
         if (dest_level >= 100 and dest_level <= 102 and !c.quests.isDone(18) and !c.quests.isDone(22)) return;
         if (dest_level >= 128 and dest_level <= 132 and !c.canEnterKeep()) return;
         const src = self.levels.get(c.level_id) orelse return;
+        if (dest_level == 132) {
+            const throne = self.levels.get(THRONE_LEVEL) orelse return;
+            if (!throne.baal_spawned) return;
+        }
         const dst = self.ensureLevel(dest_level) catch return;
         if (dst == src) return;
 
@@ -4335,6 +4357,18 @@ pub const GameInstance = struct {
 
         if (isBarrel(o.*)) {
             self.breakBarrel(ls, o);
+            return;
+        }
+        if ((ls.level_id == THRONE_LEVEL and o.class_id == 563) or (ls.level_id == 132 and o.class_id == 569)) {
+            const throne = self.levels.get(THRONE_LEVEL) orelse return;
+            if (!throne.baal_spawned or o.portal_dest_level == 0) return;
+            const dest = self.ensureLevel(o.portal_dest_level) catch return;
+            const other: i32 = if (o.class_id == 563) 569 else 563;
+            for (dest.objects.items) |portal| {
+                if (portal.class_id != other) continue;
+                self.warpClientTo(c, o.portal_dest_level, portal.x, portal.y);
+                return;
+            }
             return;
         }
         if (o.class_id == 60 and o.portal_dest_level != 0) {
@@ -8625,25 +8659,112 @@ pub const GameInstance = struct {
         return true;
     }
 
-    /// Drive the Throne-of-Destruction wave sequence (AI_Function1_BaalThrone @0x5ef320): spawn the next
-    /// wave boss once the room is clear of live hostile monsters, and after the fifth wave open the chamber.
-    /// State lives on the LevelState (baal_wave / baal_spawned). A spawn mutates ls.units, so the room
-    /// scan finishes before any spawn.
+    fn prepareThrone(self: *GameInstance, ls: *LevelState) !void {
+        if (ls.throne_guid == 0) {
+            var pt = objectivePoint(ls, 1, MONSTER_MASK);
+            for (ls.objects.items) |o| {
+                if (o.class_id != 563) continue;
+                pt = .{ .x = o.x, .y = o.y + 6 };
+                break;
+            }
+            const id = self.allocGuid();
+            var actor = self.buildMonsterUnit(id, 543, pt.x, pt.y, THRONE_LEVEL, false);
+            actor.noncombatant = true;
+            try ls.units.put(self.gpa, id, actor);
+            ls.throne_guid = id;
+        }
+        const baal = ls.units.getPtr(ls.throne_guid).?;
+        for (ls.objects.items) |*o| {
+            if (o.class_id != 563) continue;
+            o.anim_mode = 0;
+            o.portal_dest_level = 0;
+            return;
+        }
+        const pt = ls.freeNear(baal.x, baal.y - 6, PLAYER_MASK, 12) orelse drlg.Point{ .x = baal.x, .y = baal.y - 6 };
+        try ls.objects.append(self.gpa, .{ .guid = self.allocGuid(), .class_id = 563, .x = pt.x, .y = pt.y });
+    }
+
+    fn throneCast(self: *GameInstance, ls: *LevelState, baal: *sim.Unit, player: *sim.Unit) void {
+        const mc = self.monsterCaster(543);
+        const sk = &self.skills.?;
+        if (self.nearestCorpse(ls, baal.x, baal.y, sk.param(285, 5), 285)) |id| {
+            const corpse = ls.units.getPtr(id).?;
+            self.emitMonsterCastAt(ls, baal, 285, mc.book.get(285), corpse.x, corpse.y);
+            self.blastCorpse(ls, baal, corpse, 285, mc.book.get(285), mc.book);
+            removeUnit(ls, id);
+            return;
+        }
+        if (!ls.hasLineOfSight(baal.x, baal.y, player.x, player.y)) return;
+        const id: u16 = if (sim.select.dist2(baal.x, baal.y, player.x, player.y) <= 16 * 16)
+            87
+        else if (bloodManaTarget(player)) 310 else 309;
+        const rank = mc.book.get(id);
+        if (rank > 0 and self.monsterCurse(ls, player, id, rank))
+            self.emitMonsterCastAt(ls, baal, id, rank, player.x, player.y);
+    }
+
+    fn leaveThrone(self: *GameInstance, ls: *LevelState, baal: *sim.Unit) void {
+        for (ls.objects.items) |*o| {
+            if (o.class_id != 563) continue;
+            if (ls.throne_departure == 0) {
+                const id = self.allocGuid();
+                var walker = self.buildMonsterUnit(id, 559, baal.x, baal.y, THRONE_LEVEL, false);
+                walker.noncombatant = true;
+                ls.ai.put(self.gpa, id, .{}) catch return;
+                ls.units.put(self.gpa, id, walker) catch {
+                    _ = ls.ai.remove(id);
+                    return;
+                };
+                removeUnit(ls, ls.throne_guid);
+                ls.throne_guid = id;
+                // Bound the walk if other actors occupy the portal.
+                ls.throne_departure = self.tick_count + 50;
+                return;
+            }
+            const stop = @max(1, self.aip(559, 1));
+            if (self.tick_count < ls.throne_departure and sim.select.dist2(baal.x, baal.y, o.x, o.y) > stop * stop) {
+                if (self.tick_count >= ls.ai.getPtr(ls.throne_guid).?.walk_until)
+                    _ = self.advanceUnit(ls, baal, ls.throne_guid, o.x, o.y, 1, false, 1);
+                return;
+            }
+            removeUnit(ls, ls.throne_guid);
+            ls.throne_guid = 0;
+            o.anim_mode = 2;
+            o.portal_dest_level = 132;
+            ls.baal_spawned = true;
+            self.broadcastObjectState(ls, o);
+            return;
+        }
+    }
+
+    // Only the occupied throne room gates progression. The long approach
+    // corridor and monsters deliberately lured away do not block a wave.
     fn driveBaalWaves(self: *GameInstance, ls: *LevelState) void {
-        if (ls.level_id != THRONE_LEVEL or ls.baal_spawned) return;
+        if (ls.level_id != THRONE_LEVEL or ls.baal_spawned or self.tick_count < ls.throne_next) return;
+        const baal = ls.units.getPtr(ls.throne_guid) orelse return;
+        if (ls.throne_departure != 0) return self.leaveThrone(ls, baal);
+        const x = baal.x;
+        const y = baal.y;
+        var player: ?*sim.Unit = null;
+        var best: i64 = 40 * 40;
         var alive = false;
         var it = ls.units.valueIterator();
         while (it.next()) |u| {
-            if (u.isAlive() and sim.select.isHostileMonster(u) and !ls.stationary.contains(u.unit_id)) {
-                alive = true;
-                break;
+            const distance = sim.select.dist2(x, y, u.x, u.y);
+            if (sim.select.isLivePlayer(u) and distance <= best) {
+                best = distance;
+                player = u;
             }
+            if (distance <= 40 * 40 and sim.select.isHostileMonster(u) and !ls.stationary.contains(u.unit_id)) alive = true;
         }
+        const target = player orelse return;
+        ls.throne_next = self.tick_count + @as(u64, @intCast(@max(1, self.aip(543, 1))));
         switch (sim.baal.nextWaveAction(ls.baal_wave, alive, ls.baal_spawned)) {
-            .wait, .done => {},
+            .wait => self.throneCast(ls, baal, target),
+            .done => {},
             .spawn_wave => |n| {
                 const cls = sim.skill.monClassByName(self.gpa, BAAL_WAVE_CLASSES[n]) orelse return;
-                const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), ls.entry_x + 8, ls.entry_y);
+                const leader = self.spawnHostileMonster(ls, ls.level_id, @intCast(cls), x, y + 12);
                 var seed = sim.Seed.fromValue(self.seed ^ leader);
                 const row = self.mon_combat.?.combat(@intCast(cls)) orelse return;
                 const mods = self.uniqueRoll(&seed, cls, row, online.namedPacks[61 + n].mods[0]);
@@ -8655,7 +8776,7 @@ pub const GameInstance = struct {
                 const minions = [_][]const u8{ "fallen5", "skeletonmage2", "baalhighpriest", "venomlord", "baalminion1" };
                 const follower = sim.skill.monClassByName(self.gpa, minions[n]) orelse cls;
                 for (0..online.namedPacks[61 + n].count) |i| {
-                    const pt = objectivePoint(ls, i, MONSTER_MASK);
+                    const pt = drlg.Point{ .x = x + @as(i32, @intCast(i % 3)) * 5 - 5, .y = y + 8 + @as(i32, @intCast(i / 3)) * 5 };
                     const member = self.spawnHostileMonster(ls, ls.level_id, @intCast(follower), pt.x, pt.y);
                     if (ls.units.getPtr(member)) |mob| {
                         self.promoteMonster(mob, .minion);
@@ -8665,10 +8786,8 @@ pub const GameInstance = struct {
                 ls.baal_wave = n + 1;
             },
             .spawn_baal => {
-                // Open the Worldstone Chamber. Its own population owns Baal.
-                const pt = objectivePoint(ls, 1, PLAYER_MASK);
-                ls.objects.append(self.gpa, .{ .guid = self.allocGuid(), .class_id = 60, .x = pt.x, .y = pt.y, .portal_dest_level = 132 }) catch return;
-                ls.baal_spawned = true;
+                ls.throne_next = self.tick_count;
+                self.leaveThrone(ls, baal);
             },
         }
     }
@@ -11558,6 +11677,7 @@ pub const GameInstance = struct {
                 }
             },
             .stationary => unreachable, // handled before pursuit
+            .baal_throne, .baal_stairs => return, // driveBaalWaves owns these actors.
             .baal_taunt => return, // keepIdle drives the remote caster per player.
             .passive => return, // town / neutral NPC — no combat AI
             .boss_teleport => {
@@ -13049,8 +13169,12 @@ pub const GameInstance = struct {
                 }
             }
         }
-        const hit = sim.skill.corpseExplosionFor(sk, id, book, rank, hp, @max(1, caster.level()), corpse.level(), &self.combat_seed);
-        const fire = sim.combat.applyPercent(hit.rolled, sk.evalCalc(book, 0, id, rank, "calc3"), 100);
+        // Baal stores percentages directly in Param1/2, without calc1/2.
+        const rolled = if (id == 285)
+            sim.combat.applyPercent(hp, sim.combat.rollInclusive(&self.combat_seed, sk.param(id, 1), sk.param(id, 2)), 100)
+        else
+            sim.skill.corpseExplosionFor(sk, id, book, rank, hp, @max(1, caster.level()), corpse.level(), &self.combat_seed).rolled;
+        const fire = sim.combat.applyPercent(rolled, sk.evalCalc(book, 0, id, rank, "calc3"), 100);
         // aurarangecalc counts half subtiles. Only fire reaches the odd outer ring.
         const radius = sk.evalCalc(book, 0, id, rank, "aurarangecalc");
         const inner: i64 = @divTrunc(radius, 2);
@@ -13065,7 +13189,7 @@ pub const GameInstance = struct {
             const d = dx * dx + dy * dy;
             if (d > outer * outer) continue;
             var damage = sim.combat.incomingDamage(fire, .fire, u);
-            if (d <= inner * inner) damage += sim.combat.incomingDamage(hit.rolled - fire, .none, u);
+            if (d <= inner * inner) damage += sim.combat.incomingDamage(rolled - fire, .none, u);
             if (damage > 0) u.last_attacker = caster.unit_id;
             sim.combat.applyToLife(u, damage);
             self.playerHit(ls, u, damage, 16);
@@ -13084,7 +13208,7 @@ pub const GameInstance = struct {
             if (skill) |id| if (!self.usableCorpse(ls, e.key_ptr.*, id)) continue;
             const u = ls.units.getPtr(e.key_ptr.*) orelse continue;
             if (u.corpse_denied) continue;
-            if (skill == 214 and !ls.hasLineOfSight(x, y, u.x, u.y)) continue;
+            if ((skill == 214 or skill == 285) and !ls.hasLineOfSight(x, y, u.x, u.y)) continue;
             const dx: i64 = u.x - x;
             const dy: i64 = u.y - y;
             const d2 = dx * dx + dy * dy;
@@ -17893,7 +18017,7 @@ test "behavior e2e: Baal's weighted action table eventually spawns a clone" {
     try std.testing.expect(saw_clone);
 }
 
-test "behavior e2e: Baal's throne spawns 5 waves in sequence, then opens the chamber" {
+test "behavior e2e: Baal's throne spawns 5 hostile waves in sequence, then opens the chamber" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x1, 0, .normal);
@@ -17906,14 +18030,20 @@ test "behavior e2e: Baal's throne spawns 5 waves in sequence, then opens the cha
     ls.level_id = GameInstance.THRONE_LEVEL; // Throne of Destruction
     defer ls.deinit(gpa);
 
+    gi.next_guid = 100;
+    ls.entry_x = 100;
+    ls.entry_y = 100;
+    try gi.prepareThrone(&ls);
+    try ls.units.put(gpa, 1, testPlayer(1, 116, 120, 10000));
     for ([_]usize{ 5, 3, 5, 8, 5 }, 0..) |expected, wave| {
+        gi.tick_count = ls.throne_next;
         gi.driveBaalWaves(&ls);
         try std.testing.expectEqual(wave + 1, ls.baal_wave);
         var leaders: usize = 0;
         var followers: usize = 0;
         var it = ls.units.valueIterator();
         while (it.next()) |u| {
-            if (!u.isAlive()) continue;
+            if (!sim.select.isHostileMonster(u)) continue;
             if (u.pack_rank == .unique) {
                 leaders += 1;
                 u.setLife(0);
@@ -17924,15 +18054,24 @@ test "behavior e2e: Baal's throne spawns 5 waves in sequence, then opens the cha
         }
         try std.testing.expectEqual(1, leaders);
         try std.testing.expectEqual(expected, followers);
+        gi.tick_count = ls.throne_next;
         gi.driveBaalWaves(&ls);
         try std.testing.expectEqual(wave + 1, ls.baal_wave);
         try std.testing.expect(!ls.baal_spawned);
         var clear = ls.units.valueIterator();
-        while (clear.next()) |u| u.setLife(0);
+        while (clear.next()) |u| {
+            if (sim.select.isHostileMonster(u)) u.setLife(0);
+        }
     }
     // Clearing all five waves opens the chamber once.
     try std.testing.expect(!ls.baal_spawned);
+    gi.tick_count = ls.throne_next;
     gi.driveBaalWaves(&ls);
+    try std.testing.expectEqual(559, ls.units.getPtr(ls.throne_guid).?.class_id);
+    for (0..51) |_| {
+        gi.tick_count += 1;
+        gi.driveBaalWaves(&ls);
+    }
     try std.testing.expect(ls.baal_spawned);
     try std.testing.expectEqual(@as(usize, 1), ls.objects.items.len);
     try std.testing.expectEqual(@as(u16, 132), ls.objects.items[0].portal_dest_level);
@@ -30481,4 +30620,110 @@ test "hostile siege packs wait for a player before attacking field troops" {
         if (timer.timer_type == .aithink and timer.unit_guid == id) armed += 1;
     }
     try std.testing.expectEqual(1, armed);
+}
+
+test "hostile throne packs gate travel in the generated Worldstone rooms" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    inline for (.{ .normal, .nightmare, .hell }) |diff| {
+        var gi = GameInstance.init(gpa, 1, 0x01403123, 4, diff);
+        defer gi.deinit();
+        const c = try gi.addClient(-1, "", "");
+        c.quests.setDone(39, true);
+        gi.warpClient(c, 131);
+        const ls = gi.levels.get(131).?;
+        const actor = ls.units.getPtr(ls.throne_guid).?;
+        const x = actor.x;
+        const y = actor.y;
+        try std.testing.expect(!sim.select.isHostileMonster(actor) and !ls.npcs.contains(ls.throne_guid));
+        gi.warpClient(c, 132);
+        try std.testing.expectEqual(131, c.level_id);
+        gi.driveBaalWaves(ls);
+        try std.testing.expectEqual(0, ls.baal_wave);
+        const player = ls.units.getPtr(c.player_guid).?;
+        ls.unsettle(c.player_guid);
+        player.x = x;
+        player.y = y + 10;
+        ls.settle(c.player_guid, player);
+        for (0..6) |wave| {
+            var nearby: usize = 0;
+            var distant: usize = 0;
+            var leaders: usize = 0;
+            var it = ls.units.valueIterator();
+            while (it.next()) |u| {
+                if (!sim.select.isHostileMonster(u)) continue;
+                if (sim.select.dist2(x, y, u.x, u.y) > 1600) {
+                    distant += 1;
+                    continue;
+                }
+                nearby += 1;
+                if ((u.super_unique_id orelse 0) == 60 + wave) leaders += 1;
+                ls.unsettle(u.unit_id);
+                u.setLife(0);
+            }
+            try std.testing.expect(distant > 0);
+            if (wave > 0) try std.testing.expect(nearby > 1 and leaders == 1);
+            gi.tick_count = ls.throne_next;
+            gi.driveBaalWaves(ls);
+            try std.testing.expectEqual(@min(5, wave + 1), ls.baal_wave);
+        }
+        try std.testing.expectEqual(559, ls.units.getPtr(ls.throne_guid).?.class_id);
+        for (0..51) |_| {
+            gi.tick_count += 1;
+            gi.driveBaalWaves(ls);
+        }
+        for ([_]u16{ 131, 132 }, [_]i32{ 563, 569 }, [_]u16{ 132, 131 }) |from, id, to| {
+            const room = gi.levels.get(from).?;
+            const portal = for (room.objects.items) |*o| {
+                if (o.class_id == id) break o;
+            } else return error.MissingPortal;
+            try std.testing.expectEqual(to, portal.portal_dest_level);
+            const p = room.units.getPtr(c.player_guid).?;
+            room.unsettle(c.player_guid);
+            p.x = portal.x;
+            p.y = portal.y;
+            room.settle(c.player_guid, p);
+            gi.operateObject(c, room, portal);
+            try std.testing.expectEqual(to, c.level_id);
+        }
+    }
+}
+
+test "hostile throne curses respond to distance and resources and consume corpses once" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 131;
+    ls.throne_guid = 100;
+    var actor = testMonster(100, 116, 108, 1000);
+    actor.class_id = 543;
+    actor.noncombatant = true;
+    try ls.units.put(gpa, 100, actor);
+    try ls.units.put(gpa, 1, testPlayer(1, 116, 112, 10000));
+    try ls.units.put(gpa, 2, testMonster(2, 118, 113, 1000));
+    for ([_]u16{ 87, 309, 310 }) |skill| {
+        const p = ls.units.getPtr(1).?;
+        if (skill != 87) p.y = 130;
+        if (skill == 310) p.set(.maxmana, 12000);
+        gi.tick_count = ls.throne_next;
+        gi.driveBaalWaves(&ls);
+        try std.testing.expect(ls.curses.getPtr(1).?.isActive(skill));
+    }
+    var corpse = testMonster(3, 116, 130, 1000);
+    corpse.setLife(0);
+    try ls.units.put(gpa, 3, corpse);
+    try ls.corpses.put(gpa, 3, 50);
+    gi.tick_count = ls.throne_next;
+    gi.driveBaalWaves(&ls);
+    try std.testing.expect(!ls.units.contains(3) and !ls.corpses.contains(3));
+    try std.testing.expectEqual(9990, ls.units.getPtr(1).?.life());
+    gi.tick_count = ls.throne_next;
+    gi.driveBaalWaves(&ls);
+    try std.testing.expectEqual(9990, ls.units.getPtr(1).?.life());
 }

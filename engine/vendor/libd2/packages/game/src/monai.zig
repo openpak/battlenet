@@ -24,6 +24,8 @@ pub const Script = enum {
     izual,
     uber_izual,
     baal_taunt,
+    baal_throne,
+    baal_stairs,
     maggot_larva,
     flying_scimitar,
     diablo,
@@ -121,6 +123,8 @@ pub const Script = enum {
         if (eq(name, "Andariel")) return .andariel;
         if (eq(name, "Izual")) return .izual;
         if (eq(name, "UberIzual")) return .uber_izual;
+        if (eq(name, "BaalThrone")) return .baal_throne;
+        if (eq(name, "BaalToStairs")) return .baal_stairs;
         if (eq(name, "BaalTaunt")) return .baal_taunt;
         if (eq(name, "MaggotLarva")) return .maggot_larva;
         if (eq(name, "FlyingScimitar")) return .flying_scimitar;

@@ -84,14 +84,17 @@ pub const Tables = struct {
         errdefer gpa.free(obj_act);
         const obj_gore = try gpa.alloc(i32, n);
         errdefer gpa.free(obj_gore);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            populate_fn[i] = @intCast(ot.int(i, "PopulateFn"));
-            sub_class[i] = @intCast(ot.int(i, "SubClass"));
-            obj_size_x[i] = @intCast(ot.int(i, "SizeX"));
-            obj_size_y[i] = @intCast(ot.int(i, "SizeY"));
-            obj_act[i] = @intCast(ot.int(i, "Act"));
-            obj_gore[i] = @intCast(ot.int(i, "Gore"));
+        // Expansion has a divider and sparse IDs. Group references use Id.
+        for ([_][]i32{ populate_fn, sub_class, obj_size_x, obj_size_y, obj_act, obj_gore }) |column| @memset(column, 0);
+        for (0..n) |row| {
+            const i = std.fmt.parseInt(usize, ot.str(row, "Id"), 10) catch continue;
+            if (i >= n) continue;
+            populate_fn[i] = @intCast(ot.int(row, "PopulateFn"));
+            sub_class[i] = @intCast(ot.int(row, "SubClass"));
+            obj_size_x[i] = @intCast(ot.int(row, "SizeX"));
+            obj_size_y[i] = @intCast(ot.int(row, "SizeY"));
+            obj_act[i] = @intCast(ot.int(row, "Act"));
+            obj_gore[i] = @intCast(ot.int(row, "Gore"));
         }
 
         var gt = try txt.Table.parse(gpa, d2data.file("objgroup"));

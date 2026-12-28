@@ -231,6 +231,9 @@ pub const LevelState = struct {
 
     /// Baal Throne-of-Destruction wave cursor: the next of the 5 minion waves to spawn (0..5); 5 = all
     /// waves done. Only meaningful on the Throne level. `baal_spawned` gates the final Baal appearance.
+    throne_guid: u32 = 0,
+    throne_next: u64 = 0,
+    throne_departure: u64 = 0,
     baal_wave: u8 = 0,
     baal_spawned: bool = false,
 
