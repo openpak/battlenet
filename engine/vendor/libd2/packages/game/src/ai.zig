@@ -53,6 +53,8 @@ pub const MonsterAI = struct {
     run_pursuit: bool = false,
     last_run_step: ?u64 = null,
     burst_count: u8 = 0,
+    spray: ?struct { target: u32, start: u64, speed: u16, dx: i32, dy: i32, index: u8 = 0 } = null,
+    chilling_armor: ?struct { armor: i32, expires: u64 } = null,
     retreat_steps: u8 = 0,
     observed_life: i32 = 0,
     roost_until: u64 = 0,

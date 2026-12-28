@@ -20,6 +20,9 @@ pub const Seed = rng.Seed;
 /// MonStats.AI selects a decision routine. Families with the same
 /// parameter layout can share a routine while retaining their own rolls.
 pub const Script = enum {
+    andariel,
+    izual,
+    uber_izual,
     baal_taunt,
     ancient,
     siege_beast,
@@ -105,6 +108,9 @@ pub const Script = enum {
     generic,
 
     pub fn fromName(name: []const u8) Script {
+        if (eq(name, "Andariel")) return .andariel;
+        if (eq(name, "Izual")) return .izual;
+        if (eq(name, "UberIzual")) return .uber_izual;
         if (eq(name, "BaalTaunt")) return .baal_taunt;
         if (eq(name, "Ancient")) return .ancient;
         if (eq(name, "SiegeBeast")) return .siege_beast;
@@ -403,10 +409,12 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.generic, Script.fromName("SummonMaster"));
     try testing.expectEqual(Script.nest, Script.fromName("GenericSpawner"));
     try testing.expectEqual(Script.stationary, Script.fromName("BaalTentacle"));
-    // Summoner is a pure multi-skill caster (no summon/teleport); non-blinking bosses -> generic baseline.
+    // The Summoner and Diablo still use the general skill rotation.
     try testing.expectEqual(Script.generic, Script.fromName("Summoner"));
     try testing.expectEqual(Script.generic, Script.fromName("Diablo"));
-    try testing.expectEqual(Script.generic, Script.fromName("Izual"));
+    try testing.expectEqual(Script.izual, Script.fromName("Izual"));
+    try testing.expectEqual(Script.uber_izual, Script.fromName("UberIzual"));
+    try testing.expectEqual(Script.andariel, Script.fromName("Andariel"));
     try testing.expectEqual(Script.succubus, Script.fromName("Succubus"));
     // Town / neutral NPCs have no combat AI.
     try testing.expectEqual(Script.passive, Script.fromName("Towner"));

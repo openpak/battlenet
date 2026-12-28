@@ -1208,6 +1208,37 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Andariel and Izual combat in v0.18.175
+
+Andariel (156) and Lilith (707) use the four difficulty-specific AI
+parameters for melee spray, hesitation, ranged combat and spray choice.
+The server reads the SC events of seq_andarielspray. One 0x6C action
+with selector 5 starts the sequence. At base speed the nine event 2
+rows release missile 32 on frames 4–12. The aim stays fixed during the
+sweep. Stun, freeze, loss of the target and relocation cancel pending
+releases. The single bolt (201, A1) uses missile 203. Both attacks
+read physical damage and poison rate and duration from Missiles.
+At rank one the spray deals 7–10 physical damage per hit plus poison
+over 400 frames. The bolt deals 5–7 plus poison over 800 frames.
+
+Izual (256) and Uber Izual (706) use the melee and ranged Frost Nova
+chances separately. A nova emits 64 rays with one hit per victim.
+After the attack delay and aip5 recovery, aip6 determines the melee
+burst length. A target that stays out of reach can trigger another
+nova after one pursuit interval per outstanding swing. Uber Izual
+casts Chilling Armor (60, state 20), gains 140 percent defense for
+6,450 frames at rank 20 and fires missile 264 back at a visible
+attacker after a damaging missile hit. The response is queued until
+the active missile list has been compacted. MonTeleport (184) uses
+the existing boss cooldown and checked landing search.
+
+TestActBossCombat checks the cast action and server missile timing
+in areas 37, 105, 133 and 135. Combat tests cover poison, interruption,
+nova range and recovery, cold retaliation, armor expiry and teleport
+cooldown. Spray angle, hesitation timing, pursuit timeout, retaliation
+conditions and teleport thresholds are estimates. Client rendering,
+audio and frame parity remain unverified.
+
 ### Worldstone Keep idle attacks in v0.18.174
 
 BaalTaunt (545) is a remote cast origin. The server excludes it from

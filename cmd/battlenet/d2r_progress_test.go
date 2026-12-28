@@ -3593,3 +3593,54 @@ func checkWormHatch(t *testing.T, host uint32) {
 	}
 	t.Fatalf("no hatch moved=%t cleared=%t dead=%t", moved, cleared, dead)
 }
+
+func TestActBossCombat(t *testing.T) {
+	for _, tc := range []struct{ area, class, missile uint16 }{{37, 156, 32}, {105, 256, 119}, {133, 707, 32}, {135, 706, 119}} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			var difficulty byte
+			if tc.area >= 133 {
+				difficulty = 2
+			}
+			id, x, y := startMonsterEncounterMode(t, tc.area, tc.class, tc.class, 0x01403123, difficulty)
+			standNear(t, 555, 1, tc.area, x-12, y, 16)
+			cast, first, count := -1, -1, 0
+			for tick := 0; tick < 450; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0x67:
+						if binary.LittleEndian.Uint32(b[1:]) == id {
+							x, y = binary.LittleEndian.Uint16(b[6:]), binary.LittleEndian.Uint16(b[8:])
+						}
+					case 0x6c:
+						if binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 5 && b[6] == 0 {
+							if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+								t.Fatal("missing cast")
+							}
+							cast, first, count = tick, -1, 0
+						}
+					case 0x51:
+						if b[1] == 3 && binary.LittleEndian.Uint16(b[6:]) == tc.missile {
+							if first < 0 {
+								first = tick
+							}
+							count++
+						}
+					}
+				}
+				if cast >= 0 {
+					if tc.missile == 32 && first == cast+4 && tick == cast+12 && count == 9 {
+						return
+					}
+					if tc.missile == 119 && first == cast && count == 64 {
+						return
+					}
+				}
+				if tick%50 == 49 && (cast < 0 || tick-cast > 18) {
+					off := [4][2]int{{-12, 0}, {0, -12}, {12, 0}, {0, 12}}[(tick/50)%4]
+					standNear(t, 555, 1, tc.area, uint16(int(x)+off[0]), uint16(int(y)+off[1]), 16)
+				}
+			}
+			t.Fatalf("boss %d cast=%d first=%d missiles=%d", id, cast, first, count)
+		})
+	}
+}

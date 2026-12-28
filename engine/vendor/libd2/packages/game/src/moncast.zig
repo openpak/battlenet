@@ -21,6 +21,8 @@ pub const MonsterCaster = struct {
         count: u8 = 0,
         hits: [4]struct { frame: u16, secondary: bool } = undefined,
     };
+    pub const Spray = struct { length: u16 = 0, count: u8 = 0, frames: [16]u16 = undefined };
+    spray: Spray = .{},
     smite: MeleeSequence = .{},
     jab: MeleeSequence = .{},
     dig: MeleeSequence = .{},
@@ -122,11 +124,13 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         var smite: MonsterCaster.MeleeSequence = .{};
         var jab: MonsterCaster.MeleeSequence = .{};
         var dig: MonsterCaster.MeleeSequence = .{};
+        var spray = MonsterCaster.Spray{};
         var leap: MonsterCaster.MeleeSequence = .{};
         var whirlwind: MonsterCaster.MeleeSequence = .{};
         for (buf[0..n]) |*ms| {
             if (!std.ascii.startsWithIgnoreCase(ms.mode, "seq_")) continue;
-            const timeline = switch (skills.idByName(ms.name) orelse 0) {
+            const id = skills.idByName(ms.name) orelse 0;
+            const timeline = switch (id) {
                 97 => &smite,
                 10 => &jab,
                 308 => &dig,
@@ -141,6 +145,13 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
                 const mode = seq.get(row, "mode");
                 const event = seq.getInt(u8, row, "event") orelse 0;
                 const action = actionFor(mode);
+                if (id == 164) {
+                    if (event == 2 and spray.count < spray.frames.len) {
+                        spray.frames[spray.count] = spray.length;
+                        spray.count += 1;
+                    }
+                    spray.length += 1;
+                }
                 if (timeline) |track| {
                     // Animation frame numbers can skip and restart. Count
                     // sequence rows. Ancient Leap Attack uses S1 throughout.
@@ -155,12 +166,13 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
                 if (!found_event and event != 0) {
                     first = mode;
                     found_event = true;
-                    if (timeline == null) break;
+                    if (timeline == null and id != 164) break;
                 }
             }
             if (first) |mode| ms.mode = mode;
         }
         var caster = resolveMonsterCaster(skills, buf[0..n]);
+        caster.spray = spray;
         caster.smite = smite;
         caster.jab = jab;
         caster.dig = dig;
