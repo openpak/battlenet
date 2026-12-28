@@ -86,10 +86,15 @@ pub fn isLiveMonster(u: *const Unit) bool {
     return u.unit_type == .monster and u.isAlive();
 }
 
+/// The Act V field troops fight alongside players without a pet owner.
+pub fn isBarbarianAlly(u: *const Unit) bool {
+    return u.unit_type == .monster and (u.class_id == 522 or u.class_id == 523) and !u.isPet();
+}
+
 /// Predicate: a live HOSTILE monster (no owner) — a pet's/player's attack target. Excludes summoned
 /// minions and monsters currently SUBMERGED (a burrowed SandRaider can't be targeted until it surfaces).
 pub fn isHostileMonster(u: *const Unit) bool {
-    return u.unit_type == .monster and u.isAlive() and u.owner_id == unit.NO_OWNER and u.conversion == null and !u.outOfReach() and !u.noncombatant;
+    return u.unit_type == .monster and u.isAlive() and u.owner_id == unit.NO_OWNER and u.conversion == null and !u.outOfReach() and !u.noncombatant and !isBarbarianAlly(u);
 }
 
 /// Predicate: a live summoned PET (a monster carrying an owner). Excluded from a player's own attacks.
@@ -100,12 +105,12 @@ pub fn isPet(u: *const Unit) bool {
 /// Predicate: anything a hostile monster may attack, including captive Barbarians. Lets monster
 /// AI go after skeletons/golems/valkyries standing between it and the player, not only the player.
 pub fn isMonsterEnemy(u: *const Unit) bool {
-    return isLivePlayer(u) or (isLiveMonster(u) and !u.outOfReach() and ((u.noncombatant and u.class_id == 534) or u.conversion != null or (u.isPet() and u.raven_attacks == null)));
+    return isLivePlayer(u) or (isLiveMonster(u) and !u.outOfReach() and (isBarbarianAlly(u) or (u.noncombatant and u.class_id == 534) or u.conversion != null or (u.isPet() and u.raven_attacks == null)));
 }
 
 pub fn isEnemyOfCaster(caster: *const Unit, target: *const Unit) bool {
     if (target == caster) return false;
-    if (caster.isPet() or caster.conversion != null) return isHostileMonster(target);
+    if (isBarbarianAlly(caster) or caster.isPet() or caster.conversion != null) return isHostileMonster(target);
     return isMonsterEnemy(target) or (isHostileMonster(target) and (caster.attacksBothSides() or target.attacksBothSides()));
 }
 

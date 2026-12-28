@@ -3703,3 +3703,60 @@ func TestDiabloCombat(t *testing.T) {
 	}
 	t.Fatalf("Uber Diablo %d at %d,%d casts=%v lightning=%d fire=%d", id, x, y, seen, lightning, fire)
 }
+
+func TestSiegeEncounters(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		area, class uint16
+	}{
+		{"Bloody Foothills", 110, 522},
+		{"Frigid Highlands", 111, 435},
+		{"Arreat Plateau", 112, 435},
+		{"Frozen Tundra", 117, 435},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.class, tc.class)
+			standNear(t, 555, 1, tc.area, x+5, y, 16)
+			for tick := 0; tick < 120; tick++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0x67 && b[0] != 0x6c || binary.LittleEndian.Uint32(b[1:]) != id {
+						continue
+					}
+					if tc.class == 435 {
+						t.Fatalf("tower moved or attacked independently %x", b)
+					}
+					if b[0] == 0x6c && (b[6] != 1 || b[5] != 10) {
+						t.Fatalf("field barbarian attack %x", b)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestActGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		area, class uint16
+	}{
+		{"Griswold", 38, 365},
+		{"The Smith", 28, 402},
+		{"Hephasto", 107, 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.class, tc.class)
+			standNear(t, 555, 1, tc.area, x+5, y, 12)
+			for tick := 0; tick < 300; tick++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id {
+						if b[5] != 10 || b[6] != 0 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+							t.Fatalf("invalid primary attack %x", b)
+						}
+						return
+					}
+				}
+			}
+			t.Fatalf("missing attack from %d at %d,%d", id, x, y)
+		})
+	}
+}

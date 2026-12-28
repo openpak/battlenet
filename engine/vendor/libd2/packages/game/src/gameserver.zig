@@ -811,6 +811,35 @@ pub const GameInstance = struct {
         return ls.freeNear(x, y, mask, 32) orelse ls.freeNear(ls.entry_x, ls.entry_y, mask, 16) orelse .{ .x = x, .y = y };
     }
 
+    fn barricade(cls: u32) bool {
+        return switch (cls) {
+            432...435, 524, 525 => true,
+            else => false,
+        };
+    }
+
+    fn siegeMarker(area: u16, cls: i32) bool {
+        return switch (area) {
+            110, 111, 112, 117 => switch (cls) {
+                432, 433, 435, 522...525, 528 => true,
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    // Outdoor maps retain these on the assembled level. The interior
+    // preset list in the population pass may be empty for the same map.
+    fn populateSiege(self: *GameInstance, ls: *LevelState) void {
+        const level = ls.level orelse return;
+        for (level.presets) |marker| {
+            const cls = marker.txt_file_no;
+            if (marker.etype != 1 or !siegeMarker(ls.level_id, cls)) continue;
+            const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+            _ = self.spawnHostileMonster(ls, ls.level_id, cls, pt.x, pt.y);
+        }
+    }
+
     fn populatePrisons(self: *GameInstance, ls: *LevelState) !void {
         const level = ls.level orelse return;
         var count: usize = 0;
@@ -1446,12 +1475,14 @@ pub const GameInstance = struct {
 
         // Reserve door footprints before random packs can displace them behind a wall.
         if (level_id == 111) try self.populatePrisons(ls);
+        self.populateSiege(ls);
         const leaders = try self.gpa.alloc(u32, pop.spawns.len);
         defer self.gpa.free(leaders);
         @memset(leaders, 0);
         for (pop.spawns, leaders) |spawn, *leader| {
             if (level_id == 108 and spawn.preset and (spawn.class_id == 362 or spawn.class_id == 312 or spawn.class_id == 306)) continue;
             if (spawn.class_id == 545) continue; // remote cast only
+            if (spawn.preset and siegeMarker(level_id, spawn.class_id) and ls.level != null) continue;
             if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
             const guid = self.allocGuid();
@@ -1459,7 +1490,8 @@ pub const GameInstance = struct {
             // Placed Iron Wolves guard Kurast. Only a recruited instance
             // has an owner and uses the hireling combat and movement logic.
             const town_guard = level_id == 75 and spawn.class_id == 359;
-            u.noncombatant = town_guard or self.aiScript(spawn.class_id) == .passive;
+            const scenery = self.aiScript(spawn.class_id) == .illusion;
+            u.noncombatant = town_guard or scenery or self.aiScript(spawn.class_id) == .passive;
             if (!u.noncombatant) {
                 const spawn_mask = if (spawn.preset) 0 else world.spawnMask(spawn.class_id);
                 if (!placeSpawn(ls, &u, spawn_mask)) {
@@ -1478,7 +1510,7 @@ pub const GameInstance = struct {
             // timers. Everything else is a monster: arm MONSTER_StartAiAndRegenTimers @0x5738d0 (delay 0
             // -> immediate, self-rescheduling).
             if (u.noncombatant) {
-                if (!town_guard) try ls.npcs.put(self.gpa, guid, {});
+                if (!town_guard and !scenery) try ls.npcs.put(self.gpa, guid, {});
             } else {
                 leader.* = guid;
                 try ls.ai.put(self.gpa, guid, .{});
@@ -1571,6 +1603,12 @@ pub const GameInstance = struct {
         self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
+        // Loading neighboring terrain must not start a fight between
+        // field troops and monsters before any player reaches the area.
+        switch (level_id) {
+            110, 111, 112, 117 => self.pauseDistantMonsters(ls),
+            else => {},
+        }
         // The terrain entry was resolved before the population. A monster
         // footprint may now cover it, especially in narrow preset rooms.
         if (ls.freeNear(ls.entry_x, ls.entry_y, PLAYER_MASK, 32)) |entry| {
@@ -2208,39 +2246,42 @@ pub const GameInstance = struct {
     fn cleanupIdleRooms(self: *GameInstance) void {
         var levels = self.levels.valueIterator();
         while (levels.next()) |entry| {
-            const ls = entry.*;
-            // Sleeping monsters retain their health timers but release their AI timer.
-            var mobs = ls.ai.keyIterator();
-            while (mobs.next()) |guid| {
-                const m = ls.units.getPtr(guid.*) orelse continue;
-                if (m.isPet() or !m.isAlive()) continue;
-                for (self.clients.items) |c| {
-                    if (c.level_id != ls.level_id) continue;
-                    const p = ls.units.getPtr(c.player_guid) orelse continue;
-                    if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) {
-                        self.wakeMonster(ls, guid.*);
-                        break;
-                    }
-                } else {
-                    if (ls.ai.getPtr(guid.*)) |state| {
-                        state.leap = null;
-                        state.whirlwind = null;
-                        state.charge = null;
-                        state.spray = null;
-                        state.breath = null;
-                        state.melee_sequence = null;
-                    }
-                    ls.sleeping.put(self.gpa, guid.*, {}) catch {};
+            self.pauseDistantMonsters(entry.*);
+        }
+    }
+
+    fn pauseDistantMonsters(self: *GameInstance, ls: *LevelState) void {
+        // Sleeping monsters retain their health timers but release their AI timer.
+        var mobs = ls.ai.keyIterator();
+        while (mobs.next()) |guid| {
+            const m = ls.units.getPtr(guid.*) orelse continue;
+            if (m.isPet() or !m.isAlive()) continue;
+            for (self.clients.items) |c| {
+                if (c.level_id != ls.level_id) continue;
+                const p = ls.units.getPtr(c.player_guid) orelse continue;
+                if (@abs(m.x - p.x) <= 128 and @abs(m.y - p.y) <= 128) {
+                    self.wakeMonster(ls, guid.*);
+                    break;
                 }
+            } else {
+                if (ls.ai.getPtr(guid.*)) |state| {
+                    state.leap = null;
+                    state.whirlwind = null;
+                    state.charge = null;
+                    state.spray = null;
+                    state.breath = null;
+                    state.melee_sequence = null;
+                }
+                ls.sleeping.put(self.gpa, guid.*, {}) catch {};
             }
-            const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
-            var i: usize = 0;
-            while (i < timers.items.len) {
-                const timer = timers.items[i];
-                if (timer.timer_type == .aithink and ls.sleeping.contains(timer.unit_guid)) {
-                    _ = timers.swapRemove(i);
-                } else i += 1;
-            }
+        }
+        const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+        var i: usize = 0;
+        while (i < timers.items.len) {
+            const timer = timers.items[i];
+            if (timer.timer_type == .aithink and ls.sleeping.contains(timer.unit_guid)) {
+                _ = timers.swapRemove(i);
+            } else i += 1;
         }
     }
 
@@ -7857,7 +7898,7 @@ pub const GameInstance = struct {
 
     // Forced movement cannot route around an obstacle or snap to a nearby goal.
     fn knockMonsterBack(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *sim.Unit) void {
-        if (victim.class_id == 434) return;
+        if (barricade(victim.class_id) or self.aiScript(@intCast(victim.class_id)) == .trapped_soul) return;
         const dx = std.math.sign(victim.x - caster.x);
         const dy = std.math.sign(victim.y - caster.y);
         if (dx == 0 and dy == 0) return;
@@ -7972,7 +8013,7 @@ pub const GameInstance = struct {
     }
 
     fn canBlind(self: *GameInstance, m: *const sim.Unit) bool {
-        if (m.class_id == 434) return false;
+        if (barricade(m.class_id) or self.aiScript(@intCast(m.class_id)) == .trapped_soul) return false;
         if (!sim.select.isHostileMonster(m) or m.quest_unique) return false;
         const tables = if (self.mon_combat) |*t| t else return false;
         const row = tables.combat(@intCast(m.class_id)) orelse return false;
@@ -10840,7 +10881,8 @@ pub const GameInstance = struct {
 
     fn callImp(self: *GameInstance, ls: *LevelState, beast: *sim.Unit) void {
         if (beast.rider_guid != null or self.skills == null) return;
-        const radius = self.aip(@intCast(beast.class_id), 1);
+        // SiegeTower aip1 is a stall time. Estimate rider range from Imp aip2.
+        const radius = if (beast.class_id == 435) self.aip(492, 2) else self.aip(@intCast(beast.class_id), 1);
         if (radius <= 0) return;
         var best: ?*sim.Unit = null;
         var distance: i64 = radius * radius;
@@ -11116,7 +11158,7 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
-        if (st.prison != null) return;
+        if (st.prison != null or (barricade(m.class_id) and m.class_id != 435)) return;
         if (self.tick_count < st.rock_until and self.tick_count >= st.next_rock and sim.select.isHostileMonster(m))
             self.diabloRock(ls, m, st);
         if (st.shout) |buff| {
@@ -11169,6 +11211,13 @@ pub const GameInstance = struct {
 
         const is_pet = m.isPet();
         if (m.raven_attacks == 0 or self.tick_count < m.stunned_until) return;
+        if (self.aiScript(@intCast(m.class_id)) == .siege_tower) {
+            if (self.tick_count >= st.next_attack_tick and m.rider_guid == null) {
+                st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, self.aip(435, 1))));
+                self.callImp(ls, m);
+            }
+            return;
+        }
         const control = if (m.influence) |fx| fx.skill else 0;
         const taunted = control == 137 and m.conversion == null;
         if (control == 77 and m.conversion == null) {
@@ -11237,6 +11286,42 @@ pub const GameInstance = struct {
             st.observed_life = m.life();
         }
         if (blind and !in_melee) return;
+
+        if (script == .trapped_soul or script == .barbarian or script == .smith or script == .griswold) {
+            const enemy = tgt orelse return;
+            if (self.tick_count < st.next_attack_tick) return;
+            if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ guid);
+            const seed = &st.decision_seed.?;
+            const cls: i32 = @intCast(m.class_id);
+            const d2 = sim.select.dist2(m.x, m.y, enemy.x, enemy.y);
+            const range = if (script == .barbarian) self.aip(cls, 1) else AI_CONFIG.aggro_radius;
+            if (!in_melee) {
+                if (script == .trapped_soul or d2 > range * range) {
+                    st.state = .idle;
+                    return;
+                }
+                st.state = .approach;
+                const row = self.mon_combat.?.combat(cls) orelse return;
+                const run = script == .barbarian or (script == .griswold and d2 > 64);
+                _ = self.advanceAtSpeed(ls, m, guid, enemy.x, enemy.y, AI_CONFIG.monster_step, false, 1, .{
+                    .run_velocity = if (run) row.run_velocity else 0,
+                });
+                return;
+            }
+            if (!ls.hasLineOfSight(m.x, m.y, enemy.x, enemy.y)) return;
+            if (script == .barbarian and !sim.monai.rollPasses(seed, self.aip(cls, 2))) {
+                st.state = .idle;
+                st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, self.aip(cls, 3))));
+                return;
+            }
+            const secondary = script == .trapped_soul and sim.monai.rollPasses(seed, 50);
+            st.state = .attack;
+            const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
+            st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + speed / 2) / speed);
+            self.emitMonsterAction(ls, m, enemy, if (secondary) 16 else 10);
+            self.monsterSwing(ls, m, enemy, secondary, 0);
+            return;
+        }
 
         // A fixed attacker never falls through to pursuit or pet follow.
         if (fixed) {
@@ -11567,6 +11652,7 @@ pub const GameInstance = struct {
                     return;
                 }
             },
+            .siege_tower, .barbarian, .trapped_soul, .smith, .griswold, .illusion => return,
             .generic => {},
         };
 
@@ -12829,7 +12915,7 @@ pub const GameInstance = struct {
                     continue;
                 }
                 if (!was_merc and !u.isPet()) {
-                    if (u.class_id >= 340 and u.class_id <= 343) {
+                    if (sim.select.isBarbarianAlly(u) or (barricade(u.class_id) and u.class_id != 434) or (u.class_id >= 340 and u.class_id <= 343)) {
                         removeUnit(ls, guid);
                         continue;
                     }
@@ -30247,4 +30333,152 @@ test "hostile Diablo run ends at contact, cold strike chills only its target and
     try std.testing.expect(t.life() < after);
     try std.testing.expectEqual(gi.tick_count + 200, ls.chilled.get(1).?);
     try std.testing.expect(!ls.chilled.contains(2));
+}
+
+test "hostile monsters and field barbarians fight each other without changing player allegiance" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 4, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    for ([_]u16{ 522, 523 }) |cls| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 1, testPlayer(1, 19, 20, 10000));
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 110, false));
+        try ls.ai.put(gpa, 2, .{});
+        try ls.units.put(gpa, 3, testMonster(3, 21, 20, 10000));
+        var pet = testMonster(4, 20, 19, 10000);
+        pet.owner_id = 1;
+        try ls.units.put(gpa, 4, pet);
+        const ally = ls.units.getPtr(2).?;
+        const enemy = ls.units.getPtr(3).?;
+        try std.testing.expect(!sim.select.isHostileMonster(ally));
+        try std.testing.expect(!sim.select.isEnemyOfCaster(&pet, ally));
+        try std.testing.expect(sim.select.isEnemyOfCaster(enemy, ally));
+        try std.testing.expectEqual(3, GameInstance.monsterTarget(&ls, ally).?.unit_id);
+        try std.testing.expectEqual(2, GameInstance.monsterTarget(&ls, enemy).?.unit_id);
+        ally.set(.tohit, 10000);
+        const st = ls.ai.getPtr(2).?;
+        gi.tick_count = 1;
+        for (0..20) |_| {
+            gi.aiThinkMonster(&ls, 2);
+            if (enemy.life() < 10000) break;
+            gi.tick_count = st.next_attack_tick;
+        }
+        try std.testing.expect(enemy.life() < 10000);
+        try std.testing.expectEqual(2, enemy.last_attacker);
+        try std.testing.expectEqual(10000, ls.units.getPtr(1).?.life());
+        try std.testing.expectEqual(10000, ls.units.getPtr(4).?.life());
+        ally.setLife(0);
+        gi.sweepDeaths(&ls);
+        try std.testing.expect(!ls.units.contains(2) and !ls.corpses.contains(2));
+    }
+}
+
+test "hostile tower reserves one imp and releases it on destruction" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 4, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 50, 50);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 111;
+    gi.next_guid = 100;
+    try ls.units.put(gpa, 1, testPlayer(1, 20, 12, 10000));
+    const tower = gi.spawnHostileMonster(&ls, 111, 435, 10, 12);
+    gi.tick_count = 1;
+    gi.aiThinkMonster(&ls, tower);
+    try std.testing.expectEqual(41, ls.ai.getPtr(tower).?.next_attack_tick);
+    const imp = gi.spawnHostileMonster(&ls, 111, 492, 15, 16);
+    gi.tick_count = 40;
+    gi.aiThinkMonster(&ls, tower);
+    try std.testing.expect(ls.units.getPtr(imp).?.mount_guid == null);
+    gi.tick_count += 1;
+    gi.aiThinkMonster(&ls, tower);
+    try std.testing.expectEqual(tower, ls.units.getPtr(imp).?.mount_guid.?);
+    try std.testing.expectEqual(imp, ls.units.getPtr(tower).?.rider_guid.?);
+    gi.tick_count += 1;
+    gi.aiThinkMonster(&ls, imp);
+    try std.testing.expectEqual(282, ls.ai.getPtr(imp).?.breath.?.skill);
+    ls.units.getPtr(tower).?.setLife(0);
+    gi.sweepDeaths(&ls);
+    try std.testing.expect(!ls.units.contains(tower));
+    try std.testing.expect(sim.select.isHostileMonster(ls.units.getPtr(imp).?));
+    try std.testing.expect(ls.ai.getPtr(imp).?.breath == null);
+}
+
+test "hostile trapped souls can strike nearby but cannot pursue or be knocked back" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 3, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    for ([_]u16{ 403, 404 }) |cls| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 1, testPlayer(1, 30, 20, 10000));
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 104, false));
+        try ls.ai.put(gpa, 2, .{});
+        const m = ls.units.getPtr(2).?;
+        const t = ls.units.getPtr(1).?;
+        gi.tick_count = 1;
+        gi.aiThinkMonster(&ls, 2);
+        gi.knockMonsterBack(&ls, t, m);
+        try std.testing.expectEqual(20, m.x);
+        try std.testing.expectEqual(0, ls.ai.getPtr(2).?.next_attack_tick);
+        t.x = 21;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(16, ls.ai.getPtr(2).?.next_attack_tick);
+    }
+}
+
+test "hostile siege packs wait for a player before attacking field troops" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 4, .normal);
+    defer gi.deinit();
+    const c = try gi.addClient(-1, "", "");
+    const ls = try gi.ensureLevel(110);
+    try std.testing.expectEqual(ls.ai.count(), ls.sleeping.count());
+    const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
+    for (timers.items) |timer| try std.testing.expect(timer.timer_type != .aithink);
+    var allies: usize = 0;
+    var markers: usize = 0;
+    for (ls.level.?.presets) |marker| {
+        if (marker.etype == 1 and marker.txt_file_no == 522) markers += 1;
+    }
+    var id: u32 = 0;
+    var it = ls.units.valueIterator();
+    while (it.next()) |u| {
+        if (!sim.select.isBarbarianAlly(u)) continue;
+        allies += 1;
+        id = u.unit_id;
+    }
+    try std.testing.expect(markers > 0);
+    try std.testing.expectEqual(markers, allies);
+    const ally = ls.units.get(id).?;
+    c.level_id = 110;
+    try ls.units.put(gpa, c.player_guid, testPlayer(c.player_guid, ally.x + 5, ally.y, 1000));
+    gi.initNewRooms(ls);
+    try std.testing.expect(!ls.sleeping.contains(id));
+    var armed: usize = 0;
+    for (timers.items) |timer| {
+        if (timer.timer_type == .aithink and timer.unit_guid == id) armed += 1;
+    }
+    try std.testing.expectEqual(1, armed);
 }

@@ -1208,6 +1208,38 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Outdoor siege markers and field allies in v0.18.178
+
+Use the assembled level's monster markers in areas 110, 111, 112 and
+117 for barricade doors (432–433), towers (435), field barbarians
+(522–523), walls (524–525) and Imp huts (528). Reserve their footprints
+after the prisoner pens and before density packs. Skip duplicate
+interior presets. A blocked marker can move to a nearby clear footprint.
+Start these areas asleep so preloading neighboring terrain cannot launch
+offscreen fights. The usual 128-subtile wake check arms nearby actors.
+
+Field barbarians have Align=1 and fight hostile monsters independently
+of pet ownership. They can draw hostile attacks, stay in the area and
+leave no loot or usable corpse. Towers check for an eligible Imp every
+40 frames. Mounted Imps can cast Inferno and dismount on destruction.
+Doors, walls and towers resist forced movement. Prison doors retain
+their separate rescue rules.
+
+Griswold, the Smith and Hephasto pursue and use primary melee damage.
+Trapped Soul monsters (403–404) can use either attack in contact and
+stay rooted. This does not change Trapped Soul scenery objects. The
+Seven Tombs illusion is noncombat scenery without an NPC menu.
+
+TestSiegeEncounters and TestActGuard cover area assignments and attack
+packets. TestSummitEncounter follows 0x67 movement and 0x15 landing
+coordinates when attacking the Ancients after a portal reset. Engine
+tests check initial sleep and wake, both allied classes, tower rider release
+and Trapped Soul contact. On seed 0x01403123 room sampling found all
+25 field barbarians in 110 and 24 towers in 111 after the change,
+up from zero of either. Barbarian decision parameters, Griswold's
+run threshold, secondary attack probability and tower rider search
+radius are inferred. Client presentation remains unverified.
+
 ### Diablo combat in v0.18.177
 
 Diablo (243), Diablo Clone (333) and Uber Diablo (705) use their

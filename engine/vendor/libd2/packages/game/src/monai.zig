@@ -30,6 +30,12 @@ pub const Script = enum {
     summoner,
     ancient,
     siege_beast,
+    siege_tower,
+    barbarian,
+    trapped_soul,
+    smith,
+    griswold,
+    illusion,
     defiler,
     vile_dog,
     vulture,
@@ -121,6 +127,12 @@ pub const Script = enum {
         if (eq(name, "Diablo") or eq(name, "UberDiablo")) return .diablo;
         if (eq(name, "Summoner")) return .summoner;
         if (eq(name, "Ancient")) return .ancient;
+        if (eq(name, "NpcBarb")) return .barbarian;
+        if (eq(name, "SiegeTower")) return .siege_tower;
+        if (eq(name, "TrappedSoul")) return .trapped_soul;
+        if (eq(name, "Smith")) return .smith;
+        if (eq(name, "Griswold")) return .griswold;
+        if (eq(name, "7TIllusion")) return .illusion;
         if (eq(name, "SiegeBeast")) return .siege_beast;
         if (eq(name, "PutridDefiler")) return .defiler;
         if (eq(name, "VileDog")) return .vile_dog;

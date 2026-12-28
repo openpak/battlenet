@@ -657,7 +657,35 @@ func TestSummitEncounter(t *testing.T) {
 				g := guardians[id]
 				engineClientPos(555, 1, g.x+1, g.y)
 				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, g.guid)))
-				_, _, events := engineTickAll(555)
+				packets, _, events := engineTickAll(555)
+				// Follow the position seen by the attacker. An Ancient can
+				// walk or leap away from the original assignment during combat.
+				for _, pkt := range packets {
+					if pkt.ConnID != 1 {
+						continue
+					}
+					for _, b := range splitGamePackets(t, []engineS2C{pkt}) {
+						var guid uint32
+						switch b[0] {
+						case 0x67:
+							guid = binary.LittleEndian.Uint32(b[1:])
+						case 0x15:
+							if b[1] != 1 {
+								continue
+							}
+							guid = binary.LittleEndian.Uint32(b[2:])
+						default:
+							continue
+						}
+						for class, guardian := range guardians {
+							if guardian.guid == guid {
+								guardian.x = binary.LittleEndian.Uint16(b[6:])
+								guardian.y = binary.LittleEndian.Uint16(b[8:])
+								guardians[class] = guardian
+							}
+						}
+					}
+				}
 				for _, ev := range events {
 					if ev.Kind == engEventQuest && ev.Arg1 == 39 {
 						awards++
