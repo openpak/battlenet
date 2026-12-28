@@ -4430,3 +4430,59 @@ func TestStationaryBarriers(t *testing.T) {
 		})
 	}
 }
+
+func TestUtilityPickup(t *testing.T) {
+	for _, code := range []string{"hp1", "isc", "hax"} {
+		t.Run(code, func(t *testing.T) {
+			j := startProgressMode(t, d2rCharacter{Name: "Gather", Class: 1, Level: 50, HP: 900, MaxHP: 900, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{43: 5}}, 0x01403123, 0, 0)
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: code, Quality: 2, Quantity: 1, ItemLevel: 1}}, nil) {
+				t.Fatal("load")
+			}
+			var id uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					id = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if id == 0 {
+				t.Fatal("missing source")
+			}
+			engineClientCmd(555, 1, selectItemDrop(id))
+			checkDropPackets(t, id)
+			standNear(t, 555, 1, 1, j.X-13, j.Y, 0)
+			engineClientCmd(555, 1, []byte{0x3c, 43, 0, 0, 0, 255, 255, 255, 255})
+			for range 2 {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 4, id)))
+			}
+			sounds, removed, stored := 0, 0, 0
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9c && b[1] == 1 && binary.LittleEndian.Uint32(b[4:]) == id {
+					stored++
+				}
+				if b[0] == 0x2c && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == j.PlayerGUID && binary.LittleEndian.Uint16(b[6:]) == 1 {
+					sounds++
+				}
+				if b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == id {
+					removed++
+				}
+			}
+			got, _, ok := engineQueryState(555, 1)
+			want := 1
+			if code == "hax" {
+				want = 0
+			}
+			// Belt pickup explicitly removes the ground unit. Backpack pickup
+			// moves the same GUID with ItemAction and must not remove it again.
+			wantStored := 0
+			if code == "isc" {
+				wantStored = 1
+			}
+			if !ok || len(got) != want || removed != want-wantStored || stored != wantStored || sounds != want {
+				t.Fatalf("items %d, removals %d, backpack %d, sounds %d, expected %d", len(got), removed, stored, sounds, want)
+			}
+			if want == 1 && got[0].Code != code {
+				t.Fatalf("changed item %s", got[0].Code)
+			}
+		})
+	}
+}

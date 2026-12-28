@@ -1208,6 +1208,29 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Telekinesis and Barbarian searches in v0.18.188
+
+Skill 43 now receives type 2 entity commands before the ordinary object
+interaction branch. It checks the skill radius, sight and target eligibility
+before billing. Supported objects use the existing interaction handlers,
+including their lock and state checks. Type 4 requires a known, unexpired
+gold pile or belt-eligible item. Monster casts use Skills.txt lightning
+damage and Param2 knockback. A location command can select a nearby enemy.
+The knockback uses the existing one-step displacement rule. Exact hit
+recovery and object animations have not been compared with the client.
+
+Skills 131 and 142 validate a selectable corpse within eight subtiles
+before paying mana. Ground aim ranks reachable bodies by distance to the
+cursor. Both outcomes retire the body and its collision. Find Item adds
+one percentage point per hard Find Potion point to classic calc1 and
+passes bypass_no_drop through RollOpts to the treasure resolver. Ordinary
+kills retain their NoDrop rolls.
+
+The skill coverage test now has no name exceptions for active class skills.
+The utility searches tests check Council drops, denial, single consumption,
+object commands, damage and knockback. TestUtilityPickup checks the
+ground removal, sound event and saved inventory for repeated pickup commands.
+
 ### Decoy and bone barriers in v0.18.187
 
 Skill 28 creates a stationary, targetable class 356 at the requested

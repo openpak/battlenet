@@ -59,6 +59,7 @@ pub fn itemFlags(t: *const tables.Tables, code: []const u8) ItemFlags {
 }
 
 pub const RollOpts = struct {
+    bypass_no_drop: bool = false,
     imbue: bool = false,
     magic_find: i32 = 0,
     players: i32 = 1,
@@ -105,7 +106,7 @@ pub fn rollDrop(
 
     var picks: std.ArrayListUnmanaged(treasure.Pick) = .empty;
     defer picks.deinit(gpa);
-    try treasure.resolve(tc_set, drop_seed, tc, mlvl, .{ .is_expansion = opts.is_expansion, .players = opts.players }, .{}, &picks, gpa, 0);
+    try treasure.resolve(tc_set, drop_seed, tc, mlvl, .{ .is_expansion = opts.is_expansion, .players = opts.players, .bypass_no_drop = opts.bypass_no_drop }, .{}, &picks, gpa, 0);
 
     const ratio_row = t.ratioRow(if (opts.is_expansion) 1 else 0, 0, 0) orelse return error.NoItemRatio;
     const ratio = quality.Ratio{ .v = ratio_row };

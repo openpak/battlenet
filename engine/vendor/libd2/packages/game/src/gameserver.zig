@@ -3483,14 +3483,15 @@ pub const GameInstance = struct {
             },
             .left_skill_on_entity, .right_skill_on_entity => {
                 const target_id = std.mem.readInt(u32, buf[5..9], .little);
-                if (std.mem.readInt(u32, buf[1..5], .little) == 2) {
+                const skill_id = if (op == .left_skill_on_entity) c.left_skill else c.right_skill;
+                const kind = std.mem.readInt(u32, buf[1..5], .little);
+                if (kind == 2 and skill_id != 43) {
                     if (objectByGuid(ls, target_id)) |obj| {
                         if (obj.class_id == 404 or obj.class_id == 376 or isBarrel(obj.*)) self.operateObject(c, ls, obj);
                     }
                     return n;
                 }
-                const skill_id = if (op == .left_skill_on_entity) c.left_skill else c.right_skill;
-                var target = CastTarget{ .item = std.mem.readInt(u32, buf[1..5], .little) == 4, .guid = target_id, .source = c.skill_sources[@intFromBool(op == .right_skill_on_entity)] };
+                var target = CastTarget{ .object = kind == 2, .item = kind == 4, .guid = target_id, .source = c.skill_sources[@intFromBool(op == .right_skill_on_entity)] };
                 if (ls.units.getPtr(target_id)) |unit| {
                     target.x = std.math.cast(u16, unit.x) orelse return n;
                     target.y = std.math.cast(u16, unit.y) orelse return n;
@@ -3507,7 +3508,11 @@ pub const GameInstance = struct {
                 // A controller ground cast must resolve to a reachable enemy before
                 // spending mana. Rank candidates by distance to the aim point.
                 self.ensureSkillTables() catch return n;
-                const aim_reach = if (skill_id == 253) StrikeReach{ .fixed = hammer_reach } else self.strikeReach(c, skill_id);
+                const aim_reach: ?StrikeReach = switch (skill_id) {
+                    253 => .{ .fixed = hammer_reach },
+                    43 => .{ .fixed = self.skills.?.param(43, 1) },
+                    else => self.strikeReach(c, skill_id),
+                };
                 if (aim_reach) |reach| {
                     const caster = ls.units.getPtr(c.player_guid) orelse return n;
                     var best: i64 = std.math.maxInt(i64);
@@ -3515,6 +3520,7 @@ pub const GameInstance = struct {
                     while (uit.next()) |entry| {
                         const mu = entry.value_ptr;
                         if (ls.npcs.contains(entry.key_ptr.*) or !self.playerCanStrike(ls, caster, mu, reach)) continue;
+                        if (skill_id == 43 and !self.telekinesisTarget(c, ls, caster, .{ .guid = entry.key_ptr.* })) continue;
                         const dx: i64 = mu.x - @as(i32, x);
                         const dy: i64 = mu.y - @as(i32, y);
                         const d = dx * dx + dy * dy;
@@ -5265,7 +5271,7 @@ pub const GameInstance = struct {
         } else |_| {}
     }
 
-    const CastTarget = struct { item: bool = false, source: u32 = 0xffffffff, x: u16 = 0, y: u16 = 0, guid: u32 = 0 };
+    const CastTarget = struct { object: bool = false, item: bool = false, source: u32 = 0xffffffff, x: u16 = 0, y: u16 = 0, guid: u32 = 0 };
 
     // After Skills.txt selects a family, use the matching weights in the
     // area's Potion treasure class. Potion 6 is used by Nightmare and Hell.
@@ -5307,6 +5313,63 @@ pub const GameInstance = struct {
         return ref.table == .misc and tables.misc.int(ref.row, "belt") == 1;
     }
 
+    fn telekinesisTarget(self: *GameInstance, c: *Client, ls: *LevelState, player: *const sim.Unit, target: CastTarget) bool {
+        if (!player.isAlive() or target.guid == 0) return false;
+        const reach = self.skills.?.param(43, 1);
+        const point: [2]i32 = if (target.object) blk: {
+            const o = objectByGuid(ls, target.guid) orelse return false;
+            const seal = ls.level_id == 108 and o.class_id >= 392 and o.class_id <= 396;
+            if (!seal and !isBarrel(o.*) and o.chest == .none) {
+                switch (sim.object.family(@fromBackingInt(o.operate_fn))) {
+                    .door, .waypoint => {},
+                    .shrine, .well, .lootable, .destructible, .explode => if (o.anim_mode != 0) return false,
+                    else => return false,
+                }
+            } else if (o.anim_mode != 0) return false;
+            break :blk .{ o.x, o.y };
+        } else if (target.item) blk: {
+            if (!c.known_items.contains(target.guid)) return false;
+            for (ls.ground_items.items) |it| {
+                if (it.guid != target.guid) continue;
+                if (it.expire_frame != 0 and it.expire_frame <= self.tick_count) return false;
+                if (!it.is_gold and !self.telekinesisPickup(std.mem.sliceTo(&it.code, 0))) return false;
+                break :blk .{ it.x, it.y };
+            }
+            return false;
+        } else blk: {
+            const victim = ls.units.getPtr(target.guid) orelse return false;
+            if (!sim.select.isHostileMonster(victim) or ls.npcs.contains(target.guid) or isTownLevelId(ls.level_id)) return false;
+            break :blk .{ victim.x, victim.y };
+        };
+        return sim.select.dist2(player.x, player.y, point[0], point[1]) < reach * reach and ls.hasLineOfSight(player.x, player.y, point[0], point[1]);
+    }
+
+    fn searchChance(self: *GameInstance, book: sim.skill.SkillBook, level: i32, id: u16) u32 {
+        const chance = self.skills.?.evalCalc(book, level, id, @max(1, book.get(id)), "calc1");
+        // The classic table predates Resurrected's hard-point synergy.
+        return @intCast(std.math.clamp(chance + (if (id == 142) book.base(131) else 0), 0, 100));
+    }
+
+    fn searchTarget(self: *GameInstance, ls: *LevelState, player: *const sim.Unit, id: u16, target: CastTarget) ?u32 {
+        if (!player.isAlive() or target.item or target.object or isTownLevelId(ls.level_id)) return null;
+        var best: ?u32 = null;
+        var distance: i64 = std.math.maxInt(i64);
+        var bodies = ls.corpses.keyIterator();
+        while (bodies.next()) |guid| {
+            if (target.guid != 0 and target.guid != guid.*) continue;
+            if (!self.usableCorpse(ls, guid.*, id)) continue;
+            const body = ls.units.getPtr(guid.*).?;
+            if (body.raised_by_monster or (body.class_id >= 704 and body.class_id <= 709)) continue;
+            if (sim.select.dist2(player.x, player.y, body.x, body.y) > 8 * 8 or !ls.hasLineOfSight(player.x, player.y, body.x, body.y)) continue;
+            const d = if (target.x == 0 and target.y == 0) sim.select.dist2(player.x, player.y, body.x, body.y) else sim.select.dist2(target.x, target.y, body.x, body.y);
+            if (d < distance or (d == distance and guid.* < best.?)) {
+                best = guid.*;
+                distance = d;
+            }
+        }
+        return best;
+    }
+
     fn utilitySkill(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget) bool {
         const player = ls.units.getPtr(c.player_guid) orelse return true;
         switch (skill) {
@@ -5320,21 +5383,17 @@ pub const GameInstance = struct {
                 }
             },
             43 => {
-                if (objectByGuid(ls, target.guid)) |o| {
-                    self.operateObject(c, ls, o);
+                const sk = &self.skills.?;
+                if (target.object) {
+                    self.operateObject(c, ls, objectByGuid(ls, target.guid) orelse return true);
+                } else if (target.item) {
+                    self.pickUpAndNotify(c, ls, target.guid, sk.param(43, 1));
                 } else if (ls.units.getPtr(target.guid)) |victim| {
-                    if (!sim.select.isHostileMonster(victim) or !ls.hasLineOfSight(player.x, player.y, victim.x, victim.y)) return true;
-                    const rank = c.skillBook(&self.skills.?).get(skill);
-                    const damage = sim.combat.applyDamageComponent(@max(1, rank) + @as(i32, @intCast(self.combat_seed.pick(2))), .lightning, victim);
+                    const book = c.skillBook(sk);
+                    const damage = sim.skill.castDirectElemental(sk, book, 43, @max(1, book.get(43)), victim, &self.combat_seed);
                     sim.combat.applyToLife(victim, damage.applied);
-                } else {
-                    for (ls.ground_items.items) |it| {
-                        if (it.guid != target.guid) continue;
-                        const code = std.mem.sliceTo(&it.code, 0);
-                        if (it.is_gold or self.telekinesisPickup(code))
-                            self.pickUpAndNotify(c, ls, target.guid, 25);
-                        break;
-                    }
+                    if (victim.isAlive() and !self.isBoss(victim) and sim.combat.rollHit(&self.combat_seed, sk.param(43, 2)))
+                        self.knockMonsterBack(ls, player, victim);
                 }
             },
             52, 101 => {
@@ -5359,17 +5418,13 @@ pub const GameInstance = struct {
                 return false;
             },
             131, 142 => {
-                const guid = if (target.guid != 0) target.guid else self.findCorpse(ls, player.x, player.y, 8) orelse return true;
-                if (!ls.corpses.contains(guid)) return true;
+                const guid = target.guid;
                 const corpse = ls.units.getPtr(guid) orelse return true;
-                if (corpse.corpse_denied or corpse.isPet() or (corpse.class_id >= 704 and corpse.class_id <= 709) or @abs(corpse.x - player.x) > 8 or @abs(corpse.y - player.y) > 8) return true;
-                const rank = @max(1, c.skillBook(&self.skills.?).get(skill));
-                const chance: u32 = @intCast(std.math.clamp(self.skills.?.evalCalc(c.skillBook(&self.skills.?), player.get(.level), skill, rank, "calc1"), 0, 100));
+                const chance = self.searchChance(c.skillBook(&self.skills.?), player.level(), skill);
                 if (self.combat_seed.pick(100) < chance) {
-                    if (skill == 142) self.rollMonsterDrops(ls, corpse.*, c.player_guid) else self.spawnItem(ls, corpse.x, corpse.y, self.potionDrop(ls.level_id, self.combat_seed.pick(100)));
+                    if (skill == 142) self.monsterLoot(ls, corpse.*, c.player_guid, true) else self.spawnItem(ls, corpse.x, corpse.y, self.potionDrop(ls.level_id, self.combat_seed.pick(100)));
                 }
-                _ = ls.corpses.remove(guid);
-                _ = ls.units.remove(guid);
+                removeUnit(ls, guid);
                 _ = ls.stationary.remove(guid);
             },
             else => return false,
@@ -6975,6 +7030,9 @@ pub const GameInstance = struct {
             }
             return;
         }
+        if (skill_id == 43 and !self.telekinesisTarget(c, ls, caster, target)) return;
+        var utility_target = target;
+        if (skill_id == 131 or skill_id == 142) utility_target.guid = self.searchTarget(ls, caster, skill_id, target) orelse return;
         const hammer_target = if (skill_id == 253) blk: {
             const enemy = ls.units.getPtr(target.guid) orelse return;
             if (!caster.isAlive() or ls.npcs.contains(target.guid) or !canStrike(ls, caster, enemy, hammer_reach)) return;
@@ -7062,7 +7120,9 @@ pub const GameInstance = struct {
         }
         if (hammer_target) |enemy| return self.psychicHammer(ls, caster, enemy, c.skillBook(&self.skills.?));
         if (throwing) |plan| return self.fireThrow(c, ls, caster, plan);
-        if (self.utilitySkill(c, ls, skill_id, target)) return;
+        if (notify and (skill_id == 131 or skill_id == 142 or (skill_id == 43 and !target.item and !target.object)))
+            self.shareSkillAction(c, ls, skill_id, utility_target, origin[0], origin[1]);
+        if (self.utilitySkill(c, ls, skill_id, utility_target)) return;
         if (c.learned != null) {
             caster.weapon = self.attackWeapon(c, skill_id);
         }
@@ -14396,6 +14456,10 @@ pub const GameInstance = struct {
     }
 
     fn rollMonsterDrops(self: *GameInstance, ls: *LevelState, m: sim.Unit, credit: u32) void {
+        self.monsterLoot(ls, m, credit, false);
+    }
+
+    fn monsterLoot(self: *GameInstance, ls: *LevelState, m: sim.Unit, credit: u32, item_find: bool) void {
         var mf: i32 = 0;
         var gf: i32 = 0;
         if (ls.units.getPtr(credit)) |killer| {
@@ -14414,7 +14478,7 @@ pub const GameInstance = struct {
         const tc = if (m.super_unique_id) |id| online.namedTreasure(id, @backingInt(self.difficulty)) else online.treasureClass(ls.level_id, m.class_id, @intCast(@backingInt(self.difficulty)), if (m.pack_rank.isChampion()) .champion else if (m.quest_unique) .unique else .normal);
         if (tc.len == 0) return;
         if (self.item_tables != null and self.tc_set != null) {
-            if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{ .magic_find = mf })) |drops| {
+            if (items.rollDrop(self.gpa, &self.drop_seed, &self.game_seed, &self.item_tables.?, &self.tc_set.?, tc, mlvl, .{ .magic_find = mf, .bypass_no_drop = item_find })) |drops| {
                 defer self.gpa.free(drops);
                 for (drops) |d| {
                     switch (d.kind) {
@@ -20483,11 +20547,6 @@ test "srvdofunc coverage: every player active skill produces an observable serve
 
     const skills = &gi.skills.?;
 
-    // No server-side effect in the standalone model — client reveals + corpse-loot utilities.
-    const allow = [_][]const u8{
-        "Identify", "Telekinesis", "Find Potion", "Find Item", "Find Gold",
-    };
-
     var unhandled: std.ArrayListUnmanaged([]const u8) = .empty;
     defer unhandled.deinit(gpa);
 
@@ -20503,11 +20562,12 @@ test "srvdofunc coverage: every player active skill produces an observable serve
 
         // These casts require a learned rank absent from the standalone Sorceress.
         const barrier = id == 28 or id == 78 or id == 88;
-        if (id == 68 or barrier) {
+        const utility = id == 43 or id == 131 or id == 142;
+        if (id == 68 or barrier or utility) {
             c.learned = .{};
             c.learned.?.set(id, 1);
         }
-        defer if (id == 68 or barrier) {
+        defer if (id == 68 or barrier or utility) {
             c.learned = null;
         };
         c.sequence = null; // Independent casts share no pending follow-up strikes.
@@ -20543,9 +20603,13 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         _ = ls.units.remove(9002);
         // Earlier movement skills may have moved the caster away from the original point.
         const current = ls.units.getPtr(c.player_guid).?;
-        const enemy = if (sd.doFunc() == .conversion or id == 253) testMonster(9001, current.x + 1, current.y, 1_000_000) else testMonster(9001, mx, my, 1_000_000);
+        const enemy = if (sd.doFunc() == .conversion or id == 253 or id == 43) testMonster(9001, current.x + 1, current.y, 1_000_000) else testMonster(9001, mx, my, 1_000_000);
         try ls.units.put(gpa, 9001, enemy);
         var corpse = testMonster(9002, mx, my + 1, 1_000_000);
+        if (id == 131 or id == 142) {
+            corpse.x = ls.units.getPtr(c.player_guid).?.x;
+            corpse.y = ls.units.getPtr(c.player_guid).?.y;
+        }
         corpse.class_id = 19; // a plain monster class so Revive can clone it
         corpse.setLife(0); // a consumable corpse near the cast point
         ls.units.put(gpa, 9002, corpse) catch {};
@@ -20585,13 +20649,15 @@ test "srvdofunc coverage: every player active skill produces an observable serve
             }
             gi.castSkill(c, ls, id, .{ .item = id == 90, .guid = switch (id) {
                 90 => 9003,
-                70, 74, 80, 83, 95, 150 => 9002,
+                70, 74, 80, 83, 95, 131, 142, 150 => 9002,
                 else => 9001,
             }, .x = if (golem) @intCast(hero.x) else mx, .y = if (golem) @intCast(hero.y) else my });
             if (golem) {
                 try std.testing.expect(c.golem_guid >= first_new and ls.units.contains(c.golem_guid));
                 if (id == 90) try std.testing.expectEqual(0, ls.ground_items.items.len);
             }
+            if (id == 131 or id == 142) try std.testing.expect(!ls.units.contains(9002) and !ls.corpses.contains(9002));
+            if (id == 43) try std.testing.expect(ls.units.getPtr(9001).?.life() < 1_000_000);
             if (worldActivity(ls, c) != a0) handled = true;
             // One-slot families replace an existing unit without increasing
             // the count. Require exactly one live member of the requested
@@ -20634,19 +20700,8 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         if (!handled) unhandled.append(gpa, name) catch {};
     }
 
-    // Every unhandled skill must be in the allowlist, else it is a silent no-op regression.
-    var bad: usize = 0;
-    for (unhandled.items) |n| {
-        var ok = false;
-        for (allow) |a| {
-            if (std.mem.eql(u8, a, n)) ok = true;
-        }
-        if (!ok) {
-            std.debug.print("UNHANDLED srvdofunc skill: {s}\n", .{n});
-            bad += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 0), bad);
+    for (unhandled.items) |name| std.debug.print("UNHANDLED srvdofunc skill: {s}\n", .{name});
+    try std.testing.expectEqual(@as(usize, 0), unhandled.items.len);
 }
 
 test "srvmissilea delivery: Inferno/Chain Lightning/Thunder Storm/Firestorm spawn their real missile" {
@@ -32796,4 +32851,110 @@ test "hostile stationary barriers use target tiles, expire and leave no corpses"
     ls.units.getPtr(1).?.setLife(0);
     gi.expireSummons(&ls);
     try std.testing.expectEqual(0, ls.stationary.count());
+}
+
+test "hostile utility searches use hard points, bypass NoDrop and consume a corpse once" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    try gi.ensureItemTables();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    gi.next_guid = 100;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.pending.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 20, 1000));
+    ls.units.getPtr(1).?.set(.level, 50);
+    ls.units.getPtr(1).?.set(.mana, 1000);
+    c.learned.?.set(142, 20);
+    c.learned.?.equipment[131] = 5;
+    try std.testing.expectEqual(51, gi.searchChance(c.learned.?, 50, 142));
+    c.learned.?.set(131, 20);
+    try std.testing.expectEqual(71, gi.searchChance(c.learned.?, 50, 142));
+    var body = testMonster(2, 15, 20, 100);
+    body.class_id = 345;
+    body.set(.level, 25);
+    body.setLife(0);
+    try ls.units.put(gpa, 2, body);
+    try ls.corpses.put(gpa, 2, 100);
+    lv.cells[13 + 64 * 20] = pf.Colbit.wall;
+    gi.castSkill(&c, &ls, 142, .{ .guid = 2 });
+    try std.testing.expect(ls.corpses.contains(2));
+    lv.cells[13 + 64 * 20] = 0;
+    ls.units.getPtr(2).?.raised_by_monster = true;
+    gi.castSkill(&c, &ls, 131, .{ .guid = 2 });
+    try std.testing.expectEqual(1000, ls.units.getPtr(1).?.get(.mana));
+    ls.units.getPtr(2).?.raised_by_monster = false;
+    var successes: usize = 0;
+    for (0..32) |_| {
+        gi.tick_count += 100;
+        try ls.units.put(gpa, 2, body);
+        try ls.corpses.put(gpa, 2, 100);
+        ls.ground_items.clearRetainingCapacity();
+        gi.castSkill(&c, &ls, 142, .{ .x = 15, .y = 20 });
+        try std.testing.expect(!ls.units.contains(2) and !ls.corpses.contains(2));
+        if (ls.ground_items.items.len != 0) {
+            successes += 1;
+            try std.testing.expectEqual(3, ls.ground_items.items.len);
+        }
+        gi.tick_count += 100;
+        const remaining = ls.units.getPtr(1).?.get(.mana);
+        gi.castSkill(&c, &ls, 131, .{ .guid = 2 });
+        try std.testing.expectEqual(remaining, ls.units.getPtr(1).?.get(.mana));
+    }
+    try std.testing.expect(successes > 0 and successes < 32);
+}
+
+test "hostile utility searches route Telekinesis object packets, reject walls and knock back" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    gi.next_guid = 100;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{}, .right_skill = 43 };
+    defer c.pending.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 20, 1000));
+    try ls.units.put(gpa, 2, testMonster(2, 36, 20, 5000));
+    ls.units.getPtr(1).?.set(.mana, 1000);
+    c.learned.?.set(43, 5);
+    try ls.objects.append(gpa, .{ .guid = 3, .class_id = 7, .x = 26, .y = 20, .operate_fn = 5 });
+    const barrel = [_]u8{ 0x0d, 2, 0, 0, 0, 3, 0, 0, 0 };
+    lv.cells[13 + 64 * 20] = pf.Colbit.wall;
+    _ = gi.handleCommand(&c, &barrel);
+    try std.testing.expectEqual(0, ls.objects.items[0].anim_mode);
+    lv.cells[13 + 64 * 20] = 0;
+    gi.castSkill(&c, &ls, 43, .{ .guid = 2 });
+    try std.testing.expectEqual(1000, ls.units.getPtr(1).?.get(.mana));
+    _ = gi.handleCommand(&c, &barrel);
+    try std.testing.expectEqual(1, ls.objects.items[0].anim_mode);
+    try std.testing.expectEqual(993, ls.units.getPtr(1).?.get(.mana));
+    const foe = ls.units.getPtr(2).?;
+    foe.x = 16;
+    gi.tick_count += 50;
+    _ = gi.handleCommand(&c, &.{ 0x0c, 16, 0, 20, 0 });
+    try std.testing.expect(foe.life() < 5000);
+    for (0..30) |_| {
+        if (foe.x > 16) break;
+        gi.tick_count += 50;
+        gi.castSkill(&c, &ls, 43, .{ .guid = 2 });
+    }
+    try std.testing.expect(foe.life() < 5000 and foe.x == 17);
 }
