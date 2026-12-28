@@ -2263,6 +2263,15 @@ floor. These rules model the classic game and still need comparison
 with the update client. Missiles attributed to the owner count as
 indirect kills.
 
+As of v0.18.135, retirement or death transfers existing poison,
+Open Wounds and ground effects from the hireling GUID to the player
+across loaded areas. Clear the attacking hand on transferred poison
+and wounds to avoid firing the player's equipment effects. The normal
+same-area and living-player checks still apply at death. Disconnect
+clears both sources, retaining a pending one-frame hit from another
+player when the departing player owned the stronger poison. These are
+server attribution rules, pending comparison with retail.
+
 The server sends the owner 0x9e (level, stat 12) and 0xa0 (experience,
 stat 13) after assignment and on gains. A level change applies base
 stat differences in place to preserve equipment and temporary effects.

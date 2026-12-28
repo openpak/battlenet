@@ -1533,6 +1533,42 @@ pub const GameInstance = struct {
         return c;
     }
 
+    // A hireling can leave the roster while a field, poison or wound is
+    // still dealing damage in another area. Keep the player's kill credit,
+    // but never trigger the player's equipment for the hireling's hit.
+    fn retireHirelingDamage(self: *GameInstance, merc: u32, owner: u32) void {
+        if (merc == 0) return;
+        var levels = self.levels.valueIterator();
+        while (levels.next()) |lp| {
+            const ls = lp.*;
+            for (ls.ground_effects.items) |*effect| {
+                if (effect.owner == merc) effect.owner = owner;
+            }
+            var dots = ls.poison_dots.valueIterator();
+            while (dots.next()) |dot| {
+                if (dot.owner == merc) {
+                    dot.owner = owner;
+                    dot.hand = 0;
+                }
+                if (dot.first) |*hit| {
+                    if (hit.owner == merc) {
+                        hit.owner = owner;
+                        hit.hand = 0;
+                    }
+                }
+            }
+            var units = ls.units.valueIterator();
+            while (units.next()) |u| {
+                if (u.wound) |*w| {
+                    if (w.owner == merc) {
+                        w.owner = owner;
+                        w.hand = 0;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn removeClient(self: *GameInstance, c: *Client) void {
         self.saveClient(c);
         self.removePortalObject(c.tp_town_level, c.tp_town_guid);
@@ -1543,6 +1579,7 @@ pub const GameInstance = struct {
                 break;
             }
         }
+        self.retireHirelingDamage(c.merc_guid, c.player_guid);
         // The gateway removes the player from peers. Do not send a
         // monster removal or a death animation for a disconnected player.
         for (self.clients.items) |peer| {
@@ -1561,7 +1598,7 @@ pub const GameInstance = struct {
                     if (fx.caster == c.player_guid) restoreAllegiance(u);
                 }
                 if (u.wound) |w| {
-                    if (w.owner == c.player_guid or (c.merc_guid != 0 and w.owner == c.merc_guid)) u.wound = null;
+                    if (w.owner == c.player_guid) u.wound = null;
                 }
                 if (u.isPet() and u.owner_id == c.player_guid) removePet(ls, u.unit_id);
             }
@@ -1573,10 +1610,16 @@ pub const GameInstance = struct {
             }
             var dots = ls.poison_dots.iterator();
             while (dots.next()) |entry| {
-                if (entry.value_ptr.owner == c.player_guid) {
+                const dot = entry.value_ptr;
+                if (dot.first) |hit| {
+                    if (hit.owner == c.player_guid) dot.first = null;
+                }
+                if (dot.owner != c.player_guid) continue;
+                // A weaker hit by another player can own the next frame.
+                if (dot.first) |hit| {
+                    dot.* = .{ .owner = hit.owner, .hand = hit.hand, .frames = 1, .total = hit.damage, .fresh = true };
+                } else {
                     _ = ls.poison_dots.remove(entry.key_ptr.*);
-                } else if (entry.value_ptr.first) |first| {
-                    if (first.owner == c.player_guid) entry.value_ptr.first = null;
                 }
             }
         }
@@ -10034,6 +10077,7 @@ pub const GameInstance = struct {
             for (self.clients.items) |cl| {
                 if (cl.merc_guid == guid) {
                     if (ls.units.getPtr(guid)) |merc| self.trigger(ls, merc, ls.units.getPtr(merc.last_attacker) orelse merc, .death, 0);
+                    self.retireHirelingDamage(guid, cl.player_guid);
                     cl.merc_alive = false;
                     cl.jab = null;
                     cl.merc_guid = 0;
@@ -12877,6 +12921,7 @@ pub const GameInstance = struct {
         if (c.merc_guid == 0) return;
         c.jab = null;
         const old_guid = c.merc_guid;
+        self.retireHirelingDamage(old_guid, c.player_guid);
         var lit = self.levels.valueIterator();
         while (lit.next()) |lp| {
             const ls = lp.*;
@@ -23096,4 +23141,93 @@ test "melee recovery covers held attacks, skill switches and remote animations" 
     try std.testing.expectEqual(40, viewer.pending.items.len);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1 }, viewer.pending.items[26..30]);
     try std.testing.expectEqual(0, c.pending.items.len);
+}
+
+test "hireling damage survives replacement with player credit but stops on disconnect" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+    gi.setLevel(29);
+    defer gi.deinit();
+    _ = try gi.generateLevel();
+    const c = try gi.addClient(-1, "", "");
+    const peer = try gi.addClient(-2, "", "");
+    const ls = gi.levels.get(29).?;
+    const owner = c.player_guid;
+    const other = peer.player_guid;
+    const merc = try gi.spawnPet(ls, 29, 271, c.x, c.y, owner);
+    c.merc_guid = merc;
+    const a = try gi.spawnPet(ls, 29, 289, c.x, c.y, other);
+    const b = try gi.spawnPet(ls, 29, 289, c.x, c.y, other);
+    const victim = ls.units.getPtr(a).?;
+    const second = ls.units.getPtr(b).?;
+    victim.setLife(2);
+    second.setLife(2);
+    const sink = ls.poisonSink(gpa);
+    sink.apply(victim, merc, 10, 5, false);
+    second.wound = .{ .owner = merc, .hand = 4, .expires = 10, .rate = 512 };
+    gi.despawnMerc(c);
+    ls.tickPoison();
+    gi.tickWounds(ls);
+    for ([_]*sim.Unit{ victim, second }) |u| {
+        try std.testing.expect(!u.isAlive());
+        try std.testing.expectEqual(owner, u.last_attacker);
+        try std.testing.expectEqual(0, u.killing_hand);
+    }
+
+    const next = try gi.spawnPet(ls, 29, 271, c.x, c.y, owner);
+    c.merc_guid = next;
+    const ally = ls.units.getPtr(other).?;
+    sink.apply(ally, next, 50, 5, true);
+    sink.applyFromHand(ally, other, 15, 5, false, 5);
+    for ([_]u32{ next, owner, other }) |source| {
+        try ls.ground_effects.append(gpa, .{ .skill_id = 197, .level = 1, .fire256 = 256, .owner = source, .x = c.x, .y = c.y, .radius = 1, .end_frame = 10 });
+    }
+    const before = ally.life();
+    gi.removeClient(c);
+    try std.testing.expectEqual(1, ls.ground_effects.items.len);
+    try std.testing.expectEqual(other, ls.ground_effects.items[0].owner);
+    ls.tickPoison();
+    try std.testing.expectEqual(before - 3, ally.life());
+    try std.testing.expectEqual(other, ally.last_attacker);
+    try std.testing.expect(!ls.poison_dots.contains(other));
+}
+
+test "hireling death preserves other players' poison and cleans up old areas on exit" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
+    gi.setLevel(29);
+    defer gi.deinit();
+    const ls = try gi.generateLevel();
+    const c = try gi.addClient(-1, "", "");
+    const peer = try gi.addClient(-2, "", "");
+    const merc = try gi.spawnPet(ls, 29, 271, c.x, c.y, c.player_guid);
+    c.merc_guid = merc;
+    c.merc_kind = 271;
+    c.merc_level = 5;
+    c.merc_alive = true;
+    const field = try gi.ensureLevel(30);
+    const a = try gi.spawnPet(field, 30, 289, field.entry_x, field.entry_y, peer.player_guid);
+    const b = try gi.spawnPet(field, 30, 289, field.entry_x, field.entry_y, peer.player_guid);
+    const left = field.units.getPtr(a).?;
+    const right = field.units.getPtr(b).?;
+    left.setLife(100);
+    right.setLife(100);
+    const sink = field.poisonSink(gpa);
+    sink.apply(left, peer.player_guid, 50, 5, true);
+    sink.apply(left, merc, 10, 5, false);
+    sink.apply(right, merc, 50, 5, true);
+    right.wound = .{ .owner = merc, .hand = 4, .expires = 10, .rate = 512 };
+    ls.units.getPtr(merc).?.setLife(0);
+    gi.sweepDeaths(ls);
+    try std.testing.expectEqual(0, c.merc_guid);
+    try std.testing.expectEqual(c.player_guid, field.poison_dots.get(a).?.first.?.owner);
+    try std.testing.expectEqual(0, field.poison_dots.get(a).?.first.?.hand);
+    try std.testing.expectEqual(c.player_guid, field.poison_dots.get(b).?.owner);
+    gi.removeClient(c);
+    try std.testing.expect(right.wound == null);
+    field.tickPoison();
+    try std.testing.expectEqual(90, left.life());
+    try std.testing.expectEqual(peer.player_guid, left.last_attacker);
+    try std.testing.expectEqual(100, right.life());
+    try std.testing.expect(!field.poison_dots.contains(b));
 }
