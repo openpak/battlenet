@@ -7363,6 +7363,12 @@ pub const GameInstance = struct {
                         critical = result.monster_critical;
                         if (attack.max_damage > 0) damage = sim.combat.incomingPhysical(result.raw_damage256, victim);
                     } else {
+                        // Corpse spit skips accuracy but can still be blocked.
+                        if (m.id == corpse_missile) {
+                            if (self.gi.blockFactor(victim)) |factor| {
+                                if (sim.combat.rollBlock(&self.gi.combat_seed, sim.combat.blockChanceForUnit(victim, factor))) return;
+                            }
+                        }
                         critical = attack.rollCritical(&self.gi.combat_seed);
                         if (attack.max_damage > 0) {
                             const roll = attack.min_damage + @as(i32, @intCast(self.gi.combat_seed.pick(@intCast(@max(0, attack.max_damage - attack.min_damage) + 1))));
@@ -8913,7 +8919,9 @@ pub const GameInstance = struct {
         return true;
     }
 
-    fn basicShotInRange(self: *GameInstance, m: *const sim.Unit, t: *const sim.Unit) ?sim.missile.MissileData {
+    const corpse_missile = 341;
+
+    fn basicShotInRange(self: *GameInstance, ls: *LevelState, m: *const sim.Unit, t: *const sim.Unit) ?sim.missile.MissileData {
         const name = self.rangedAttackName(m);
         if (name.len == 0 or self.missile_data == null) return null;
         // The range check runs even on cooldown. Avoid scanning the
@@ -8923,13 +8931,14 @@ pub const GameInstance = struct {
             self.basic_missiles.put(self.gpa, name, row) catch {};
             break :blk row;
         };
+        if (data.id == corpse_missile and !(ls.ai.getPtr(m.unit_id) orelse return null).corpse_loaded) return null;
         if (data.vel <= 0 or data.collide_type == 0) return null;
         const reach = @min(MONSTER_CAST_RANGE, @divTrunc(data.vel * data.range, 16) + @max(1, data.size));
         return if (sim.select.dist2(m.x, m.y, t.x, t.y) <= reach * reach) data else null;
     }
 
     fn fireBasicShot(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
-        const data = self.basicShotInRange(m, t) orelse return false;
+        const data = self.basicShotInRange(ls, m, t) orelse return false;
         if (!ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
         const name = self.rangedAttackName(m);
         var flight = sim.missile.WeaponFlight{};
@@ -8980,7 +8989,9 @@ pub const GameInstance = struct {
         }
         var shot = sim.Missile.launch(data, m, t, flight);
         shot.setAllegiance(m, t);
-        return self.appendVolley(ls, m, data, shot);
+        if (!self.appendVolley(ls, m, data, shot)) return false;
+        if (data.id == corpse_missile) ls.ai.getPtr(m.unit_id).?.corpse_loaded = false;
+        return true;
     }
 
     fn knockPlayerBack(self: *GameInstance, ls: *LevelState, target: *sim.Unit, vx: i32, vy: i32) void {
@@ -9417,6 +9428,86 @@ pub const GameInstance = struct {
         self.monsterSwing(ls, m, t, secondary, if (jab) 10 else 0);
     }
 
+    fn regurgitatorThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
+        if (self.tick_count < st.next_attack_tick) return;
+        if (sim.select.dist2(m.x, m.y, t.x, t.y) > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+            st.state = .idle;
+            st.food_target = null;
+            return;
+        }
+        const cls: i32 = @intCast(m.class_id);
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
+        const recovery = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+        if (st.corpse_loaded and self.fireBasicShot(ls, m, t)) {
+            st.state = .attack;
+            st.next_attack_tick = recovery;
+            self.emitMonsterAction(ls, m, t, 16);
+            return;
+        }
+        if (!st.corpse_loaded and self.skills != null) {
+            const smell = self.aip(cls, 6);
+            if (st.food_target == null and sim.monai.rollPasses(seed, self.aip(cls, if (contact) 5 else 4))) {
+                st.food_target = self.nearestCorpse(ls, m.x, m.y, smell, 214);
+            }
+            // A corpse can disappear or be raised during the approach.
+            if (st.food_target) |id| {
+                st.food_target = null;
+                if (self.usableCorpse(ls, id, 214)) {
+                    const body = ls.units.getPtr(id).?;
+                    if (sim.select.dist2(m.x, m.y, body.x, body.y) <= smell * smell and ls.hasLineOfSight(m.x, m.y, body.x, body.y)) {
+                        if (self.monsterContact(ls, m, body)) {
+                            const mc = self.monsterCaster(@intCast(cls));
+                            const rank = mc.book.get(214);
+                            if (rank > 0 and (!contact or sim.monai.rollPasses(seed, self.aip(cls, 2)))) {
+                                const pct = self.skills.?.evalCalc(mc.book, m.level(), 214, rank, "calc1");
+                                healBy(m, sim.combat.applyPercent(body.get(.maxhp), pct, 100));
+                                self.emitMonsterAction(ls, m, body, 13);
+                                st.corpse_loaded = true;
+                                st.state = .attack;
+                                st.next_attack_tick = recovery;
+                                removeUnit(ls, id);
+                                return;
+                            }
+                        } else {
+                            const x = m.x;
+                            const y = m.y;
+                            _ = self.advanceUnit(ls, m, m.unit_id, body.x, body.y, AI_CONFIG.monster_step, false, 1);
+                            if (x != m.x or y != m.y) {
+                                st.state = .approach;
+                                st.food_target = id;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!contact) {
+            if (self.tick_count >= st.approach_until) {
+                if (!sim.monai.rollPasses(seed, self.aip(cls, 3))) {
+                    st.state = .idle;
+                    st.next_attack_tick = self.tick_count + interval;
+                    return;
+                }
+                st.approach_until = self.tick_count + interval;
+            }
+            st.state = .approach;
+            _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+            return;
+        }
+        st.approach_until = 0;
+        st.next_attack_tick = recovery;
+        if (!sim.monai.rollPasses(seed, self.aip(cls, 1))) {
+            st.state = .idle;
+            return;
+        }
+        st.state = .attack;
+        self.emitMonsterAction(ls, m, t, 10);
+        self.monsterSwing(ls, m, t, false, 0);
+    }
+
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
@@ -9616,6 +9707,10 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .regurgitator => if (tgt) |enemy| {
+                self.regurgitatorThink(ls, m, enemy, st, in_melee, pace.attack_interval);
+                return;
+            },
             .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
@@ -9844,7 +9939,7 @@ pub const GameInstance = struct {
         const ranged = if (tgt) |t| !taunted and !in_melee and
             sim.select.dist2(m.x, m.y, t.x, t.y) <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and
             ls.hasLineOfSight(m.x, m.y, t.x, t.y) and
-            ((hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(m, t) != null or
+            ((hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(ls, m, t) != null or
                 (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) else false;
         const previous_attack_tick = st.next_attack_tick;
         switch (sim.ai.decideInRange(m, tgt, pace, self.tick_count, st, in_melee or ranged)) {
@@ -11193,6 +11288,7 @@ pub const GameInstance = struct {
             if (skill) |id| if (!self.usableCorpse(ls, e.key_ptr.*, id)) continue;
             const u = ls.units.getPtr(e.key_ptr.*) orelse continue;
             if (u.corpse_denied) continue;
+            if (skill == 214 and !ls.hasLineOfSight(x, y, u.x, u.y)) continue;
             const dx: i64 = u.x - x;
             const dy: i64 = u.y - y;
             const d2 = dx * dx + dy * dy;
@@ -26206,5 +26302,88 @@ test "melee modes isolate skeleton lightning and Snow Yeti stun" {
         try std.testing.expectEqual(0, t.stunned_until);
         try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &t, 0, false, false));
         try std.testing.expectEqual(gi.tick_count + 50 * (cls - 445), t.stunned_until);
+    }
+}
+
+test "Regurgitator consumes one eligible corpse per shot even when two pursue it" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    for ([_]i32{ 307, 308, 309, 694 }) |cls| {
+        var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+        defer viewer.pending.deinit(gpa);
+        defer viewer.known.deinit(gpa);
+        try gi.clients.append(gpa, &viewer);
+        defer gi.clients.clearRetainingCapacity();
+        try viewer.known.put(gpa, 1, .{ 24, 10 });
+        try viewer.known.put(gpa, 2, .{ 10, 10 });
+        try viewer.known.put(gpa, 3, .{ 16, 10 });
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        const row = &gi.mon_combat.?.mon[@intCast(cls)];
+        row.ai_params[3][0] = 100;
+        try ls.ai.put(gpa, 2, .{});
+        try ls.ai.put(gpa, 4, .{ .food_target = 3 });
+        var m = gi.buildMonsterUnit(2, cls, 10, 10, 104, false);
+        m.set(.maxhp, 500);
+        m.setLife(100);
+        try ls.units.put(gpa, 2, m);
+        try ls.units.put(gpa, 4, gi.buildMonsterUnit(4, cls, 16, 11, 104, false));
+        try ls.units.put(gpa, 1, testPlayer(1, 24, 10, 10000));
+        var body = testMonster(3, 16, 10, 300);
+        body.class_id = 5;
+        body.setLife(0);
+        body.corpse_denied = true;
+        try ls.units.put(gpa, 3, body);
+        try ls.corpses.put(gpa, 3, 500);
+        try std.testing.expect(gi.nearestCorpse(&ls, 10, 10, 25, 214) == null);
+        ls.units.getPtr(3).?.corpse_denied = false;
+        const player = ls.units.getPtr(1).?;
+        const eater = ls.units.getPtr(2).?;
+        try std.testing.expectEqual(sim.monai.Script.regurgitator, gi.aiScript(cls));
+        try std.testing.expect(gi.usableCorpse(&ls, 3, 214));
+        try std.testing.expectEqual(25, gi.aip(cls, 6));
+        try std.testing.expect(!gi.monsterContact(&ls, eater, ls.units.getPtr(3).?));
+        try std.testing.expect(!gi.fireBasicShot(&ls, eater, player));
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(@as(?u32, 3), ls.ai.get(2).?.food_target);
+        for (0..100) |_| {
+            gi.tick_count += 1;
+            gi.aiThinkMonster(&ls, 2);
+            if (!ls.corpses.contains(3)) break;
+        }
+        try std.testing.expect(!ls.units.contains(3));
+        try std.testing.expect(!gi.usableCorpse(&ls, 3, 95));
+        try std.testing.expectEqual(199, eater.life());
+        try std.testing.expectEqualSlices(u8, &.{ 0x6c, 2, 0, 0, 0, 13, 1, 3, 0, 0, 0 }, viewer.pending.items[0..11]);
+        viewer.pending.clearRetainingCapacity();
+        try std.testing.expect(ls.ai.get(2).?.corpse_loaded);
+        gi.aiThinkMonster(&ls, 4);
+        try std.testing.expect(!ls.ai.get(4).?.corpse_loaded);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        player.x = 200;
+        try std.testing.expect(!gi.fireBasicShot(&ls, eater, player));
+        try std.testing.expect(ls.ai.get(2).?.corpse_loaded);
+        player.x = 24;
+        gi.tick_count = ls.ai.get(2).?.next_attack_tick;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        try std.testing.expectEqual(341, ls.missiles.items[0].id);
+        try std.testing.expectEqualSlices(u8, &.{ 0x6c, 2, 0, 0, 0, 16, 0, 1, 0, 0, 0 }, viewer.pending.items[0..11]);
+        var shielded = testMonster(7, 24, 10, 1000);
+        shielded.set(.toblock, 75);
+        var probe = gi.combat_seed;
+        while (!sim.combat.rollBlock(&probe, 75)) gi.combat_seed = probe;
+        const ctx = GameInstance.HitCtx{ .gi = &gi, .ls = &ls };
+        var shot = ls.missiles.items[0];
+        ctx.hitOne(&shot, &shielded);
+        try std.testing.expectEqual(1000, shielded.life());
+        try std.testing.expect(!gi.fireBasicShot(&ls, eater, player));
+        for (0..30) |_| gi.stepMissiles(&ls);
+        try std.testing.expect(player.life() < 10000);
     }
 }

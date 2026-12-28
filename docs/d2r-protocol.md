@@ -1208,6 +1208,23 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Regurgitator feeding in v0.18.158
+
+Classes 307–309 and 694 use MonStats AI parameters 1–6 for melee,
+eating under pressure, pursuit, two search chances and smell radius.
+They pursue visible selectable corpses, rechecking eligibility after
+each step. A blocked or stale target gives way to combat. Skill 214
+uses calc1 to heal 33% of the body's maximum life, capped at the
+eater's maximum. Removing the body also cancels resurrection.
+
+The 0x6C action targets the body in S1 (13) and the enemy in A2
+(16). Only a launched volley spends the stored corpse. Missile 341
+uses base physical damage and checks block without an accuracy roll.
+Without food these monsters close for A1 (10). The decision order,
+healing basis and missile scaling are approximations. The
+[Regurgitator reference](https://diablo2.diablowiki.net/Regurgitator)
+describes corpse consumption and blocking.
+
 ### Monster pursuit and melee selection in v0.18.157
 
 Skeleton, Zombie, Brute, Mummy, Minion, Wraith, Goatman and Swarm use

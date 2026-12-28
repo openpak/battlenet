@@ -2987,3 +2987,27 @@ func TestMeleeFamilies(t *testing.T) {
 		})
 	}
 }
+
+func TestRegurgitator(t *testing.T) {
+	id, x, y := startMonsterEncounter(t, 106, 308, 308)
+	standNear(t, 555, 1, 106, x+8, y, 3)
+	walked := false
+	for tick := 0; tick < 600; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
+				continue
+			}
+			if b[0] == 0x67 {
+				walked = true
+				continue
+			}
+			if b[5] != 10 || b[6] != 0 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+				t.Fatalf("unexpected attack without a corpse %x", b)
+			}
+			if walked {
+				return
+			}
+		}
+	}
+	t.Fatalf("no pursuit followed by melee, walked=%v", walked)
+}
