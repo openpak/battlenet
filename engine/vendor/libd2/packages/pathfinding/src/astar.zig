@@ -205,13 +205,38 @@ pub const Pather = struct {
         out: *std.ArrayListUnmanaged(Point),
     ) Error!void {
         const start = grid.nearestPassable(pm, sx, sy, opts.snap_radius) orelse return error.StartBlocked;
-        const goal = grid.nearestPassable(pm, gx, gy, opts.goal_snap_radius orelse opts.snap_radius) orelse
+        const radius = opts.goal_snap_radius orelse opts.snap_radius;
+        var goal = grid.nearestPassable(pm, gx, gy, radius) orelse
             return error.GoalBlocked;
 
         const comp = try pm.components(self.alloc);
         const avoid = opts.wall_aversion;
         const clear: []const u8 = if (avoid.desired == 0) &.{} else pm.clearance();
         const si = pm.index(start.x, start.y);
+        // A blocked pursuit goal can snap across a wall or behind the
+        // target. Within the first reachable ring prefer the shortest
+        // approach from this mover. A clear, disconnected goal still fails.
+        if (opts.allow_partial and (goal.x != gx or goal.y != gy)) {
+            if (pm.staticPassable(gx, gy) and comp[pm.index(gx, gy)] != comp[si]) return error.Unreachable;
+            var r: i32 = @intCast(@max(@abs(goal.x - gx), @abs(goal.y - gy)));
+            while (r <= radius) : (r += 1) {
+                var best_cost: u32 = std.math.maxInt(u32);
+                var dy = -r;
+                while (dy <= r) : (dy += 1) {
+                    var dx = -r;
+                    while (dx <= r) : (dx += if (@abs(dy) == r) @as(i32, 1) else 2 * r) {
+                        const x = gx + dx;
+                        const y = gy + dy;
+                        if (!pm.passable(x, y) or comp[pm.index(x, y)] != comp[si]) continue;
+                        const cost = grid.heuristic(start.x, start.y, x, y);
+                        if (cost >= best_cost) continue;
+                        best_cost = cost;
+                        goal = .{ .x = x, .y = y };
+                    }
+                }
+                if (best_cost != std.math.maxInt(u32)) break;
+            }
+        }
         const gi = pm.index(goal.x, goal.y);
         if (comp[si] != comp[gi]) return error.Unreachable;
 

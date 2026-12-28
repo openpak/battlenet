@@ -1789,6 +1789,41 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Monster movement clearance in v0.18.141
+
+Monster and pet paths use the same collision shape as placement. The
+navigation cache keys terrain by mask and size and checks live occupants
+after lifting the mover. Player path requests keep their existing point
+check. When a blocked pursuit goal snaps across a wall, try a passable tile
+in the start component within the same goal radius. An open goal in a
+disconnected component still fails. Retreat checks both sides of a
+diagonal step with the full footprint. Large units also check for small
+monsters and pets whose footprints would overlap in the reverse direction.
+
+When the 2,000-node search has no closer partial step and reaches its
+limit, one monster per game frame can retry with a 20,000-node budget.
+Each monster waits at least 25 ticks between extended searches. A cached
+detour checks each new step against live occupants and is discarded on
+obstruction, displacement or a change of destination.
+
+Run `zig build test-game test-movement` from `engine/` with
+`BATTLENET_D2_DATA_DIR` pointing to the extracted game data.
+
+Pet placement checks terrain and occupancy before the AI can run. Passive
+NPCs remain interactable and are excluded from hostile selection. Boss
+teleports, burrow attacks and companion catch-up check the whole landing
+area. A failed blink leaves the unit in place and does not start the boss
+cooldown. Baal's action weights now use the actual line of sight.
+
+The movement diagnostic requested a first step toward points ten subtiles
+away in each cardinal direction from mobile AI units in the same 24 normal
+area and seed combinations used below. It checked the returned destination
+with the mover lifted. Of 14,552 requests, v0.18.140 returned 13,835 moves,
+including 7,143 with a blocked footprint. With extended retries eligible, the
+updated sample had 14,548 requests and returned 11,390 moves
+with zero blocked footprints. This synthetic check covers
+first steps. It does not measure continuous pursuit or client playback.
+
 ### Monster spawn footprints in v0.18.140
 
 Initial spawns, pack members and newly summoned hostiles use the monster's

@@ -214,7 +214,7 @@ pub const PassMap = struct {
             if (!self.inBounds(nx, ny)) continue;
             if (units.blocks(self.index(nx, ny), self.mask)) return true;
         }
-        return false;
+        return self.footprint == .big and units.displacedByLarge(x, y, self.mask) != 0;
     }
 
     /// Rebuild the terrain bitset over a rectangle whose raw cells changed, and drop the caches

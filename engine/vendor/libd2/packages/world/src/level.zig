@@ -302,6 +302,7 @@ pub const Level = struct {
     pub fn blockedAt(self: *const Level, at_pos: Point, size: collision.Size, mask: u16) u16 {
         var found: u16 = 0;
         for (collision.cellsOf(size)) |d| found |= self.liveAt(at_pos.x + d[0], at_pos.y + d[1]);
+        if (size == .big) found |= self.units.displacedByLarge(at_pos.x, at_pos.y, mask);
         return found & mask;
     }
 

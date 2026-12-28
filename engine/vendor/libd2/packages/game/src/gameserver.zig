@@ -697,6 +697,7 @@ pub const GameInstance = struct {
     /// on every level without clearing. `path_buf` is the waypoint list those queries write into.
     pather: pf.Pather,
     path_buf: std.ArrayListUnmanaged(pf.Point) = .empty,
+    extended_search_frame: ?u64 = null,
     clients: std.ArrayListUnmanaged(*Client) = .empty,
 
     /// The map-generation world (one reused d2-drlg Ctx + per-act cache). Lazily built
@@ -1314,7 +1315,8 @@ pub const GameInstance = struct {
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
             const guid = self.allocGuid();
             var u = self.buildMonsterUnit(guid, spawn.class_id, spawn.x, spawn.y, level_id, spawn.unique);
-            if (self.aiScript(spawn.class_id) != .passive) {
+            u.noncombatant = self.aiScript(spawn.class_id) == .passive;
+            if (!u.noncombatant) {
                 if (!placeMonster(ls, &u)) {
                     // Keep unique encounters even if their preset is
                     // outside the playable map.
@@ -1330,7 +1332,7 @@ pub const GameInstance = struct {
             // preset position, is interactable (opens the NPC menu), and gets NO AI-think or stat-regen
             // timers. Everything else is a monster: arm MONSTER_StartAiAndRegenTimers @0x5738d0 (delay 0
             // -> immediate, self-rescheduling).
-            if (self.aiScript(spawn.class_id) == .passive) {
+            if (u.noncombatant) {
                 try ls.npcs.put(self.gpa, guid, {});
             } else {
                 leader.* = guid;
@@ -7579,9 +7581,11 @@ pub const GameInstance = struct {
         // A summon claims ground with `pet` rather than `nopath`, which is what keeps it from
         // blocking the summoner it follows around.
         u.collision = self.world.?.monCollision(class_id, true);
+        if (!placeMonster(ls, &u)) return error.NoPetPosition;
         try ls.units.put(self.gpa, guid, u);
         errdefer _ = ls.units.remove(guid);
         try ls.ai.put(self.gpa, guid, .{});
+        ls.settle(guid, &u);
         ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
         ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
         return guid;
@@ -7907,15 +7911,14 @@ pub const GameInstance = struct {
             .target_life_pct = @intCast(@divTrunc(@as(i64, @max(0, t.life())) * 100, tmax)),
             .dist = dist,
             .clones_spawned = live_clones,
-            .target_visible = true, // no server LOS model yet — treat the aggroed target as visible
+            .target_visible = ls.hasLineOfSight(m.x, m.y, t.x, t.y),
             .normal_difficulty = self.difficulty == .normal,
         };
         switch (sim.baal.selectAction(ctx, &self.combat_seed)) {
             .clone => return self.baalSpawnClone(ls, m, guid), // one live clone at a time (cap in the helper)
             .teleport => {
                 const ready = self.tick_count >= (ls.boss_teleport_cd.get(guid) orelse 0);
-                if (!ready) return false;
-                self.teleportMonsterNear(ls, m, guid, t.x, t.y);
+                if (!ready or !self.teleportMonsterNear(ls, m, guid, t.x, t.y)) return false;
                 ls.boss_teleport_cd.put(self.gpa, guid, self.tick_count + BOSS_TELEPORT_CD) catch {};
                 _ = self.tryMonsterCast(ls, m, t);
                 return true;
@@ -7949,6 +7952,8 @@ pub const GameInstance = struct {
 
     fn removeUnit(ls: *LevelState, guid: u32) void {
         if (guid == 0) return;
+        if (ls.detours.getPtr(guid)) |route| route.clear();
+        _ = ls.detours.remove(guid);
         ls.unsettle(guid);
         _ = ls.units.remove(guid);
         inline for (.{ "ai", "targets", "moved", "corpses", "sleeping", "regen_acc", "poison_dots", "curses", "aura_debuffs", "frozen", "chilled", "hp_pct_sent", "cast_rotation", "boss_teleport_cd" }) |name| {
@@ -8883,10 +8888,16 @@ pub const GameInstance = struct {
 
     // A chase stops short of its target. A retreat must actually increase
     // separation, even when the threat is already in melee range.
+    fn retreatClear(ls: *const LevelState, x: i32, y: i32, size: sim.collision.Size, mask: u16) bool {
+        const lv = ls.level orelse return true;
+        return lv.blockedAt(lv.fromWorld(.{ .x = x, .y = y }), size, mask) == 0;
+    }
+
     fn retreatStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32) bool {
         const x = m.x;
         const y = m.y;
         const mask = m.collision.path_mask;
+        const size = monsterFootprint(m.collision) orelse return false;
         var best: i32 = -1;
         var goal: [2]i32 = undefined;
         ls.unsettle(m.unit_id);
@@ -8897,8 +8908,8 @@ pub const GameInstance = struct {
             const dx, const dy = dir;
             const diagonal = dx != 0 and dy != 0;
             const score = ((x - from_x) * dx + (y - from_y) * dy) * @as(i32, if (diagonal) 71 else 100);
-            if (score <= best or !ls.passable(x + dx, y + dy, mask)) continue;
-            if (diagonal and (!ls.passable(x + dx, y, mask) or !ls.passable(x, y + dy, mask))) continue;
+            if (score <= best or !retreatClear(ls, x + dx, y + dy, size, mask)) continue;
+            if (diagonal and (!retreatClear(ls, x + dx, y, size, mask) or !retreatClear(ls, x, y + dy, size, mask))) continue;
             best = score;
             goal = .{ x + dx, y + dy };
         }
@@ -8985,7 +8996,7 @@ pub const GameInstance = struct {
             const owner = ls.units.getPtr(m.owner_id) orelse return;
             if (!owner.isAlive()) return;
             if (!inRange(owner.x, owner.y, m.x, m.y)) {
-                self.teleportMonsterNear(ls, m, guid, owner.x, owner.y);
+                _ = self.teleportMonsterNear(ls, m, guid, owner.x, owner.y);
                 return;
             }
             const engaged = if (tgt) |t| blk: {
@@ -9137,8 +9148,7 @@ pub const GameInstance = struct {
                         if (self.baalWeightedAct(ls, m, guid, t, dx * dx + dy * dy)) return;
                     } else {
                         const ready = self.tick_count >= (ls.boss_teleport_cd.get(guid) orelse 0);
-                        if (sim.monai.bossBlinks(dx * dx + dy * dy, BOSS_TELEPORT_RANGE, ready)) {
-                            self.teleportMonsterNear(ls, m, guid, t.x, t.y);
+                        if (sim.monai.bossBlinks(dx * dx + dy * dy, BOSS_TELEPORT_RANGE, ready) and self.teleportMonsterNear(ls, m, guid, t.x, t.y)) {
                             ls.boss_teleport_cd.put(self.gpa, guid, self.tick_count + BOSS_TELEPORT_CD) catch {};
                             _ = self.tryMonsterCast(ls, m, t);
                             return;
@@ -9170,8 +9180,7 @@ pub const GameInstance = struct {
                     .surface_and_strike => {
                         m.submerged = false;
                         if (tgt) |t| {
-                            self.teleportMonsterNear(ls, m, guid, t.x, t.y);
-                            _ = self.tryMonsterCast(ls, m, t);
+                            if (self.teleportMonsterNear(ls, m, guid, t.x, t.y)) _ = self.tryMonsterCast(ls, m, t);
                         }
                         ls.burrow_until.put(self.gpa, guid, self.tick_count + BURROW_SURFACE_FRAMES) catch {};
                         return;
@@ -9396,7 +9405,7 @@ pub const GameInstance = struct {
     /// Blink `u` next to (tx,ty): an instant reposition landing BOSS_TELEPORT_LANDING subtiles from the
     /// target on the boss's current side, snapped to a walkable cell when the path grid knows one. Marks
     /// the unit moved so the new position is broadcast. No ls.units realloc — `u` stays valid.
-    fn teleportMonsterNear(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32) void {
+    fn teleportMonsterNear(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32) bool {
         var dx = u.x - tx;
         const dy = u.y - ty;
         if (dx == 0 and dy == 0) dx = 1;
@@ -9404,17 +9413,19 @@ pub const GameInstance = struct {
         const scale: f32 = @as(f32, @floatFromInt(BOSS_TELEPORT_LANDING)) / @max(1.0, mag);
         var lx = tx + @as(i32, @intFromFloat(@as(f32, @floatFromInt(dx)) * scale));
         var ly = ty + @as(i32, @intFromFloat(@as(f32, @floatFromInt(dy)) * scale));
-        // Never overlap the target when every landing cell is blocked.
-        if (ls.level != null and !ls.passable(lx, ly, MONSTER_MASK)) {
-            if (ls.freeNear(lx, ly, MONSTER_MASK, BOSS_TELEPORT_LANDING)) |free| {
-                lx = free.x;
-                ly = free.y;
-            } else {
-                return;
-            }
+        if (ls.level) |lv| {
+            const size = monsterFootprint(u.collision) orelse return false;
+            const mask = MONSTER_MASK | u.collision.path_mask | pf.Colbit.monster | pf.Colbit.player;
+            const p = lv.fromWorld(.{ .x = lx, .y = ly });
+            const free = lv.nearestFree(p.x, p.y, size, mask, BOSS_TELEPORT_LANDING) orelse return false;
+            const world = lv.toWorld(free);
+            lx = world.x;
+            ly = world.y;
         }
+        if ((lx == tx and ly == ty) or (lx == u.x and ly == u.y)) return false;
         std.debug.assert(guid == u.unit_id);
         self.relocateMonster(ls, u, lx, ly);
+        return true;
     }
 
     /// Footprint radius (subtiles) of a persistent ground effect (Fire Wall / Blaze). The
@@ -10044,19 +10055,52 @@ pub const GameInstance = struct {
         defer if (lifted) ls.settle(guid, u);
 
         const mask = u.collision.path_mask;
-        const pm = nv.passMapFor(mask, .point) catch return null;
+        const size = if (is_player) sim.collision.Size.point else monsterFootprint(u.collision) orelse return null;
+        const pm = nv.passMapFor(mask, size) catch return null;
         const from = lv.fromWorld(.{ .x = u.x, .y = u.y });
         const to = lv.fromWorld(.{ .x = gx, .y = gy });
+        // A fresh short search halfway around an obstacle can turn the
+        // mover back to its starting point. Keep the detour while it still
+        // applies, checking every next cell against the live grid.
+        if (!is_player) {
+            if (ls.detours.getPtr(guid)) |d| {
+                if (d.index < d.route.len) {
+                    const next = d.route[d.index];
+                    const previous = d.route[d.index - 1];
+                    if (std.meta.eql(previous, from) and std.meta.eql(d.target, to) and pm.passable(next.x, next.y)) {
+                        d.index += 1;
+                        if (d.index == d.route.len) d.clear();
+                        return lv.toWorld(next);
+                    }
+                    d.clear();
+                }
+            }
+        }
         self.path_buf.clearRetainingCapacity();
-        self.pather.find(pm, from.x, from.y, to.x, to.y, .{
-            // Only step off an overlapping spawn into an adjacent free cell.
+        var opts = pf.astar.Options{
             .snap_radius = 1,
             .goal_snap_radius = 8,
             .max_nodes = if (is_player) PLAYER_PATH_NODES else MONSTER_PATH_NODES,
             .allow_partial = !is_player,
             .compress = false,
             .max_step = null,
-        }, &self.path_buf) catch return null;
+        };
+        self.pather.find(pm, from.x, from.y, to.x, to.y, opts, &self.path_buf) catch |err| {
+            // Only a search with no closer cell can hit NodeLimit. Allow
+            // one longer search per game frame and one per unit per second.
+            if (err != error.NodeLimit or is_player or self.extended_search_frame == self.tick_count) return null;
+            const entry = ls.detours.getOrPut(self.gpa, guid) catch return null;
+            const d = entry.value_ptr;
+            if (entry.found_existing and self.tick_count < d.retry) return null;
+            d.* = .{ .alloc = self.gpa, .target = to, .retry = self.tick_count + 25 };
+            self.extended_search_frame = self.tick_count;
+            opts.max_nodes = PLAYER_PATH_NODES;
+            self.pather.find(pm, from.x, from.y, to.x, to.y, opts, &self.path_buf) catch return null;
+            if (self.path_buf.items.len > 2 and step == 1 and std.meta.eql(self.path_buf.items[0], from)) {
+                d.route = self.gpa.dupe(pf.Point, self.path_buf.items) catch return null;
+                d.index = 2;
+            }
+        };
         // find() always emits the (possibly snapped) start first, so index `step` is `step` cells
         // along, clamped to the end of the route.
         if (self.path_buf.items.len == 0) return null;
@@ -14619,7 +14663,7 @@ test "behavior: teleport lands the boss BOSS_TELEPORT_LANDING subtiles from the 
     var ls = testLevelState();
     defer ls.deinit(gpa);
     var m = testMonster(3, 0, 0, 100);
-    gi.teleportMonsterNear(&ls, &m, 3, 40, 0); // target at (40,0); no path grid -> exact landing
+    try std.testing.expect(gi.teleportMonsterNear(&ls, &m, 3, 40, 0)); // target at (40,0); no path grid -> exact landing
     try std.testing.expectEqual(@as(i32, 40 - GameInstance.BOSS_TELEPORT_LANDING), m.x); // lands 4 short of the target
     try std.testing.expectEqual(@as(i32, 0), m.y);
     try std.testing.expect(ls.moved.contains(3)); // broadcast as moved
@@ -16181,6 +16225,7 @@ test "srvdofunc coverage: every player active skill produces an observable serve
             if (ls.units.getPtr(9001)) |t| t.setLife(1_000_000) else handled = true;
             c.sequence = null; // A missed opening strike can still schedule a follow-up.
             const a0 = worldActivity(ls, c);
+            const first_new = gi.next_guid;
             gi.castSkill(c, ls, id, .{ .guid = switch (id) {
                 70, 74, 80, 83, 95, 150 => 9002,
                 else => 9001,
@@ -16190,7 +16235,13 @@ test "srvdofunc coverage: every player active skill produces an observable serve
                 // A summoned skeleton replaces one body, leaving the unit count unchanged.
                 var pets = ls.units.valueIterator();
                 while (pets.next()) |pet| {
-                    if (pet.owner_id == c.player_guid and pet.x == mx and pet.y == my + 1) handled = true;
+                    if (pet.owner_id != c.player_guid or pet.unit_id < first_new) continue;
+                    const info = skills.summonInfo(id, c.skillBook(skills).get(id));
+                    const cls = sim.skill.monClassByName(gpa, info.monster) orelse return error.MissingMonster;
+                    try std.testing.expectEqual(cls, pet.class_id);
+                    try std.testing.expect(@abs(pet.x - mx) <= 32 and @abs(pet.y - (my + 1)) <= 32);
+                    try std.testing.expect(ls.level.?.units.get(pet.unit_id) != null);
+                    handled = true;
                 }
             }
             if (ls.units.getPtr(9001)) |t| {
@@ -20394,13 +20445,13 @@ test "Fallen and wounded monsters retreat at melee range or fight when cornered"
             defer ls.deinit(gpa);
             ls.level = &lv;
             if (walls == 1 or walls == 2) for (0..40) |y| {
-                lv.cells[19 + y * 40] = pf.Colbit.wall;
+                lv.cells[18 + y * 40] = pf.Colbit.wall;
             };
             if (walls == 2) for (0..40) |x| {
-                lv.cells[19 * 40 + x] = pf.Colbit.wall;
-                lv.cells[21 * 40 + x] = pf.Colbit.wall;
+                lv.cells[18 * 40 + x] = pf.Colbit.wall;
+                lv.cells[22 * 40 + x] = pf.Colbit.wall;
             };
-            if (walls == 3) try ls.units.put(gpa, 4, testMonster(4, 19, 20, 100));
+            if (walls == 3) try ls.units.put(gpa, 4, testMonster(4, 18, 20, 100));
             try ls.units.put(gpa, 1, testPlayer(1, 22, 20, 100));
             var m = testMonster(2, 20, 20, 100);
             m.class_id = @intCast(cls);
@@ -22993,11 +23044,11 @@ test "crowded pursuit uses reachable steps without crossing an occupied lane" {
         try std.testing.expect(gi.pathStep(&ls, &mob, 2, goal, 10, true, 1) == null);
         const first = gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) orelse return error.NoPursuit;
         try std.testing.expectEqual(5, first.x);
-        mob.x = width - 9;
+        mob.x = width - 10; // The cross extends one more cell toward the lane.
         try std.testing.expect(gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) == null);
         lv.units.lift(3);
         const next = gi.pathStep(&ls, &mob, 2, goal, 10, false, 1) orelse return error.StillBlocked;
-        try std.testing.expectEqual(width - 8, next.x);
+        try std.testing.expectEqual(width - 9, next.x);
     }
 }
 
@@ -23549,4 +23600,149 @@ test "monster spawn rejects a clear center with a blocked shoulder or corner" {
         try std.testing.expectEqual(0, lv.blockedAt(actual, size, mask));
         try std.testing.expect(u.x != pos.x or u.y != pos.y);
     }
+}
+
+test "large monster paths around a blocked shoulder and retreats without clipping" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 32, 32);
+    defer lv.deinit();
+    var ls = testLevelState();
+    ls.level = &lv;
+    defer ls.deinit(gpa);
+    var m = testMonster(2, 10, 10, 100);
+    m.collision = pf.UnitCollision.monster(3, false, .{});
+    lv.cells[12 + 11 * 32] = pf.Colbit.wall;
+    ls.settle(2, &m);
+    const step = gi.pathStep(&ls, &m, 2, 20, 10, false, 1) orelse return error.NoRoute;
+    ls.unsettle(2);
+    try std.testing.expectEqual(0, lv.blockedAt(step, .big, m.collision.path_mask));
+    try std.testing.expect(step.x != m.x or step.y != m.y);
+    try std.testing.expect(gi.retreatStep(&ls, &m, 5, 10));
+    ls.unsettle(2);
+    try std.testing.expectEqual(0, lv.blockedAt(.{ .x = m.x, .y = m.y }, .big, m.collision.path_mask));
+    try std.testing.expect(m.x == 10 and m.y != 10);
+}
+
+test "monster pursuit snaps a wall goal to the reachable side" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 32, 32);
+    defer lv.deinit();
+    var ls = testLevelState();
+    ls.level = &lv;
+    defer ls.deinit(gpa);
+    for (0..32) |y| lv.cells[16 + y * 32] = pf.Colbit.wall;
+    var m = testMonster(2, 26, 10, 100);
+    const step = gi.pathStep(&ls, &m, 2, 16, 10, false, 1) orelse return error.NoRoute;
+    try std.testing.expectEqual(25, step.x);
+    try std.testing.expect(gi.pathStep(&ls, &m, 2, 8, 10, false, 1) == null);
+}
+
+test "blocked monster blink leaves position intact and a valid blink clears corners" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 40, 40);
+    defer lv.deinit();
+    var ls = testLevelState();
+    ls.level = &lv;
+    defer ls.deinit(gpa);
+    var m = testMonster(2, 5, 10, 100);
+    m.collision = pf.UnitCollision.monster(3, false, .{});
+    ls.settle(2, &m);
+    for (5..16) |y| @memset(lv.cells[y * 40 + 21 .. y * 40 + 32], pf.Colbit.wall);
+    lv.cells[26 + 10 * 40] = 0;
+    try std.testing.expect(!gi.teleportMonsterNear(&ls, &m, 2, 30, 10));
+    try std.testing.expect(!ls.moved.contains(2) and m.x == 5 and m.y == 10);
+    for (6..9) |y| @memset(lv.cells[y * 40 + 22 .. y * 40 + 25], 0);
+    try std.testing.expect(gi.teleportMonsterNear(&ls, &m, 2, 30, 10));
+    try std.testing.expect(m.x == 23 and m.y == 7 and ls.moved.contains(2));
+}
+
+test "town NPCs cannot attract pet attacks" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(1);
+    var pet = testMonster(9000, ls.entry_x, ls.entry_y, 100);
+    pet.owner_id = 9001;
+    try std.testing.expect(ls.npcs.count() > 0);
+    var npcs = ls.npcs.keyIterator();
+    while (npcs.next()) |id| {
+        const npc = ls.units.getPtr(id.*).?;
+        try std.testing.expect(!sim.select.isEnemyOfCaster(&pet, npc));
+    }
+}
+
+test "large and small monster clearance is symmetric and releases on death" {
+    const gpa = std.testing.allocator;
+    var lv = try bareLevel(gpa, 30, 30);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    const nav = ls.navigator(gpa).?;
+    const mask = pf.Colmask.monster_path;
+    const pm = try nav.passMapFor(mask, .big);
+    const small = pf.UnitCollision.monster(1, false, .{});
+    const big = pf.UnitCollision.monster(3, false, .{});
+    const near = drlg.Point{ .x = 10, .y = 10 };
+    const far = drlg.Point{ .x = 12, .y = 10 };
+    try lv.units.placeUnit(1, near, big);
+    try std.testing.expect(lv.blockedAt(far, .small, mask) != 0);
+    lv.units.lift(1);
+    try lv.units.placeUnit(2, far, small);
+    try lv.units.placeUnit(3, far, small);
+    lv.units.lift(3);
+    try std.testing.expect(lv.blockedAt(near, .big, mask) != 0);
+    try std.testing.expect(!pm.passable(10, 10) and pm.passable(9, 10));
+    try lv.units.placeUnit(2, far, small.dead());
+    try std.testing.expectEqual(0, lv.blockedAt(near, .big, mask));
+    try std.testing.expect(pm.passable(10, 10));
+    try lv.units.placeUnit(4, far, pf.UnitCollision.monster(1, true, .{}));
+    try std.testing.expect(!pm.passable(10, 10));
+    try std.testing.expectEqual(0, lv.blockedAt(near, .big, mask & ~pf.Colbit.pet));
+    lv.units.lift(4);
+    try std.testing.expect(pm.passable(10, 10));
+}
+
+test "long pursuit detours keep moving around a live barrier and check new occupants" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 192, 192);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var mob = testMonster(2, 94, 96, 100);
+    try lv.units.place(3, .{ .x = 96, .y = 96 }, .{ .box = .{ .w = 1, .h = 165 } }, pf.Colbit.nopath);
+    const first = gi.pathStep(&ls, &mob, 2, 110, 96, false, 1) orelse return error.NoDetour;
+    try std.testing.expectEqual(gi.tick_count, gi.extended_search_frame.?);
+    try std.testing.expect(gi.pathStep(&ls, &mob, 4, 110, 96, false, 1) == null);
+    mob.x = first.x;
+    mob.y = first.y;
+    const d = ls.detours.get(2).?;
+    const blocked = d.route[d.index];
+    try lv.units.place(5, blocked, .{ .width = .point }, pf.Colbit.nopath);
+    if (gi.pathStep(&ls, &mob, 2, 110, 96, false, 1)) |next| {
+        try std.testing.expect(lv.blockedAt(next, .small, pf.Colmask.monster_path) == 0);
+    }
+    try std.testing.expectEqual(0, ls.detours.get(2).?.route.len);
+    lv.units.lift(5);
+    gi.tick_count += 25;
+    mob.x = 94;
+    mob.y = 96;
+    for (0..256) |_| {
+        gi.tick_count += 1;
+        const next = gi.pathStep(&ls, &mob, 2, 110, 96, false, 1) orelse return error.LostDetour;
+        try std.testing.expect(lv.blockedAt(next, .small, pf.Colmask.monster_path) == 0);
+        try std.testing.expect(@abs(mob.x - next.x) <= 1 and @abs(mob.y - next.y) <= 1);
+        mob.x = next.x;
+        mob.y = next.y;
+        if (mob.x == 110 and mob.y == 96) break;
+    } else return error.PursuitStalled;
 }

@@ -438,7 +438,7 @@ func TestPeerProjectileCast(t *testing.T) {
 					continue
 				}
 				for _, b := range splitGamePackets(t, []engineS2C{p}) {
-					if (encounterTarget{63, 5029, 4718}).matches(b) {
+					if (encounterTarget{63, 5028, 4718}).matches(b) {
 						target = binary.LittleEndian.Uint32(b[1:])
 					}
 				}

@@ -79,6 +79,8 @@ pub const Occupancy = struct {
     pub const Cell = struct {
         bits: u16 = 0,
         refs: [16]u16 = @splat(0),
+        small_monsters: u16 = 0,
+        small_pets: u16 = 0,
     };
 
     pub fn init(alloc: std.mem.Allocator, w: i32, h: i32) !Occupancy {
@@ -125,6 +127,26 @@ pub const Occupancy = struct {
     pub fn atXY(self: *const Occupancy, x: i32, y: i32) u16 {
         if (!self.inBounds(x, y)) return 0;
         return self.at(self.index(x, y));
+    }
+
+    // A large mover occupies a square but stamps presence over a cross.
+    // Two cells apart on an axis, that cross would cover the shoulder
+    // of a small monster whose center is outside the square. Check the
+    // four possible centers without inflating terrain or corpse masks.
+    pub fn displacedByLarge(self: *const Occupancy, x: i32, y: i32, mask: u16) u16 {
+        if (mask & (Colbit.nopath | Colbit.pet) == 0) return 0;
+        var found: u16 = 0;
+        for ([_][2]i32{ .{ -2, 0 }, .{ 2, 0 }, .{ 0, -2 }, .{ 0, 2 } }) |d| {
+            const nx = x + d[0];
+            const ny = y + d[1];
+            if (!self.inBounds(nx, ny)) continue;
+            const i = self.index(nx, ny);
+            if (self.present[wordOf(i)] & bitOf(i) == 0) continue;
+            const cell = self.cells.getPtr(@intCast(i)) orelse continue;
+            if (cell.small_monsters != 0) found |= Colbit.nopath;
+            if (cell.small_pets != 0) found |= Colbit.pet;
+        }
+        return found & mask;
     }
 
     /// Put `id` on the level, replacing wherever it was before. Re-placing an id that is already
@@ -226,6 +248,16 @@ pub const Occupancy = struct {
             .width, .box => return,
         };
         const p = shape.presence() orelse return;
+        if (p.over == .point and flags & Colbit.monster != 0 and self.inBounds(at_pos.x, at_pos.y)) {
+            // The presence bit keeps the center alive until the last removal.
+            if (self.cells.getPtr(@intCast(self.index(at_pos.x, at_pos.y)))) |cell| {
+                const count_ptr = if (p.bit == Colbit.pet) &cell.small_pets else &cell.small_monsters;
+                switch (op) {
+                    .add => count_ptr.* += 1,
+                    .remove => count_ptr.* -|= 1,
+                }
+            }
+        }
         var pit = stampCells(at_pos, .{ .cells = collision.cellsOf(p.over) });
         while (pit.next()) |c| try self.paint(c.x, c.y, p.bit, op);
     }

@@ -471,7 +471,12 @@ const Fixture = struct {
     const SEED: u32 = 0x13572468;
 
     fn load(alloc: std.mem.Allocator, act: i32) !Fixture {
+        const data = @import("d2-data");
+        drlg.ds1_data.bytes = data.blob("ds1_blob.bin");
+        @import("d2-formats").dt1_data.bytes = data.blob("dt1_blob.bin");
+        try testing.expect(drlg.ds1_data.bytes.len > 0 and @import("d2-formats").dt1_data.bytes.len > 0);
         var f = Fixture{ .ctx = try drlg.Ctx.init(alloc), .world = World.init(alloc, SEED, .normal) };
+        errdefer f.deinit();
         try f.world.loadAct(&f.ctx, act);
         return f;
     }

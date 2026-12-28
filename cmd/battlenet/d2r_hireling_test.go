@@ -409,7 +409,7 @@ func TestHirelingWalk(t *testing.T) {
 func TestHirelingAuraCredit(t *testing.T) {
 	hero := d2rCharacter{Name: "Guard", Level: 70, HP: 9999, MaxHP: 9999, StarterReceived: true, Flags: 0x20}
 	startProgressGame(t, hero)
-	guard := &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 11, Level: 60, Alive: true}
+	guard := &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 11, Level: 60, XP: 26352000, Alive: true}
 	if !engineLoadState(555, 1, nil, guard) {
 		t.Fatal("load Holy Freeze guard")
 	}
@@ -431,12 +431,14 @@ func TestHirelingAuraCredit(t *testing.T) {
 	}
 	before, ok := engineSnapshot(555, 1, engOpQuerySnap)
 	_, merc, loaded := engineQueryState(555, 1)
-	if !ok || !loaded || before.XP != 0 || merc == nil {
-		t.Fatal("expected no kills before the first pulse")
+	// With the wider pursuit path the guard reaches one enemy before
+	// the first pulse. The pulse must award the other two kills.
+	if !ok || !loaded || before.XP != 31 || merc == nil || merc.XP != guard.XP+1 {
+		t.Fatalf("unexpected pre-pulse credit: hero %+v guard %+v", before, merc)
 	}
 	engineTickAll(555)
 	after, _, saved, ok := d2Engine.checkpoint(555, 1, true)
-	if !ok || saved == nil || after.XP != 93 || saved.XP != merc.XP+3 {
+	if !ok || saved == nil || after.XP != 93 || saved.XP != merc.XP+2 || saved.XP != guard.XP+3 {
 		t.Fatalf("Holy Freeze rewards before %+v after %+v, hero %+v", merc, saved, after)
 	}
 }

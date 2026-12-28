@@ -105,6 +105,20 @@ pub const GroundEffect = struct {
 
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
+    pub const Detour = struct {
+        alloc: std.mem.Allocator,
+        target: pf.Point,
+        route: []pf.Point = &.{},
+        index: usize = 0,
+        retry: u64,
+
+        pub fn clear(self: *Detour) void {
+            self.alloc.free(self.route);
+            self.route = &.{};
+            self.index = 0;
+        }
+    };
+
     // A unit crossed by adjacent rays is struck once per expanding wave.
     pub const Wave = struct {
         id: u32,
@@ -144,6 +158,7 @@ pub const LevelState = struct {
     units: std.AutoHashMapUnmanaged(u32, Unit) = .empty,
     targets: std.AutoHashMapUnmanaged(u32, MoveTarget) = .empty,
     moved: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    detours: std.AutoHashMapUnmanaged(u32, Detour) = .empty,
     ai: std.AutoHashMapUnmanaged(u32, MonsterAI) = .empty,
     /// Per-unit fractional life-regen accumulator (<<8): the engine keeps hitpoints in
     /// 1/256 fixed point and adds the small hpregen delta each frame; our units track
@@ -224,6 +239,9 @@ pub const LevelState = struct {
         self.moved.deinit(gpa);
         self.sleeping.deinit(gpa);
         self.ai.deinit(gpa);
+        var routes = self.detours.valueIterator();
+        while (routes.next()) |route| route.clear();
+        self.detours.deinit(gpa);
         self.regen_acc.deinit(gpa);
         self.hp_pct_sent.deinit(gpa);
         self.poison_dots.deinit(gpa);

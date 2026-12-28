@@ -1409,11 +1409,11 @@ func TestMonsterControl(t *testing.T) {
 func TestTerrorRetreat(t *testing.T) {
 	leader := [...]encounterTarget{
 		{160, 5304, 5372}, {6, 5262, 5372}, {0, 5356, 5332}, {6, 5229, 5335},
-		{15, 5303, 5285}, {53, 5262, 5335}, {15, 5307, 5392}, {0, 5338, 5372},
-		{0, 5329, 5372}, {0, 5339, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
-		{0, 5278, 5342}, {6, 5261, 5361}, {15, 5381, 5299}, {6, 5330, 5372},
-		{53, 5270, 5333}, {0, 5268, 5314}, {0, 5295, 5355}, {53, 5316, 5324},
-		{0, 5283, 5302}, {160, 5322, 5324}, {15, 5288, 5351}, {160, 5244, 5372},
+		{15, 5303, 5285}, {53, 5263, 5335}, {15, 5306, 5392}, {0, 5338, 5372},
+		{0, 5329, 5372}, {0, 5340, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
+		{0, 5277, 5342}, {6, 5261, 5361}, {15, 5381, 5299}, {6, 5330, 5372},
+		{53, 5268, 5333}, {0, 5268, 5314}, {0, 5295, 5355}, {53, 5316, 5324},
+		{0, 5283, 5302}, {160, 5323, 5324}, {15, 5288, 5351}, {160, 5244, 5372},
 	}
 	for seed := uint32(1); seed <= 24; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -1614,9 +1614,9 @@ func TestTimedSpells(t *testing.T) {
 			engineClientWarp(555, 1, 2)
 			var target uint32
 			var x, y uint16
-			rat := encounterTarget{63, 5573, 5927}
+			rat := encounterTarget{63, 5572, 5929}
 			if tc.seed == 3 {
-				rat = encounterTarget{63, 5029, 4718}
+				rat = encounterTarget{63, 5028, 4718}
 			}
 			for _, b := range collectGamePackets(t) {
 				if !rat.matches(b) {
@@ -1624,7 +1624,11 @@ func TestTimedSpells(t *testing.T) {
 				}
 				target = binary.LittleEndian.Uint32(b[1:])
 				x, y = binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
-				engineClientPos(555, 1, x-12, y)
+				distance := uint16(12)
+				if tc.skill == 64 && tc.seed == 1 {
+					distance = 11
+				}
+				engineClientPos(555, 1, x-distance, y)
 				break
 			}
 			if target == 0 {
@@ -1647,10 +1651,10 @@ func TestTimedSpells(t *testing.T) {
 					case tc.child:
 						children++
 						if tc.skill == 64 {
-							// Seed 1 has a wall two cells behind the quill rat.
+							// Seed 1 has a wall three cells behind the quill rat.
 							wantX := x + 6
 							if tc.seed == 1 {
-								wantX = x + 1
+								wantX = x + 2
 							}
 							if binary.LittleEndian.Uint16(b[8:]) != wantX || binary.LittleEndian.Uint16(b[10:]) != y {
 								t.Fatalf("burst at wrong point %x", b)
@@ -2605,6 +2609,10 @@ func TestMaggotPursuit(t *testing.T) {
 				case 180:
 					if larva == 0 && egg {
 						larva = binary.LittleEndian.Uint32(b[1:])
+						// A hatch can be in melee range. Move away from the first
+						// larva so the encounter actually requires pursuit.
+						lx, ly := binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+						standNear(t, 555, 1, 43, lx-10, ly, 3)
 					}
 				}
 			case 0x67:
@@ -2630,14 +2638,14 @@ func TestMovingTargetReach(t *testing.T) {
 	engineClientWarp(555, 1, 2)
 	var target uint32
 	for _, b := range collectGamePackets(t) {
-		if (encounterTarget{19, 5741, 5739}).matches(b) {
+		if (encounterTarget{19, 5740, 5740}).matches(b) {
 			target = binary.LittleEndian.Uint32(b[1:])
 		}
 	}
 	if target == 0 {
 		t.Fatal("missing Fallen")
 	}
-	standNear(t, 555, 1, 2, 5736, 5739, 0)
+	standNear(t, 555, 1, 2, 5735, 5740, 0)
 	engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
 	for tick := 0; tick < 100; tick++ {
 		for _, b := range collectGamePackets(t) {
@@ -2645,7 +2653,7 @@ func TestMovingTargetReach(t *testing.T) {
 				continue
 			}
 			checkBloodMoorWalk(t, b)
-			if binary.LittleEndian.Uint16(b[6:]) != 5740 || binary.LittleEndian.Uint16(b[8:]) != 5739 {
+			if binary.LittleEndian.Uint16(b[6:]) != 5739 || binary.LittleEndian.Uint16(b[8:]) != 5740 {
 				t.Fatalf("unexpected Fallen step %x", b)
 			}
 			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
@@ -2664,7 +2672,7 @@ func TestBlessedHammer(t *testing.T) {
 			startProgressGameSeed(t, d2rCharacter{Name: "Spiral", Class: 3, Level: 45, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{112: 20}}, 3)
 			engineTickAll(555)
 			engineClientWarp(555, 1, 2)
-			rat := encounterTarget{63, 5029, 4718}
+			rat := encounterTarget{63, 5028, 4718}
 			var target uint32
 			for _, b := range collectGamePackets(t) {
 				if rat.matches(b) {

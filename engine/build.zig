@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
     });
     world_mod.addImport("d2-core", core_mod);
     world_mod.addImport("d2-data", data_mod);
+    world_mod.addImport("d2-formats", formats_mod);
     world_mod.addImport("d2-drlg", drlg_mod);
 
     const pf_mod = b.createModule(.{
@@ -103,6 +104,12 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("d2-game", game_mod);
 
     b.installArtifact(exe);
+
+    const world_tests = b.addTest(.{ .root_module = world_mod });
+    const path_tests = b.addTest(.{ .root_module = pf_mod });
+    const movement = b.step("test-movement", "Run world collision and pathfinding tests");
+    movement.dependOn(&b.addRunArtifact(world_tests).step);
+    movement.dependOn(&b.addRunArtifact(path_tests).step);
 
     const game_tests = b.addTest(.{ .root_module = game_mod });
     b.step("test-game", "Run all game simulation tests").dependOn(&b.addRunArtifact(game_tests).step);
