@@ -642,3 +642,122 @@ func TestStashedCube(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageCursorActions(t *testing.T) {
+	for name, page := range map[string]uint8{"cube": 3, "stash": 4} {
+		for _, tc := range []struct {
+			name, src, dst    string
+			op                byte
+			start, want, left int32
+		}{
+			{"partial", "key", "key", 0x21, 10, 12, 3},
+			{"merge", "key", "key", 0x21, 1, 6, 0},
+			{"socket", "r01", "cap", 0x28, 1, 1, 0},
+			{"scroll", "tsc", "tbk", 0x29, 19, 20, 0},
+			{"stored-tome", "isc", "ibk", 0x29, 0, 1, 0},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				startProgressGame(t, d2rCharacter{Name: "Storage", Level: 70, StarterReceived: true})
+				var x, y uint16
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+						x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+					}
+				}
+				gear := []d2rSavedItem{
+					{Code: tc.src, Container: page, X: 1, Y: 1, Quality: 2, Quantity: 1, ItemLevel: 1, ItemSeed: 321},
+					{Code: tc.dst, X: 3, Y: 1, Quality: 2, Quantity: tc.start, ItemLevel: 45},
+					{Code: "box", Quality: 2, Quantity: 1, ItemLevel: 1},
+				}
+				if tc.name == "stored-tome" {
+					gear[1].Container = page
+					gear[1].X = 2
+				}
+				col := uint32(gear[1].X)
+				if tc.op == 0x21 {
+					gear[0].Quantity = 5
+				}
+				if tc.op == 0x28 {
+					gear[1].Sockets = 2
+				}
+				if x == 0 || !engineLoadState(555, 1, gear, nil) {
+					t.Fatal("load")
+				}
+				var src, dst uint32
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0x9d || b[1] != 4 {
+						continue
+					}
+					switch readBitsLE(b[13:], 49, 4) {
+					case 1:
+						src = binary.LittleEndian.Uint32(b[4:])
+					case col:
+						dst = binary.LittleEndian.Uint32(b[4:])
+					}
+				}
+				if src == 0 || dst == 0 {
+					t.Fatal("missing items")
+				}
+				send := func(op byte, words ...uint32) {
+					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(op, words...)))
+				}
+				act := func(col uint32) {
+					if tc.op == 0x29 {
+						send(tc.op, src, dst, uint32(gear[1].Container), col, 1)
+					} else {
+						send(tc.op, src, dst, 0, 0, col|1<<16)
+					}
+				}
+				before, _, ok := engineQueryState(555, 1)
+				if !ok || len(before) != 3 {
+					t.Fatal("initial state")
+				}
+				if page == 4 {
+					engineClientPos(555, 1, x+65, y)
+					act(col)
+				}
+				engineClientPos(555, 1, x+1, y)
+				send(0x19, src, 1, 1, uint32(page))
+				act(col + 1)
+				if got, _, ok := engineQueryState(555, 1); !ok || !reflect.DeepEqual(got, before) {
+					t.Fatal("invalid request changed items")
+				}
+				collectGamePackets(t)
+				act(col)
+				act(col)
+				restored := false
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9d && b[1] == 4 && binary.LittleEndian.Uint32(b[4:]) == src && readBitsLE(b[13:], 57, 3) == uint32(page+1) {
+						restored = true
+					}
+				}
+				if !restored {
+					t.Error("cursor origin not restored")
+				}
+				_, saved, _, ok := d2Engine.checkpoint(555, 1, true)
+				if !ok {
+					t.Fatal("checkpoint")
+				}
+				var found bool
+				var left int32
+				for _, it := range saved {
+					if it.Container == page && it.X == 1 {
+						left = it.Quantity
+						if it.Code != tc.src || it.X != 1 || it.Y != 1 {
+							t.Fatal("source moved")
+						}
+					}
+					if it.Code == tc.dst && it.Container == gear[1].Container {
+						found = it.Quantity == tc.want
+						if tc.op == 0x28 {
+							found = it.Fillers[0].Code == tc.src && it.Fillers[0].ItemSeed == 321 && it.Fillers[1].Code == ""
+						}
+					}
+				}
+				if !found || left != tc.left {
+					t.Fatalf("destination correct %v, remaining %d want %d", found, left, tc.left)
+				}
+			})
+		}
+	}
+}

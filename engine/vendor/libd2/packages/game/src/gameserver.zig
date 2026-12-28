@@ -3150,7 +3150,7 @@ pub const GameInstance = struct {
             .merge_stacks => self.mergeStacks(c, ls, buf),
             .item_to_cube => self.itemToCube(c, ls, buf),
             .socket_item => self.socketItem(c, ls, buf),
-            .scroll_to_book => self.scrollToBook(c, buf),
+            .scroll_to_book => self.scrollToBook(c, ls, buf),
             .belt_move => self.placeBelt(c, ls, std.mem.readInt(u32, buf[1..5], .little), std.mem.readInt(u32, buf[5..9], .little), std.mem.readInt(u32, buf[9..13], .little)),
             .use_item => {
                 if (buf.len >= 5) {
@@ -3554,7 +3554,7 @@ pub const GameInstance = struct {
             // Try a tome and the belt before requiring backpack space.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
             if (duplicateCharm(c, &gi.drop)) return;
-            if (self.refillBook(c, code_slice, null)) {
+            if (self.refillBook(c, ls, code_slice, null)) {
                 self.finishPickup(c, ls, idx, notify);
                 return;
             }
@@ -12183,19 +12183,28 @@ pub const GameInstance = struct {
         }
     }
 
-    fn refillBook(self: *GameInstance, c: *Client, code: []const u8, expected: ?[]const u8) bool {
+    fn refillBook(self: *GameInstance, c: *Client, ls: *LevelState, code: []const u8, expected: ?[]const u8) bool {
         const book = bookForScroll(code) orelse return false;
-        for (c.inventory.items) |*it| {
+        // Automatic refills only search the backpack. An explicit controller
+        // request names the tome's page and exact cell.
+        const page = if (expected) |packet| std.mem.readInt(u32, packet[9..13], .little) else 0;
+        if (!c.canAccessGrid(ls, page)) return false;
+        const grid = switch (page) {
+            0 => c.inventory.items,
+            3 => c.cube.items,
+            4 => c.stash.items,
+            else => return false,
+        };
+        for (grid) |*it| {
             if (!std.mem.eql(u8, it.code[0..3], book) or it.quantity >= 20 or c.cursor == it.guid) continue;
             if (expected) |packet| {
                 if (it.guid != std.mem.readInt(u32, packet[5..9], .little) or
-                    std.mem.readInt(u32, packet[9..13], .little) != 0 or
                     it.x != std.mem.readInt(u32, packet[13..17], .little) or
                     it.y != std.mem.readInt(u32, packet[17..21], .little)) continue;
             }
             it.quantity += 1;
             it.drop.quantity = it.quantity;
-            self.emitOwnedItemPage(c, 0x04, it, 0, it.x, it.y, 1);
+            self.emitOwnedItemPage(c, 0x04, it, 0, it.x, it.y, @intCast(page + 1));
             return true;
         }
         return false;
@@ -12288,15 +12297,21 @@ pub const GameInstance = struct {
         _ = self.moveItemToBuffer(c, ls, id, @intCast(x), @intCast(y), 3);
     }
 
+    // A held ingredient still occupies its original cells. Close the local
+    // cursor there before retiring its GUID or reusing it as a socket child.
+    fn consumeGridItem(self: *GameInstance, c: *Client, source: Client.GridSource) void {
+        const item = source.grid.orderedRemove(source.index);
+        if (c.cursor == item.guid) self.closeLocalCursor(c, &item, source.page);
+        self.retireOwnedItem(c, item.guid);
+    }
+
     fn mergeStacks(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
         if (packet.len != 21 or c.corpse_id != 0) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
         const dst = std.mem.readInt(u32, packet[5..9], .little);
         if (id == dst or (c.cursor != null and c.cursor != id)) return;
-        const index = for (c.inventory.items, 0..) |it, i| {
-            if (it.guid == id) break i;
-        } else return;
-        const src = &c.inventory.items[index];
+        const source = c.gridSource(ls, id) orelse return;
+        const src = &source.grid.items[source.index];
         const slot = std.mem.readInt(u32, packet[9..13], .little);
         const page = std.mem.readInt(u32, packet[13..17], .little);
         const target = c.socketOrStackTarget(ls, packet, dst, slot, page) orelse return;
@@ -12313,14 +12328,18 @@ pub const GameInstance = struct {
         const limit = tbl.int(ref.row, "maxstack");
         if (limit <= target.quantity or limit > 511) return;
         const amount: i32 = @intCast(@min(src.quantity, limit - target.quantity));
-        c.pending.ensureUnusedCapacity(self.gpa, 504) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 2 * 252 + 6) catch return;
         target.quantity += amount;
         target.drop.quantity = target.quantity;
         src.quantity -= amount;
         src.drop.quantity = src.quantity;
         if (slot != 0) self.emitOwnedItem(c, 6, target, 1, @intCast(slot), 0) else self.emitOwnedItemPage(c, 4, target, 0, target.x, target.y, @intCast(page + 1));
-        c.cursor = null;
-        if (src.quantity == 0) self.consumeOwned(c, false, index) else self.emitOwnedItem(c, 4, src, 0, src.x, src.y);
+        if (src.quantity == 0) {
+            self.consumeGridItem(c, source);
+        } else {
+            c.cursor = null;
+            self.emitOwnedItemPage(c, 4, src, 0, src.x, src.y, source.page + 1);
+        }
     }
 
     fn socketItem(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
@@ -12330,10 +12349,8 @@ pub const GameInstance = struct {
         const slot = std.mem.readInt(u32, packet[9..13], .little);
         const page = std.mem.readInt(u32, packet[13..17], .little);
         if (id == dst or (c.cursor != null and c.cursor != id)) return;
-        const index = for (c.inventory.items, 0..) |it, i| {
-            if (it.guid == id) break i;
-        } else return;
-        const src = c.inventory.items[index];
+        const source = c.gridSource(ls, id) orelse return;
+        const src = source.grid.items[source.index];
         self.ensureItemTables() catch return;
         const t = &self.item_tables.?;
         var types = items.itemtype.typesForItem(self.gpa, t, src.code[0..3]) catch return;
@@ -12361,28 +12378,23 @@ pub const GameInstance = struct {
         }
         const player = ls.units.getPtr(c.player_guid) orelse return;
         if (slot != 0 and player.get(.level) < requiredItemLevel(t, &updated.drop)) return;
-        c.pending.ensureUnusedCapacity(self.gpa, 8 * 252) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 8 * 252 + 6) catch return;
         if (slot != 0 and slot <= 10) self.applyItemMods(player, target, false);
         target.* = updated;
         if (slot != 0 and slot <= 10) self.applyItemMods(player, target, true);
         self.refreshEquipmentSkills(c, player);
-        c.cursor = null;
-        self.consumeOwned(c, false, index);
+        self.consumeGridItem(c, source);
         if (slot != 0) self.emitOwnedItem(c, 0x06, &updated, 1, @intCast(slot), 0) else self.emitOwnedItemPage(c, 0x04, &updated, 0, updated.x, updated.y, @intCast(page + 1));
     }
 
-    fn scrollToBook(self: *GameInstance, c: *Client, packet: []const u8) void {
+    fn scrollToBook(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
         if (packet.len != 21) return;
         const id = std.mem.readInt(u32, packet[1..5], .little);
-        if (c.cursor != null and c.cursor != id) return;
-        for (c.inventory.items, 0..) |it, i| {
-            if (it.guid != id) continue;
-            c.pending.ensureUnusedCapacity(self.gpa, 320) catch return;
-            if (!self.refillBook(c, it.code[0..3], packet)) return;
-            c.cursor = null;
-            self.consumeOwned(c, false, i);
-            return;
-        }
+        const source = c.gridSource(ls, id) orelse return;
+        const scroll = &source.grid.items[source.index];
+        c.pending.ensureUnusedCapacity(self.gpa, 2 * 252 + 6) catch return;
+        if (!self.refillBook(c, ls, scroll.code[0..3], packet)) return;
+        self.consumeGridItem(c, source);
     }
 
     // Action 5 reserves a grid item on the cursor. When ownership ends
@@ -13804,7 +13816,7 @@ pub const GameInstance = struct {
             const tbl = tables.itemTable(ref.table);
             const price = if (c.gambling) gamblePrice(tables, p, ref) else self.merchantPrices(c, p, npc.class_id, &c.stock[index], ref).purchase;
             if (!canPay(c, p, price)) return 0x0c;
-            if (!c.gambling and self.refillBook(c, name, null)) {
+            if (!c.gambling and self.refillBook(c, ls, name, null)) {
                 self.pay(c, p, price);
                 return 0;
             }

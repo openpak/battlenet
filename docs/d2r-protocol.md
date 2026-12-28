@@ -1801,6 +1801,21 @@ and position before placing the item. Reject replays from inside the Cube.
 After a ground pickup, follow the inventory placement with child records
 for occupied sockets, just as on reload.
 
+### Private storage ingredients in v0.18.136
+
+Resolve the source GUID of 0x21, 0x28 and 0x29 against the backpack,
+Cube and personal stash. Use the same access checks and cursor reservation
+as a private drop. Keep shared pages out of these single-owner commands.
+When consuming a held item, restore the original page and cell locally
+before removing the item or attaching its GUID to a socket. A partial
+merge updates the remainder on its original page.
+
+An explicit scroll transfer checks the destination page, GUID and cell.
+Ground pickup and merchant purchase still search only the backpack.
+TestStorageCursorActions covers both storage pages, stale requests,
+replay, cursor updates and checkpoint contents. The client display
+remains unverified for these actions.
+
 ### Controller sockets and tomes (v0.18.0)
 
 On Switch v1.0.34.0 both commands are 21 bytes. Offsets include the opcode.
