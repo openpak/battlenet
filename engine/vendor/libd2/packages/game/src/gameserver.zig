@@ -4898,6 +4898,7 @@ pub const GameInstance = struct {
             seq.next += 1;
             const target = ls.units.getPtr(guid) orelse continue;
             if (!self.playerCanStrike(ls, caster, target, reach)) continue;
+            if (c.learned != null) c.next_cast[0] = self.tick_count + seq.spacing;
             self.applyEffect(c, ls, .{ .weapon_strike = .{ .skill_id = seq.skill, .target_guid = guid, .ed_percent = seq.ed, .hits = 1, .index = seq.index, .reposition = false } });
             seq.index += 1;
             if (seq.index < seq.limit and caster.isAlive() and std.meta.eql(seq.hands, StrikeSequence.weapons(self, c))) {
@@ -5264,7 +5265,7 @@ pub const GameInstance = struct {
 
     fn strikeReach(self: *GameInstance, c: *Client, id: u16) ?StrikeReach {
         const ranged = StrikeReach{ .fixed = 40 };
-        if (id == 73 or id == 116) return .{ .melee = self.weaponRange(c) }; // Poison Dagger and Conversion
+        if (id == 5 or id == 73 or id == 116) return .{ .melee = self.weaponRange(c) }; // Left swing, Poison Dagger and Conversion
         if (id == 26) return .{ .fixed = @max(1, self.skills.?.param(id, 5)) };
         if (c.learned != null and self.launcher(c) != null) switch (id) {
             6, 7, 11, 12, 16, 21, 22, 27, 31 => return ranged,
@@ -5855,12 +5856,16 @@ pub const GameInstance = struct {
     // A volley has one casting animation. Children and failed attempts
     // must not replay it. Only the observer needs the remote player event.
     fn shareProjectileCast(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget, first: usize, x: i32, y: i32) void {
-        if (first >= ls.missiles.items.len or c.level_id != ls.level_id or x <= 0 or y <= 0) return;
-        const rank = c.learned.?.get(skill);
-        if (rank <= 0 or ls.toLocal(x, y) == null) return;
+        if (first >= ls.missiles.items.len) return;
         for (ls.missiles.items[first..]) |*shot| {
-            if (shot.owner_id == c.player_guid) break;
-        } else return;
+            if (shot.owner_id == c.player_guid) return self.shareSkillAction(c, ls, skill, target, x, y);
+        }
+    }
+
+    fn shareSkillAction(self: *GameInstance, c: *Client, ls: *LevelState, skill: u16, target: CastTarget, x: i32, y: i32) void {
+        if (c.level_id != ls.level_id or x <= 0 or y <= 0) return;
+        const rank = if (skill < 6) 1 else c.learned.?.get(skill);
+        if (rank <= 0 or ls.toLocal(x, y) == null) return;
 
         var packet: [21]u8 = @splat(0);
         std.mem.writeInt(u32, packet[2..6], c.player_guid, .little);
@@ -5916,10 +5921,10 @@ pub const GameInstance = struct {
         defer if (charge != null) {
             c.learned.?.charged = null;
         };
-        const notify = !self.resolving_trigger and skill_id >= 6 and c.learned != null and self.clients.items.len > 1;
+        const notify = !self.resolving_trigger and c.learned != null and self.clients.items.len > 1;
         const first_missile = ls.missiles.items.len;
         const origin = [2]i32{ caster.x, caster.y };
-        defer if (notify) self.shareProjectileCast(c, ls, skill_id, target, first_missile, origin[0], origin[1]);
+        var melee = false;
         c.expireCharges(self.tick_count);
         if (c.learned != null and !thrownSkill(skill_id) and self.strikeReach(c, skill_id) != null) {
             if (self.throwEmpty(c, if (skill_id == 5) 5 else 4) or (pairedStrike(skill_id) and self.throwEmpty(c, 5))) return;
@@ -5970,6 +5975,8 @@ pub const GameInstance = struct {
             if (self.strikeReach(c, skill_id)) |reach| {
                 const enemy = ls.units.getPtr(target.guid) orelse return;
                 if (!self.playerCanStrike(ls, caster, enemy, reach)) return;
+                melee = !self.resolving_trigger and !shoot and throwing == null;
+                if (melee and (!caster.isAlive() or self.tick_count < c.next_cast[0])) return;
             }
             if (skill_id >= 6) {
                 const skill = self.skills.?.byId(skill_id) orelse return;
@@ -5991,6 +5998,12 @@ pub const GameInstance = struct {
                 if (charge != null and skill.kind() == .teleport) return;
             }
         }
+        // A strike can also spawn missiles. Announce the initiating action once.
+        if (melee) {
+            c.next_cast[0] = self.tick_count + self.strikeSpacing(ls, caster);
+            if (notify) self.shareSkillAction(c, ls, skill_id, target, origin[0], origin[1]);
+        }
+        defer if (notify and !melee) self.shareProjectileCast(c, ls, skill_id, target, first_missile, origin[0], origin[1]);
         if (skill_id == 58) {
             if (!caster.isAlive() or caster.get(.mana) <= 0) return;
             const sk = &self.skills.?;
@@ -16820,7 +16833,10 @@ test "weapon combat uses active bases and matching mastery through death and rec
     try std.testing.expectEqual(@as(i32, 12800), sim.combat.getAttackRating(u));
     try std.testing.expect(u.weapon.mastery_critical > 0);
     c.equipped.getPtr(4).?.code = .{ 'g', 'i', 'x', 0 };
-    for (0..5) |_| gi.castSkill(c, &ls, 0, .{ .guid = 2 });
+    for (0..5) |_| {
+        gi.tick_count = c.next_cast[0];
+        gi.castSkill(c, &ls, 0, .{ .guid = 2 });
+    }
     try std.testing.expect(ls.units.getPtr(2).?.life() < 970);
     try std.testing.expectEqual(@as(i32, 22), u.weapon.min_damage);
     try std.testing.expectEqual(@as(i32, 45), u.weapon.max_damage);
@@ -16849,9 +16865,9 @@ test "weapon combat uses active bases and matching mastery through death and rec
     try std.testing.expect(!gi.evades(&ls, u, false));
     for ([_]u8{ 4, 5 }) |slot| c.equipped.getPtr(slot).?.code = .{ 'k', 't', 'r', 0 };
     try std.testing.expect(gi.evades(&ls, u, false));
-    u.analog_move_frame = 1;
+    u.analog_move_frame = gi.tick_count + 1;
     try std.testing.expect(!gi.evades(&ls, u, false));
-    gi.tick_count = 2;
+    gi.tick_count += 2;
     try std.testing.expect(gi.evades(&ls, u, true));
 }
 
@@ -17015,24 +17031,39 @@ test "weapon combat uses both hands, charges once and converts before resistance
     const prev = m.life();
     u.set(.lifedrainmindam, 100);
     u.setLife(200);
-    for (0..5) |_| gi.castSkill(&c, &ls, 152, .{ .guid = 2 });
+    for (0..5) |_| {
+        gi.tick_count = c.next_cast[0];
+        gi.castSkill(&c, &ls, 152, .{ .guid = 2 });
+    }
     try std.testing.expect(m.life() < prev);
     try std.testing.expectEqual(@as(i32, 200), u.life());
     m.set(.magicresist, 100);
     const immune = m.life();
-    for (0..5) |_| gi.castSkill(&c, &ls, 152, .{ .guid = 2 });
+    for (0..5) |_| {
+        gi.tick_count = c.next_cast[0];
+        gi.castSkill(&c, &ls, 152, .{ .guid = 2 });
+    }
     try std.testing.expectEqual(immune, m.life());
-    for (0..5) |_| gi.castSkill(&c, &ls, 111, .{ .guid = 2 });
+    for (0..5) |_| {
+        gi.tick_count = c.next_cast[0];
+        gi.castSkill(&c, &ls, 111, .{ .guid = 2 });
+    }
     try std.testing.expect(m.life() < immune);
     m.set(.damageresist, 0);
     u.set(.lifedrainmindam, 0);
     _ = c.equipped.remove(5);
     c.equipped.getPtr(4).?.code = .{ 'g', 'm', 'a', 0 };
-    for (0..5) |_| gi.castSkill(&c, &ls, 96, .{ .guid = 2 });
+    for (0..5) |_| {
+        gi.tick_count = c.next_cast[0];
+        gi.castSkill(&c, &ls, 96, .{ .guid = 2 });
+    }
     try std.testing.expect(u.life() < 200);
     const wounded = u.life();
     try gi.ensureMonCombat();
-    for (0..5) |_| gi.castSkill(&c, &ls, 242, .{ .guid = 2 });
+    for (0..5) |_| {
+        gi.tick_count = c.next_cast[0];
+        gi.castSkill(&c, &ls, 242, .{ .guid = 2 });
+    }
     try std.testing.expect(u.life() > wounded);
 }
 
@@ -17089,6 +17120,10 @@ test "weapon combat schedules follow-up strikes, skips dead targets and cancels 
     try std.testing.expectEqual(mana, u.get(.mana));
     a.x = 2;
     gi.castSkill(&c, &ls, 30, .{ .guid = 2 });
+    try std.testing.expect(c.sequence == null);
+    try std.testing.expectEqual(mana, u.get(.mana));
+    gi.tick_count = @max(gi.tick_count, c.next_cast[0]);
+    gi.castSkill(&c, &ls, 30, .{ .guid = 2 });
     try std.testing.expectEqual(@as(usize, 2), c.sequence.?.limit);
     gi.tick_count = c.sequence.?.due;
     gi.nextStrike(&c, &ls);
@@ -17098,6 +17133,7 @@ test "weapon combat schedules follow-up strikes, skips dead targets and cancels 
     defer c.pending.deinit(gpa);
     try c.equipped.put(gpa, 4, .{ .guid = 91, .code = .{ 's', 'b', 'w', 0 }, .x = 0, .y = 0, .w = 2, .h = 3 });
     try c.equipped.put(gpa, 5, .{ .guid = 92, .code = .{ 'a', 'q', 'v', 0 }, .quantity = 1, .x = 0, .y = 0, .w = 1, .h = 3 });
+    gi.tick_count = @max(gi.tick_count, c.next_cast[0]);
     gi.castSkill(&c, &ls, 26, .{ .guid = 3 });
     try std.testing.expect(!c.equipped.contains(5));
     try std.testing.expectEqual(1, ls.missiles.items.len);
@@ -17107,6 +17143,7 @@ test "weapon combat schedules follow-up strikes, skips dead targets and cancels 
     gi.nextStrike(&c, &ls);
     try std.testing.expect(c.sequence == null);
     u.set(.attackrate, 50);
+    gi.tick_count = @max(gi.tick_count, c.next_cast[0]);
     gi.castSkill(&c, &ls, 248, .{ .guid = 3 });
     try std.testing.expect(c.sequence.?.spacing < seq.spacing);
     u.setLife(0);
@@ -17143,7 +17180,10 @@ test "weapon combat stacks independent charges, expires and releases only on con
     u.setLife(50);
     for (charge_ids, 0..) |id, i| {
         c.learned.?.set(id, 2);
-        for (0..6) |_| gi.castSkill(&c, &ls, id, .{ .guid = 2 });
+        for (0..6) |_| {
+            gi.tick_count = c.next_cast[0];
+            gi.castSkill(&c, &ls, id, .{ .guid = 2 });
+        }
         try std.testing.expectEqual(@as(u8, 3), c.charges[i].count);
         gi.tick_count += 1;
     }
@@ -17151,6 +17191,7 @@ test "weapon combat stacks independent charges, expires and releases only on con
     gi.castSkill(&c, &ls, 0, .{ .guid = 999 });
     try std.testing.expectEqual(@as(u8, 3), c.charges[0].count);
     for (0..6) |_| {
+        gi.tick_count = @max(gi.tick_count, c.next_cast[0]);
         gi.castSkill(&c, &ls, 0, .{ .guid = 2 });
         if (c.charges[0].count == 2) break;
     }
@@ -17172,10 +17213,10 @@ test "weapon combat stacks independent charges, expires and releases only on con
     ctx.applyHit(shot, nearby);
     try std.testing.expectEqual(shot.release_group, nearby.release_group);
     try std.testing.expect(nearby.release_until > gi.tick_count);
-    c.expireCharges(375);
+    c.expireCharges(25 + 375);
     try std.testing.expectEqual(@as(u8, 0), c.charges[0].count);
     try std.testing.expectEqual(@as(u8, 2), c.charges[1].count);
-    c.expireCharges(381);
+    c.expireCharges(gi.tick_count + 375);
     try std.testing.expect(!c.hasCharges());
 }
 
@@ -20464,6 +20505,7 @@ test "weapon combat Smite requires a working shield and bypasses weapon rolls" {
     for (0..20) |_| {
         m.x = 2;
         const before = m.life();
+        gi.tick_count = @max(gi.tick_count, c.next_cast[0]);
         gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
         try std.testing.expect(before - m.life() >= 53 and before - m.life() <= 56);
     }
@@ -20473,6 +20515,7 @@ test "weapon combat Smite requires a working shield and bypasses weapon rolls" {
     m.x = 2;
     m.set(.damageresist, 100);
     const immune = m.life();
+    gi.tick_count = @max(gi.tick_count, c.next_cast[0]);
     gi.castSkill(&c, &ls, 97, .{ .guid = 2 });
     try std.testing.expectEqual(immune, m.life());
 }
@@ -22988,5 +23031,69 @@ test "peer casts require an actual launch and visible participants" {
     gi.tick_count = c.next_cast[112];
     gi.castSkill(&c, &ls, 112, aim);
     try std.testing.expectEqual(20, viewer.pending.items.len);
+    try std.testing.expectEqual(0, c.pending.items.len);
+}
+
+test "melee recovery covers held attacks, skill switches and remote animations" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    var viewer = Client{ .player_guid = 2, .conn = 2, .level_id = 2, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try gi.clients.appendSlice(gpa, &.{ &c, &viewer });
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 30, 30, 500));
+    try ls.units.put(gpa, 2, testPlayer(2, 32, 30, 500));
+    try ls.units.put(gpa, 3, testMonster(3, 60, 30, 100000));
+    try viewer.known.put(gpa, 1, .{ 30, 30 });
+    try viewer.known.put(gpa, 3, .{ 60, 30 });
+    const hero = ls.units.getPtr(1).?;
+    const victim = ls.units.getPtr(3).?;
+    hero.class_id = 4;
+    hero.set(.level, 50);
+    hero.set(.tohit, 10000);
+    hero.set(.mindamage, 50);
+    hero.set(.maxdamage, 50);
+    hero.set(.mana, 100);
+    c.learned.?.set(144, 2);
+    const aim = GameInstance.CastTarget{ .guid = 3 };
+    gi.castSkill(&c, &ls, 144, aim);
+    gi.castSkill(&c, &ls, 5, aim);
+    try std.testing.expectEqual(100000, victim.life());
+    try std.testing.expectEqual(0, c.next_cast[0]);
+    try std.testing.expectEqual(0, viewer.pending.items.len);
+    victim.x = 31;
+    gi.castSkill(&c, &ls, 144, aim);
+    const mana = hero.get(.mana);
+    const life = victim.life();
+    try std.testing.expect(mana < 100);
+    for (0..20) |_| {
+        gi.castSkill(&c, &ls, 144, aim);
+        gi.castSkill(&c, &ls, 0, aim);
+    }
+    try std.testing.expectEqual(mana, hero.get(.mana));
+    try std.testing.expectEqual(life, victim.life());
+    try std.testing.expectEqual(5, c.next_cast[0]);
+    try std.testing.expectEqual(20, viewer.pending.items.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x4c, 0, 1, 0, 0, 0, 144, 0, 2, 1, 3, 0, 0, 0, 30, 0, 30, 0, 0, 0 }, viewer.pending.items);
+    gi.tick_count = 4;
+    gi.castSkill(&c, &ls, 0, aim);
+    try std.testing.expectEqual(20, viewer.pending.items.len);
+    gi.tick_count = 5;
+    hero.set(.attackrate, 100);
+    gi.castSkill(&c, &ls, 0, aim);
+    try std.testing.expectEqual(8, c.next_cast[0]);
+    try std.testing.expectEqual(40, viewer.pending.items.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1 }, viewer.pending.items[26..30]);
     try std.testing.expectEqual(0, c.pending.items.len);
 }

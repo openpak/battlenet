@@ -627,23 +627,23 @@ func TestSummitEncounter(t *testing.T) {
 				engineClientWarp(555, conn, 120)
 				engineClientPos(555, conn, altar.x, altar.y)
 			}
-			for id := uint16(540); id <= 542; id++ {
+			// Give each swing time to recover and collect quest events on every tick.
+			var awards int
+			for frame := 0; frame < 150 && awards == 0; frame++ {
+				id := uint16(540 + frame%3)
 				g := guardians[id]
 				engineClientPos(555, 1, g.x+1, g.y)
-				for range 30 {
-					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, g.guid)))
-				}
-			}
-			_, _, events := engineTickAll(555)
-			var awards int
-			for _, ev := range events {
-				if ev.Kind == engEventQuest && ev.Arg1 == 39 {
-					awards++
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, g.guid)))
+				_, _, events := engineTickAll(555)
+				for _, ev := range events {
+					if ev.Kind == engEventQuest && ev.Arg1 == 39 {
+						awards++
+					}
 				}
 			}
 			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
 			if !ok || s.XP != tc.xp+tc.gain || s.Completed[4]&128 == 0 || s.Level != tc.level+1 || s.StatPts != 5 || s.SkillPts != 1 || awards != 2 {
-				t.Fatalf("reward %+v events %+v", s, events)
+				t.Fatalf("reward %+v awards %d", s, awards)
 			}
 			for conn := uint32(2); conn <= 5; conn++ {
 				ally, ok := engineSnapshot(555, conn, engOpQuerySnap)

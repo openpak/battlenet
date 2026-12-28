@@ -1614,6 +1614,21 @@ on character selection. In the next game **ZL + Minus** switched to
 legacy graphics, which made the encounter visible. This run does not
 verify remastered rendering stability, extended play or physical hardware.
 
+### Player attack recovery and visibility in v0.18.134
+
+Melee attacks share the weapon recovery deadline with shots and throws.
+Check reach (including left-hand swings) and recovery before spending
+mana or charges. Scheduled follow-ups extend recovery through the last
+strike. The existing sequence model uses five frames at base speed,
+adjusted for attack rate and chill. Exact weapon and class animation
+breakpoints are unverified.
+
+An accepted melee action uses the same 0x4C observer rules as targeted
+projectiles. Basic attacks use rank one. Emit one action per sequence,
+including strikes that also launch missiles. TestPeerMelee checks normal
+attacks and Zeal with a nearby player and another player in town.
+Delivery alone does not establish client animation or sound playback.
+
 ### Remote projectile casts in v0.18.133
 
 When a player skill launches one or more player-owned missiles, queue

@@ -520,3 +520,65 @@ func TestPeerCastRooms(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerMelee(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		skill, rank byte
+	}{{"normal", 0, 1}, {"Zeal", 106, 4}} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Knight", Class: 3, Level: 30, HP: 500, MaxHP: 500, Mana: 100, MaxMana: 100, Strength: 55, Dexterity: 90, StarterReceived: true, Skills: map[uint16]uint8{106: 4}}
+			join := startProgressMode(t, hero, 0x01403123, 0, 0)
+			for id := uint32(2); id <= 3; id++ {
+				hero.Name = []string{"", "", "Viewer", "Town"}[id]
+				if _, ok := engineAddClient(555, id, hero); !ok {
+					t.Fatal("join")
+				}
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			engineClientWarp(555, 2, 2)
+			pkts, _, _ := engineTickAll(555)
+			var target uint32
+			for _, p := range pkts {
+				if p.ConnID != 1 {
+					continue
+				}
+				for _, b := range splitGamePackets(t, []engineS2C{p}) {
+					if (encounterTarget{19, 5742, 5740}).matches(b) {
+						target = binary.LittleEndian.Uint32(b[1:])
+					}
+				}
+			}
+			if target == 0 {
+				t.Fatal("missing Fallen")
+			}
+			engineClientPos(555, 1, 5741, 5740)
+			engineClientPos(555, 2, 5740, 5740)
+			engineTickAll(555)
+			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+			attack := translateC2SUPDTo114d(goldRequest(0x0d, 1, target))
+			for i := 0; i < 8; i++ {
+				engineClientCmd(555, 1, attack)
+			}
+			count := 0
+			for frame := 0; frame < 7; frame++ {
+				pkts, _, _ = engineTickAll(555)
+				for _, p := range pkts {
+					for _, b := range splitGamePackets(t, []engineS2C{p}) {
+						if b[0] != 0x4c && b[0] != 0x4d {
+							continue
+						}
+						count++
+						if p.ConnID != 2 || b[0] != 0x4c || b[1] != 0 || binary.LittleEndian.Uint32(b[2:]) != join.PlayerGUID || binary.LittleEndian.Uint16(b[6:]) != uint16(tc.skill) || b[8] != tc.rank || b[9] != 1 || binary.LittleEndian.Uint32(b[10:]) != target {
+							t.Fatalf("unexpected action to %d: %x", p.ConnID, b)
+						}
+					}
+				}
+			}
+			if count != 1 {
+				t.Fatalf("got %d actions, want one", count)
+			}
+		})
+	}
+}
