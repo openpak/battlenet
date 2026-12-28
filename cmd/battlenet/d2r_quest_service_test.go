@@ -263,29 +263,31 @@ func TestNPCTravel(t *testing.T) {
 	}
 }
 
-func TestTownRewards(t *testing.T) {
-	talk := func(t *testing.T, join *engineJoinResult, id uint16) uint32 {
-		t.Helper()
-		for i := -1; i < len(join.Rooms); i++ {
-			if i >= 0 {
-				r := join.Rooms[i]
-				engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
-			}
-			for _, b := range collectGamePackets(t) {
-				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != id {
-					continue
-				}
-				guid := binary.LittleEndian.Uint32(b[1:])
-				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
-				for range 2 {
-					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, guid)))
-				}
-				return guid
-			}
+func talkToRewardNPC(t *testing.T, join *engineJoinResult, id uint16) uint32 {
+	t.Helper()
+	for i := -1; i < len(join.Rooms); i++ {
+		if i >= 0 {
+			r := join.Rooms[i]
+			engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
 		}
-		t.Fatal("missing NPC", id)
-		return 0
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != id {
+				continue
+			}
+			guid := binary.LittleEndian.Uint32(b[1:])
+			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+			for range 2 {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, guid)))
+			}
+			return guid
+		}
 	}
+	t.Fatal("missing NPC", id)
+	return 0
+}
+
+func TestTownRewards(t *testing.T) {
+	talk := talkToRewardNPC
 	for _, mode := range []string{"locked", "free", "revivable"} {
 		t.Run(mode, func(t *testing.T) {
 			hero := d2rCharacter{Name: "Burial", Level: 8, Gold: 5000, StarterReceived: true}
@@ -371,4 +373,212 @@ func standAwayFromNPC(t *testing.T, level, x, y uint16) {
 		}
 	}
 	t.Fatalf("no distant ground around %d,%d", x, y)
+}
+
+func TestQuestConsumables(t *testing.T) {
+	for _, tc := range []struct {
+		code      string
+		slot, act byte
+		npc       uint16
+	}{{"ass", 9, 1, 176}, {"tr2", 37, 4, 513}} {
+		t.Run(tc.code, func(t *testing.T) {
+			t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/roster.json")
+			resetCharacters()
+			defer resetCharacters()
+			hero := d2rCharacter{Name: "Reward", Level: 40, StarterReceived: true, SkillPts: 3, Field4: 2}
+			hero.HigherQuests[0][tc.slot*2] = 1
+			hero.QuestStages[1][tc.slot] = 8
+			if tc.slot == 37 {
+				hero.QuestStages[1][37] |= 7 | 128
+			}
+			hero, _ = addCharacter("owner", hero)
+			join := startProgressMode(t, hero.forDifficulty(1), 0x01403123, 1, tc.act)
+			talkToRewardNPC(t, join, tc.npc)
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok || len(items) != 1 || items[0].Code != tc.code || items[0].ItemLevel != 2 || snap.SkillPts != 3 {
+				t.Fatalf("pending reward %+v %+v", snap, items)
+			}
+			if !saveCharacterSnapshot("owner", hero.ID, snap, 0, &items, nil, 1) {
+				t.Fatal("save pending")
+			}
+			reload := func() d2rCharacter {
+				resetCharacters()
+				loadCharacters()
+				saved, ok := findCharacter("owner", hero.ID)
+				if !ok {
+					t.Fatal("reload")
+				}
+				return saved.forDifficulty(1)
+			}
+			view := reload()
+			if view.anyaRewards != 0 || len(view.Items) != 1 {
+				t.Fatal("granted early")
+			}
+			join, ok = engineAddClient(555, 1, view)
+			if !ok || !engineLoadState(555, 1, view.Items, nil) {
+				t.Fatal("rejoin")
+			}
+			var guid uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 {
+					guid = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if guid == 0 {
+				t.Fatal("missing carried reward")
+			}
+			for range 2 {
+				engineClientCmd(555, 1, goldRequest(0x20, guid, 0, 0))
+			}
+			snap, items, _, ok = d2Engine.checkpoint(555, 1, false)
+			want := uint16(3)
+			if tc.slot == 9 {
+				want++
+			}
+			if !ok || len(items) != 0 || snap.SkillPts != want || snap.Stages[tc.slot]&24 != 24 {
+				t.Fatalf("immediate snapshot %+v %+v", snap, items)
+			}
+			_, _, events := engineTickAll(555)
+			notified := false
+			for _, e := range events {
+				if e.Kind == engEventQuest && e.Arg1 == uint32(tc.slot) && e.Arg2 == uint32(want) {
+					notified = true
+				}
+			}
+			if !notified {
+				t.Fatal("no quest update after use")
+			}
+			if !saveCharacterSnapshot("owner", hero.ID, snap, 0, &items, nil, 1) {
+				t.Fatal("save used")
+			}
+			view = reload()
+			if len(view.Items) != 0 || view.SkillPts != want || (view.anyaRewards == 1) != (tc.slot == 37) || view.QuestStages[0][tc.slot] != 0 {
+				t.Fatal("incorrect saved bonus")
+			}
+			if _, ok = engineRemoveClient(555, 1); !ok {
+				t.Fatal("leave")
+			}
+			join, ok = engineAddClient(555, 1, view)
+			if !ok {
+				t.Fatal("final rejoin")
+			}
+			talkToRewardNPC(t, join, tc.npc)
+			if again, _, ok := engineQueryState(555, 1); !ok || len(again) != 0 {
+				t.Fatal("reissued spent item")
+			}
+		})
+	}
+}
+
+func TestMalahLegacyReward(t *testing.T) {
+	c := d2rCharacter{}
+	c.Quests[74] = 1
+	c.HigherQuests[0][74] = 1
+	c.HigherQuests[1][74] = 1
+	c.QuestStages[0][37] = 7 | 128
+	c.QuestStages[1][37] = 7 | 8
+	c.QuestStages[2][37] = 7 | 8 | 16
+	for d := range byte(3) {
+		if c.forDifficulty(d).anyaRewards != 2 {
+			t.Fatal("wrong cross-difficulty reward", d)
+		}
+	}
+}
+
+func TestMalahScroll(t *testing.T) {
+	hero := d2rCharacter{Name: "Thaw", Level: 40, StarterReceived: true, Field4: 2}
+	hero.QuestStages[0][37] = 7
+	join := startProgressMode(t, hero, 0x01403123, 0, 4)
+	talkToRewardNPC(t, join, 513)
+	engineTickAll(555)
+	snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+	if !ok || snap.Completed[4]&32 == 0 || snap.Stages[37] != 15 || len(items) != 1 || items[0].Code != "tr2" {
+		t.Fatal("missing Malah scroll", snap, items)
+	}
+	talkToRewardNPC(t, join, 512)
+	snap, items, _, ok = d2Engine.checkpoint(555, 1, false)
+	if !ok || snap.Stages[37] != 143 || len(items) != 2 {
+		t.Fatal("Anya should still grant the class item", snap, items)
+	}
+}
+
+func TestRadamentBook(t *testing.T) {
+	hero := d2rCharacter{Name: "Sewers", Level: 80, Class: 4, Strength: 60000, Dexterity: 60000, HP: 60000, MaxHP: 60000, StarterReceived: true}
+	startProgressMode(t, hero, 0x01403123, 0, 1)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Container: 1, BodyLoc: 4, Quality: 2}}, nil) {
+		t.Fatal("gear")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 49)
+	pkts, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 {
+		t.Fatal("sewers")
+	}
+	var guid uint32
+	var x, y uint16
+	for i := -1; i < len(rooms[0].Rooms) && guid == 0; i++ {
+		if i >= 0 {
+			r := rooms[0].Rooms[i]
+			engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+			pkts, _, _ = engineTickAll(555)
+		}
+		for _, b := range splitGamePackets(t, pkts) {
+			if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 229 {
+				guid = binary.LittleEndian.Uint32(b[1:])
+				x = binary.LittleEndian.Uint16(b[7:])
+				y = binary.LittleEndian.Uint16(b[9:])
+			}
+		}
+	}
+	if guid == 0 {
+		t.Fatal("missing Radament")
+	}
+	standNear(t, 555, 1, 49, x+1, y, 4)
+	for range 100 {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, guid)))
+		_, _, evs := engineTickAll(555)
+		for _, ev := range evs {
+			if ev.Kind != engEventQuest || ev.Arg1 != 9 {
+				continue
+			}
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.SkillPts != 0 || snap.Stages[9] != 8 || len(items) != 2 {
+				t.Fatal("unexpected sewer reward", snap, items)
+			}
+			for _, item := range items {
+				if item.Code == "ass" {
+					return
+				}
+			}
+			t.Fatal("missing Book of Skill", items)
+		}
+	}
+	t.Fatal("no Radament kill credit")
+}
+
+func TestBookPartialSave(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	c, _ := addCharacter("owner", d2rCharacter{Name: "Book", Level: 10, SkillPts: 1})
+	snap := charSnapshot{Level: 10, SkillPts: 2, Skills: map[uint16]uint8{36: 1}}
+	snap.Stages[9] = 24
+	snap.Completed[1] = 2
+	if !saveCharacterSnapshot("owner", c.ID, &snap, 0, nil, nil, 1) {
+		t.Fatal("progress")
+	}
+	if setCharacterSkills("owner", c.ID, snap.Skills, 2, 1, 24) {
+		t.Fatal("detached skill write")
+	}
+	saved, _ := findCharacter("owner", c.ID)
+	if saved.SkillPts != 1 || saved.Skills[36] != 0 {
+		t.Fatal("saved book credit without consumption")
+	}
+	items := []d2rSavedItem{}
+	if !saveCharacterSnapshot("owner", c.ID, &snap, 0, &items, nil, 1) || !setCharacterSkills("owner", c.ID, snap.Skills, 2, 1, 24) {
+		t.Fatal("complete save")
+	}
+	saved, _ = findCharacter("owner", c.ID)
+	if saved.SkillPts != 2 || saved.Skills[36] != 1 || saved.QuestStages[1][9] != 24 {
+		t.Fatal("lost book credit")
+	}
 }

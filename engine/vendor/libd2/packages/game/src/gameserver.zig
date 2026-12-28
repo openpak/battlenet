@@ -291,6 +291,7 @@ pub const Client = struct {
     pickup_until: u64 = 0,
     pickup_completed: bool = false,
     stages: [48]u8 = @splat(0),
+    skill_pts: u16 = 0,
     pending_quests: u64 = 0,
     completed_turnins: u64 = 0,
     dirty_stages: u64 = 0,
@@ -1145,6 +1146,7 @@ pub const GameInstance = struct {
 
     fn questKill(area: u16, mob: *const sim.Unit) bool {
         if (area == 25 and mob.class_id == 45) return mob.super_unique_id == 6;
+        if (area == 49 and mob.class_id == 229) return mob.super_unique_id == 10;
         if (area == 110 and mob.class_id == 479) return mob.super_unique_id == 42;
         if (area == 83 and mob.class_id >= 345 and mob.class_id <= 347)
             return online.isTravincalLeader(mob.super_unique_id);
@@ -3778,11 +3780,15 @@ pub const GameInstance = struct {
         }
         var equipped = c.equipped.valueIterator();
         while (equipped.next()) |it| if (std.mem.eql(u8, it.code[0..3], code) or std.mem.eql(u8, it.code[0..3], final)) return true;
+        return self.grantQuestItem(c, code, 1);
+    }
+
+    fn grantQuestItem(self: *GameInstance, c: *Client, code: *const [3]u8, ilvl: i32) bool {
         self.ensureItemTables() catch return false;
         const dims = self.item_tables.?.itemDims(code) orelse return false;
         const pos = c.invFindSlot(dims[0], dims[1]) orelse return false;
         const id = code.* ++ [_]u8{0};
-        const item = StoredItem{ .guid = self.allocGuid(), .code = id, .w = dims[0], .h = dims[1], .x = pos[0], .y = pos[1], .drop = .{ .kind = .item, .quality = .normal, .item_code = id, .item_level = 1 } };
+        const item = StoredItem{ .guid = self.allocGuid(), .code = id, .w = dims[0], .h = dims[1], .x = pos[0], .y = pos[1], .drop = .{ .kind = .item, .quality = .normal, .item_code = id, .item_level = ilvl } };
         c.inventory.append(self.gpa, item) catch return false;
         self.emitOwnedItemPage(c, 0x04, &item, 0, item.x, item.y, 1);
         return true;
@@ -12759,6 +12765,11 @@ pub const GameInstance = struct {
         if (from_belt and si.x >= self.beltCapacity(c)) return;
         if (c.cursor == guid) return;
         const code = std.mem.sliceTo(&si.code, 0);
+        for ([_]u6{ 9, 37 }) |slot| {
+            if (!std.mem.eql(u8, code, rewardCode(slot))) continue;
+            if (!from_belt) self.useQuestReward(c, ls, i, slot);
+            return;
+        }
         if (std.mem.eql(u8, code, "tbk") or std.mem.eql(u8, code, "tsc")) {
             if (isTownLevelId(ls.level_id) or si.quantity <= 0) return;
             const old = c.tp_field_guid;
@@ -13787,7 +13798,53 @@ pub const GameInstance = struct {
         c.claimReward(slot);
     }
 
+    // Earlier saves already received the bonus on completion. Only a
+    // newly earned reward may be collected again after losing its item.
+    const reward_issued = 8;
+    const reward_used = 16;
+
+    fn rewardCode(slot: u6) *const [3]u8 {
+        return switch (slot) {
+            9 => "ass",
+            37 => "tr2",
+            else => unreachable,
+        };
+    }
+
+    fn issueConsumable(self: *GameInstance, c: *Client, slot: u6) void {
+        if (c.stages[slot] & (reward_issued | reward_used) != reward_issued) return;
+        const code = rewardCode(slot);
+        const ilvl: i32 = 1 + @as(i32, @backingInt(self.difficulty));
+        for ([_][]const StoredItem{ c.inventory.items, c.stash.items, c.cube.items }) |grid| {
+            for (grid) |it| {
+                if (std.mem.eql(u8, it.code[0..3], code) and it.drop.item_level == ilvl) return;
+            }
+        }
+        _ = self.grantQuestItem(c, code, ilvl);
+    }
+
+    fn useQuestReward(self: *GameInstance, c: *Client, ls: *LevelState, index: usize, slot: u6) void {
+        if (!c.quests.isDone(slot) or c.stages[slot] & (reward_issued | reward_used) != reward_issued) return;
+        const item = c.inventory.items[index];
+        if (item.drop.item_level != 1 + @as(i32, @backingInt(self.difficulty))) return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        if (!player.isAlive()) return;
+        switch (slot) {
+            9 => c.skill_pts = std.math.add(u16, c.skill_pts, 1) catch return,
+            37 => for ([_]sim.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| {
+                player.stats.add(stat, 10);
+            },
+            else => unreachable,
+        }
+        self.consumeOwned(c, false, index);
+        c.stages[slot] |= reward_used;
+        c.dirty_stages |= @as(u64, 1) << slot;
+        c.completed_turnins |= @as(u64, 1) << slot;
+    }
+
     fn townReward(self: *GameInstance, c: *Client, ls: *LevelState, npc: u32, p: *sim.Unit) void {
+        if (npc == 176 and ls.level_id == 40 and c.quests.isDone(9)) self.issueConsumable(c, 9);
+        if (npc == 513 and ls.level_id == 109 and c.quests.isDone(37)) self.issueConsumable(c, 37);
         if (ls.level_id == 103 and (npc == 246 or npc == 265) and c.stages[27] & 4 == 0 and (c.stages[27] & 2 != 0 or c.quests.isDone(22))) {
             _ = self.questIngredient(c, 27, "mss");
             return;
@@ -13841,6 +13898,11 @@ pub const GameInstance = struct {
             ls.ground_items.ensureUnusedCapacity(self.gpa, count) catch return false;
         }
         switch (slot) {
+            9, 37 => {
+                if (c.quests.isDone(slot)) return false;
+                c.advance(@intCast(slot), reward_issued);
+                self.issueConsumable(c, @intCast(slot));
+            },
             10 => self.consumeQuestItems(c, ls, &.{ "msf", "vip", "hst" }),
             18 => self.consumeQuestItems(c, ls, &.{ "qey", "qbr", "qhr", "qf1", "qf2" }),
             4, 19 => {
@@ -23823,4 +23885,74 @@ test "forced movement reserves distinct pet landings before changing areas" {
         sum += pos.x;
     }
     try std.testing.expectEqual(36, sum);
+}
+
+test "quest consumables require earned credit, correct difficulty and one live use" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const c = try gi.addClient(-1, "", "");
+    const ls = gi.levels.get(c.level_id).?;
+    const player = ls.units.getPtr(c.player_guid).?;
+    const fire = player.get(.fireresist);
+    const cold = player.get(.coldresist);
+    const lightning = player.get(.lightresist);
+    const poison = player.get(.poisonresist);
+    const before = c.inventory.items.len;
+    for ([_]u6{ 9, 37 }) |slot| {
+        try std.testing.expect(gi.questReward(c, slot));
+        try std.testing.expectEqual(before + 1, c.inventory.items.len);
+        const item = c.inventory.items[before];
+        try std.testing.expectEqualStrings(GameInstance.rewardCode(slot), item.code[0..3]);
+        gi.useItem(c, ls, item.guid);
+        try std.testing.expectEqual(before + 1, c.inventory.items.len);
+        c.quests.setDone(slot, true);
+        gi.issueConsumable(c, slot);
+        c.inventory.items[before].drop.item_level = 2;
+        gi.useItem(c, ls, item.guid);
+        try std.testing.expectEqual(before + 1, c.inventory.items.len);
+        c.inventory.items[before].drop.item_level = 1;
+        const life = player.life();
+        player.setLife(0);
+        gi.useItem(c, ls, item.guid);
+        try std.testing.expectEqual(before + 1, c.inventory.items.len);
+        player.setLife(life);
+        try std.testing.expectEqual(fire, player.get(.fireresist));
+        gi.useItem(c, ls, item.guid);
+        gi.useItem(c, ls, item.guid);
+        gi.issueConsumable(c, slot);
+        try std.testing.expectEqual(before, c.inventory.items.len);
+        try std.testing.expectEqual(24, c.stages[slot]);
+        try std.testing.expectEqual(1, c.skill_pts);
+    }
+    try std.testing.expectEqual(fire + 10, player.get(.fireresist));
+    try std.testing.expectEqual(cold + 10, player.get(.coldresist));
+    try std.testing.expectEqual(lightning + 10, player.get(.lightresist));
+    try std.testing.expectEqual(poison + 10, player.get(.poisonresist));
+}
+
+test "quest consumables wait for backpack space and ignore old completions" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const c = try gi.addClient(-1, "", "");
+    c.quests.setDone(9, true);
+    const before = c.inventory.items.len;
+    gi.issueConsumable(c, 9);
+    try std.testing.expectEqual(before, c.inventory.items.len);
+    try c.inventory.append(gpa, .{ .guid = 99999, .code = .{ 'b', 'o', 'x', 0 }, .x = 0, .y = 0, .w = 10, .h = 4 });
+    try std.testing.expect(gi.questReward(c, 37));
+    c.quests.setDone(37, true);
+    try std.testing.expectEqual(before + 1, c.inventory.items.len);
+    _ = c.inventory.pop();
+    gi.issueConsumable(c, 37);
+    try std.testing.expectEqual(before + 1, c.inventory.items.len);
+    try std.testing.expectEqualStrings("tr2", c.inventory.items[before].code[0..3]);
+    var mob = testMonster(2, 1, 1, 100);
+    mob.class_id = 229;
+    try std.testing.expect(!GameInstance.questKill(49, &mob));
+    mob.super_unique_id = 10;
+    try std.testing.expect(GameInstance.questKill(49, &mob));
 }

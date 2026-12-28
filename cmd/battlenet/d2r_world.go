@@ -548,6 +548,7 @@ func (p *gsPlayer) leave() {
 			SkillPts:   p.char.SkillPts,
 			Skills:     p.char.Skills,
 			CurrentAct: p.act,
+			Stages:     p.char.QuestStages[p.world.difficulty],
 		}
 		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 	}

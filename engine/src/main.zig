@@ -248,7 +248,6 @@ const HostedClient = struct {
     party: u16 = 0xffff,
     gold: u32 = 0,
     stat_pts: u16 = 0,
-    skill_pts: u16 = 0,
     stamina: u32 = 84,
     maxstamina: u32 = 84,
 };
@@ -288,19 +287,12 @@ fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
     if (!hg.gi.questReward(hc.client, slot)) return;
     hc.client.quests.setDone(slot, true);
     const points: u16 = switch (slot) {
-        1, 9 => 1,
+        1 => 1,
         25 => 2,
         else => 0,
     };
-    hc.skill_pts +|= points;
+    hc.client.skill_pts +|= points;
     if (slot == 17) hc.stat_pts +|= 5;
-    if (slot == 37) {
-        if (hg.gi.levels.get(hc.client.level_id)) |zone| {
-            if (zone.units.getPtr(hc.client.player_guid)) |p| {
-                for ([_]d2game.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| p.set(stat, p.get(stat) + 10);
-            }
-        }
-    }
     if (slot == 20) {
         if (hg.gi.levels.get(hc.client.level_id)) |zone| {
             if (zone.units.getPtr(hc.client.player_guid)) |p| {
@@ -309,7 +301,7 @@ fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
             }
         }
     }
-    emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.skill_pts);
+    emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.client.skill_pts);
 }
 
 fn tickHosted(hg: *HostedGame) void {
@@ -342,7 +334,7 @@ fn tickHosted(hg: *HostedGame) void {
         while (c.completed_turnins != 0) {
             const slot: u6 = @intCast(@ctz(c.completed_turnins));
             c.completed_turnins &= c.completed_turnins - 1;
-            emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.skill_pts);
+            emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.client.skill_pts);
         }
         while (c.pending_quests != 0) {
             const slot: u6 = @intCast(@ctz(c.pending_quests));
@@ -431,7 +423,7 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             479 => if (level_id == 110 and unique) 35 else 0,
             526 => if (level_id == 124) 38 else 0,
             267 => if (level_id == 17) 2 else 0,
-            229 => if (level_id == 49) 9 else 0,
+            229 => if (level_id == 49 and unique) 9 else 0,
             250 => if (level_id == 74) 13 else 0,
             256 => if (level_id == 105) 25 else 0,
             else => 0,
@@ -456,7 +448,7 @@ fn checkLevelUp(hg: *HostedGame, hc: *HostedClient, ls: *d2game.LevelState) void
             hg.gi.refreshEquipmentSkills(hc.client, u);
             hg.gi.levelTrigger(ls, u);
             hc.stat_pts +|= 5;
-            hc.skill_pts +|= 1;
+            hc.client.skill_pts +|= 1;
             const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));
             const old = d2game.derive.derive(class, cur_lvl - 1, u.get(.vitality), u.get(.energy));
             const next = d2game.derive.derive(class, cur_lvl, u.get(.vitality), u.get(.energy));
@@ -699,7 +691,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     std.mem.writeInt(u32, payload[41..45], gold, .little);
     std.mem.writeInt(u32, payload[45..49], hc.client.experience, .little);
     std.mem.writeInt(u16, payload[49..51], hc.stat_pts, .little);
-    std.mem.writeInt(u16, payload[51..53], hc.skill_pts, .little);
+    std.mem.writeInt(u16, payload[51..53], hc.client.skill_pts, .little);
     payload[53] = levelToAct(hc.client.level_id);
     @memcpy(payload[54..102], &hc.client.stages);
     for (0..48) |slot| {
@@ -900,12 +892,12 @@ pub fn main() !void {
                     }
                 }
                 cl.experience = xp;
+                cl.skill_pts = skill_pts;
                 const hc = HostedClient{
                     .conn_id = conn_id,
                     .client = cl,
                     .gold = gold,
                     .stat_pts = stat_pts,
-                    .skill_pts = skill_pts,
                     .stamina = stamina,
                     .maxstamina = maxstamina,
                 };
@@ -1091,7 +1083,7 @@ pub fn main() !void {
                 var replied = false;
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
-                        if (stat_id >= 0x8000 and hc.skill_pts > 0) {
+                        if (stat_id >= 0x8000 and hc.client.skill_pts > 0) {
                             const id = stat_id & 0x7fff;
                             if (hc.client.learned) |*book| {
                                 const rank = book.base(id);
@@ -1108,7 +1100,7 @@ pub fn main() !void {
                                     book.set(id, @intCast(count));
                                     hg.gi.adjustPassives(player, book.*, 1);
                                     hg.gi.refreshEquipmentSkills(hc.client, player);
-                                    hc.skill_pts -= 1;
+                                    hc.client.skill_pts -= 1;
                                 }
                             }
                         }

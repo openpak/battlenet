@@ -16,7 +16,7 @@ func TestRejectedCharacterWrite(t *testing.T) {
 	path := charStorePath()
 	t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
 	items := []d2rSavedItem{{Code: "hp1"}}
-	if saveCharacterSnapshot("owner", c.ID, &charSnapshot{Level: 2, Gold: 1}, 0, &items, nil, 0) || setCharacterSkills("owner", c.ID, map[uint16]uint8{3: 2}, 0) || updateCharacterQuests("owner", c.ID, [96]byte{1}, 3, 0) {
+	if saveCharacterSnapshot("owner", c.ID, &charSnapshot{Level: 2, Gold: 1}, 0, &items, nil, 0) || setCharacterSkills("owner", c.ID, map[uint16]uint8{3: 2}, 0, 0, 0) || updateCharacterQuests("owner", c.ID, [96]byte{1}, 3, 0) {
 		t.Fatal("failed write accepted")
 	}
 	saveWaypoints("owner", c.ID, [12]byte{0xff}, 1)

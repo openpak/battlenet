@@ -94,6 +94,7 @@ func (p *gsPlayer) learnSkill(id uint16, engine bool) {
 	worldsMu.Lock()
 	rank, points := p.char.Skills[id], p.char.SkillPts
 	level, class := p.char.Level, p.class
+	bookStage := p.char.QuestStages[p.world.difficulty][9]
 	worldsMu.Unlock()
 	if points == 0 || rank >= 20 || !canTrain(class, id, level, rank) {
 		return
@@ -107,6 +108,7 @@ func (p *gsPlayer) learnSkill(id uint16, engine bool) {
 			return
 		}
 		skills, remaining = snap.Skills, snap.SkillPts
+		bookStage = snap.Stages[9]
 		if skills != nil && skills[id] != rank+1 || skills == nil && remaining != points-1 {
 			return
 		}
@@ -121,7 +123,7 @@ func (p *gsPlayer) learnSkill(id uint16, engine bool) {
 	p.char.SkillPts = remaining
 	c := p.char
 	worldsMu.Unlock()
-	if !setCharacterSkills(p.subject, p.charID, c.Skills, c.SkillPts) {
+	if !setCharacterSkills(p.subject, p.charID, c.Skills, c.SkillPts, p.world.difficulty, bookStage) {
 		log.Print("skill save failed, retaining ranks for next checkpoint")
 	}
 	p.send(buildUpdateSkill21(p.id, id, rank+1))

@@ -1789,6 +1789,26 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Radament and Malah consumables in v0.18.143
+
+Only SuperUniques row 10 in area 49 grants Radament credit. Eligible
+players receive the Book of Skill (`ass`) in inventory. Talking to Malah
+after the rescue gives the Scroll of Resistance (`tr2`). Use the item
+from the backpack with 0x20 for one unspent skill point or +10 to fire,
+cold, lightning and poison resistance. The rescue still unlocks Anya's
+independent class reward. The server delivers the book directly to each
+eligible player. Retail ground-drop placement is unverified.
+
+Quest slots 9 and 37 use stage bit 0x08 for entitlement and 0x10 for
+consumption. Completion without 0x08 keeps the old automatic award.
+Anya's class item uses 0x80 independently. Item level 1, 2 or 3 records
+the originating difficulty in the existing inventory snapshot. This is
+a server convention. Atma and Malah can replace a missing unused item
+after checking the backpack, personal stash and cube. A full pack leaves
+the entitlement pending. An unearned, spent or wrong-difficulty item
+grants nothing. Skill-only saves defer changes when the persisted book
+consumption bit differs from the engine snapshot.
+
 ### Knockback and companion travel in v0.18.142
 
 Monster knockback checks the unit's collision shape against the destination

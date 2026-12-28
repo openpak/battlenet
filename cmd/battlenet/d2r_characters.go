@@ -518,8 +518,12 @@ func (c *d2rCharacter) clientQuests() [96]byte {
 func (c d2rCharacter) forDifficulty(d byte) d2rCharacter {
 	c.activeDifficulty = d
 	c.anyaRewards = 0
-	for _, q := range [3][96]byte{c.Quests, c.HigherQuests[0], c.HigherQuests[1]} {
-		c.anyaRewards += q[37*2] & 1
+	for diff, q := range [3][96]byte{c.Quests, c.HigherQuests[0], c.HigherQuests[1]} {
+		// Earlier saves received the resistance bonus at rescue. New
+		// rescues mark the scroll pending (8) until consumed (16).
+		if c.QuestStages[diff][37]&(8|16) != 8 {
+			c.anyaRewards += q[37*2] & 1
+		}
 	}
 	if d == 1 || d == 2 {
 		c.Quests = c.HigherQuests[d-1]
@@ -620,9 +624,13 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 				}
 				c.XP = snap.XP
 				c.StatPts = snap.StatPts
-				c.SkillPts = snap.SkillPts
-				if snap.Skills != nil {
-					c.Skills = maps.Clone(snap.Skills)
+				// A failed inventory save can leave the book on disk. Keep
+				// the point and any ranks bought with it in the same commit.
+				if items != nil || c.canSaveBookSkills(difficulty, snap.Stages[9]) {
+					c.SkillPts = snap.SkillPts
+					if snap.Skills != nil {
+						c.Skills = maps.Clone(snap.Skills)
+					}
 				}
 			}
 			if snap.CurrentAct <= 4 {
@@ -702,8 +710,12 @@ func markActClearedQuests(q *[96]byte, actCleared uint32) {
 	}
 }
 
+func (c *d2rCharacter) canSaveBookSkills(difficulty, bookStage byte) bool {
+	return difficulty <= 2 && bookStage&16 == c.QuestStages[difficulty][9]&16
+}
+
 // setCharacterSkills persists all allocated skill ranks and remaining skill points.
-func setCharacterSkills(subject string, id uint64, skills map[uint16]uint8, skillPts uint16) bool {
+func setCharacterSkills(subject string, id uint64, skills map[uint16]uint8, skillPts uint16, difficulty, bookStage byte) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -715,6 +727,9 @@ func setCharacterSkills(subject string, id uint64, skills map[uint16]uint8, skil
 			continue
 		}
 		c := roster[i].withDefaults()
+		if !c.canSaveBookSkills(difficulty, bookStage) {
+			return false
+		}
 		c.Skills = maps.Clone(skills)
 		c.SkillPts = skillPts
 		return commitRosterLocked(subject, i, c, nil)
