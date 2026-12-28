@@ -2584,11 +2584,12 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
         if (self.tick_count < (ls.frozen.get(guid) orelse 0)) active |= 1 << 29;
+        if (u.bone_armor256 > 0) active |= 1 << 48;
         if (u.conversion != null) active |= 1 << 15;
         if (self.tick_count < u.stunned_until) active |= 1 << 16;
         if (u.influence) |fx| active |= switch (fx.skill) {
@@ -5105,7 +5106,7 @@ pub const GameInstance = struct {
             const dx: i64 = enemy.x - center.x;
             const dy: i64 = enemy.y - center.y;
             if (dx * dx + dy * dy > radius * radius or !ls.hasLineOfSight(center.x, center.y, enemy.x, enemy.y)) continue;
-            const applied = sim.combat.applyDamageComponent(damage, element, enemy).applied;
+            const applied = sim.combat.incomingDamage(damage, element, enemy);
             if (applied <= 0) continue;
             enemy.last_attacker = owner;
             sim.combat.applyToLife(enemy, applied);
@@ -5958,7 +5959,8 @@ pub const GameInstance = struct {
     };
 
     // Account for each landed hit before a follow-up can overkill the target.
-    fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, hit: sim.combat.AttackResult, input: StrikeCosts) void {
+    fn applyWeaponHit(self: *GameInstance, ls: *LevelState, attacker: *sim.Unit, victim: *sim.Unit, result: sim.combat.AttackResult, input: StrikeCosts) void {
+        var hit = result;
         var costs = input;
         const source = input.launch orelse attacker;
         var wound_chance = source.get(.item_openwounds);
@@ -5982,6 +5984,15 @@ pub const GameInstance = struct {
             if (roll < chance) self.dimVision(ls, victim, @min(20, 1 + @divTrunc(chance - roll, 5)));
         }
         defer if (!costs.ranged and attacker.unit_type == .player) self.wearMelee(attacker, costs.slot, costs.skill);
+        // resolveAttack previews mitigation without changing the target.
+        // Consume Bone Armor only on a committed strike and preserve riders.
+        if (victim.bone_armor256 > 0) {
+            const physical = if (hit.raw_damage256 > 0)
+                sim.combat.incomingPhysical(hit.raw_damage256, victim)
+            else
+                sim.combat.incomingDamage(hit.raw_damage, .none, victim);
+            hit.damage = physical + hit.elem_damage;
+        }
         const damaging = hit.damage > 0 or hit.poison_total > 0;
         if (!damaging and (wound_chance <= 0 or victim.life() >= victim.get(.maxhp) or victim.get(.hpregen) <= 0 or victim.wound != null or self.tick_count < victim.heal_blocked_until or ls.poison_dots.contains(victim.unit_id))) return;
         const physical = @min(victim.life(), @max(0, hit.damage - hit.elem_damage));
@@ -6523,6 +6534,13 @@ pub const GameInstance = struct {
             if (notify) self.shareSkillAction(c, ls, skill_id, target, origin[0], origin[1]);
         }
         defer if (notify and !melee) self.shareProjectileCast(c, ls, skill_id, target, first_missile, origin[0], origin[1]);
+        if (skill_id == 68) {
+            const sk = &self.skills.?;
+            const book = c.skillBook(sk);
+            const rank = book.get(skill_id);
+            if (rank > 0 and caster.isAlive()) caster.bone_armor256 = @max(0, sk.evalCalc(book, caster.level(), skill_id, rank, "aurastatcalc1"));
+            return;
+        }
         if (skill_id == 58) {
             if (!caster.isAlive() or caster.get(.mana) <= 0) return;
             const sk = &self.skills.?;
@@ -7372,8 +7390,8 @@ pub const GameInstance = struct {
                         critical = result.monster_critical;
                         if (attack.max_damage > 0) damage = sim.combat.incomingPhysical(result.raw_damage256, victim);
                     } else {
-                        // Corpse spit skips accuracy but can still be blocked.
-                        if (m.id == corpse_missile) {
+                        // Corpse spit and Knight bolts can be blocked even without an accuracy check.
+                        if (m.id == corpse_missile or flight.skill == 335 or flight.skill == 211) {
                             if (self.gi.blockFactor(victim)) |factor| {
                                 if (sim.combat.rollBlock(&self.gi.combat_seed, sim.combat.blockChanceForUnit(victim, factor))) return;
                             }
@@ -7532,15 +7550,26 @@ pub const GameInstance = struct {
 
     fn stepMissiles(self: *GameInstance, ls: *LevelState) void {
         // Homing missiles (Guided Arrow / Bone Spirit): every HOMING_RETARGET_FRAMES, re-aim toward the
-        // nearest hostile monster while it is 4..24 subtiles away (recon Missiles_SrvDoFunc_007: refresh
+        // nearest enemy of the shooter while it is 4..24 subtiles away (recon Missiles_SrvDoFunc_007: refresh
         // target, recalc path when GetCollisionDistance-4 < 0x15), before the standard advance.
         for (ls.missiles.items) |*m| {
             if (!m.homing) continue;
             m.retarget_age += 1;
             if (m.retarget_age < HOMING_RETARGET_FRAMES) continue;
             m.retarget_age = 0;
+            const ctx = HitCtx{ .gi = self, .ls = ls };
             var it = ls.units.valueIterator();
-            const tgt = sim.select.nearestMatching(&it, m.x, m.y, sim.select.isHostileMonster) orelse continue;
+            var nearest: ?*sim.Unit = null;
+            var best: i64 = std.math.maxInt(i64);
+            while (it.next()) |candidate| {
+                if (!ctx.enemy(m, candidate)) continue;
+                const distance = sim.select.dist2(m.x, m.y, candidate.x, candidate.y);
+                if (distance < best) {
+                    best = distance;
+                    nearest = candidate;
+                }
+            }
+            const tgt = nearest orelse continue;
             const dx: i64 = tgt.x - m.x;
             const dy: i64 = tgt.y - m.y;
             const d2 = dx * dx + dy * dy;
@@ -7653,9 +7682,9 @@ pub const GameInstance = struct {
         const lo = damage.minAt(rank);
         const hi = damage.maxAt(rank);
         const roll = lo + @as(i32, @intCast(self.combat_seed.pick(@intCast(hi - lo + 1))));
-        const physical = sim.combat.applyDamageComponent(roll, .none, victim);
+        const physical = sim.combat.incomingDamage(roll, .none, victim);
         const magic = sim.skill.castDirectElemental(sk, book, 253, rank, victim, &self.combat_seed);
-        sim.combat.applyToLife(victim, physical.applied + magic.applied);
+        sim.combat.applyToLife(victim, physical + magic.applied);
         if (!victim.isAlive()) return;
 
         const chance: i32 = if (self.isBoss(victim))
@@ -7710,7 +7739,7 @@ pub const GameInstance = struct {
         while (units.next()) |u| {
             if (!sim.select.isHostileMonster(u) or sim.select.dist2(x, y, u.x, u.y) > radius * radius) continue;
             const roll = lo + @as(i32, @intCast(self.combat_seed.pick(@intCast(hi - lo + 1))));
-            const applied = sim.combat.applyDamageComponent(roll, .none, u).applied;
+            const applied = sim.combat.incomingDamage(roll, .none, u);
             if (applied > 0) {
                 u.last_attacker = caster.unit_id;
                 sim.combat.applyToLife(u, applied);
@@ -8686,6 +8715,11 @@ pub const GameInstance = struct {
         if (until > (timers.get(target.unit_id) orelse 0)) timers.put(self.gpa, target.unit_id, until) catch {};
     }
 
+    fn randomMonsterElement(self: *GameInstance) sim.spell.Element {
+        const choices = [_]sim.spell.Element{ .fire, .lightning, .cold, .poison };
+        return choices[self.combat_seed.pick(choices.len)];
+    }
+
     fn rollMonsterElement(self: *GameInstance, m: *const sim.Unit, row: *const sim.montable.MonCombat) ?i32 {
         const d = @backingInt(self.difficulty);
         if (row.chance[d] <= 0 or self.combat_seed.pick(100) >= row.chance[d]) return null;
@@ -8859,8 +8893,10 @@ pub const GameInstance = struct {
             extra = sim.combat.applyPercent(@divTrunc(t.life(), divisor), 100 - resist, 100);
         }
         const row = if (self.mon_combat) |*tables| tables.combat(@intCast(m.class_id)) else null;
-        const element = if (row) |r| (if (secondary) r.secondary_element else r.melee_element) else .none;
-        const amount = if (row != null and (element != .none or (!secondary and row.?.resource != .none))) self.rollMonsterElement(m, row.?) orelse 0 else 0;
+        var element: sim.spell.Element = if (row) |r| (if (secondary) r.secondary_element else r.melee_element) else .none;
+        const random = !secondary and row != null and row.?.random_element;
+        const amount = if (row != null and (random or element != .none or (!secondary and row.?.resource != .none))) self.rollMonsterElement(m, row.?) orelse 0 else 0;
+        if (random and amount > 0) element = self.randomMonsterElement();
         const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
         const bonuses = self.rollBonuses(m);
         var effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
@@ -8897,7 +8933,7 @@ pub const GameInstance = struct {
             if (rank > 0) reflected += sim.combat.applyPercent(damage, sim.skills_necromancer.ironMaiden(&self.skills.?, rank).value, 100);
         }
         if (reflected > 0) {
-            const dealt = sim.combat.applyDamageComponent(reflected, .none, m).applied;
+            const dealt = sim.combat.incomingDamage(reflected, .none, m);
             if (dealt > 0) {
                 m.last_attacker = if (t.isPet()) self.damageSource(t) else t.attackOwner();
                 sim.combat.applyToLife(m, dealt);
@@ -8994,10 +9030,12 @@ pub const GameInstance = struct {
                     flight.elem_damage = low + @as(i32, @intCast(self.combat_seed.pick(@intCast(@max(0, high - low) + 1))));
                 }
             }
-            if (row.element != .none) {
+            const random = row.random_element and !row.secondary;
+            if (random or row.element != .none) {
                 if (self.rollMonsterElement(m, row)) |amount| {
-                    if (flight.element != row.element) flight.elem_damage = 0;
-                    flight.element = row.element;
+                    const element = if (random) self.randomMonsterElement() else row.element;
+                    if (flight.element != element) flight.elem_damage = 0;
+                    flight.element = element;
                     flight.elem_damage += amount;
                     flight.duration = row.elem_len[d];
                 }
@@ -9595,6 +9633,73 @@ pub const GameInstance = struct {
         self.monsterSwing(ls, m, target, strike.secondary, seq.skill);
     }
 
+    fn abyssShot(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, choice: usize) bool {
+        const missiles = if (self.missile_data) |*md| md else return false;
+        const names = [_][]const u8{ "undeadmissile1", "undeadmissile2", "undeadmissile3", "undeadmissile4", "monbonespirit" };
+        const name = names[choice];
+        const data = missiles.byName(name) orelse return false;
+        const skill: u16 = if (data.srv_do_func == 7) 211 else 335;
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const rank = mc.book.get(skill);
+        if (rank <= 0) return false;
+        const phys = missiles.physicalDamage(name) orelse return false;
+        const elem = missiles.elementalDamage(name) orelse return false;
+        const duration = missiles.effectLength(name, rank);
+        const scale = if (elem.etype == .poison) @max(1, duration) else 1;
+        const low: i32 = @intCast((elem.min256(rank) * scale) >> 8);
+        const high: i32 = @intCast((elem.max256(rank) * scale) >> 8);
+        const flight = sim.missile.WeaponFlight{
+            .skill = skill,
+            .attack = .{ .monster_level = m.level(), .attack_rating = m.get(.tohit), .min_damage = phys.minAt(rank), .max_damage = phys.maxAt(rank) },
+            .check_accuracy = data.to_hit,
+            .element = elem.etype,
+            .elem_damage = sim.combat.rollInclusive(&self.combat_seed, low, high),
+            .duration = duration,
+        };
+        var bolt = sim.Missile.launch(data, m, t, flight);
+        bolt.homing = skill == 211;
+        bolt.setAllegiance(m, t);
+        return self.appendVolley(ls, m, data, bolt);
+    }
+
+    fn abyssThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
+        if (self.tick_count < st.next_attack_tick) return;
+        const cls: i32 = @intCast(m.class_id);
+        const distance = sim.select.dist2(m.x, m.y, t.x, t.y);
+        const active = self.aip(cls, 8);
+        if (distance > active * active) {
+            st.state = .idle;
+            st.approach_until = 0;
+            return;
+        }
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        if (self.skills) |*sk| {
+            if (m.bone_armor256 == 0 and @as(i64, m.life()) * 100 <= @as(i64, m.get(.maxhp)) * self.aip(cls, 1) and sim.monai.rollPasses(seed, self.aip(cls, 2))) {
+                const mc = self.monsterCaster(@intCast(cls));
+                const rank = mc.book.get(210);
+                if (rank > 0) {
+                    m.bone_armor256 = @max(0, sk.evalCalc(mc.book, m.level(), 210, rank, "aurastatcalc1"));
+                    if (m.bone_armor256 > 0) {
+                        self.emitMonsterAction(ls, m, m, 13);
+                        st.next_attack_tick = self.tick_count + interval;
+                        return;
+                    }
+                }
+            }
+            const close = self.aip(cls, 5);
+            if (!contact and distance > close * close and self.tick_count >= st.approach_until and ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
+                if (self.abyssShot(ls, m, t, seed.pick(5))) {
+                    self.emitMonsterAction(ls, m, t, 13);
+                    st.state = .attack;
+                    st.next_attack_tick = self.tick_count + interval + @as(u64, @intCast(@max(0, self.aip(cls, 6))));
+                    return;
+                }
+            }
+        }
+        self.meleeThink(ls, m, t, st, .abyss_knight, contact, interval);
+    }
+
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
@@ -9616,8 +9721,9 @@ pub const GameInstance = struct {
         const stall_value = switch (script) {
             .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
             .corrupt_lancer => p[2][diff],
+            .abyss_knight => p[3][diff],
             .mummy => p[4][diff],
-            .minion, .pinhead => if (contact) p[1][diff] else p[3][diff],
+            .minion, .pinhead, .doom_knight => if (contact) p[1][diff] else p[3][diff],
             else => 0,
         };
         const stall: u64 = if (stall_value > 0) @intCast(stall_value) else interval;
@@ -9633,8 +9739,9 @@ pub const GameInstance = struct {
                 const approach = switch (script) {
                     .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
-                    .minion, .pinhead => p[2][diff],
+                    .minion, .pinhead, .doom_knight => p[2][diff],
                     .baal_minion => p[1][diff],
+                    .abyss_knight => p[6][diff],
                     else => p[0][diff],
                 };
                 if (d2 > aware * aware and approach < 100 and !sim.monai.rollPasses(seed, approach)) {
@@ -9663,7 +9770,7 @@ pub const GameInstance = struct {
         const attack = switch (script) {
             .zombie, .aura_chill => 100,
             .corrupt_lancer => p[1][diff],
-            .minion, .pinhead, .baal_minion => p[0][diff],
+            .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -9675,7 +9782,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue => false,
+            .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .zombie => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
@@ -9861,7 +9968,11 @@ pub const GameInstance = struct {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
-            .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+            .abyss_knight => if (tgt) |enemy| {
+                self.abyssThink(ls, m, enemy, st, in_melee, pace.attack_interval);
+                return;
+            },
+            .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -17474,6 +17585,7 @@ fn worldActivity(ls: *LevelState, c: *Client) u64 {
     var a: u64 = 0;
     if (ls.units.getPtr(c.player_guid)) |player| {
         if (player.energy_shield) |shield| a += @intCast(shield.frames);
+        a += @intCast(player.bone_armor256);
         for (player.stats.values) |v| a +%= @as(u64, @bitCast(@as(i64, v))); // stat delta = buff/shapeshift
     }
     a += ls.missiles.items.len;
@@ -17536,6 +17648,14 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         if (sd.is_passive) continue; // passives are always-on, never actively "cast"
         if (sd.doFunc() == .use_scroll_or_book) continue; // Town Portal / Identify book: client warp/reveal utility
 
+        // The standalone cold Sorceress build has no Necromancer skill ranks.
+        if (id == 68) {
+            c.learned = .{};
+            c.learned.?.set(id, 1);
+        }
+        defer if (id == 68) {
+            c.learned = null;
+        };
         c.sequence = null; // Independent casts share no pending follow-up strikes.
         if (sd.is_aura) { // an aura cast makes it the active aura (tickAuras applies it each frame)
             gi.castSkill(c, ls, id, .{ .guid = 9001, .x = mx, .y = my });
@@ -26923,4 +27043,154 @@ test "Corrupt Lancer Jab resolves three impacts on the original target and stops
         }
         try std.testing.expect(hits >= 20);
     }
+}
+
+test "random elements on Knight melee and Horror Archer shots respect attack mode and chance" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    for ([_]i32{ 310, 311, 699, 700, 579, 726 }) |cls| {
+        var m = gi.buildMonsterUnit(2, cls, 20, 20, 104, false);
+        var player = testPlayer(1, 21, 20, 100000);
+        const row = &gi.mon_combat.?.mon[@intCast(cls)];
+        try std.testing.expect(row.random_element);
+        const ranged = cls == 579 or cls == 726;
+        try std.testing.expectEqual(@as(i32, if (ranged) 100 else if (cls == 311) 40 else 60), row.chance[0]);
+        row.chance[0] = 0;
+        try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &player, 0, false, false));
+        try std.testing.expectEqual(100000, player.life());
+        row.chance[0] = 100;
+        try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &player, 0, false, true));
+        try std.testing.expectEqual(100000, player.life());
+        var seen: u8 = 0;
+        for (0..128) |_| {
+            if (ranged) {
+                try std.testing.expect(gi.fireBasicShot(&ls, &m, &player));
+                const shot = ls.missiles.items[0].flight.?;
+                try std.testing.expect(shot.elem_damage > 0);
+                try std.testing.expectEqual(75, shot.duration);
+                seen |= switch (shot.element) {
+                    .fire => @as(u8, 1),
+                    .lightning => @as(u8, 2),
+                    .cold => @as(u8, 4),
+                    .poison => @as(u8, 8),
+                    else => return error.UnexpectedElement,
+                };
+                ls.missiles.clearRetainingCapacity();
+            } else {
+                _ = ls.poison_dots.remove(1);
+                _ = ls.chilled.remove(1);
+                const hp = player.life();
+                try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &player, 0, false, false));
+                if (ls.poison_dots.contains(1)) seen |= 8 else if (ls.chilled.contains(1)) seen |= 4 else if (hp > player.life()) seen |= 3;
+            }
+        }
+        try std.testing.expectEqual(15, seen);
+    }
+}
+
+test "Bone Armor absorbs physical hits before Energy Shield and expires on depletion or death" {
+    var p = testPlayer(1, 0, 0, 100);
+    p.set(.mana, 100);
+    p.energy_shield = .{ .percent = 50, .cost16 = 16, .frames = 100 };
+    p.bone_armor256 = 20 * 256;
+    try std.testing.expectEqual(0, sim.combat.incomingPhysical(12 * 256 + 128, &p));
+    try std.testing.expectEqual(100, p.get(.mana));
+    try std.testing.expectEqual(1920, p.bone_armor256);
+    try std.testing.expectEqual(5, sim.combat.incomingDamage(10, .fire, &p));
+    try std.testing.expectEqual(1920, p.bone_armor256);
+    try std.testing.expectEqual(5, sim.combat.incomingPhysical(17 * 256 + 128, &p));
+    try std.testing.expectEqual(0, p.bone_armor256);
+    p.bone_armor256 = 256;
+    p.setLife(0);
+    try std.testing.expectEqual(0, p.bone_armor256);
+}
+
+test "Abyss Knight armor and all five projectile attacks" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, 311, 20, 20, 106, false));
+        try ls.units.put(gpa, 1, testPlayer(1, 34, 20, 100000));
+        try ls.ai.put(gpa, 2, .{});
+        const m = ls.units.getPtr(2).?;
+        const player = ls.units.getPtr(1).?;
+        m.set(.maxhp, 500);
+        m.setLife(150);
+        gi.mon_combat.?.mon[311].ai_params[1][d] = 100;
+        gi.aiThinkMonster(&ls, 2);
+        const absorb = ([_]i32{ 60, 90, 130 })[d];
+        try std.testing.expectEqual(absorb * 256, m.bone_armor256);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        m.set(.damageresist, 50);
+        gi.applyWeaponHit(&ls, player, m, .{ .hit = true, .chance = 95, .ar = 10, .def = 0, .raw_damage = 40, .raw_damage256 = 40 * 256, .damage = 30, .elem_damage = 10 }, .{});
+        try std.testing.expectEqual(140, m.life());
+        try std.testing.expectEqual((absorb - 40) * 256, m.bone_armor256);
+        gi.tick_count = ls.ai.get(2).?.next_attack_tick;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        ls.missiles.clearRetainingCapacity();
+        for ([_]u16{ 323, 324, 325, 326, 329 }, 0..) |id, i| {
+            const hp = player.life();
+            try std.testing.expect(gi.abyssShot(&ls, m, player, i));
+            const shot = ls.missiles.items[0];
+            try std.testing.expectEqual(id, shot.id);
+            try std.testing.expectEqual(i == 4, shot.homing);
+            if (i == 4) player.y += 5;
+            for (0..40) |_| gi.stepMissiles(&ls);
+            if (i == 0) {
+                try std.testing.expect(ls.poison_dots.contains(1));
+            } else try std.testing.expect(player.life() < hp);
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+        }
+    }
+}
+
+test "Bone Armor uses learned synergies, refreshes and emits one removal" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{}, .learned = .{} };
+    defer c.known_states.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 5, 5, 1000));
+    const u = ls.units.getPtr(1).?;
+    u.class_id = 2;
+    u.set(.maxmana, 1000);
+    u.set(.mana, 1000);
+    c.learned.?.set(68, 5);
+    c.learned.?.set(78, 3);
+    c.learned.?.set(88, 2);
+    c.learned.?.equipment[78] = 4;
+    gi.castSkill(&c, &ls, 68, .{});
+    try std.testing.expectEqual(135 * 256, u.bone_armor256);
+    var bytes: [64]u8 = undefined;
+    var writer = sc.PacketWriter.init(&bytes);
+    gi.diffStates(&c, &ls, &writer, u);
+    try std.testing.expectEqual(0, sim.combat.incomingDamage(100, .none, u));
+    try std.testing.expectEqual(35 * 256, u.bone_armor256);
+    gi.tick_count += 100;
+    gi.castSkill(&c, &ls, 68, .{});
+    try std.testing.expectEqual(135 * 256, u.bone_armor256);
+    gi.diffStates(&c, &ls, &writer, u);
+    u.set(.damageresist, 50);
+    try std.testing.expectEqual(10, sim.combat.incomingDamage(155, .none, u));
+    gi.diffStates(&c, &ls, &writer, u);
+    gi.diffStates(&c, &ls, &writer, u);
+    try std.testing.expectEqualSlices(u8, &.{ 0xa7, 0, 1, 0, 0, 0, 14, 0xa9, 0, 1, 0, 0, 0, 14 }, writer.bytes());
 }

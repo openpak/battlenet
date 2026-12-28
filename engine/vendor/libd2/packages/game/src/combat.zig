@@ -60,10 +60,25 @@ pub fn redirect256(target: *Unit, raw: i32) i32 {
     return redirect(target, raw, 1);
 }
 
+// Only committed physical hits consume the barrier. Keep the remaining
+// pool in the same fixed-point units as aurastatcalc1.
+fn absorbBone256(target: *Unit, raw: i32) i32 {
+    const absorbed = @min(@max(0, raw), target.bone_armor256);
+    target.bone_armor256 -= absorbed;
+    return raw - absorbed;
+}
+
+pub fn absorbBone(target: *Unit, damage: i32) i32 {
+    if (target.bone_armor256 == 0 or damage <= 0) return damage;
+    const absorbed = @min(@as(i64, damage) * 256, target.bone_armor256);
+    target.bone_armor256 -= @intCast(absorbed);
+    return @intCast((@as(i64, damage) * 256 - absorbed) >> 8);
+}
+
 // A stream of low damage attacks must still take life through a high level shield.
 pub fn incomingPhysical(raw256: i32, target: *Unit) i32 {
     const shielded = target.energy_shield != null;
-    const applied = applyPhysicalFor(redirect256(target, raw256), target);
+    const applied = applyPhysicalFor(redirect256(target, absorbBone256(target, raw256)), target);
     if (!shielded) return applied >> 8;
     const total = applied +| target.physical_fraction;
     target.physical_fraction = @intCast(total & 255);
@@ -75,7 +90,8 @@ pub fn redirectWhole(target: *Unit, raw: i32, element: Element) i32 {
 }
 
 pub fn incomingDamage(raw: i32, element: Element, target: *Unit) i32 {
-    return applyDamageComponent(redirectWhole(target, raw, element), element, target).applied;
+    const remaining = if (element == .none) absorbBone(target, raw) else raw;
+    return applyDamageComponent(redirectWhole(target, remaining, element), element, target).applied;
 }
 
 /// Combat tables specify both endpoints. Seed.rollBetween instead
@@ -525,6 +541,7 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
         .def = def,
         .mastery_critical = mastery_critical,
         .raw_damage = raw >> 8,
+        .raw_damage256 = raw,
         .damage = phys_applied + elem_applied,
         .poison_total = if (poison > 0) applyDamageComponent(poison, .poison, defender).applied else 0,
         .poison_frames = frames,

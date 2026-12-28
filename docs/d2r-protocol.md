@@ -1208,6 +1208,33 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Random elemental attacks and Bone Armor in v0.18.162
+
+MonStats rows 310, 311, 579, 699, 700 and 726 use El1Type rand.
+Apply El1Pct and MonLvl scaling for A1, then choose fire, lightning,
+cold or poison per [MonStats](https://diablo2.org/kb/file-guides/monstats-txt).
+Arrows retain the launch roll. Cold and poison use El1Dur.
+
+DoomKnight uses the four attack, stall and approach parameters.
+AbyssKnight checks its active range and uses MonBoneArmor below its
+health threshold. It closes for melee inside the no-fire distance
+and checks line of sight before firing. Missiles 323–326 use the
+DoomKnightMissile rank and 329 uses the MonBoneSpirit rank. The
+[monster reference](https://classic.battle.net/diablo2exp/monsters/act4-undeadhorror.shtml)
+describes blockable ranged attacks. Homing uses the shooter's side.
+The five-way distribution, armor recast timing and recovery delay
+are estimates. TestKnightEncounter checks S1 in area 107 with seed 3.
+
+Player skill 68 and monster skill 210 store aurastatcalc1 in 1/256
+life units. [Bone Armor](https://www.theamazonbasin.com/wiki/index.php?title=Bone_Armor)
+absorbs physical hits before Energy Shield and resistance. Elemental
+components remain separate. Recasting replaces the remaining pool.
+State 14 is sent on activation and removed on depletion. The player
+test checks mana use and translated state. Engine tests cover learned
+synergies, recasts, mixed damage, depletion, death and all five Knight
+projectiles. These tests do not verify client effects or stacking with
+other armor skills.
+
 ### Corrupt Rogue and Lancer pursuit in v0.18.161
 
 MonStats2 mRN gates running. The server uses MonStats Run for a run

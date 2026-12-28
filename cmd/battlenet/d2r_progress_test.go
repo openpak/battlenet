@@ -2468,11 +2468,16 @@ func TestIdleEncounterReturn(t *testing.T) {
 
 func startMonsterEncounter(t *testing.T, area, first, last uint16) (uint32, uint16, uint16) {
 	t.Helper()
+	return startMonsterEncounterSeed(t, area, first, last, 0x01403123)
+}
+
+func startMonsterEncounterSeed(t *testing.T, area, first, last uint16, seed uint32) (uint32, uint16, uint16) {
+	t.Helper()
 	hero := d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true}
 	if area >= 128 && area <= 132 {
 		hero.Quests[39*2] = 1 // Complete the Summit before entering the Keep.
 	}
-	startProgressGame(t, hero)
+	startProgressGameSeed(t, hero, seed)
 	engineTickAll(555)
 	engineClientWarp(555, 1, area)
 	packets, rooms, _ := engineTickAll(555)
@@ -3127,4 +3132,41 @@ func TestLancerPursuit(t *testing.T) {
 		}
 	}
 	t.Fatalf("missing pursuit and attack, runs=%d walks=%d", runs, walks)
+}
+
+func TestBoneArmor(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Bones", Class: 2, Level: 60, HP: 900, MaxHP: 900, Mana: 100, MaxMana: 100, StarterReceived: true, Skills: map[uint16]uint8{68: 5}}, 1, 0, 0)
+	collectGamePackets(t)
+	engineClientCmd(555, 1, []byte{0x3c, 68, 0, 0, 0, 255, 255, 255, 255})
+	cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, j.X)
+	engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, j.Y))
+	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Mana >= 100 {
+		t.Fatal("Bone Armor did not consume mana")
+	}
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0xa7 && b[1] == 0 && b[6] == 14 && binary.LittleEndian.Uint32(b[2:]) == j.PlayerGUID {
+			up := translateS2C114dToUPD(b, j.PlayerGUID, false)
+			if len(up) != 8 || binary.LittleEndian.Uint16(up[2:]) != 14 || binary.LittleEndian.Uint32(up[4:]) != j.PlayerGUID {
+				t.Fatalf("bad armor state %x", up)
+			}
+			return
+		}
+	}
+	t.Fatal("missing Bone Armor state")
+}
+
+func TestKnightEncounter(t *testing.T) {
+	id, x, y := startMonsterEncounterSeed(t, 107, 311, 311, 3)
+	standNear(t, 555, 1, 107, x+12, y, 4)
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 13 && b[6] == 0 {
+				if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					t.Fatalf("changed Knight cast %x", b)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("missing Abyss Knight cast")
 }

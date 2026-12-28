@@ -261,6 +261,7 @@ pub const Unit = struct {
     release_until: u64 = 0,
     // Cast-time values. Mana is stored in whole points, so retain sub-point charges.
     energy_shield: ?struct { percent: i32, cost16: i32, frames: i32, owed: i32 = 0 } = null,
+    bone_armor256: i32 = 0,
     physical_fraction: u8 = 0,
     fire_fraction: u8 = 0,
     x: i32 = 0,
@@ -354,6 +355,7 @@ pub const Unit = struct {
             self.killing_hand = 0;
         } else {
             self.energy_shield = null;
+            self.bone_armor256 = 0;
             self.physical_fraction = 0;
             self.wound = null;
             self.heal_blocked_until = 0;

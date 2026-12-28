@@ -22,6 +22,8 @@ pub const Seed = rng.Seed;
 pub const Script = enum {
     corrupt_rogue,
     corrupt_lancer,
+    doom_knight,
+    abyss_knight,
     pinhead,
     baal_minion,
     fetish,
@@ -90,6 +92,8 @@ pub const Script = enum {
     pub fn fromName(name: []const u8) Script {
         if (eq(name, "CorruptRogue")) return .corrupt_rogue;
         if (eq(name, "CorruptLancer")) return .corrupt_lancer;
+        if (eq(name, "DoomKnight")) return .doom_knight;
+        if (eq(name, "AbyssKnight")) return .abyss_knight;
         if (eq(name, "PinHead")) return .pinhead;
         if (eq(name, "BaalMinion")) return .baal_minion;
         if (eq(name, "Fetish")) return .fetish;
