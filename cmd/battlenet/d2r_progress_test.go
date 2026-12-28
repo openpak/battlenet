@@ -3914,3 +3914,64 @@ func TestCatapultEncounter(t *testing.T) {
 		})
 	}
 }
+
+func TestAssassinTrapEncounter(t *testing.T) {
+	for _, tc := range []struct {
+		skill, class, attack uint16
+	}{{261, 411, 306}, {262, 410, 281}, {271, 412, 313}, {272, 415, 311}, {276, 416, 324}, {257, 413, 0}} {
+		t.Run(fmt.Sprint(tc.skill), func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Shadow", Class: 6, Level: 60, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{tc.skill: 7}})
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac {
+					x = binary.LittleEndian.Uint16(b[7:])
+					y = binary.LittleEndian.Uint16(b[9:])
+					break
+				}
+			}
+			if x == 0 {
+				t.Fatal("no hostile")
+			}
+			standNear(t, 555, 1, 2, x-5, y, 6)
+			engineTickAll(555)
+			engineClientCmd(555, 1, []byte{0x3c, byte(tc.skill), byte(tc.skill >> 8), 0, 0, 255, 255, 255, 255})
+			cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, x-2)
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, y))
+			var trap uint32
+			placed := -1
+			for frame := 0; frame < 200; frame++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xac:
+						if binary.LittleEndian.Uint16(b[5:]) == tc.class {
+							trap = binary.LittleEndian.Uint32(b[1:])
+							placed = frame
+						}
+					case 0x6c:
+						if trap != 0 && binary.LittleEndian.Uint32(b[7:]) == trap {
+							t.Fatal("enemy targeted trap")
+						}
+					case 0x4d:
+						if trap == 0 || binary.LittleEndian.Uint32(b[2:]) != trap {
+							continue
+						}
+						if b[1] != 1 || binary.LittleEndian.Uint32(b[6:]) != uint32(tc.attack) || b[10] != 7 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+							t.Fatalf("invalid trap cast %x", b)
+						}
+						return
+					case 0x0a:
+						if tc.skill == 257 && trap != 0 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == trap {
+							if frame-placed != 172 {
+								t.Fatalf("blade duration %d", frame-placed)
+							}
+							return
+						}
+					}
+				}
+			}
+			t.Fatalf("trap %d placed at frame %d, missing attack or expiry", trap, placed)
+		})
+	}
+}

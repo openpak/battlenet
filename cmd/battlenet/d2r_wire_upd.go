@@ -260,7 +260,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			shell := (skill == 287 || skill == 288 || skill >= 303 && skill <= 305) && binary.LittleEndian.Uint32(pkt[11:]) == binary.LittleEndian.Uint32(pkt[15:])
 			allowed := taunt || shell
 			switch skill {
-			case 44, 47, 55, 72, 87, 132, 143, 151, 170, 188, 193, 194, 195, 197, 198, 199, 285, 309, 310, 349:
+			case 44, 47, 55, 72, 87, 132, 143, 151, 170, 188, 193, 194, 195, 197, 198, 199, 281, 285, 306, 309, 310, 311, 312, 313, 324, 349:
 				allowed = true
 			}
 			monsterCast := op == 0x4d && pkt[1] == 1 && allowed && pkt[10] > 0

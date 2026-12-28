@@ -132,6 +132,23 @@ pub const LevelState = struct {
         return null;
     }
     pub const Ward = struct { caster: u32, x: i32, y: i32, radius: i32, distance: i32, frames: i32, next: u64, end: u64 };
+    pub const Trap = struct {
+        skill: u16,
+        attack: u16,
+        rank: i32,
+        shots: i32,
+        book: skill.SkillBook,
+        ready: u64,
+        reload: u64 = 0,
+        flame_end: u64 = 0,
+        spacing: u64 = 1,
+        from: [2]i32,
+        to: [2]i32,
+        min: i32 = 0,
+        max: i32 = 0,
+        hits: std.AutoHashMap(u32, u64),
+    };
+    traps: std.AutoHashMapUnmanaged(u32, Trap) = .empty,
     spotters: std.ArrayListUnmanaged(struct { owner: u32, x: i32, y: i32 }) = .empty,
     waves: std.ArrayListUnmanaged(Wave) = .empty,
     wards: std.ArrayListUnmanaged(Ward) = .empty,
@@ -186,10 +203,8 @@ pub const LevelState = struct {
     /// missile has NextDelay 0, so it re-hits overlapping units each frame) until `end_frame`. Duration
     /// = the damage missile's Range (firewall/blaze 90f).
     ground_effects: std.ArrayListUnmanaged(GroundEffect) = .empty,
-    /// Guids of STATIONARY pets — Assassin trap sentries (Lightning/Death/Inferno/... Sentry). They
-    /// spawn as summons (their sentry monster carries the fire skill) but, unlike a following pet, they
-    /// never move: they just fire their skill at any hostile monster that comes into cast range.
-    /// Value is the expiry frame for a Hydra head, zero for sentries.
+    /// Area-bound summons including sentries, blades and Hydra heads.
+    /// A zero deadline keeps a sentry active until it spends its last shot.
     stationary: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Monsters currently FROZEN (guid -> end_frame) — cannot act (no move/attack) until it thaws.
     /// Applied by e.g. Blades of Ice at charge 3 (dwFrzLength = coldLength/Param4).
@@ -258,6 +273,9 @@ pub const LevelState = struct {
         self.curses.deinit(gpa);
         self.aura_debuffs.deinit(gpa);
         for (self.waves.items) |*w| w.hits.deinit(gpa);
+        var traps = self.traps.valueIterator();
+        while (traps.next()) |trap| trap.hits.deinit();
+        self.traps.deinit(gpa);
         self.spotters.deinit(gpa);
         self.waves.deinit(gpa);
         self.wards.deinit(gpa);

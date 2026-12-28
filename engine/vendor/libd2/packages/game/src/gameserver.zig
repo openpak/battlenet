@@ -2047,6 +2047,11 @@ pub const GameInstance = struct {
         while (lit.next()) |lp| {
             self.tickWounds(lp.*);
             self.expireSummons(lp.*);
+            var traps = lp.*.traps.iterator();
+            while (traps.next()) |entry| {
+                const pet = lp.*.units.getPtr(entry.key_ptr.*) orelse continue;
+                self.stepTrap(lp.*, pet, entry.value_ptr);
+            }
             lp.*.syncOccupancy(self.gpa);
         }
         lit = self.levels.valueIterator();
@@ -5079,15 +5084,16 @@ pub const GameInstance = struct {
                         }
                         c.golem_guid = self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch 0;
                     },
-                    .pet, .trap, .hydra_head => {
+                    .trap => self.placeTrap(c, ls, pet_class, s.x, s.y, s.count) catch return,
+                    .pet, .hydra_head => {
                         // Six Hydras per owner, each summoned as three consecutive heads.
                         const cap = if (s.kind == .hydra_head) @as(i32, 6 * 3) else s.count;
                         enforcePetCap(ls, c.player_guid, pet_class, cap);
                         if (self.spawnPet(ls, ls.level_id, @intCast(pet_class), s.x, s.y, c.player_guid) catch null) |g| {
                             if (std.ascii.eqlIgnoreCase(s.monster, "druidhawk")) self.setupRaven(c, ls, g);
-                            if (s.kind == .trap or s.kind == .hydra_head) {
-                                if (s.kind == .hydra_head) ls.ai.getPtr(g).?.hydra_rank = @max(1, c.skillBook(&self.skills.?).get(62));
-                                const end = if (s.kind == .hydra_head) self.tick_count + @as(u64, @intCast(@max(1, self.skills.?.param(62, 1)))) else 0;
+                            if (s.kind == .hydra_head) {
+                                ls.ai.getPtr(g).?.hydra_rank = @max(1, c.skillBook(&self.skills.?).get(62));
+                                const end = self.tick_count + @as(u64, @intCast(@max(1, self.skills.?.param(62, 1))));
                                 ls.stationary.put(self.gpa, g, end) catch removePet(ls, g);
                             }
                         }
@@ -8389,6 +8395,205 @@ pub const GameInstance = struct {
         bird.set(.item_stupidity, -1);
     }
 
+    fn placeTrap(self: *GameInstance, c: *Client, ls: *LevelState, cls: u32, tx: i32, ty: i32, cap: i32) !void {
+        const skill: u16 = switch (cls) {
+            410 => 262,
+            411 => 261,
+            412 => 271,
+            413 => 257,
+            415 => 272,
+            416 => 276,
+            else => return,
+        };
+        const sk = &self.skills.?;
+        const book = c.skillBook(sk);
+        const rank = @max(1, book.get(skill));
+        const owner = ls.units.getPtr(c.player_guid) orelse return;
+        const x = owner.x;
+        const y = owner.y;
+        const attack: u16 = switch (skill) {
+            261 => 306,
+            262 => 281,
+            271 => 313,
+            272 => 311,
+            276 => 312,
+            else => 257,
+        };
+        var state = LevelState.Trap{
+            .skill = skill,
+            .hits = std.AutoHashMap(u32, u64).init(self.gpa),
+            .attack = attack,
+            .rank = rank,
+            .shots = @max(1, sk.evalCalc(book, 0, attack, rank, "calc4")),
+            .book = book,
+            // The first update assigns the trap to viewers. Send attacks
+            // only once their caster is known.
+            .ready = self.tick_count + (if (skill == 257) @as(u64, 1) else 2),
+            .from = .{ x, y },
+            .to = .{ tx, ty },
+        };
+        var expires: u64 = 0;
+        if (skill == 257) {
+            expires = state.ready + @as(u64, @intCast(state.shots));
+            const row = sk.rowById(skill) orelse return;
+            const source = sk.table.getInt(i32, row, "SrcDam") orelse 0;
+            const base = physicalSkillDamage(sk, row);
+            state.min = base.minAt(rank) + sim.combat.applyPercent(owner.get(.mindamage), source, 128);
+            state.max = base.maxAt(rank) + sim.combat.applyPercent(owner.get(.maxdamage), source, 128);
+        }
+        // All six skills use PetType assassintrap. Reserve before replacing a
+        // working trap so a blocked placement cannot cost the owner a slot.
+        var count: i32 = 0;
+        var oldest: u32 = 0;
+        var ids = ls.traps.keyIterator();
+        while (ids.next()) |id| {
+            const pet = ls.units.getPtr(id.*) orelse continue;
+            if (pet.owner_id != c.player_guid or !pet.isAlive()) continue;
+            count += 1;
+            if (oldest == 0 or id.* < oldest) oldest = id.*;
+        }
+        try ls.traps.ensureUnusedCapacity(self.gpa, 1);
+        try ls.stationary.ensureUnusedCapacity(self.gpa, 1);
+        const id = try self.spawnPet(ls, ls.level_id, @intCast(cls), if (skill == 257) x else tx, if (skill == 257) y else ty, c.player_guid);
+        ls.traps.putAssumeCapacity(id, state);
+        ls.stationary.putAssumeCapacity(id, expires);
+        if (oldest != 0 and count >= @max(1, cap)) removePet(ls, oldest);
+    }
+
+    fn stepBlade(self: *GameInstance, ls: *LevelState, blade: *sim.Unit, trap: *LevelState.Trap) void {
+        const x = blade.x;
+        const y = blade.y;
+        const arrived = blade.stepToward(trap.to[0], trap.to[1], 1);
+        if (!ls.hasLineOfSight(x, y, blade.x, blade.y) or !ls.passable(blade.x, blade.y, MISSILE_MASK)) {
+            blade.x = x;
+            blade.y = y;
+            std.mem.swap([2]i32, &trap.from, &trap.to);
+        } else {
+            if (arrived) std.mem.swap([2]i32, &trap.from, &trap.to);
+            ls.settle(blade.unit_id, blade);
+            self.recordStep(ls, blade, blade.unit_id, x, y, 18, 100);
+        }
+        const md = self.missile_data.?.byId(392) orelse return;
+        const radius: i64 = md.size;
+        var units = ls.units.valueIterator();
+        while (units.next()) |u| {
+            if (!sim.select.isHostileMonster(u) or sim.select.dist2(blade.x, blade.y, u.x, u.y) > radius * radius) continue;
+            if (!ls.hasLineOfSight(blade.x, blade.y, u.x, u.y)) continue;
+            if (self.tick_count < (trap.hits.get(u.unit_id) orelse 0)) continue;
+            trap.hits.put(u.unit_id, self.tick_count + @as(u64, @intCast(md.next_delay))) catch continue;
+            const raw = sim.combat.rollInclusive(&self.combat_seed, trap.min, @max(trap.min, trap.max));
+            const amount = sim.combat.incomingDamage(raw, .none, u);
+            if (amount > 0) u.last_attacker = blade.owner_id;
+            sim.combat.applyToLife(u, amount);
+        }
+    }
+
+    fn deathSentryCorpse(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, trap: *LevelState.Trap, reach: i64) ?*sim.Unit {
+        if (ls.corpses.count() == 0) return null;
+        const radius: i64 = @divTrunc(self.skills.?.evalCalc(trap.book, 0, 312, trap.rank, "aurarangecalc") + 1, 2);
+        var best: ?*sim.Unit = null;
+        var limit = reach * reach;
+        var ids = ls.corpses.keyIterator();
+        while (ids.next()) |key| {
+            if (!self.usableCorpse(ls, key.*, 312)) continue;
+            const body = ls.units.getPtr(key.*) orelse continue;
+            const d = sim.select.dist2(pet.x, pet.y, body.x, body.y);
+            if (d > limit or (d == limit and best != null and best.?.unit_id <= key.*)) continue;
+            if (!ls.hasLineOfSight(pet.x, pet.y, body.x, body.y)) continue;
+            var units = ls.units.valueIterator();
+            while (units.next()) |u| {
+                if (!sim.select.isHostileMonster(u) or sim.select.dist2(body.x, body.y, u.x, u.y) > radius * radius) continue;
+                if (!ls.hasLineOfSight(body.x, body.y, u.x, u.y)) continue;
+                limit = d;
+                best = body;
+                break;
+            }
+        }
+        return best;
+    }
+
+    fn fireSentry(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, trap: *LevelState.Trap, tx: i32, ty: i32) bool {
+        const sk = &self.skills.?;
+        const missiles = &self.missile_data.?;
+        const attack: u16 = if (trap.skill == 276) 324 else trap.attack;
+        const row = sk.byId(attack) orelse return false;
+        const src = sk.byId(trap.skill) orelse return false;
+        const cast = sim.spell.Cast{
+            .dmg = src.dmg,
+            .skill_level = trap.rank,
+            .mastery_percent = sk.evalCalc(trap.book, 0, trap.skill, trap.rank, "EDmgSymPerCalc"),
+        };
+        var md = missiles.byName(row.serverMissile()) orelse return false;
+        var count: usize = 1;
+        if (attack == 306) count = @intCast(std.math.clamp(sk.evalCalc(trap.book, 0, attack, trap.rank, "calc1"), 1, 24));
+        if (attack == 281) {
+            count = @intCast(std.math.clamp(sk.param(281, 1) + (trap.rank - 1) * sk.param(281, 2), 1, 64));
+            md = missiles.byName(md.sub_missile1) orelse return false;
+        }
+        const duration = if (attack == 311)
+            @max(1, sk.evalCalc(trap.book, 0, 311, trap.rank, "calc1"))
+        else
+            md.range + md.lev_range * (trap.rank - 1);
+        if (duration <= 0 or md.vel <= 0) return false;
+        ls.missiles.ensureUnusedCapacity(self.gpa, count) catch return false;
+        // A Wake of Fire fan counts as one hit per victim. Piercing bolts
+        // remember their own victims until the end of their flight.
+        const group = if (md.collide_kill) 0 else self.allocGuid();
+        if (group != 0) ls.waves.append(self.gpa, .{ .id = group, .remaining = duration }) catch return false;
+        const dx = tx - pet.x;
+        const dy = ty - pet.y;
+        for (0..count) |i| {
+            const offset = @as(i32, @intCast(2 * i)) - @as(i32, @intCast(count)) + 1;
+            const width: i32 = @intCast(count);
+            const aim_x = dx * width - dy * offset;
+            const aim_y = dy * width + dx * offset;
+            var bolt = sim.Missile.create(md, pet.owner_id, pet.x, pet.y, pet.x + aim_x, pet.y + aim_y, 0, 0);
+            bolt.guid = self.allocGuid();
+            bolt.elem_cast = cast;
+            bolt.caster_derived = true;
+            bolt.flight = .{ .skill = trap.skill, .spell_hostile = false };
+            bolt.range_left = duration;
+            bolt.collide_radius = @max(1, md.size);
+            bolt.wave_id = group;
+            ls.missiles.appendAssumeCapacity(bolt);
+        }
+        return true;
+    }
+
+    fn stepTrap(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, trap: *LevelState.Trap) void {
+        const owner = ls.units.getPtr(pet.owner_id) orelse return;
+        if (!owner.isAlive() or !pet.isAlive() or self.tick_count < trap.ready) return;
+        if (trap.skill == 257) return self.stepBlade(ls, pet, trap);
+        if (self.tick_count < trap.flame_end) {
+            _ = self.fireSentry(ls, pet, trap, trap.to[0], trap.to[1]);
+            trap.ready = self.tick_count + trap.spacing;
+            return;
+        }
+        if (self.tick_count < trap.reload or trap.shots == 0) return;
+        const cls: i32 = @intCast(pet.class_id);
+        const reach: i64 = @max(1, self.aip(cls, 4));
+        const corpse = if (trap.skill == 276) self.deathSentryCorpse(ls, pet, trap, reach) else null;
+        if (corpse) |body| {
+            self.emitMonsterCastAt(ls, pet, 312, trap.rank, body.x, body.y);
+            self.blastCorpse(ls, owner, body, 312, trap.rank, trap.book);
+            removeUnit(ls, body.unit_id);
+        } else {
+            const enemy = visibleEnemy(ls, pet, null, reach * reach) orelse return;
+            if (!self.fireSentry(ls, pet, trap, enemy.x, enemy.y)) return;
+            self.emitMonsterCastAt(ls, pet, if (trap.skill == 276) 324 else trap.attack, trap.rank, enemy.x, enemy.y);
+            if (trap.skill == 272) {
+                const sk = &self.skills.?;
+                trap.to = .{ enemy.x, enemy.y };
+                trap.flame_end = self.tick_count + @as(u64, @intCast(@max(1, sk.evalCalc(trap.book, 0, 311, trap.rank, "calc2"))));
+                trap.spacing = @intCast(@max(1, sk.evalCalc(trap.book, 0, 311, trap.rank, "calc3")));
+                trap.ready = self.tick_count + trap.spacing;
+            }
+        }
+        trap.shots -= 1;
+        trap.reload = @max(trap.flame_end, self.tick_count + @as(u64, @intCast(@max(1, self.aip(cls, 3)))));
+        if (trap.shots == 0) ls.stationary.getPtr(pet.unit_id).?.* = @max(self.tick_count + 1, trap.flame_end);
+    }
+
     fn expireSummons(self: *GameInstance, ls: *LevelState) void {
         var pets = ls.units.valueIterator();
         while (pets.next()) |pet| {
@@ -8406,7 +8611,7 @@ pub const GameInstance = struct {
             if (pet.influence) |fx| {
                 if (!liveCaster(ls, fx.caster)) ls.clearCurse(pet);
             }
-            if (pet.raven_attacks == 0 or (pet.revive_until != 0 and self.tick_count >= pet.revive_until)) removePet(ls, pet.unit_id);
+            if ((ls.traps.contains(pet.unit_id) and !liveCaster(ls, pet.owner_id)) or pet.raven_attacks == 0 or (pet.revive_until != 0 and self.tick_count >= pet.revive_until)) removePet(ls, pet.unit_id);
         }
         var it = ls.stationary.iterator();
         while (it.next()) |entry| {
@@ -8715,6 +8920,10 @@ pub const GameInstance = struct {
 
     fn removeUnit(ls: *LevelState, guid: u32) void {
         if (guid == 0) return;
+        if (ls.traps.getPtr(guid)) |trap| {
+            trap.hits.deinit();
+            _ = ls.traps.remove(guid);
+        }
         if (ls.detours.getPtr(guid)) |route| route.clear();
         _ = ls.detours.remove(guid);
         ls.unsettle(guid);
@@ -11434,6 +11643,7 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
+        if (ls.traps.contains(guid)) return;
         if (st.prison != null or (barricade(m.class_id) and m.class_id != 435)) return;
         if (self.tick_count < st.rock_until and self.tick_count >= st.next_rock and sim.select.isHostileMonster(m))
             self.diabloRock(ls, m, st);
@@ -13343,8 +13553,9 @@ pub const GameInstance = struct {
         const outer: i64 = @divTrunc(radius + 1, 2);
         var it = ls.units.valueIterator();
         while (it.next()) |u| {
-            if (id == 74) {
+            if (id == 74 or id == 312) {
                 if (!sim.select.isHostileMonster(u)) continue;
+                if (id == 312 and !ls.hasLineOfSight(corpse.x, corpse.y, u.x, u.y)) continue;
             } else if (!sim.select.isMonsterEnemy(u)) continue;
             const dx: i64 = u.x - corpse.x;
             const dy: i64 = u.y - corpse.y;
@@ -30981,4 +31192,144 @@ test "hostile catapult spotters stay bound to the launcher in generated siege ar
         gi.aiThinkMonster(ls, id);
         try std.testing.expectEqual(1, ls.missiles.items.len);
     }
+}
+
+test "hostile Assassin trap shots use placement ranks and expire without cancelling missiles" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    for ([_]u16{ 261, 262, 271, 272, 276 }, [_]i32{ 7, 5, 10, 10, 7 }) |skill, shots| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level_id = 2;
+        try ls.units.put(gpa, 1, testPlayer(1, 100, 100, 5000));
+        try ls.units.put(gpa, 2, testPlayer(2, 107, 100, 5000));
+        ls.units.getPtr(1).?.set(.mana, 500);
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+        c.learned.?.set(271, 8);
+        c.learned.?.set(251, 6);
+        c.learned.?.set(skill, 3);
+        c.learned.?.equipment[skill] = 2;
+        gi.castSkill(&c, &ls, skill, .{ .x = 102, .y = 100 });
+        try std.testing.expectEqual(1, ls.traps.count());
+        var keys = ls.traps.keyIterator();
+        const id = keys.next().?.*;
+        const trap = ls.traps.getPtr(id).?;
+        try std.testing.expectEqual(shots, trap.shots);
+        try std.testing.expectEqual(5, trap.rank);
+        c.learned = .{};
+        gi.tick_count += 100;
+        gi.stepTrap(&ls, ls.units.getPtr(id).?, trap);
+        try std.testing.expectEqual(shots, trap.shots);
+        try ls.units.put(gpa, 3, testMonster(3, 107, 100, 50000));
+        const pet = ls.units.getPtr(id).?;
+        try std.testing.expect(!sim.select.isMonsterEnemy(pet));
+        gi.stepTrap(&ls, pet, trap);
+        try std.testing.expectEqual(shots - 1, trap.shots);
+        try std.testing.expectEqual(5, ls.missiles.items[0].elem_cast.?.skill_level);
+        if (skill == 261) try std.testing.expectEqual(5, ls.missiles.items.len);
+        if (skill == 276) try std.testing.expectEqual(641, ls.missiles.items[0].id);
+        for (0..640) |_| {
+            gi.tick_count += 1;
+            gi.expireSummons(&ls);
+            if (ls.traps.getPtr(id)) |state| gi.stepTrap(&ls, ls.units.getPtr(id).?, state);
+            gi.stepMissiles(&ls);
+        }
+        try std.testing.expectEqual(0, ls.traps.count());
+        try std.testing.expect(!ls.units.contains(id) and !ls.ai.contains(id) and !ls.stationary.contains(id));
+        try std.testing.expect(ls.units.getPtr(3).?.life() < 50000);
+        try std.testing.expectEqual(1, ls.units.getPtr(3).?.last_attacker);
+        try std.testing.expectEqual(5000, ls.units.getPtr(2).?.life());
+    }
+}
+
+test "hostile Assassin trap pool replaces only its owner's oldest trap and blades return" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 2, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 100, 100, 5000));
+    try ls.units.put(gpa, 2, testPlayer(2, 100, 100, 5000));
+    try ls.units.put(gpa, 3, testMonster(3, 105, 100, 5000));
+    try gi.placeTrap(&c, &ls, 410, 110, 110, 5);
+    c.player_guid = 1;
+    for ([_]u32{ 410, 411, 412, 415, 416, 413 }, 0..) |cls, i| try gi.placeTrap(&c, &ls, cls, 110, 105 - @as(i32, @intCast(i)), 5);
+    try std.testing.expectEqual(6, ls.traps.count());
+    try std.testing.expect(ls.traps.contains(100) and !ls.units.contains(101));
+    const trap = ls.traps.getPtr(106).?;
+    const blade = ls.units.getPtr(106).?;
+    for (1..21) |frame| {
+        gi.tick_count = frame;
+        gi.stepTrap(&ls, blade, trap);
+        if (frame == 10) try std.testing.expectEqual(110, blade.x);
+    }
+    try std.testing.expectEqual(100, blade.x);
+    try std.testing.expect(ls.units.getPtr(3).?.life() >= 4990 and ls.units.getPtr(3).?.life() <= 4994);
+    gi.tick_count = 100;
+    gi.expireSummons(&ls);
+    try std.testing.expect(ls.traps.contains(106));
+    gi.tick_count += 1;
+    gi.expireSummons(&ls);
+    try std.testing.expect(!ls.traps.contains(106));
+}
+
+test "hostile Assassin trap Death Sentry consumes a useful corpse once and credits its owner" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    c.learned.?.set(276, 1);
+    try ls.units.put(gpa, 1, testPlayer(1, 110, 100, 5000));
+    try ls.units.put(gpa, 2, testMonster(2, 110, 100, 5000));
+    for (3..6) |i| {
+        const id: u32 = @intCast(i);
+        var corpse = testMonster(id, if (i == 3) 101 else 109, 100, 1000);
+        corpse.setLife(0);
+        corpse.corpse_denied = i == 4;
+        try ls.units.put(gpa, id, corpse);
+        try ls.corpses.put(gpa, id, 100);
+    }
+    try gi.placeTrap(&c, &ls, 416, 100, 100, 5);
+    const pet = ls.units.getPtr(100).?;
+    const trap = ls.traps.getPtr(100).?;
+    gi.tick_count = trap.ready;
+    gi.stepTrap(&ls, pet, trap);
+    try std.testing.expect(ls.corpses.contains(3) and ls.corpses.contains(4) and !ls.units.contains(5));
+    try std.testing.expectEqual(4, trap.shots);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    try std.testing.expectEqual(5000, ls.units.getPtr(1).?.life());
+    try std.testing.expectEqual(1, ls.units.getPtr(2).?.last_attacker);
+    try std.testing.expect(ls.units.getPtr(2).?.life() <= 4600);
+    gi.tick_count = trap.reload;
+    trap.shots = 1;
+    gi.stepTrap(&ls, pet, trap);
+    try std.testing.expectEqual(641, ls.missiles.items[0].id);
+    const hp = ls.units.getPtr(2).?.life();
+    gi.tick_count += 1;
+    gi.expireSummons(&ls);
+    try std.testing.expect(!ls.traps.contains(100));
+    for (0..12) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(ls.units.getPtr(2).?.life() < hp);
+    try std.testing.expectEqual(1, ls.units.getPtr(2).?.last_attacker);
 }

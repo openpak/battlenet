@@ -105,6 +105,7 @@ pub fn isPet(u: *const Unit) bool {
 /// Predicate: anything a hostile monster may attack, including captive Barbarians. Lets monster
 /// AI go after skeletons/golems/valkyries standing between it and the player, not only the player.
 pub fn isMonsterEnemy(u: *const Unit) bool {
+    if (u.isPet() and (u.class_id >= 410 and u.class_id <= 413 or u.class_id == 415 or u.class_id == 416)) return false;
     return isLivePlayer(u) or (isLiveMonster(u) and !u.outOfReach() and (isBarbarianAlly(u) or (u.noncombatant and u.class_id == 534) or u.conversion != null or (u.isPet() and u.raven_attacks == null)));
 }
 

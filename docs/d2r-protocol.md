@@ -1208,6 +1208,32 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Assassin traps in v0.18.181
+
+Group classes 410–413, 415 and 416 by the owner's assassintrap pet
+type. Use the placement skill's petmax (5). Evict the oldest active
+trap only after the replacement has been placed. Store the skill book
+at placement, including the effective rank and hard points used for
+synergies. Exclude these pets from enemy targeting and generic casts.
+Remove them on owner death, departure or expiry. Projectiles already
+in flight retain the player's GUID and can still earn kill credit.
+
+Read calc4 on attack skills 281, 306, 311, 312 and 313 for firing
+limits. Each successful attack spends one shot, including all bolts
+in a fan or pulses in a single Inferno burst. Use AIParam4 for sight
+range and AIParam3 for reload. Death Sentry uses 312 only when a
+selectable corpse can hit a visible hostile. Use its split physical
+and fire damage, consume the corpse once and use 324 as the lightning
+fallback. The Switch gateway forwards 0x4D for all six attacks.
+Blade Sentinel uses skill 257 duration and base physical damage,
+SrcDam for weapon contribution and missile 392 for radius and NextDelay.
+
+TestAssassinTrapEncounter places all six traps through client commands.
+Simulation tests cover mixed caps, owner isolation, charges, returning
+blades, corpse exclusion and projectile attribution after expiry.
+Fan geometry, Inferno pulses, blade speed and targeting cadence are
+approximations. Packet tests do not verify client visuals or sound.
+
 ### Act V catapult fire in v0.18.180
 
 In areas 110, 111, 112 and 117, spawn destructible catapults (497–500)
