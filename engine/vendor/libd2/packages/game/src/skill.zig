@@ -813,6 +813,10 @@ pub fn applyCurseTo(skills: *const Skills, target: *Unit, curse_id: u16, level: 
 /// range decision is the host's (game-loop territory); this is the pure per-unit apply — a Paladin's
 /// Might grants damagepercent to each party member the host passes in. Non-aura skill => no-op.
 pub fn applyAuraTo(skills: *const Skills, u: *Unit, aura_id: u16, aura_level: i32, isc: *const d2data.Table) void {
+    applyAuraWithBook(skills, u, aura_id, aura_level, isc, .{}, 0);
+}
+
+pub fn applyAuraWithBook(skills: *const Skills, u: *Unit, aura_id: u16, aura_level: i32, isc: *const d2data.Table, book: SkillBook, level: i32) void {
     const row = skills.rowById(aura_id) orelse return;
     // Every aurastatN slot: an offensive/defensive aura has one, but a warcry buff grants several
     // (Battle Orders -> maxhp% + maxmana% + stamina% across aurastat1..3), each valued by aurastatcalcN.
@@ -822,7 +826,7 @@ pub fn applyAuraTo(skills: *const Skills, u: *Unit, aura_id: u16, aura_level: i3
         const stat = skills.table.get(row, stat_col);
         if (stat.len != 0) {
             if (statIdByName(isc, stat)) |sid| {
-                u.stats.add(@fromBackingInt(sid), skills.evalCalc(.{}, 0, aura_id, aura_level, calc_col));
+                u.stats.add(@fromBackingInt(sid), skills.evalCalc(book, level, aura_id, aura_level, calc_col));
             }
         }
     }

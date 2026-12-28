@@ -4332,3 +4332,40 @@ func TestGolemCompanionPrivateSave(t *testing.T) {
 		t.Fatal("shared page contaminated")
 	}
 }
+
+func TestSummonedCompanionValkyrie(t *testing.T) {
+	for _, rank := range []uint8{1, 17} {
+		t.Run(fmt.Sprint(rank), func(t *testing.T) {
+			hero := d2rCharacter{Name: "Shield", Class: 0, Level: 60, HP: 900, MaxHP: 900, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{32: rank, 28: 3, 13: 2, 18: 2, 29: 2, 9: 1}}
+			j := startProgressMode(t, hero, 0x01403123, 0, 0)
+			engineClientCmd(555, 1, []byte{0x3c, 32, 0, 0, 0, 255, 255, 255, 255})
+			var prior uint32
+			for i := 0; i < 2; i++ {
+				cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, j.X+2)
+				engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, j.Y))
+				var next uint32
+				removed := false
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 357 {
+						next = binary.LittleEndian.Uint32(b[1:])
+					}
+					if b[0] == 0x0a && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == prior {
+						removed = true
+					}
+				}
+				if next == 0 || next == prior || (i > 0 && !removed) {
+					t.Fatalf("Valkyrie %d -> %d, removed %t", prior, next, removed)
+				}
+				prior = next
+				if i == 0 {
+					for range 175 {
+						engineTickAll(555)
+					}
+				}
+			}
+			if saved, _, ok := engineQueryState(555, 1); !ok || len(saved) != 0 {
+				t.Fatalf("owner inventory after summon: %v, %d items", ok, len(saved))
+			}
+		})
+	}
+}

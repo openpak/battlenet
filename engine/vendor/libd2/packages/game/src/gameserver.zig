@@ -8654,18 +8654,18 @@ pub const GameInstance = struct {
 
     // MonEquip is ordered by descending unlock rank. Each slot takes its
     // first eligible row, with the three alternatives sampled only once.
-    fn shadowGear(self: *GameInstance, owner: *Client, pet: *sim.Unit, skill: u16, rank: i32, gear: *Client) !void {
+    fn summonGear(self: *GameInstance, owner: *Client, pet: *sim.Unit, skill: u16, rank: i32, gear: *Client) !void {
         try self.ensureItemTables();
         const sk = &self.skills.?;
         var rows = try @import("d2-data").open(self.gpa, "MonEquip");
         defer rows.deinit();
         const name = sk.table.get(sk.rowById(skill).?, "summon");
-        const ilvl = @min(99, sk.param(skill, 5) + rank * sk.param(skill, 6));
+        const ilvl = @min(99, if (skill == 32) sk.evalCalc(.{}, pet.level(), skill, rank, "calc2") else sk.param(skill, 5) + rank * sk.param(skill, 6));
         var rng = items.rng.Seed.fromValue(self.seed ^ pet.unit_id);
         for (0..rows.rowCount()) |row| {
             if (!std.mem.eql(u8, rows.get(row, "monster"), name) or (rows.getInt(i32, row, "level") orelse 0) > rank) continue;
             const loc = rows.get(row, "loc1");
-            const slots = [_][]const u8{ "", "head", "neck", "tors", "rarm", "larm", "rrin", "lrin", "", "", "glov" };
+            const slots = [_][]const u8{ "", "head", "neck", "tors", "rarm", "larm", "rrin", "lrin", "belt", "feet", "glov" };
             const slot: u8 = for (slots, 0..) |label, index| {
                 if (loc.len != 0 and std.mem.eql(u8, loc, label)) break @intCast(index);
             } else continue;
@@ -8697,15 +8697,16 @@ pub const GameInstance = struct {
         }
     }
 
-    fn equipShadow(self: *GameInstance, owner: *Client, pet: *sim.Unit, skill: u16, rank: i32) void {
-        owner.shadow = .{ .guid = pet.unit_id };
+    fn equipCompanion(self: *GameInstance, owner: *Client, pet: *sim.Unit, skill: u16, rank: i32) void {
+        if (skill != 32) owner.shadow = .{ .guid = pet.unit_id };
         var gear = Client{ .player_guid = pet.unit_id, .conn = 0, .level_id = owner.level_id, .outbuf = &.{}, .learned = .{} };
         defer gear.equipped.deinit(self.gpa);
-        self.shadowGear(owner, pet, skill, rank, &gear) catch return;
-        gear.learned.?.set(252, @intCast(shadowRank(owner, rank, 252)));
+        self.summonGear(owner, pet, skill, rank, &gear) catch return;
+        if (skill != 32) gear.learned.?.set(252, @intCast(shadowRank(owner, rank, 252)));
         var it = gear.equipped.valueIterator();
         while (it.next()) |item| self.applyItemMods(pet, item, true);
         pet.weapon = self.handWeapon(&gear, 0, false);
+        if (skill == 32) return;
         owner.shadow.left = self.handWeapon(&gear, 0, true);
         owner.shadow.claws = .{ gear.equipped.get(4), gear.equipped.get(5) };
     }
@@ -8855,6 +8856,18 @@ pub const GameInstance = struct {
         self.shadowStrike(ls, pet, enemy, st, owner, id, false);
     }
 
+    fn mageShot(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, target: *sim.Unit, st: *const MonsterAI) void {
+        const missiles = if (self.missile_data) |*tables| tables else return;
+        const names = [_][]const u8{ "necromage1", "necromage2", "necromage3", "necromage4" };
+        const name = names[st.mage_kind];
+        const md = missiles.byName(name) orelse return;
+        var bolt = sim.Missile.create(md, pet.owner_id, pet.x, pet.y, target.x, target.y, 0, 0);
+        bolt.elem_cast = .{ .skill_level = st.mage_rank, .dmg = missiles.elementalDamage(name) orelse return, .e_len = missiles.effectLength(name, st.mage_rank) };
+        bolt.caster_derived = true;
+        if (!self.spellFlight(ls, &bolt, md, false, 338, .{})) return;
+        if (self.appendVolley(ls, pet, md, bolt)) self.emitMonsterAttack(ls, pet, target, false);
+    }
+
     fn setupNecroPet(self: *GameInstance, pet: *sim.Unit, st: *MonsterAI, book: sim.skill.SkillBook, id: u16, level: i32) void {
         const sk = &self.skills.?;
         const rank = st.summon_rank;
@@ -8866,7 +8879,15 @@ pub const GameInstance = struct {
             const resist = sk.evalCalc(book, level, 89, book.get(89), "passivecalc1");
             for ([_]sim.Stat{ .fireresist, .coldresist, .lightresist, .poisonresist }) |stat| pet.stats.add(stat, resist);
         }
-        if (id == 70 or id == 80) return;
+        if (id == 70 or id == 80) {
+            sim.skill.applyAuraWithBook(sk, pet, id, rank, &self.buff_ctx.?.isc, book, level);
+            if (id == 80) {
+                var rng = sim.Seed.fromValue(self.seed ^ (pet.unit_id *% 0x9e3779b9));
+                st.mage_kind = @intCast(rng.rollRandomSeed() >> 30);
+                st.mage_rank = @max(1, sk.evalCalc(book, level, id, rank, "sumsk1calc"));
+            }
+            return;
+        }
         sim.skill.applyAuraTo(sk, pet, id, rank, &self.buff_ctx.?.isc);
         if (id == 94) {
             pet.monster_aura = 102;
@@ -8949,12 +8970,22 @@ pub const GameInstance = struct {
                 pet.set(.maxhp, @max(1, sim.combat.applyPercent(hp, 100 + hp_pct, 100)));
                 const beast = skill == 227 or skill == 237 or skill == 247;
                 if (shadow or beast) sim.skill.applyAuraTo(sk, pet, skill, rank, isc);
-                if (shadow) self.equipShadow(c, pet, skill, rank);
+                if (shadow) self.equipCompanion(c, pet, skill, rank);
                 if (beast) {
                     const damage = physicalSkillDamage(sk, row);
                     pet.set(.mindamage, damage.minAt(rank));
                     pet.set(.maxdamage, damage.maxAt(rank));
                 }
+            },
+            32 => {
+                pet.set(.level, owner.level());
+                const bonus = sk.evalCalc(book, owner.level(), skill, rank, "calc1");
+                pet.set(.maxhp, sim.combat.applyPercent(pet.get(.maxhp), 100 + bonus, 100));
+                sim.skill.applyAuraWithBook(sk, pet, skill, rank, isc, book, owner.level());
+                var passives = sim.skill.SkillBook{};
+                for ([_]u16{ 13, 18, 29, 9 }) |id| passives.set(id, @intCast(book.base(id)));
+                sim.skill.adjustPassives(sk, pet, passives, isc, 1);
+                self.equipCompanion(c, pet, skill, rank);
             },
             70, 75, 80, 85, 90, 94 => self.setupNecroPet(pet, st, book, skill, owner.level()),
             221 => self.setupRaven(c, ls, guid),
@@ -10073,6 +10104,11 @@ pub const GameInstance = struct {
     }
 
     fn evades(self: *GameInstance, ls: *LevelState, victim: *const sim.Unit, missile: bool) bool {
+        if (victim.isPet() and victim.class_id == 357) {
+            const st = ls.ai.getPtr(victim.unit_id) orelse return false;
+            const chance = victim.get(if (st.walk_until > self.tick_count) .passive_evade else if (missile) .passive_avoid else .passive_dodge);
+            return chance > 0 and sim.combat.rollHit(&self.combat_seed, chance);
+        }
         if (victim.unit_type != .player) return false;
         const moving = ls.targets.contains(victim.unit_id) or if (victim.analog_move_frame) |frame| frame >= self.tick_count else false;
         const claw_block = victim.get(.passive_weaponblock);
@@ -12355,7 +12391,7 @@ pub const GameInstance = struct {
         const blind = self.monsterBlinded(ls, m);
         if (st.breath != null) return self.stepBreath(ls, m, st, blind);
         var pace = AI_CONFIG;
-        if (!is_pet) {
+        if (!is_pet or (st.summon_rank > 0 and (m.class_id == 357 or m.class_id == 363 or m.class_id == 364))) {
             if (self.mon_combat) |*tables| {
                 if (tables.combat(@intCast(m.class_id))) |row| {
                     const delay = row.ai_delay[@intCast(@backingInt(self.difficulty))];
@@ -12793,11 +12829,12 @@ pub const GameInstance = struct {
             .generic => {},
         };
 
+        const mage = is_pet and st.mage_rank > 0 and m.class_id == 364;
         const hire = self.hireOwner(m);
         const ranged = if (tgt) |t| !beast and !taunted and !in_melee and
             sim.select.dist2(m.x, m.y, t.x, t.y) <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and
             ls.hasLineOfSight(m.x, m.y, t.x, t.y) and
-            ((hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(ls, m, t) != null or
+            (mage or (hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(ls, m, t) != null or
                 (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) else false;
         const previous_attack_tick = st.next_attack_tick;
         switch (sim.ai.decideInRange(m, tgt, pace, self.tick_count, st, in_melee or ranged)) {
@@ -12815,9 +12852,10 @@ pub const GameInstance = struct {
                         return;
                     }
                 }
-                if (beast) {
+                if (mage or beast) {
                     const rate: u64 = @intCast(self.monsterAttackRate(ls, m));
                     st.next_attack_tick = self.tick_count + @max(1, (pace.attack_interval * 100 + rate / 2) / rate);
+                    if (mage) return self.mageShot(ls, m, t, st);
                     return self.beastStrike(ls, m, t, st);
                 }
                 const shot = !blind and !taunted and self.fireBasicShot(ls, m, t);
@@ -32273,7 +32311,7 @@ test "hostile shadow companion equipment thresholds, base inheritance and loot i
     for ([_]i32{ 1, 5, 6, 9, 11, 13, 17 }, [_]usize{ 4, 5, 5, 6, 6, 7, 8 }) |rank, count| {
         var gear = Client{ .player_guid = 2, .conn = 0, .level_id = 2, .outbuf = &.{} };
         defer gear.equipped.deinit(gpa);
-        try gi.shadowGear(&c, &pet, 279, rank, &gear);
+        try gi.summonGear(&c, &pet, 279, rank, &gear);
         try std.testing.expectEqual(count, gear.equipped.count());
         const armor = gear.equipped.getPtr(3).?;
         try std.testing.expectEqualStrings("qui", armor.drop.code());
@@ -32483,4 +32521,74 @@ test "hostile golem companion blood sharing and fire aura attack enemies only" {
     try std.testing.expectEqual(1, ls.units.getPtr(2).?.last_attacker);
     try std.testing.expectEqual(534, ls.units.getPtr(1).?.life());
     try std.testing.expectEqual(1000, ls.units.getPtr(3).?.life());
+}
+
+test "hostile summoned companion mage shots, mastery and Valkyrie gear" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.known_items.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 100, 100, 1000));
+    try ls.units.put(gpa, 2, testMonster(2, 102, 101, 1000));
+    try ls.ai.put(gpa, 2, .{});
+    ls.units.getPtr(1).?.set(.level, 55);
+    ls.units.getPtr(1).?.set(.mana, 1000);
+    ls.units.getPtr(2).?.x = 111;
+    for ([_]u16{ 9, 13, 18, 28, 29, 32, 69, 70, 80 }) |skill| c.learned.?.set(skill, 6);
+    var body = testMonster(3, 101, 101, 100);
+    body.setLife(0);
+    try ls.units.put(gpa, 3, body);
+    try ls.corpses.put(gpa, 3, 500);
+    gi.castSkill(&c, &ls, 80, .{ .guid = 3 });
+    try std.testing.expect(!ls.units.contains(3));
+    const st = ls.ai.getPtr(100).?;
+    try std.testing.expectEqual(8, st.mage_rank);
+    try std.testing.expect(ls.units.getPtr(100).?.get(.armorclass) >= 120);
+    for ([_]sim.spell.Element{ .poison, .cold, .fire, .lightning }, 0..) |element, idx| {
+        st.mage_kind = @intCast(idx);
+        gi.tick_count += 100;
+        gi.aiThinkMonster(&ls, 100);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        const bolt = ls.missiles.items[0];
+        try std.testing.expectEqual(element, bolt.elem_cast.?.dmg.etype);
+        try std.testing.expectEqual(1, bolt.credit());
+        try std.testing.expectEqual(gi.tick_count + 15, st.next_attack_tick);
+        const hp = ls.units.getPtr(2).?.life();
+        for (0..32) |_| gi.stepMissiles(&ls);
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        if (idx == 0) {
+            const dot = ls.poison_dots.get(2).?;
+            try std.testing.expectEqual(1, dot.owner);
+            try std.testing.expectEqual(2250, dot.frames);
+        } else try std.testing.expect(ls.units.getPtr(2).?.life() < hp);
+    }
+    const skeleton = try gi.spawnPet(&ls, 2, 363, 104, 100, 1);
+    gi.setupSummon(&c, &ls, skeleton, 70);
+    try std.testing.expect(ls.units.getPtr(skeleton).?.get(.tohit) >= 180);
+    const id = try gi.spawnPet(&ls, 2, 357, 105, 100, 1);
+    gi.setupSummon(&c, &ls, id, 32);
+    const valk = ls.units.getPtr(id).?;
+    try std.testing.expectEqual(55, valk.level());
+    try std.testing.expect(valk.get(.strength) >= 150 and valk.get(.fireresist) >= 24);
+    for ([_]sim.Stat{ .passive_dodge, .passive_avoid, .passive_evade, .passive_critical_strike }) |stat| try std.testing.expect(valk.get(stat) > 0);
+    for ([_]i32{ 1, 5, 8, 17, 27 }, [_]usize{ 2, 5, 5, 7, 7 }, [_][]const u8{ "spr", "spr", "9p9", "7p7", "7p7" }) |rank, count, spear| {
+        var gear = Client{ .player_guid = id, .conn = 0, .level_id = 2, .outbuf = &.{} };
+        defer gear.equipped.deinit(gpa);
+        try gi.summonGear(&c, valk, 32, rank, &gear);
+        try std.testing.expectEqual(count, gear.equipped.count());
+        try std.testing.expectEqualStrings(spear, gear.equipped.getPtr(4).?.drop.code());
+    }
+    try std.testing.expectEqual(0, c.equipped.count());
 }

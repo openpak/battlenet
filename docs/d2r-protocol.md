@@ -1208,6 +1208,27 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Skeletons and Valkyries in v0.18.186
+
+Raise Skeletal Mage (80) snapshots a seeded element and the sumsk1calc
+rank (minimum 1) on class 364. Its A1 launches one of necromage1–4 from
+the pet with owner credit, friendly filtering and skill 338 flight.
+Poison uses the missile duration. Both skeleton types evaluate their
+aurastat columns with the summoner’s skill book, including Skeleton Mastery.
+The skeletons and Valkyrie take their attack delays from MonStats.
+
+Valkyrie (32, class 357) scales life and resistances with Decoy, uses
+the owner's level and inherits hard points in Dodge, Avoid, Evade and
+Critical Strike. The temporary MonEquip loadout uses calc2 for item
+level and the highest eligible row for each slot. Only the pet receives
+the resulting stats and weapon. No gear goes through player saves.
+
+The hostile summoned companion test exercises a corpse cast, four
+missile types, mastery bonuses and gear thresholds. TestSummonedCompanionValkyrie
+covers recasting and inventory isolation. Exact retail random selection,
+visual matching of mage hands to missiles and animation timing remain
+unverified.
+
 ### Necromancer summons in v0.18.185
 
 The existing single golem slot covers skills 75, 85, 90 and 94. Direct
