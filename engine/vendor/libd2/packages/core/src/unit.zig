@@ -259,6 +259,7 @@ pub const Unit = struct {
     analog_move_frame: ?u64 = null,
     release_group: u32 = 0,
     release_until: u64 = 0,
+    maul_until: u64 = 0,
     // Cast-time values. Mana is stored in whole points, so retain sub-point charges.
     energy_shield: ?struct { percent: i32, cost16: i32, frames: i32, owed: i32 = 0 } = null,
     bone_armor256: i32 = 0,

@@ -1208,6 +1208,30 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Death Mauler ground spikes in v0.18.165
+
+DeathMauler reads attack, approach, shoot distance and shoot chance
+from aip1–4. DeathMaul (308) uses seq_deathmaulerdig, with an A2
+event at index 13 of 35. Attack speed scales both deadlines.
+Recheck sight and range on release. The target cell is fixed from
+that point and the shot survives the caster. The client receives the
+0x6C action. The gateway filters the internal type 3 assignment as
+it does for other missiles.
+
+Missile 502 has no velocity. Check its radius at the release location
+after activation, including units that move into the area. Keep one
+hit per victim per missile and enforce NextDelay across overlapping
+spikes. Physical damage comes from the skill at the difficulty-adjusted
+rank. The [data guide](https://wolfieeiflow.github.io/diabloiidatafileguide/)
+describes distance-dependent range for server function 136. The extra
+delay uses floor(distance × trail Param2 / Param1) on top of Activate
+and Range. This formula and hit window are estimates. Client rendering
+and sound are unverified.
+
+TestDeathMauler checks three attackers in area 115 with seed 1.
+Engine tests cover interruption, cover at release, dodging, replacement
+targets, overlapping spikes, damage and expiry across difficulties.
+
 ### Monster breath attacks in v0.18.164
 
 Megademon and FrozenHorror use separate MonAI parameters for casting,

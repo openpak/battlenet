@@ -315,6 +315,7 @@ pub const WeaponFlight = struct {
     // outlive the shooter. Only the emitted shards collide during travel.
     pattern: union(enum) {
         ordinary,
+        spikes,
         hammer: HammerPath,
         orb: struct { child: u16, interval: i32, rotate: i32, burst_step: i32, age: i32 = 0 },
         storm: struct { child: u16, interval: i32, radius: i32, age: i32 = 0 },

@@ -3220,3 +3220,39 @@ func TestMonsterBreath(t *testing.T) {
 		})
 	}
 }
+
+func TestDeathMauler(t *testing.T) {
+	id, x, y := startMonsterEncounterSeed(t, 115, 531, 531, 1)
+	tx, ty := standNear(t, 555, 1, 115, x+12, y, 5)
+	// Three attackers share the same target. The missile assignment has
+	// no owner field, so match the number of releases to each start tick.
+	var releases [40]int
+	seen := map[uint32]bool{}
+	for tick := 0; tick < len(releases); tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x6c && b[5] == 16 && b[6] == 0 && tick+13 < len(releases) {
+				if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					t.Fatal("missing dig animation")
+				}
+				seen[binary.LittleEndian.Uint32(b[1:])] = true
+				releases[tick+13]++
+			}
+			if b[0] != 0x51 || b[1] != 3 || binary.LittleEndian.Uint16(b[6:]) != 502 {
+				continue
+			}
+			if int(binary.LittleEndian.Uint16(b[8:])) != tx || int(binary.LittleEndian.Uint16(b[10:])) != ty {
+				t.Fatalf("misplaced spike %x", b)
+			}
+			if len(translateS2C114dToUPD(b, 1, false)) != 0 {
+				t.Fatal("server spike sent as a client object")
+			}
+			releases[tick]--
+		}
+		if releases[tick] != 0 {
+			t.Fatalf("frame %d missing %d spikes", tick, releases[tick])
+		}
+	}
+	if !seen[id] || len(seen) != 3 {
+		t.Fatalf("expected three attackers including %d, saw %v", id, seen)
+	}
+}

@@ -2214,6 +2214,7 @@ pub const GameInstance = struct {
                     if (ls.ai.getPtr(guid.*)) |state| {
                         state.charge = null;
                         state.breath = null;
+                        state.melee_sequence = null;
                     }
                     ls.sleeping.put(self.gpa, guid.*, {}) catch {};
                 }
@@ -7107,6 +7108,10 @@ pub const GameInstance = struct {
         pub fn waveHit(self: HitCtx, m: *sim.Missile, victim: *sim.Unit) bool {
             const wave = self.ls.wave(m.wave_id) orelse return false;
             wave.hits.put(self.gi.gpa, victim.unit_id, {}) catch return false;
+            if (m.flight != null and m.flight.?.pattern == .spikes) {
+                if (self.gi.tick_count < victim.maul_until) return true;
+                victim.maul_until = self.gi.tick_count + @as(u64, @intCast(@max(0, m.next_delay)));
+            }
             if (wave.howl) |howl| {
                 if (liveCaster(self.ls, m.owner_id)) self.gi.timedInfluence(self.ls, victim, m.owner_id, 77, 1, howl.frames, howl.distance, .{ howl.x, howl.y });
             } else self.applyHit(m, victim);
@@ -7195,6 +7200,13 @@ pub const GameInstance = struct {
                     shard.dmg_max = m.dmg_max;
                     shard.flight.?.pattern = .shard;
                     shard.flight.?.splash = shard.collide_radius;
+                },
+                .spikes => {
+                    // Stationary missiles never cross a cell in traceFlight.
+                    if (m.flight.?.inactive_frames > 0 or self.blockedAt(m.x, m.y)) return;
+                    while (self.target(m)) |victim| {
+                        if (!self.waveHit(m, victim)) break;
+                    }
                 },
                 .flames => |rate| self.impact(m, rate),
                 else => {},
@@ -7816,6 +7828,11 @@ pub const GameInstance = struct {
             if (tables.combat(@intCast(m.class_id))) |r| return r.boss;
         }
         return false;
+    }
+
+    fn monsterBlinded(self: *GameInstance, ls: *LevelState, m: *const sim.Unit) bool {
+        const list = ls.curses.getPtr(m.unit_id) orelse return false;
+        return (list.isActive(71) or list.isActive(264)) and self.canBlind(m);
     }
 
     fn canBlind(self: *GameInstance, m: *const sim.Unit) bool {
@@ -9620,16 +9637,58 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn digInRange(self: *GameInstance, ls: *LevelState, m: *const sim.Unit, t: *const sim.Unit) bool {
+        const reach = self.aip(@intCast(m.class_id), 3);
+        return reach > 0 and sim.select.dist2(m.x, m.y, t.x, t.y) <= reach * reach and
+            ls.passable(t.x, t.y, MISSILE_MASK) and ls.hasLineOfSight(m.x, m.y, t.x, t.y);
+    }
+
+    fn plantSpikes(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, rank: i32) void {
+        if (rank <= 0 or !self.digInRange(ls, m, t)) return;
+        const sk = &self.skills.?;
+        const missiles = if (self.missile_data) |*md| md else return;
+        const data = missiles.byName((sk.byId(308) orelse return).serverMissile()) orelse return;
+        const trail = missiles.byName("death mauler trail") orelse return;
+        const damage = physicalSkillDamage(sk, sk.rowById(308) orelse return);
+        // Estimate the extra travel time from the spacing and draw delay
+        // of the trail. Keep the active window independent of distance.
+        const distance: i32 = @intCast(std.math.sqrt(@as(u64, @intCast(sim.select.dist2(m.x, m.y, t.x, t.y)))));
+        const travel = @divTrunc(distance * trail.param2, @max(1, trail.param1));
+        var spike = sim.Missile.create(data, m.unit_id, t.x, t.y, t.x, t.y, 0, 0);
+        spike.vx = 0;
+        spike.vel = 0;
+        spike.range_left = data.range + travel;
+        spike.collide_radius = @max(1, data.size);
+        spike.flight = .{
+            .skill = 308,
+            .pattern = .spikes,
+            .inactive_frames = data.activate + travel,
+            .attack = .{ .monster_level = m.level(), .attack_rating = 0, .min_damage = damage.minAt(rank), .max_damage = damage.maxAt(rank) },
+            .check_accuracy = false,
+        };
+        spike.setAllegiance(m, t);
+        spike.guid = self.allocGuid();
+        spike.wave_id = spike.guid;
+        ls.missiles.ensureUnusedCapacity(self.gpa, 1) catch return;
+        ls.waves.append(self.gpa, .{ .id = spike.guid, .remaining = spike.range_left }) catch return;
+        ls.missiles.appendAssumeCapacity(spike);
+    }
+
     fn stepMeleeSequence(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI) void {
         const seq = st.melee_sequence.?;
         const id = m.unit_id;
         st.melee_sequence = null;
         if (!sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(id) or
             self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(id) orelse 0)) return;
+        if (seq.skill == 308 and self.monsterBlinded(ls, m)) return;
         const target = ls.units.getPtr(seq.target) orelse return;
         if (!sim.select.isEnemyOfCaster(m, target)) return;
         const mc = self.monsterCaster(@intCast(m.class_id));
-        const track = if (seq.skill == 10) mc.jab else mc.smite;
+        const track = switch (seq.skill) {
+            10 => mc.jab,
+            308 => mc.dig,
+            else => mc.smite,
+        };
         if (seq.hit >= track.count) return;
         const strike = track.hits[seq.hit];
         const due = seq.start + (@as(u64, strike.frame) * 100 + seq.speed - 1) / seq.speed;
@@ -9637,7 +9696,9 @@ pub const GameInstance = struct {
             st.melee_sequence = seq;
             return;
         }
-        if (self.tick_count != due or !self.monsterContact(ls, m, target)) return;
+        if (self.tick_count != due) return;
+        if (seq.skill == 308) return self.plantSpikes(ls, m, target, mc.book.get(308));
+        if (!self.monsterContact(ls, m, target)) return;
         if (seq.hit + 1 < track.count) {
             st.melee_sequence = seq;
             st.melee_sequence.?.hit += 1;
@@ -9873,6 +9934,20 @@ pub const GameInstance = struct {
             // A movement decision lasts across the individual collision
             // steps. Rolling every subtile penalizes fast monsters.
             if (self.tick_count >= st.approach_until) {
+                if (script == .death_mauler and self.skills != null and self.missile_data != null and
+                    self.digInRange(ls, m, t) and sim.monai.rollPasses(seed, p[3][diff]))
+                {
+                    const mc = self.monsterCaster(@intCast(cls));
+                    if (mc.dig.count > 0 and mc.book.get(308) > 0) {
+                        const rate: u64 = @intCast(self.monsterAttackRate(ls, m));
+                        st.state = .attack;
+                        st.approach_until = 0;
+                        st.melee_sequence = .{ .start = self.tick_count, .target = t.unit_id, .speed = @intCast(rate), .skill = 308 };
+                        st.next_attack_tick = self.tick_count + @max(interval, (@as(u64, mc.dig.length) * 100 + rate - 1) / rate);
+                        self.emitMonsterAction(ls, m, t, if (mc.dig.hits[0].secondary) 16 else 10);
+                        return;
+                    }
+                }
                 const aware = switch (script) {
                     .zombie => p[1][diff],
                     .mummy => p[0][diff],
@@ -9882,7 +9957,7 @@ pub const GameInstance = struct {
                     .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
                     .minion, .pinhead, .doom_knight => p[2][diff],
-                    .baal_minion => p[1][diff],
+                    .death_mauler, .baal_minion => p[1][diff],
                     .abyss_knight => p[6][diff],
                     else => p[0][diff],
                 };
@@ -9916,7 +9991,7 @@ pub const GameInstance = struct {
         const attack = switch (script) {
             .zombie, .aura_chill => 100,
             .corrupt_lancer => p[1][diff],
-            .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
+            .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -9928,7 +10003,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
+            .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
@@ -10015,7 +10090,7 @@ pub const GameInstance = struct {
                 return;
             }
         }
-        const blind = if (ls.curses.getPtr(guid)) |list| (list.isActive(71) or list.isActive(264)) and self.canBlind(m) else false;
+        const blind = self.monsterBlinded(ls, m);
         if (st.breath != null) return self.stepBreath(ls, m, st, blind);
         var pace = AI_CONFIG;
         if (!is_pet) {
@@ -10129,7 +10204,7 @@ pub const GameInstance = struct {
                 self.abyssThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
             },
-            .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+            .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -10477,6 +10552,7 @@ pub const GameInstance = struct {
         if (ls.ai.getPtr(guid)) |state| {
             state.charge = null;
             state.breath = null;
+            state.melee_sequence = null;
             state.last_teleport = self.tick_count;
             state.walk_rate = 0;
             state.walk_delta = .{ 0, 0 };
@@ -10674,8 +10750,8 @@ pub const GameInstance = struct {
         const rot = ls.cast_rotation.get(m.unit_id) orelse 0;
         const slot = mc.nextCastSlot(&self.skills.?, rot) orelse return false;
         const cast_id = mc.ids[slot];
-        // These sustained attacks are scheduled by the monster AI.
-        if (cast_id == 178 or cast_id == 319 or cast_id == 323) return false;
+        // These timed attacks are scheduled by the monster AI.
+        if (cast_id == 178 or cast_id == 308 or cast_id == 319 or cast_id == 323) return false;
         const lvl = mc.levels[slot];
         const dx = t.x - m.x;
         const dy = t.y - m.y;
@@ -27513,5 +27589,83 @@ test "hostile breath attacks release timed elemental missiles and stop on interr
                 try std.testing.expectEqual(0, ls.missiles.items.len);
             }
         }
+    }
+}
+
+test "hostile Death Mauler spikes lock their location, respect cover and delay physical damage" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_]i32{ 0, 3, 7 }) |difficulty, bonus| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        var lv = try bareLevel(gpa, 48, 48);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        try ls.units.put(gpa, 1, testPlayer(1, 32, 20, 1000));
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, 531, 20, 20, 115, false));
+        try ls.units.put(gpa, 3, testPlayer(3, 42, 20, 1000));
+        try ls.ai.put(gpa, 2, .{});
+        const m = ls.units.getPtr(2).?;
+        const t = ls.units.getPtr(1).?;
+        const other = ls.units.getPtr(3).?;
+        const st = ls.ai.getPtr(2).?;
+        const mc = gi.monsterCaster(531);
+        try std.testing.expectEqual(35, mc.dig.length);
+        try std.testing.expectEqual(1, mc.dig.count);
+        try std.testing.expectEqual(13, mc.dig.hits[0].frame);
+        try std.testing.expect(mc.dig.hits[0].secondary);
+        try std.testing.expect(!gi.digInRange(&ls, m, other));
+        gi.mon_combat.?.mon[531].ai_params[3][@backingInt(difficulty)] = 100;
+        for (0..3) |attempt| {
+            st.* = .{};
+            gi.tick_count += 100;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(308, st.melee_sequence.?.skill);
+            try std.testing.expectEqual(gi.tick_count + 35, st.next_attack_tick);
+            gi.tick_count += 12;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+            gi.tick_count += 1;
+            if (attempt == 0) m.stunned_until = gi.tick_count + 1;
+            if (attempt == 1) lv.cells[26 + 20 * 48] = pf.Colbit.wall;
+            gi.aiThinkMonster(&ls, 2);
+            lv.cells[26 + 20 * 48] = 0;
+            try std.testing.expect(st.melee_sequence == null);
+            try std.testing.expectEqual(@as(usize, @intFromBool(attempt == 2)), ls.missiles.items.len);
+        }
+        const spike = ls.missiles.items[0];
+        try std.testing.expectEqual(502, spike.id);
+        try std.testing.expectEqual(38, spike.flight.?.inactive_frames);
+        const low = 18 + 4 * bonus;
+        try std.testing.expectEqual(low, spike.flight.?.attack.?.min_damage);
+        try std.testing.expectEqual(low + 10, spike.flight.?.attack.?.max_damage);
+        // Two overlapping releases must not damage the same victim twice.
+        gi.plantSpikes(&ls, m, t, mc.book.get(308));
+        for (0..38) |_| {
+            gi.stepMissiles(&ls);
+            gi.tick_count += 1;
+        }
+        try std.testing.expectEqual(1000, t.life());
+        t.y += 3;
+        other.x = 32;
+        m.setLife(0);
+        gi.stepMissiles(&ls);
+        try std.testing.expectEqual(1000, t.life());
+        const dealt = 1000 - other.life();
+        try std.testing.expect(dealt >= low and dealt <= low + 10);
+        try std.testing.expectEqual(2, other.last_attacker);
+        try std.testing.expectEqual(gi.tick_count + 10, other.maul_until);
+        for (0..30) |_| {
+            gi.tick_count += 1;
+            gi.stepMissiles(&ls);
+        }
+        try std.testing.expectEqual(1000 - dealt, other.life());
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expectEqual(0, ls.waves.items.len);
     }
 }
