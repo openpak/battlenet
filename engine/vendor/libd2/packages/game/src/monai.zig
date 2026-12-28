@@ -22,6 +22,7 @@ pub const Seed = rng.Seed;
 pub const Script = enum {
     corrupt_rogue,
     corrupt_lancer,
+    zealot,
     sand_leaper,
     wisp,
     death_mauler,
@@ -99,6 +100,7 @@ pub const Script = enum {
     pub fn fromName(name: []const u8) Script {
         if (eq(name, "CorruptRogue")) return .corrupt_rogue;
         if (eq(name, "CorruptLancer")) return .corrupt_lancer;
+        if (eq(name, "ZakarumZealot")) return .zealot;
         if (eq(name, "SandLeaper")) return .sand_leaper;
         if (eq(name, "WillOWisp")) return .wisp;
         if (eq(name, "DeathMauler")) return .death_mauler;
@@ -281,7 +283,7 @@ pub fn withinRadius(dist2: i64, radius: i32) bool {
 /// `flee_below_pct` percent of max. maxhp<=0 (unset) never flees (avoids a divide-by-zero).
 pub fn cowardFlees(life: i32, maxhp: i32, has_target: bool, flee_below_pct: i32) bool {
     if (!has_target or maxhp <= 0) return false;
-    return @divTrunc(life * 100, maxhp) < flee_below_pct;
+    return @as(i64, life) * 100 < @as(i64, maxhp) * flee_below_pct;
 }
 
 /// A skittish-ranged monster back-pedals when the target has closed INSIDE the standoff (strictly

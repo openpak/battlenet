@@ -1208,6 +1208,27 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Zakarum Zealots in v0.18.168
+
+ZakarumZealot uses difficulty-specific MonStats aip1–4 for attack,
+secondary swing, wounded threshold and pursuit run chance. The health
+comparison uses 64-bit products to avoid overflow on large life pools.
+The A2 choice requires a secondary damage row. Retreat uses the same
+footprint, diagonal clearance and movement schedule as other checked
+steps, with run velocity and selector 23 on 0x67.
+
+Act III checks the target player's slot 18 (Compelling Orb), resolving
+companions through their owner. A freed Zealot waits when cornered and
+retries the escape. A wounded Zealot can fight when trapped before the
+Orb breaks. Target-specific quest handling follows the existing Orb
+object and Durance checks. Mixed-progress party behavior and the exact
+decision order have not been compared against retail.
+
+TestZealotOrb checks Lower Kurast pursuit and attack before completion,
+then escape with no attack after completion from two approach directions.
+The combat test exercises classes 235–237 on all difficulties, including
+both swing modes, healing, companion ownership and differing quest flags.
+
 ### Sand Leapers in v0.18.167
 
 Classes 78–82, 629 and 630 use the Sand Leaper decisions for jumping,

@@ -2482,6 +2482,11 @@ func startMonsterEncounterMode(t *testing.T, area, first, last uint16, seed uint
 	if area >= 128 && area <= 132 {
 		hero.Quests[39*2] = 1 // Complete the Summit before entering the Keep.
 	}
+	return startHeroEncounter(t, area, first, last, seed, difficulty, hero)
+}
+
+func startHeroEncounter(t *testing.T, area, first, last uint16, seed uint32, difficulty byte, hero d2rCharacter) (uint32, uint16, uint16) {
+	t.Helper()
 	startProgressMode(t, hero, seed, difficulty, 0)
 	engineTickAll(555)
 	engineClientWarp(555, 1, area)
@@ -3334,4 +3339,56 @@ func checkSandLeaper(t *testing.T, seed uint32, blocked bool) {
 		}
 	}
 	t.Fatalf("no landing, start=%d", start)
+}
+
+func TestZealotOrb(t *testing.T) {
+	for _, done := range []bool{false, true} {
+		t.Run(fmt.Sprintf("done=%t", done), func(t *testing.T) {
+			hero := d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true}
+			if done {
+				hero.Quests[18*2] = 1
+			}
+			id, x, y := startHeroEncounter(t, 79, 235, 235, 1, 0, hero)
+			px, py := standNear(t, 555, 1, 79, x+10, y, 4)
+			distance := func(b []byte) int {
+				dx := int(binary.LittleEndian.Uint16(b)) - px
+				dy := int(binary.LittleEndian.Uint16(b[2:])) - py
+				return dx*dx + dy*dy
+			}
+			steps := 0
+			for tick := 0; tick < 200; tick++ {
+				// Approach from the opposite side to open an escape route in this courtyard.
+				if done && tick == 40 {
+					px, py = standNear(t, 555, 1, 79, x-10, y, 6)
+				}
+				for _, b := range collectGamePackets(t) {
+					if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
+						continue
+					}
+					if b[0] == 0x6c {
+						if done {
+							t.Fatal("attack after orb")
+						}
+						if steps > 0 {
+							return
+						}
+						continue
+					}
+					if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+						t.Fatalf("changed movement %x", b)
+					}
+					before, after := distance(b[10:]), distance(b[6:])
+					if done && (b[5] != 23 || after <= before) {
+						t.Fatalf("bad retreat %x distances %d -> %d", b, before, after)
+					}
+					if done || after < before {
+						steps++
+					}
+				}
+			}
+			if !done || steps < 2 {
+				t.Fatalf("steps %d", steps)
+			}
+		})
+	}
 }

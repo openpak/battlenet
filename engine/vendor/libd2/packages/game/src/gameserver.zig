@@ -9344,6 +9344,10 @@ pub const GameInstance = struct {
     }
 
     fn retreatStep(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32) bool {
+        return self.retreatAtSpeed(ls, m, from_x, from_y, 0);
+    }
+
+    fn retreatAtSpeed(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32, run_velocity: i32) bool {
         const x = m.x;
         const y = m.y;
         const mask = m.collision.path_mask;
@@ -9365,7 +9369,10 @@ pub const GameInstance = struct {
         if (best < 0) return false;
         m.x = goal[0];
         m.y = goal[1];
-        self.recordStep(ls, m, m.unit_id, x, y, self.walkVelocity(m));
+        self.recordStep(ls, m, m.unit_id, x, y, if (run_velocity > 0) run_velocity else self.walkVelocity(m));
+        if (run_velocity > 0) {
+            if (ls.ai.getPtr(m.unit_id)) |state| state.last_run_step = self.tick_count;
+        }
         return true;
     }
 
@@ -10038,6 +10045,17 @@ pub const GameInstance = struct {
         _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
     }
 
+    // The Orb and Durance gate are personal quest state. A companion
+    // inherits its owner's progress, never a bystander's.
+    fn orbBrokenFor(self: *GameInstance, ls: *LevelState, target: *const sim.Unit) bool {
+        if (ls.level_id < 75 or ls.level_id > 102) return false;
+        const player = if (target.unit_type == .player) target.unit_id else target.owner_id;
+        for (self.clients.items) |c| {
+            if (c.level_id == ls.level_id and c.player_guid == player) return c.quests.isDone(18);
+        }
+        return false;
+    }
+
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
@@ -10054,6 +10072,16 @@ pub const GameInstance = struct {
         const seed = &st.decision_seed.?;
         if ((script == .baboon or script == .fetish or script == .bat_demon) and self.skirmish(ls, m, t, st, script, contact, interval)) return;
         const p = row.ai_params;
+        if (script == .zealot) {
+            const freed = self.orbBrokenFor(ls, t);
+            if (freed or sim.monai.cowardFlees(m.life(), m.get(.maxhp), true, p[2][diff])) {
+                st.approach_until = 0;
+                st.state = .idle;
+                if (self.retreatAtSpeed(ls, m, t.x, t.y, row.run_velocity)) return;
+                // A cornered, freed Zealot waits for an exit.
+                if (freed) return;
+            }
+        }
         // MonAI uses different columns for each script. Zombie's third
         // parameter is empty. Mummies put their awareness distance first.
         const stall_value = switch (script) {
@@ -10097,7 +10125,7 @@ pub const GameInstance = struct {
                     else => 0,
                 };
                 const approach = switch (script) {
-                    .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
+                    .zealot, .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
                     .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
                     .death_mauler, .baal_minion => p[1][diff],
@@ -10110,6 +10138,7 @@ pub const GameInstance = struct {
                     return;
                 }
                 st.run_pursuit = row.run_velocity > 0 and switch (script) {
+                    .zealot => sim.monai.rollPasses(seed, p[3][diff]),
                     .corrupt_rogue => sim.monai.rollPasses(seed, p[4][diff]),
                     .corrupt_lancer => (p[4][diff] > 0 and d2 >= p[4][diff] * p[4][diff]) or sim.monai.rollPasses(seed, p[3][diff]),
                     else => false,
@@ -10134,7 +10163,7 @@ pub const GameInstance = struct {
         const attack = switch (script) {
             .zombie, .aura_chill => 100,
             .sand_leaper, .corrupt_lancer => p[1][diff],
-            .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
+            .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -10147,6 +10176,7 @@ pub const GameInstance = struct {
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
             .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
+            .zealot => sim.monai.rollPasses(seed, p[1][diff]),
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
@@ -10353,7 +10383,7 @@ pub const GameInstance = struct {
                 self.abyssThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
             },
-            .sand_leaper, .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+            .zealot, .sand_leaper, .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -27997,6 +28027,76 @@ test "hostile Sand Leaper locks the endpoint, rechecks occupancy and resumes pur
             gi.aiThinkMonster(&ls, 2);
             try std.testing.expectEqual(x + 1, m.x);
             try std.testing.expect(st.walk_until > gi.tick_count);
+        }
+    }
+}
+
+test "hostile Zealots honor individual Orb progress, companion ownership and wounds" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try std.testing.expect(sim.monai.cowardFlees(99999999, 200000000, true, 50));
+    try std.testing.expect(!sim.monai.cowardFlees(100000000, 200000000, true, 50));
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 79, .outbuf = &.{} };
+        var other = Client{ .player_guid = 3, .conn = 2, .level_id = 79, .outbuf = &.{} };
+        other.quests.setDone(18, true);
+        defer viewer.pending.deinit(gpa);
+        defer viewer.known.deinit(gpa);
+        try gi.clients.appendSlice(gpa, &.{ &other, &viewer });
+        defer gi.clients.clearRetainingCapacity();
+        try viewer.known.put(gpa, 1, .{ 21, 20 });
+        try viewer.known.put(gpa, 2, .{ 20, 20 });
+        for ([_]i32{ 235, 236, 237 }) |cls| {
+            const row = &gi.mon_combat.?.mon[@intCast(cls)];
+            row.ai_params[0][d] = 100;
+            var ls = testLevelState();
+            ls.level_id = 79;
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 21, 20, 1000000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 79, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const m = ls.units.getPtr(2).?;
+            m.set(.maxhp, 10000);
+            m.setLife(10000);
+            viewer.quests.setDone(18, false);
+            for ([_]i32{ 0, 100 }, [_]u8{ 10, 16 }) |chance, mode| {
+                row.ai_params[1][d] = chance;
+                viewer.pending.clearRetainingCapacity();
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expect(viewer.pending.items.len > 5);
+                try std.testing.expectEqual(mode, viewer.pending.items[5]);
+                gi.tick_count = st.next_attack_tick;
+            }
+            viewer.pending.clearRetainingCapacity();
+            viewer.quests.setDone(18, true);
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(19, m.x);
+            try std.testing.expectEqual(gi.tick_count, st.last_run_step.?);
+            try std.testing.expectEqual(row.run_velocity * 100, st.walk_rate);
+            try std.testing.expectEqual(0, viewer.pending.items.len);
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(19, m.x);
+            var pet = testMonster(4, 21, 20, 100);
+            pet.owner_id = 1;
+            try std.testing.expect(gi.orbBrokenFor(&ls, &pet));
+            viewer.quests.setDone(18, false);
+            try std.testing.expect(!gi.orbBrokenFor(&ls, &pet));
+            gi.tick_count = st.walk_until;
+            m.setLife(row.ai_params[2][d] * 100 - 1);
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(18, m.x);
+            gi.tick_count = st.walk_until;
+            m.setLife(10000);
+            ls.units.getPtr(1).?.x = 35;
+            row.ai_params[3][d] = 100;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(19, m.x);
+            try std.testing.expectEqual(gi.tick_count, st.last_run_step.?);
         }
     }
 }
