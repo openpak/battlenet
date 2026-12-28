@@ -3256,3 +3256,39 @@ func TestDeathMauler(t *testing.T) {
 		t.Fatalf("expected three attackers including %d, saw %v", id, seen)
 	}
 }
+
+func TestWispEncounter(t *testing.T) {
+	id, x, y := startMonsterEncounterSeed(t, 90, 118, 118, 2)
+	standNear(t, 555, 1, 90, x+16, y, 5)
+	hidden, reveal, cast := -1, -1, -1
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 5 && b[6] == 0 {
+				if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					t.Fatal("missing lightning cast")
+				}
+				if hidden >= 0 && reveal != tick {
+					t.Fatalf("cast before reveal at %d", tick)
+				}
+				cast = tick
+			}
+			if (b[0] != 0xa7 && b[0] != 0xa9) || b[1] != 1 || binary.LittleEndian.Uint32(b[2:]) != id || b[6] != 146 {
+				continue
+			}
+			wire := translateS2C114dToUPD(b, 1, false)
+			if len(wire) != 8 || binary.LittleEndian.Uint16(wire[2:]) != 146 || binary.LittleEndian.Uint32(wire[4:]) != id {
+				t.Fatal("invalid visibility state")
+			}
+			if b[0] == 0xa7 {
+				hidden = tick
+			} else {
+				reveal = tick
+			}
+		}
+		if hidden >= 0 && hidden < reveal && reveal == cast {
+			t.Logf("hidden frame %d, revealed and cast on frame %d", hidden, cast)
+			return
+		}
+	}
+	t.Fatalf("hidden=%d reveal=%d cast=%d", hidden, reveal, cast)
+}

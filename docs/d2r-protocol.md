@@ -1208,6 +1208,23 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Gloams and Burning Souls in v0.18.166
+
+WillOWisp uses MonAI aip1 for Chain Lightning, aip2 for melee and
+aip3 for pursuit. State 146 leaves the monster targetable. Queue its
+removal before the 0x6C attack for each viewer who saw the state.
+A1 uses the existing El1 mana drain. See the [monster guide](https://classic.battle.net/diablo2exp/monsters/act3-willowisp.shtml)
+for visibility and attacks. Decision order and time spent visible are
+estimates. Client rendering and sound remain unverified.
+
+Monster casts of skill 53 now share the player calc1 hit budget and
+Param1 jump radius. Each jump checks sight and the original caster's
+side, retains the original owner and any shared volley cooldown, and
+excludes previous victims. A lethal hit can still start a jump.
+TestWispEncounter checks the reveal and cast order for class 118 in
+area 90 with seed 2. Engine tests cover all difficulties, resistance,
+players, pets, cover, owner death, mana drain and state removal.
+
 ### Death Mauler ground spikes in v0.18.165
 
 DeathMauler reads attack, approach, shoot distance and shoot chance

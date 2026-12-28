@@ -66,6 +66,7 @@ pub const MonsterAI = struct {
     frenzy_target: u32 = 0,
     charge: ?Charge = null,
     next_charge_check: u64 = 0,
+    wisp_hidden: bool = false,
     next_inferno: u64 = 0,
     breath: ?struct {
         target: u32,
