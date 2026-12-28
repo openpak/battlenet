@@ -939,20 +939,63 @@ func TestPrisonRescue(t *testing.T) {
 		standNear(t, 555, 1, 111, pt[0]+1, pt[1], 5)
 		// Let the client learn the door GUID before the first hit can remove it.
 		engineTickAll(555)
-		for frame := 0; frame < 100; frame++ {
-			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, id)))
-			removed := false
+		var portal, mode uint32
+		opened, closed := false, false
+		walked := map[uint32]bool{}
+		for frame := 0; frame < 300 && !closed; frame++ {
+			if !opened {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, id)))
+			}
 			for _, b := range collectGamePackets(t) {
-				if b[0] == 0x0a && binary.LittleEndian.Uint32(b[2:]) == id {
-					removed = true
+				switch b[0] {
+				case 0x0a:
+					guid := binary.LittleEndian.Uint32(b[2:])
+					if guid == id {
+						opened = true
+					}
+					if portal != 0 && guid == portal && b[1] == 2 {
+						closed = true
+					}
+				case 0x0e:
+					if portal != 0 && binary.LittleEndian.Uint32(b[2:]) == portal {
+						next := binary.LittleEndian.Uint32(b[8:])
+						if next != mode+1 {
+							t.Fatal("portal mode", mode, next)
+						}
+						mode = next
+					}
+				case 0x51:
+					if binary.LittleEndian.Uint16(b[6:]) == 189 {
+						if portal != 0 {
+							t.Fatal("duplicate escape portal")
+						}
+						portal = binary.LittleEndian.Uint32(b[2:])
+						mode = uint32(b[12])
+						if mode != 1 {
+							t.Fatal("portal did not open", mode)
+						}
+						snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+						if !ok || snap.Stages[36] == 7 {
+							t.Fatal("early credit")
+						}
+						engineClientCmd(555, 1, goldRequest(0x13, 2, portal))
+					}
+				case 0x67:
+					guid := binary.LittleEndian.Uint32(b[1:])
+					if prisoners[guid] {
+						for _, off := range []int{6, 8} {
+							step := int(binary.LittleEndian.Uint16(b[off:])) - int(binary.LittleEndian.Uint16(b[off+4:]))
+							if step < -1 || step > 1 {
+								t.Fatal("prisoner jumped", step)
+							}
+						}
+						walked[guid] = true
+					}
 				}
 			}
-			if removed {
-				break
-			}
-			if frame == 99 {
-				t.Fatal("door still present", id, pt)
-			}
+		}
+		if !opened || !closed || mode != 3 || len(walked) != 5 {
+			t.Fatal("escape", id, pt, opened, portal, mode, closed, walked)
 		}
 		count++
 		snap, ok := engineSnapshot(555, 1, engOpQuerySnap)

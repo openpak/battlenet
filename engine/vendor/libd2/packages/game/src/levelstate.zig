@@ -140,6 +140,8 @@ pub const LevelState = struct {
     diablo_spawned: bool = false,
     prison_doors: [3]u32 = @splat(0),
     prisoners: [3][5]u32 = @splat(@splat(0)),
+    escapes: [3]?struct { portal: u32, x: i32, y: i32, opening: u8 = 20, closing: u8 = 0 } = @splat(null),
+    rescuers: [8]u32 = @splat(0),
     rescued: u8 = 0,
     summit_guardians: [3]u32 = @splat(0),
 

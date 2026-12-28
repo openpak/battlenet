@@ -1789,6 +1789,27 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Prisoner evacuation in v0.18.147
+
+Reserve Frigid Highlands doors before placing random packs. Each
+destroyed door creates a temporary object 189 at the opening. It has
+no player travel destination or ownership. Send 0x51 in mode 1,
+0x0e for modes 2 and 3, then 0x0a when closing finishes. The opening
+and closing intervals use the frame counts and deltas in Objects.txt.
+
+Each surviving prisoner walks toward the portal at class 534 velocity
+using the live collision grid. Arrival requires a completed step,
+line of sight and a distance of at most three subtiles. A prisoner can
+still die en route. Only the fifteenth arrival grants slot 36 credit.
+Eligibility uses the last door opener and living party members within
+80 subtiles at that time, even if a different group arrives last.
+This replaces the instant release and synthetic kill event in v0.18.146.
+
+TestPrisonRescue checks one-cell movement, portal states and delayed
+credit. Engine tests cover casualties before and after release, staggered
+arrivals and party eligibility. Exact portal placement, arrival distance,
+party limits and client rendering remain unverified.
+
 ### Rescue on Mount Arreat in v0.18.146
 
 In area 111, pair each type 1 preset 434 with the nearby type 2

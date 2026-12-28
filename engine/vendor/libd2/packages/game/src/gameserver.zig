@@ -845,19 +845,99 @@ pub const GameInstance = struct {
         }
     }
 
-    fn releasePrisoners(ls: *LevelState, guid: u32) bool {
+    fn releasePrisoners(self: *GameInstance, ls: *LevelState, door: *const sim.Unit) void {
         for (&ls.prison_doors, 0..) |*id, i| {
-            if (id.* == 0 or id.* != guid) continue;
+            if (id.* == 0 or id.* != door.unit_id) continue;
             id.* = 0;
-            for (ls.prisoners[i]) |prisoner| {
-                const pow = ls.units.getPtr(prisoner) orelse continue;
-                if (!pow.isAlive()) continue;
-                removeUnit(ls, prisoner);
-                ls.rescued += 1;
+            const portal = self.allocGuid();
+            // The noninteractive portal has no owner, link or travel destination.
+            ls.objects.append(self.gpa, .{ .guid = portal, .class_id = 189, .x = door.x, .y = door.y, .anim_mode = 1 }) catch return;
+            ls.escapes[i] = .{ .portal = portal, .x = door.x, .y = door.y };
+            for (ls.prisoners[i]) |guid| {
+                const pow = ls.units.getPtr(guid) orelse continue;
+                if (pow.isAlive()) ls.ai.put(self.gpa, guid, .{}) catch {};
             }
-            return ls.rescued == 15;
+
+            // Preserve the last door's party even when the pens empty out of order.
+            if (!std.mem.allEqual(u32, &ls.prison_doors, 0)) return;
+            const attacker = ls.units.getPtr(door.last_attacker) orelse return;
+            const owner = if (attacker.isPet()) attacker.owner_id else attacker.unit_id;
+            for (self.clients.items) |source| {
+                if (source.player_guid != owner or source.level_id != ls.level_id) continue;
+                var count: usize = 0;
+                for (self.clients.items) |member| {
+                    if (!samePartyArea(source, member)) continue;
+                    const player = ls.units.getPtr(member.player_guid) orelse continue;
+                    if (!player.isAlive() or (member != source and sim.select.dist2(player.x, player.y, door.x, door.y) > 80 * 80)) continue;
+                    ls.rescuers[count] = member.player_guid;
+                    count += 1;
+                    if (count == ls.rescuers.len) break;
+                }
+                break;
+            }
+            return;
         }
-        return false;
+    }
+
+    fn setEscapeMode(self: *GameInstance, ls: *LevelState, guid: u32, mode: u8) void {
+        for (ls.objects.items) |*o| {
+            if (o.guid != guid) continue;
+            o.anim_mode = mode;
+            for (self.clients.items) |c| {
+                if (c.level_id == ls.level_id and c.known_objects.contains(guid)) self.sendObjectiveState(c, o, mode);
+            }
+            break;
+        }
+    }
+
+    fn evacuatePrisoners(self: *GameInstance, ls: *LevelState) void {
+        for (&ls.escapes, 0..) |*active, i| {
+            const escape = if (active.*) |*e| e else continue;
+            // Objects row 189 uses 15 frames at 200/256 to open, then
+            // loops mode 2. Mode 3 closes in 15 frames at 160/256.
+            if (escape.closing != 0) {
+                escape.closing -= 1;
+                if (escape.closing == 0) {
+                    self.removePortalObject(ls.level_id, escape.portal);
+                    active.* = null;
+                }
+                continue;
+            }
+            if (escape.opening != 0) {
+                escape.opening -= 1;
+                if (escape.opening == 0) self.setEscapeMode(ls, escape.portal, 2);
+            }
+            var remaining = false;
+            for (ls.prisoners[i]) |guid| {
+                const pow = ls.units.getPtr(guid) orelse continue;
+                if (!pow.isAlive()) continue;
+                const state = ls.ai.getPtr(guid) orelse continue;
+                if (self.tick_count < state.walk_until or self.tick_count < pow.stunned_until or self.tick_count < (ls.frozen.get(guid) orelse 0)) {
+                    remaining = true;
+                    continue;
+                }
+                if (sim.select.dist2(pow.x, pow.y, escape.x, escape.y) > 9 or !ls.hasLineOfSight(pow.x, pow.y, escape.x, escape.y)) {
+                    remaining = true;
+                    _ = self.advanceUnit(ls, pow, guid, escape.x, escape.y, 1, false, 0);
+                    continue;
+                }
+                if (escape.opening != 0) {
+                    remaining = true;
+                    continue;
+                }
+                removeUnit(ls, guid);
+                ls.rescued += 1;
+                if (ls.rescued == 15) {
+                    for (self.clients.items) |member| {
+                        if (std.mem.indexOfScalar(u32, &ls.rescuers, member.player_guid) != null) member.advance(36, 7);
+                    }
+                }
+            }
+            if (!remaining and escape.opening == 0) {
+                self.setEscapeMode(ls, escape.portal, 3);
+                escape.closing = 24;
+            }
+        }
     }
 
     // Fill missing objectives on walkable subtiles, keeping native placements.
@@ -1348,6 +1428,8 @@ pub const GameInstance = struct {
             }
         }
 
+        // Reserve door footprints before random packs can displace them behind a wall.
+        if (level_id == 111) try self.populatePrisons(ls);
         const leaders = try self.gpa.alloc(u32, pop.spawns.len);
         defer self.gpa.free(leaders);
         @memset(leaders, 0);
@@ -1468,7 +1550,6 @@ pub const GameInstance = struct {
             try ls.objects.append(self.gpa, wo);
         }
 
-        if (level_id == 111) try self.populatePrisons(ls);
         self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
@@ -1838,6 +1919,7 @@ pub const GameInstance = struct {
             if (c.mana_potion.frames > 0) u.set(.mana, @min(u.get(.maxmana), u.get(.mana) + c.mana_potion.next()));
         }
         self.tickPoison(); // deal each active poison DoT's per-frame damage; drop it when it runs out
+        if (self.levels.get(111)) |ls| self.evacuatePrisoners(ls);
         self.tickCurses(); // count down each enemy's curse; lift the debuff on expiry
 
         for (self.clients.items) |c| {
@@ -4071,6 +4153,7 @@ pub const GameInstance = struct {
         const dy = player.y - o.y;
         if (dx * dx + dy * dy > OBJECT_INTERACT_RANGE * OBJECT_INTERACT_RANGE) return;
 
+        if (o.class_id == 189) return;
         if (ls.level_id == 38 and o.class_id == 268) {
             if (o.anim_mode != 2 and self.questIngredient(c, 0, "leg")) {
                 o.anim_mode = 2;
@@ -9014,7 +9097,7 @@ pub const GameInstance = struct {
 
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
         const m = ls.units.getPtr(guid) orelse return;
-        if (m.unit_type != .monster or !m.isAlive()) return;
+        if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
         if (ls.sleeping.contains(guid) or self.tick_count < st.walk_until) return;
 
@@ -10407,9 +10490,7 @@ pub const GameInstance = struct {
                         continue;
                     }
                     if (ls.level_id == 111 and (u.class_id == 434 or u.class_id == 534)) {
-                        if (u.class_id == 434 and releasePrisoners(ls, guid)) {
-                            if (self.on_monster_death) |cb| cb(self.event_ctx, 111, 434, u.get(.level), u.x, u.y, u.last_attacker, true, 0);
-                        }
+                        if (u.class_id == 434) self.releasePrisoners(ls, u);
                         // Neither a door nor a prisoner is loot or a usable corpse.
                         removeUnit(ls, guid);
                         continue;
@@ -24382,7 +24463,7 @@ test "Kurast item hand-ins share credit only with eligible party members in town
 
 test "prison doors release only living captives in their own pen" {
     try online.init(std.testing.allocator);
-    for ([_]u32{ 0x01403123, 1, 3, 7, 11, 42, 100, 1000 }, 0..) |seed, n| {
+    for ([_]u32{ 0x01403123, 1, 3, 7, 11, 42, 45, 100, 1000 }, 0..) |seed, n| {
         var gi = GameInstance.init(std.testing.allocator, 1, seed, 4, .normal);
         defer gi.deinit();
         const ls = try gi.ensureLevel(111);
@@ -24407,9 +24488,66 @@ test "prison doors release only living captives in their own pen" {
         for (ids, 0..) |id, i| {
             ls.units.getPtr(id).?.setLife(0);
             gi.sweepDeaths(ls);
-            try std.testing.expectEqual((i + 1) * 5 - @as(usize, @intFromBool(n == 0 and i == 2)), ls.rescued);
-            try std.testing.expect(!GameInstance.releasePrisoners(ls, id));
+            try std.testing.expectEqual(i * 5, ls.rescued);
+            const portal = ls.escapes[i].?.portal;
+            for (0..250) |frame| {
+                gi.tick_count += 1;
+                if (n == 1 and i == 2 and frame == 5) {
+                    ls.units.getPtr(ls.prisoners[i][4]).?.setLife(0);
+                    gi.sweepDeaths(ls);
+                }
+                gi.evacuatePrisoners(ls);
+                if (ls.escapes[i] == null) break;
+            }
+            try std.testing.expect(ls.escapes[i] == null);
+            try std.testing.expectEqual((i + 1) * 5 - @as(usize, @intFromBool(n <= 1 and i == 2)), ls.rescued);
+            for (ls.objects.items) |o| try std.testing.expect(o.guid != portal);
             for (ls.prisoners[i]) |pow| try std.testing.expect(!ls.units.contains(pow));
         }
     }
+}
+
+test "prison escape credits the nearby party only after the last survivor arrives" {
+    try online.init(std.testing.allocator);
+    var gi = GameInstance.init(std.testing.allocator, 1, 42, 4, .normal);
+    defer gi.deinit();
+    gi.setLevel(111);
+    const c = try gi.addClient(-1, "", "");
+    const ally = try gi.addClient(-2, "", "");
+    const away = try gi.addClient(-3, "", "");
+    const other = try gi.addClient(-4, "", "");
+    c.party = 1;
+    ally.party = 1;
+    away.party = 1;
+    const ls = gi.levels.get(111).?;
+    const door = ls.units.getPtr(ls.prison_doors[2]).?;
+    for ([_]*Client{ c, ally, away, other }) |member| {
+        const p = ls.units.getPtr(member.player_guid).?;
+        p.x = door.x + @as(i32, if (member == away) 81 else 12);
+        p.y = door.y;
+    }
+    const waiting = ls.prisoners[0][0];
+    ls.units.getPtr(waiting).?.stunned_until = 180;
+    for (ls.prison_doors) |id| {
+        const target = ls.units.getPtr(id).?;
+        target.last_attacker = c.player_guid;
+        target.setLife(0);
+        gi.sweepDeaths(ls);
+    }
+    for (0..160) |_| {
+        gi.tick_count += 1;
+        gi.evacuatePrisoners(ls);
+    }
+    try std.testing.expectEqual(14, ls.rescued);
+    try std.testing.expectEqual(0, c.stages[36]);
+    try std.testing.expectEqual(0, ally.stages[36]);
+    for (0..200) |_| {
+        gi.tick_count += 1;
+        gi.evacuatePrisoners(ls);
+    }
+    try std.testing.expectEqual(15, ls.rescued);
+    try std.testing.expectEqual(7, c.stages[36]);
+    try std.testing.expectEqual(7, ally.stages[36]);
+    try std.testing.expectEqual(0, away.stages[36]);
+    try std.testing.expectEqual(0, other.stages[36]);
 }
