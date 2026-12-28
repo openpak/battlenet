@@ -1789,6 +1789,35 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Barrel interactions in v0.18.138
+
+Direct object interaction and targeted attacks on unit type 2 share a single
+transition for classes 7 and 11. Intact barrels reserve one tile. Mode 1
+releases object collision immediately. Mode 2 follows after 11 frames for
+ordinary barrels or 10 for explosive ones. Rebuilding a dormant level restores
+the collision appropriate to the saved mode and preserves underlying terrain.
+
+The following offsets are relative to the Switch 1.0.35.0 main module.
+The inferred OperateFn table at 0x20a3460 maps entries 5 and 7 to 0x6ad370
+and 0x6ad590. In the latter, 0x6ad6b0 (1f080071) compares distance with 2
+before the recursive call at 0x6ad6c0 (b4ffff97). We queue adjacent explosive
+barrels once each. The living target check at 0x6ad6ec (1f250071) limits
+squared distance to 9 before 0x6ad700 (5c1b0094) calls 0x6b4470.
+The frame count load and increment at 0x6ad764 (089d40b9) and 0x6ad770
+(03050011) agree with FrameCnt1 + 1 in Objects.txt.
+
+We interpret stat 6 at 0x6b4548 (c1008052), shifts at 0x6b455c (087c0513)
+and 0x6b4568 (087c0313), and 0x6b4660 (6c010411) as a current-life roll
+from 1/32 to 1/8 with an extra 256 fixed-point units in the draw width.
+The hit chance floor is 65 at 0x6b4610 (29088052). The selector at 0x6ad6fc
+and store at 0x6b47a0 (ea2300b9) suggest physical damage.
+
+For ordinary barrels, 0x6ad458 (1f094071) and 0x6ad45c (c3000054) support
+a monster roll of at least 8192 in 10000. The separate loot comparison at
+0x6ad4a4 (1f510071) and branch at 0x6ad4a8 (88000054) accept 0 through 20
+in 100. Monster selection uses the level pool as an approximation of the
+active roster. Exact random draw order and cluster placement remain unverified.
+
 ### Ordinary chest locks in v0.18.137
 
 Only the 43 Objects.txt rows with Lockable set, InitFn 3 and OperateFn

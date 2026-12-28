@@ -730,6 +730,7 @@ pub const GameInstance = struct {
     tc_set: ?items.TCSet = null,
     torch_dropped: bool = false,
     summit_cleared: bool = false,
+    object_seed: sim.Seed = .{},
     drop_seed: items.rng.Seed = .{},
     game_seed: items.rng.Seed = .{}, // per-item roll stream for rollDrop (distinct from the TC-walk drop_seed)
     combat_seed: sim.Seed = .{},
@@ -759,6 +760,7 @@ pub const GameInstance = struct {
             .difficulty = difficulty,
             .level_id = actStartLevel(act),
             .combat_seed = sim.Seed.fromValue(seed),
+            .object_seed = sim.Seed.fromValue(seed),
             .drop_seed = items.rng.Seed.fromValue(seed),
             .pather = pf.Pather.init(gpa),
         };
@@ -1270,6 +1272,14 @@ pub const GameInstance = struct {
             .level = pop.level, // borrowed from self.world; the LevelState does not own it
         };
         errdefer ls.deinit(self.gpa);
+
+        // Scattered barrels are added after the preset collision pass.
+        // Reserve their tiles before placing monsters or choosing an entry.
+        for (pop.objects) |obj| {
+            if (obj.class_id == 7 or obj.class_id == 11) {
+                self.setObjectCollision(ls, .{ .guid = 0, .class_id = obj.class_id, .x = obj.x, .y = obj.y }, true);
+            }
+        }
 
         const leaders = try self.gpa.alloc(u32, pop.spawns.len);
         defer self.gpa.free(leaders);
@@ -2145,6 +2155,7 @@ pub const GameInstance = struct {
                 }
             }
             for (ls.objects.items) |obj| {
+                if (isBarrel(obj)) gi.setObjectCollision(ls, obj, obj.anim_mode == 0);
                 if (obj.operate_fn == 8 and obj.last_op_frame != 0) gi.setObjectCollision(ls, obj, obj.anim_mode == 0);
             }
             ls.syncOccupancy(gi.gpa);
@@ -3024,7 +3035,7 @@ pub const GameInstance = struct {
                 const target_id = std.mem.readInt(u32, buf[5..9], .little);
                 if (std.mem.readInt(u32, buf[1..5], .little) == 2) {
                     if (objectByGuid(ls, target_id)) |obj| {
-                        if (obj.class_id == 404 or obj.class_id == 376) self.operateObject(c, ls, obj);
+                        if (obj.class_id == 404 or obj.class_id == 376 or isBarrel(obj.*)) self.operateObject(c, ls, obj);
                     }
                     return n;
                 }
@@ -3848,6 +3859,93 @@ pub const GameInstance = struct {
         ls.diablo_spawned = self.spawnHostileMonster(ls, 108, 243, pt.x, pt.y) != 0;
     }
 
+    fn isBarrel(o: WorldObject) bool {
+        return (o.class_id == 7 and o.operate_fn == 5) or (o.class_id == 11 and o.operate_fn == 7);
+    }
+
+    fn startBarrel(self: *GameInstance, ls: *LevelState, o: *WorldObject) bool {
+        if (o.anim_mode != 0) return false;
+        // Objects.txt FrameCnt1 + 1. Both classes lose collision in mode 1.
+        const frames: i64 = if (o.class_id == 11) 10 else 11;
+        ls.timers.setEvent(self.gpa, @intCast(self.tick_count), o.guid, @backingInt(sim.UnitType.object), .endanim, frames, 0, 0) catch return false;
+        o.anim_mode = 1;
+        self.setObjectCollision(ls, o.*, false);
+        self.broadcastObjectState(ls, o);
+        return true;
+    }
+
+    fn barrelMonster(self: *GameInstance, level: u16) i32 {
+        const world = if (self.world) |*w| w else return 234;
+        const pool = world.montbl.levelMon(level) orelse return 234;
+        const first: i32 = if (pool.act == 1) 96 else 5;
+        var fallback: i32 = 234;
+        for (if (self.difficulty == .normal) pool.mon else pool.nmon) |id| {
+            if (id >= first and id < first + 5) return id;
+            fallback = switch (id) {
+                0...3 => 0,
+                170...173 => 170,
+                274...277 => 274,
+                379...382 => 379,
+                383...386 => 383,
+                387...390 => 387,
+                else => fallback,
+            };
+        }
+        return fallback;
+    }
+
+    fn barrelDamage(self: *GameInstance, victim: *sim.Unit) void {
+        // The blast rolls against the target's level, armor and dexterity.
+        // Keep current life and the inclusive upper endpoint in 8.8 units.
+        const level = @max(1, victim.get(.level));
+        const bonus = self.combat_seed.pick(@intCast(@max(1, @divTrunc(level, 4))));
+        const chance = @max(65, 125 + 2 * @as(i32, @intCast(bonus)) - victim.get(.armorclass) - 10 * @divTrunc(victim.get(.dexterity), 2));
+        if (!sim.combat.rollHit(&self.combat_seed, chance)) return;
+        const hp = @min(victim.life(), std.math.maxInt(i32) >> 8);
+        const low = @max(1, hp * 8);
+        const high = @max(low + 1, hp * 32);
+        const raw = low + @as(i32, @intCast(self.combat_seed.pick(@intCast(high - low + 256))));
+        const damage = sim.combat.incomingPhysical(raw, victim);
+        if (damage > 0) {
+            victim.last_attacker = 0;
+            sim.combat.applyToLife(victim, damage);
+        }
+    }
+
+    fn breakBarrel(self: *GameInstance, ls: *LevelState, o: *WorldObject) void {
+        if (o.anim_mode != 0) return;
+        if (o.class_id == 7) {
+            if (!self.startBarrel(ls, o)) return;
+            if (self.world != null and self.object_seed.pick(10000) >= 8192) {
+                _ = self.spawnHostileMonster(ls, ls.level_id, self.barrelMonster(ls.level_id), o.x, o.y);
+            }
+            if (self.object_seed.pick(100) < 21) self.rollChestDrops(ls, o.x, o.y);
+            return;
+        }
+        // Mark each barrel before queueing it. Cycles cannot deal extra hits.
+        var queue: std.ArrayListUnmanaged(*WorldObject) = .empty;
+        defer queue.deinit(self.gpa);
+        queue.ensureTotalCapacity(self.gpa, ls.objects.items.len + 1) catch return;
+        if (!self.startBarrel(ls, o)) return;
+        queue.appendAssumeCapacity(o);
+        var i: usize = 0;
+        while (i < queue.items.len) : (i += 1) {
+            const source = queue.items[i];
+            var units = ls.units.valueIterator();
+            while (units.next()) |u| {
+                if (!u.isAlive() or (u.unit_type != .player and u.unit_type != .monster) or ls.npcs.contains(u.unit_id)) continue;
+                if (sim.select.dist2(source.x, source.y, u.x, u.y) <= 9) self.barrelDamage(u);
+            }
+            for (ls.objects.items) |*other| {
+                if (other.class_id != 11 or other.operate_fn != 7 or other.anim_mode != 0) continue;
+                const dx = @abs(source.x - other.x);
+                const dy = @abs(source.y - other.y);
+                if (@max(dx, dy) + @min(dx, dy) / 2 > 2) continue;
+                if (self.startBarrel(ls, other)) queue.appendAssumeCapacity(other);
+            }
+        }
+    }
+
     fn unlockChest(self: *GameInstance, c: *Client, player: *const sim.Unit) bool {
         if (player.class_id == 6) return true; // Assassin
         for (c.inventory.items, 0..) |*item, index| {
@@ -3890,6 +3988,10 @@ pub const GameInstance = struct {
         // (walls block sight too), so we ray-cast walkability between the two — a faithful approximation.
         if (!ls.hasLineOfSight(player.x, player.y, o.x, o.y)) return;
 
+        if (isBarrel(o.*)) {
+            self.breakBarrel(ls, o);
+            return;
+        }
         if (o.class_id == 60 and o.portal_dest_level != 0) {
             if (o.portal_dest_level == 121 and !c.quests.isDone(37)) return;
             if (o.portal_dest_x != 0) self.warpClientTo(c, o.portal_dest_level, o.portal_dest_x, o.portal_dest_y) else self.warpClient(c, o.portal_dest_level);
@@ -4558,6 +4660,10 @@ pub const GameInstance = struct {
         for (ls.objects.items) |*o| {
             if (o.guid != t.unit_guid) continue;
             switch (t.timer_type) {
+                .endanim => if (isBarrel(o.*) and o.anim_mode == 1) {
+                    o.anim_mode = 2;
+                    self.broadcastObjectState(ls, o);
+                },
                 .activestate => { // RESET: re-enable the shrine
                     o.anim_mode = 0;
                     self.broadcastObjectState(ls, o);
@@ -23333,4 +23439,69 @@ test "locked chest requires a backpack key once and lets an Assassin keep it" {
     try std.testing.expect(c.pickup_completed);
     try std.testing.expectEqual(2, c.cube.items[0].quantity);
     try std.testing.expectEqual(2, c.stash.items[0].quantity);
+}
+
+test "explosive barrels chain once, respect physical immunity and finish their animation" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 18;
+    for ([_][2]i32{ .{ 10, 10 }, .{ 12, 10 }, .{ 14, 11 }, .{ 16, 13 }, .{ 11, 10 } }, 0..) |xy, i| {
+        try ls.objects.append(gpa, .{ .guid = @intCast(10 + i), .x = xy[0], .y = xy[1], .class_id = if (i == 4) 7 else 11, .operate_fn = if (i == 4) 5 else 7 });
+    }
+    try ls.units.put(gpa, 1, testPlayer(1, 7, 10, 1024));
+    try ls.units.put(gpa, 2, testMonster(2, 17, 11, 1024));
+    try ls.units.put(gpa, 3, testPlayer(3, 10, 14, 1024));
+    try ls.units.put(gpa, 4, testMonster(4, 10, 10, 1024));
+    ls.units.getPtr(4).?.set(.damageresist, 100);
+    const first = &ls.objects.items[0];
+    gi.breakBarrel(&ls, first);
+    for (ls.objects.items, 0..) |obj, i| try std.testing.expectEqual(@as(u8, @intFromBool(i < 3)), obj.anim_mode);
+    for ([_]u32{ 1, 2 }) |id| {
+        const hp = ls.units.getPtr(id).?.life();
+        try std.testing.expect(hp >= 896 and hp <= 992);
+    }
+    for ([_]u32{ 3, 4 }) |id| try std.testing.expectEqual(1024, ls.units.getPtr(id).?.life());
+    const seed = gi.combat_seed;
+    gi.breakBarrel(&ls, first);
+    try std.testing.expectEqualDeep(seed, gi.combat_seed);
+    gi.tick_count = 9;
+    gi.dispatchAllTimers(&ls);
+    try std.testing.expectEqual(1, first.anim_mode);
+    gi.tick_count = 10;
+    gi.dispatchAllTimers(&ls);
+    for (ls.objects.items[0..3]) |obj| try std.testing.expectEqual(2, obj.anim_mode);
+}
+
+test "ordinary barrel releases one monster and stays broken after terrain regeneration" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(18);
+    const ordinary = for (ls.objects.items) |*obj| {
+        if (obj.class_id == 7 and obj.x == 10150 and obj.y == 5127) break obj;
+    } else return error.MissingBarrel;
+    const id = ordinary.guid;
+    const level = ls.level.?;
+    const pt = level.fromWorld(.{ .x = ordinary.x, .y = ordinary.y });
+    const terrain = level.at(pt.x, pt.y);
+    try std.testing.expect(terrain & 0x400 != 0);
+    var seed = sim.Seed.fromValue(1);
+    while (true) {
+        gi.object_seed = seed;
+        if (seed.pick(10000) >= 8192) break;
+    }
+    const before = ls.monsterCount();
+    gi.breakBarrel(ls, ordinary);
+    gi.breakBarrel(ls, ordinary);
+    try std.testing.expectEqual(before + 1, ls.monsterCount());
+    try std.testing.expectEqual(terrain & ~@as(u16, 0x400), level.at(pt.x, pt.y));
+    try gi.suspendLevel(ls);
+    gi.tick_count = 120;
+    const restored = try gi.ensureLevel(18);
+    const obj = GameInstance.objectByGuid(restored, id).?;
+    try std.testing.expectEqual(2, obj.anim_mode);
+    try std.testing.expectEqual(terrain & ~@as(u16, 0x400), restored.level.?.at(pt.x, pt.y));
 }

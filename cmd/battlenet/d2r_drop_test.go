@@ -585,3 +585,85 @@ func TestLockedChest(t *testing.T) {
 		})
 	}
 }
+
+func TestBarrelEncounter(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		class, x, y uint16
+		frames      int
+	}{{"explosive", 11, 10145, 5086, 10}, {"ordinary", 7, 10150, 5127, 11}} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Opener", Class: 3, Dexterity: 1, Level: 60, StarterReceived: true, HP: 5000, MaxHP: 5000}
+			startProgressGame(t, hero)
+			hero.Name = "Viewer"
+			if _, ok := engineAddClient(555, 2, hero); !ok {
+				t.Fatal("join")
+			}
+			engineTickAll(555)
+			for conn := uint32(1); conn <= 2; conn++ {
+				engineClientWarp(555, conn, 18)
+				ax, ay := standNear(t, 555, conn, 18, tc.x, tc.y, 3)
+				if ax == int(tc.x) && ay == int(tc.y) {
+					t.Fatal("intact barrel should occupy its tile")
+				}
+			}
+			packets, _, _ := engineTickAll(555)
+			var id uint32
+			for _, p := range packets {
+				for _, b := range splitGamePackets(t, []engineS2C{p}) {
+					if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == tc.class && binary.LittleEndian.Uint16(b[8:]) == tc.x && binary.LittleEndian.Uint16(b[10:]) == tc.y {
+						id = binary.LittleEndian.Uint32(b[2:])
+					}
+				}
+			}
+			if id == 0 {
+				t.Fatal("missing barrel")
+			}
+			hp := func(conn uint32) uint32 {
+				s, ok := engineSnapshot(555, conn, engOpQuerySnap)
+				if !ok {
+					t.Fatal("snapshot")
+				}
+				return s.HP
+			}
+			before := [2]uint32{hp(1), hp(2)}
+			cmd := translateC2SUPDTo114d(goldRequest(0x41, id, 0, 0))
+			if tc.class == 11 {
+				cmd = translateC2SUPDTo114d(goldRequest(6, 2, id))
+			}
+			engineClientCmd(555, 1, cmd)
+			after := [2]uint32{hp(1), hp(2)}
+			for i := range after {
+				if (after[i] < before[i]) != (tc.class == 11) {
+					t.Errorf("player %d life %d -> %d", i+1, before[i], after[i])
+				}
+			}
+			engineClientCmd(555, 2, translateC2SUPDTo114d(goldRequest(0x41, id, 0, 0)))
+			if hp(1) != after[0] || hp(2) != after[1] {
+				t.Fatal("second explosion")
+			}
+			for frame := 1; frame <= tc.frames+1; frame++ {
+				packets, _, _ = engineTickAll(555)
+				var count [3]int
+				for _, p := range packets {
+					for _, b := range splitGamePackets(t, []engineS2C{p}) {
+						if b[0] != 0x0e || binary.LittleEndian.Uint32(b[2:]) != id {
+							continue
+						}
+						mode := binary.LittleEndian.Uint32(b[8:])
+						if !(frame == 1 && mode == 1 || frame == tc.frames && mode == 2) {
+							t.Fatalf("frame %d mode %d", frame, mode)
+						}
+						count[p.ConnID]++
+					}
+				}
+				if (frame == 1 || frame == tc.frames) && count != [3]int{0, 1, 1} {
+					t.Fatalf("frame %d updates %v", frame, count)
+				}
+			}
+			if tc.class == 11 {
+				standNear(t, 555, 1, 18, tc.x, tc.y, 0)
+			}
+		})
+	}
+}
