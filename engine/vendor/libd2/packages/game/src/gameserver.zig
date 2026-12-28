@@ -2212,6 +2212,7 @@ pub const GameInstance = struct {
                     }
                 } else {
                     if (ls.ai.getPtr(guid.*)) |state| {
+                        state.leap = null;
                         state.charge = null;
                         state.breath = null;
                         state.melee_sequence = null;
@@ -2878,8 +2879,8 @@ pub const GameInstance = struct {
                     const last = c.known.getPtr(guid).?;
                     const x = clampU16(u.x);
                     const y = clampU16(u.y);
-                    if (x == last[0] and y == last[1]) continue;
                     const teleported = if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
+                    if (!teleported and x == last[0] and y == last[1]) continue;
                     const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
                     defer last.* = .{ x, y };
                     if (walking) {
@@ -6053,6 +6054,10 @@ pub const GameInstance = struct {
             if (costs.trigger_strike) victim.killing_hand = costs.slot;
             victim.corpse_denied = source.get(.item_restinpeace) > 0;
         }
+        // A surviving Leaper recoils on weapon impact. Smite already
+        // handles displacement, and frozen monsters stay in place.
+        if (costs.skill != 97 and sim.select.isHostileMonster(victim) and self.tick_count >= (ls.frozen.get(victim.unit_id) orelse 0) and
+            self.aiScript(@intCast(victim.class_id)) == .sand_leaper) self.knockMonsterBack(ls, attacker, victim);
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
         var heal: i32 = 0;
@@ -9407,6 +9412,73 @@ pub const GameInstance = struct {
         }
     }
 
+    fn startLeaperJump(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI) bool {
+        const sk = if (self.skills) |*tables| tables else return false;
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const rank = mc.book.get(132);
+        if (rank <= 0 or mc.leap.count < 2 or mc.leap.length == 0) return false;
+        const reach = sk.evalCalc(mc.book, m.level(), 132, rank, "aurarangecalc");
+        const size = monsterFootprint(m.collision) orelse return false;
+        const dx = t.x - m.x;
+        const dy = t.y - m.y;
+        const steps: i32 = @intCast(@max(@abs(dx), @abs(dy)));
+        if (steps < 4 or reach < 3) return false;
+        // Leap can cross occupied cells, but the arc must clear walls and
+        // the entire footprint must fit at the far end. Leave the target room.
+        var n = @min(steps - 2, reach);
+        while (n >= 3) : (n -= 1) {
+            const x = m.x + @divFloor(dx * n + @divTrunc(steps, 2), steps);
+            const y = m.y + @divFloor(dy * n + @divTrunc(steps, 2), steps);
+            if (sim.select.dist2(m.x, m.y, x, y) > reach * reach or !ls.hasLineOfSight(m.x, m.y, x, y)) continue;
+            if (!monsterCellClear(ls, x, y, size, m.collision.path_mask)) continue;
+            const rate: u64 = @intCast(self.monsterAttackRate(ls, m));
+            st.leap = .{
+                .from_x = m.x,
+                .from_y = m.y,
+                .x = x,
+                .y = y,
+                .due = self.tick_count + (@as(u64, mc.leap.hits[1].frame) * 100 + rate - 1) / rate,
+            };
+            st.next_attack_tick = self.tick_count + (@as(u64, mc.leap.length) * 100 + rate - 1) / rate;
+            st.approach_until = 0;
+            st.state = .approach;
+            if (ls.detours.getPtr(m.unit_id)) |route| route.clear();
+            var cast: [21]u8 = @splat(0);
+            cast[0] = 0x4d;
+            cast[1] = 1;
+            std.mem.writeInt(u32, cast[2..6], m.unit_id, .little);
+            std.mem.writeInt(u32, cast[6..10], 132, .little);
+            cast[10] = @intCast(rank);
+            std.mem.writeInt(u16, cast[11..13], clampU16(x), .little);
+            std.mem.writeInt(u16, cast[13..15], clampU16(y), .little);
+            std.mem.writeInt(u16, cast[15..17], clampU16(m.x), .little);
+            std.mem.writeInt(u16, cast[17..19], clampU16(m.y), .little);
+            for (self.clients.items) |viewer| {
+                if (viewer.level_id == ls.level_id and !viewer.pending_loadact and viewer.known.contains(m.unit_id))
+                    self.queueToClient(viewer, &cast);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn stepLeaperJump(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI) void {
+        const jump = st.leap.?;
+        const interrupted = !sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(m.unit_id) or
+            self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(m.unit_id) orelse 0) or
+            m.x != jump.from_x or m.y != jump.from_y;
+        if (!interrupted and self.tick_count < jump.due) return;
+        st.leap = null;
+        // Correct the predicted landing even if the authoritative position
+        // remained at takeoff because a late blocker occupied the endpoint.
+        st.last_teleport = self.tick_count;
+        if (interrupted or self.tick_count != jump.due) return;
+        const size = monsterFootprint(m.collision) orelse return;
+        if (!ls.hasLineOfSight(m.x, m.y, jump.x, jump.y) or !monsterCellClear(ls, jump.x, jump.y, size, m.collision.path_mask)) return;
+        ls.unsettle(m.unit_id);
+        self.relocateMonster(ls, m, jump.x, jump.y);
+    }
+
     fn startMonsterCharge(self: *GameInstance, ls: *LevelState, m: *sim.Unit, target: *sim.Unit, st: *MonsterAI, horde: bool, interval: u64) bool {
         if (self.tick_count < st.next_attack_tick or self.tick_count < st.next_charge_check) return false;
         const sk = if (self.skills) |*tables| tables else return false;
@@ -9997,6 +10069,14 @@ pub const GameInstance = struct {
             // A movement decision lasts across the individual collision
             // steps. Rolling every subtile penalizes fast monsters.
             if (self.tick_count >= st.approach_until) {
+                if (script == .sand_leaper) {
+                    if (sim.monai.rollPasses(seed, p[0][diff]) and self.startLeaperJump(ls, m, t, st)) return;
+                    if (sim.monai.rollPasses(seed, p[3][diff]) and self.circleStep(ls, m, t, seed)) {
+                        st.approach_until = self.tick_count + interval;
+                        st.state = .approach;
+                        return;
+                    }
+                }
                 if (script == .death_mauler and self.skills != null and self.missile_data != null and
                     self.digInRange(ls, m, t) and sim.monai.rollPasses(seed, p[3][diff]))
                 {
@@ -10019,7 +10099,7 @@ pub const GameInstance = struct {
                 const approach = switch (script) {
                     .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
-                    .minion, .pinhead, .doom_knight => p[2][diff],
+                    .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
                     .death_mauler, .baal_minion => p[1][diff],
                     .abyss_knight => p[6][diff],
                     else => p[0][diff],
@@ -10053,7 +10133,7 @@ pub const GameInstance = struct {
         st.approach_until = 0;
         const attack = switch (script) {
             .zombie, .aura_chill => 100,
-            .corrupt_lancer => p[1][diff],
+            .sand_leaper, .corrupt_lancer => p[1][diff],
             .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
@@ -10066,7 +10146,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
+            .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
@@ -10113,6 +10193,7 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
+        if (st.leap != null) return self.stepLeaperJump(ls, m, st);
         if (st.breath != null and (ls.sleeping.contains(guid) or self.tick_count < m.stunned_until or
             self.tick_count < (ls.frozen.get(guid) orelse 0) or m.influence != null or m.conversion != null or m.isPet())) st.breath = null;
         if (st.charge != null and (!sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(guid) or
@@ -10272,7 +10353,7 @@ pub const GameInstance = struct {
                 self.abyssThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
             },
-            .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+            .sand_leaper, .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -10621,6 +10702,7 @@ pub const GameInstance = struct {
             state.charge = null;
             state.breath = null;
             state.melee_sequence = null;
+            state.leap = null;
             state.last_teleport = self.tick_count;
             state.walk_rate = 0;
             state.walk_delta = .{ 0, 0 };
@@ -27844,4 +27926,77 @@ test "hostile Burning Soul reveals before striking, drains mana and stays target
         gi.aiThinkMonster(&ls, 2);
     }
     try std.testing.expect(player.get(.mana) < 1000);
+}
+
+test "hostile Sand Leaper locks the endpoint, rechecks occupancy and resumes pursuit" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_]i32{ 1, 4, 8 }) |difficulty, rank| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        const mc = gi.monsterCaster(78);
+        try std.testing.expectEqual(rank, mc.book.get(132));
+        try std.testing.expectEqual(20, mc.leap.length);
+        try std.testing.expectEqual(9, mc.leap.hits[1].frame);
+        const diff = @backingInt(difficulty);
+        const row = &gi.mon_combat.?.mon[78];
+        for (0..5) |scenario| {
+            var lv = try bareLevel(gpa, 64, 48);
+            defer lv.deinit();
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level = &lv;
+            try ls.units.put(gpa, 1, testPlayer(1, 42, 20, 1000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, 78, 10, 20, 41, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const m = ls.units.getPtr(2).?;
+            const t = ls.units.getPtr(1).?;
+            ls.syncOccupancy(gpa);
+            row.ai_params[0][diff] = 100;
+            row.ai_params[2][diff] = 100;
+            row.ai_params[3][diff] = 0;
+            gi.tick_count = 0;
+            gi.aiThinkMonster(&ls, 2);
+            const jump = st.leap orelse return error.ExpectedLeap;
+            try std.testing.expectEqual(9, jump.due);
+            try std.testing.expectEqual(20, st.next_attack_tick);
+            try std.testing.expectEqual(10 + @as(i32, @intCast(sim.calc.diminishing(rank, 4, 30))), jump.x);
+            t.y += 3;
+            for (1..9) |frame| {
+                gi.tick_count = frame;
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expectEqual(10, m.x);
+            }
+            switch (scenario) {
+                1 => lv.cells[20 * 64 + 14] = pf.Colbit.wall,
+                2 => {
+                    var blocker = testMonster(3, jump.x, jump.y, 100);
+                    blocker.collision = pf.UnitCollision.monster(2, false, .{});
+                    ls.settle(3, &blocker);
+                },
+                3 => m.stunned_until = 10,
+                4 => gi.tick_count += 1,
+                else => {},
+            }
+            gi.tick_count += 1;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(st.leap == null);
+            try std.testing.expectEqual(if (scenario == 0) jump.x else 10, m.x);
+            try std.testing.expectEqual(20, m.y);
+            try std.testing.expectEqual(m.x, lv.units.get(2).?.at.x);
+            try std.testing.expectEqual(gi.tick_count, st.last_teleport.?);
+            lv.cells[20 * 64 + 14] = 0;
+            ls.unsettle(3);
+            row.ai_params[0][diff] = 0;
+            gi.tick_count = st.next_attack_tick;
+            const x = m.x;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(x + 1, m.x);
+            try std.testing.expect(st.walk_until > gi.tick_count);
+        }
+    }
 }

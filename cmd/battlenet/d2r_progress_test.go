@@ -3292,3 +3292,46 @@ func TestWispEncounter(t *testing.T) {
 	}
 	t.Fatalf("hidden=%d reveal=%d cast=%d", hidden, reveal, cast)
 }
+
+func TestSandLeaper(t *testing.T) {
+	checkSandLeaper(t, 1, true)
+	checkSandLeaper(t, 2, false)
+}
+
+func checkSandLeaper(t *testing.T, seed uint32, blocked bool) {
+	id, x, y := startMonsterEncounterSeed(t, 41, 78, 78, seed)
+	standNear(t, 555, 1, 41, x+20, y, 5)
+	start := -1
+	var landing []byte
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x4d && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == id {
+				if start >= 0 || binary.LittleEndian.Uint32(b[6:]) != 132 || b[10] != 1 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					t.Fatalf("unexpected leap %x", b)
+				}
+				start = tick
+				landing = bytes.Clone(b[11:15])
+				if blocked {
+					if bytes.Equal(landing, b[15:19]) {
+						t.Fatal("empty leap")
+					}
+					landing = bytes.Clone(b[15:19])
+				}
+			}
+			if start < 0 {
+				continue
+			}
+			if b[0] == 0x67 && binary.LittleEndian.Uint32(b[1:]) == id {
+				t.Fatal("walk during jump")
+			}
+			if b[0] == 0x15 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == id {
+				if tick-start != 9 || !bytes.Equal(landing, b[6:10]) {
+					t.Fatalf("landing %x after %d frames, expected %x", b, tick-start, landing)
+				}
+				t.Logf("takeoff %d landing %d", start, tick)
+				return
+			}
+		}
+	}
+	t.Fatalf("no landing, start=%d", start)
+}

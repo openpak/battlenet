@@ -1208,6 +1208,32 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Sand Leapers in v0.18.167
+
+Classes 78–82, 629 and 630 use the Sand Leaper decisions for jumping,
+closing, circling and melee. Leap (132) uses the difficulty-adjusted skill
+rank, aurarangecalc and seq_leaperleap. The server locks a clear endpoint,
+allows intervening units, suspends walking and checks sight and the full
+footprint again at the second action marker (frame 9 at normal speed).
+A late blocker cancels the landing. The server sends a 0x15 correction even
+when the monster stays at takeoff. Surviving unfrozen leapers recoil from
+weapon hits. Smite handles its own knockback.
+
+On Switch 1.0.35.0 the 0x4D handler checks unit type at 0x2e915c and
+0x2e9168 (1f050071, 28010054). The comparison and branch at 0x2e91b8
+(1f050071, a0010054) send type 1 to 0x2e91f0. It loads 21 (a0028052)
+and calls 0x49f590 at 0x2e9200 (e4d80694). The selector entry at
+0x1da79e2 (9802) and dispatch at 0x49f824 lead to 0x4a0294. The value
+14 at 0x1da7cf4 suggests sequence mode. The gateway admits monster
+ground casts only for ranked Leap, checking the origin room (offsets
+15/17) and destination room (11/13) before dispatch.
+
+TestSandLeaper exercises both a cancelled and a successful jump in Rocky
+Waste. TestSandLeaperRooms covers room gating. Combat tests cover all
+difficulties, interruptions, walls and pursuit. Decision priorities, recoil
+and the interpretation of the landing marker remain estimates. Packet
+tests cannot confirm client animation or audio.
+
 ### Gloams and Burning Souls in v0.18.166
 
 WillOWisp uses MonAI aip1 for Chain Lightning, aip2 for melee and

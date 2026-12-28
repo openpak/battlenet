@@ -24,6 +24,7 @@ pub const MonsterCaster = struct {
     smite: MeleeSequence = .{},
     jab: MeleeSequence = .{},
     dig: MeleeSequence = .{},
+    leap: MeleeSequence = .{},
 
     book: SkillBook = .{},
     ids: [monskill.MAX_SKILLS]u16 = undefined,
@@ -120,12 +121,14 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         var smite: MonsterCaster.MeleeSequence = .{};
         var jab: MonsterCaster.MeleeSequence = .{};
         var dig: MonsterCaster.MeleeSequence = .{};
+        var leap: MonsterCaster.MeleeSequence = .{};
         for (buf[0..n]) |*ms| {
             if (!std.ascii.startsWithIgnoreCase(ms.mode, "seq_")) continue;
             const timeline = switch (skills.idByName(ms.name) orelse 0) {
                 97 => &smite,
                 10 => &jab,
                 308 => &dig,
+                132 => &leap,
                 else => null,
             };
             var first: ?[]const u8 = null;
@@ -158,6 +161,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         caster.smite = smite;
         caster.jab = jab;
         caster.dig = dig;
+        caster.leap = leap;
         return caster;
     }
     return resolveMonsterCaster(skills, buf[0..n]);

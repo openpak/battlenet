@@ -254,7 +254,8 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 		case 0x4C, 0x4D:
 			// Switch cast handlers synchronize the caster position before
 			// dispatching the animation. Never reposition the local player.
-			if pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID {
+			leap := op == 0x4d && pkt[1] == 1 && binary.LittleEndian.Uint32(pkt[6:]) == 132 && pkt[10] > 0
+			if !leap && (pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID) {
 				continue
 			}
 			if ensureRoom != nil {
@@ -264,6 +265,13 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 					continue
 				}
 				out = append(out, add...)
+				if leap {
+					landing, valid := ensureRoom(binary.LittleEndian.Uint16(pkt[11:]), binary.LittleEndian.Uint16(pkt[13:]))
+					if !valid {
+						continue
+					}
+					out = append(out, landing...)
+				}
 			}
 			out = append(out, pkt...)
 		case 0x51: // CreateObject: UPD handler 0x461430 aborts if unitType != 2 (UNIT_OBJECT) or classId outside Objects.txt (1..572)

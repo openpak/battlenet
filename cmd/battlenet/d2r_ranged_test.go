@@ -598,3 +598,39 @@ func TestPeerMelee(t *testing.T) {
 		})
 	}
 }
+
+func TestSandLeaperRooms(t *testing.T) {
+	cast := []byte{0x4d, 1, 7, 0, 0, 0, 132, 0, 0, 0, 1, 26, 0, 20, 0, 18, 0, 20, 0, 0, 0}
+	for _, valid := range []bool{false, true} {
+		calls := 0
+		got := translateS2C114dToUPDGuarded(append(cast, 2), 1, false, func(x, y uint16) ([]byte, bool) {
+			calls++
+			if y != 20 || (calls == 1 && x != 18) || (calls == 2 && x != 26) {
+				t.Fatalf("invalid room check %d,%d", x, y)
+			}
+			if calls == 2 && !valid {
+				return nil, false
+			}
+			return buildAddRoom07(x/5, y/5, 41), true
+		})
+		want := buildAddRoom07(3, 4, 41)
+		if valid {
+			want = append(want, buildAddRoom07(5, 4, 41)...)
+			want = append(want, cast...)
+		}
+		want = append(want, 2)
+		if calls != 2 || !bytes.Equal(want, got) {
+			t.Fatalf("valid=%t rooms=%d: %x", valid, calls, got)
+		}
+	}
+	for _, offset := range []int{1, 6, 10} {
+		bad := bytes.Clone(cast)
+		bad[offset] = 0
+		if offset == 1 {
+			bad[offset] = 2
+		}
+		if got := translateS2C114dToUPD(append(bad, 2), 1, false); !bytes.Equal(got, []byte{2}) {
+			t.Fatalf("unexpected cast %x", got)
+		}
+	}
+}

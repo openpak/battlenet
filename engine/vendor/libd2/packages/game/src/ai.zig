@@ -64,6 +64,7 @@ pub const MonsterAI = struct {
     frenzy_speed: i32 = 0,
     frenzy_hits_left: u8 = 0,
     frenzy_target: u32 = 0,
+    leap: ?struct { from_x: i32, from_y: i32, x: i32, y: i32, due: u64 } = null,
     charge: ?Charge = null,
     next_charge_check: u64 = 0,
     wisp_hidden: bool = false,
