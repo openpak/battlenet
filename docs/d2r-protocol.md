@@ -1208,6 +1208,35 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Act V catapult fire in v0.18.180
+
+In areas 110, 111, 112 and 117, spawn destructible catapults (497–500)
+at assembled map markers. Bind each observation point (516–519) to
+the closest launcher with matching orientation within 128 subtiles.
+Keep the binding when the launcher dies so another launcher cannot
+inherit its targets. Observation points have no combat unit or collision.
+
+For each ready launcher, pick the living player closest to one of its
+points within spotter AIParam2. The launcher uses 0x6C action 10.
+At the original target cell, send a temporary 0xAC spotter and a single
+0x4D cast with identical origin and destination. Remove the spotter
+when the shell expires. A late viewer does not restart the warning.
+Apply the difficulty bonus to the spotter skill rank. The shell
+continues for its 25-frame missile range even if the launcher dies.
+
+Skills 287 and 288 emit charged bolts and airborne spikes that leave
+one-use fire traps. Skill 303 chills in a three-subtile radius. Skill
+304 emits poison clouds. Skill 305 deals impact damage and leaves
+burning ground. Keep hit tracking alive when the last parent expires
+and its children enter the missile queue in the same frame.
+
+The launcher pairing, targeting, equal skill weights, reload interval
+(launcher AIParam1 plus spotter AIParam3), dispersion and bolt damage
+scale are inferred. TestCatapultEncounter checks cast coordinates, ranks
+and removal in four generated areas. Simulation tests exercise the five
+payloads, dodging, death during flight and spotter ownership. Client
+rendering and timing relative to retail remain unverified.
+
 ### Baal’s throne and chamber in v0.18.179
 
 In area 131, use seated Baal (543) as the encounter origin. The

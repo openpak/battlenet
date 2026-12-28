@@ -821,7 +821,7 @@ pub const GameInstance = struct {
     fn siegeMarker(area: u16, cls: i32) bool {
         return switch (area) {
             110, 111, 112, 117 => switch (cls) {
-                432, 433, 435, 522...525, 528 => true,
+                432, 433, 435, 497...500, 516...519, 522...525, 528 => true,
                 else => false,
             },
             else => false,
@@ -830,14 +830,98 @@ pub const GameInstance = struct {
 
     // Outdoor maps retain these on the assembled level. The interior
     // preset list in the population pass may be empty for the same map.
-    fn populateSiege(self: *GameInstance, ls: *LevelState) void {
+    fn catapult(cls: u32) bool {
+        return cls >= 497 and cls <= 500;
+    }
+
+    fn spotter(cls: i32) bool {
+        return cls >= 516 and cls <= 519;
+    }
+
+    fn populateSiege(self: *GameInstance, ls: *LevelState) !void {
         const level = ls.level orelse return;
         for (level.presets) |marker| {
             const cls = marker.txt_file_no;
-            if (marker.etype != 1 or !siegeMarker(ls.level_id, cls)) continue;
+            if (marker.etype != 1 or !siegeMarker(ls.level_id, cls) or spotter(cls)) continue;
             const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
             _ = self.spawnHostileMonster(ls, ls.level_id, cls, pt.x, pt.y);
         }
+        // Bind once. Destroying a catapult disables its observation points.
+        for (level.presets) |marker| {
+            const cls = marker.txt_file_no;
+            if (marker.etype != 1 or !spotter(cls) or !siegeMarker(ls.level_id, cls)) continue;
+            const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+            var nearest: i64 = 128 * 128;
+            var owner: u32 = 0;
+            var units = ls.units.valueIterator();
+            while (units.next()) |u| {
+                if (u.class_id != cls - 19) continue;
+                const d = sim.select.dist2(u.x, u.y, pt.x, pt.y);
+                if (d > nearest or (d == nearest and owner != 0 and u.unit_id >= owner)) continue;
+                nearest = d;
+                owner = u.unit_id;
+            }
+            if (owner != 0) try ls.spotters.append(self.gpa, .{ .owner = owner, .x = pt.x, .y = pt.y });
+        }
+    }
+
+    fn catapultThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI) void {
+        const cls: i32 = @intCast(m.class_id);
+        const observer = cls + 19;
+        const radius: i64 = @max(1, self.aip(observer, 2));
+        var target: ?*sim.Unit = null;
+        var best = radius * radius;
+        for (ls.spotters.items) |point| {
+            if (point.owner != m.unit_id) continue;
+            var it = ls.units.valueIterator();
+            while (it.next()) |u| {
+                if (!sim.select.isLivePlayer(u)) continue;
+                const d = sim.select.dist2(u.x, u.y, point.x, point.y);
+                if (d > best or (d == best and target != null and u.unit_id >= target.?.unit_id)) continue;
+                target = u;
+                best = d;
+            }
+        }
+        const t = target orelse return;
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        const skills = [_]u16{ 287, 288, 303, 304, 305 };
+        const id = skills[seed.pick(skills.len)];
+        if (!self.launchShell(ls, m, t, id)) return;
+        self.emitMonsterAction(ls, m, t, 10);
+        const delay = @max(1, self.aip(cls, 1)) + @max(1, self.aip(observer, 3));
+        st.next_attack_tick = self.tick_count + @as(u64, @intCast(delay));
+    }
+
+    fn launchShell(self: *GameInstance, ls: *LevelState, m: *const sim.Unit, t: *const sim.Unit, id: u16) bool {
+        const sk = if (self.skills) |*s| s else return false;
+        const missiles = if (self.missile_data) |*md| md else return false;
+        const observer: u16 = @intCast(m.class_id + 19);
+        const rank = self.monsterCaster(observer).book.get(id);
+        if (rank <= 0) return false;
+        const name = (sk.byId(id) orelse return false).serverMissile();
+        const ball = missiles.byName(name) orelse return false;
+        const damage_name = switch (id) {
+            287, 304 => ball.hit_sub[0],
+            288 => (missiles.byName(ball.hit_sub[0]) orelse return false).hit_sub[0],
+            303, 305 => name,
+            else => return false,
+        };
+        var damage = missiles.elementalDamage(damage_name) orelse return false;
+        // The bolt row leaves HitShift empty. Use the launching skill's scale.
+        if (id == 287 and damage.hit_shift == 0) damage.hit_shift = sk.table.getInt(i32, sk.table.findByInt("Id", id) orelse return false, "HitShift") orelse return false;
+        ls.missiles.append(self.gpa, .{
+            .guid = self.allocGuid(),
+            .owner_id = m.unit_id,
+            .id = ball.id,
+            .x = t.x,
+            .y = t.y,
+            .range_left = ball.range,
+            .hit_sub = ball.hit_sub,
+            .elem_cast = .{ .skill_level = rank, .dmg = damage, .e_len = missiles.effectLength(damage_name, rank) },
+            .flight = .{ .skill = id, .spell_hostile = true, .pattern = .{ .shell = .{ .spotter = observer, .launched = self.tick_count } } },
+        }) catch return false;
+        return true;
     }
 
     fn populatePrisons(self: *GameInstance, ls: *LevelState) !void {
@@ -1292,7 +1376,7 @@ pub const GameInstance = struct {
             const code = marker.txt_file_no - base;
             const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
             const spawn = drlg.markerSpawn(world, &region, code, pt.x, pt.y, index) orelse continue;
-            if (spawn.class_id == 545 or self.aiScript(spawn.class_id) == .passive) continue;
+            if (spotter(spawn.class_id) or spawn.class_id == 545 or self.aiScript(spawn.class_id) == .passive) continue;
             if (code == 5) {
                 var it = ls.units.valueIterator();
                 while (it.next()) |mob| {
@@ -1475,13 +1559,13 @@ pub const GameInstance = struct {
 
         // Reserve door footprints before random packs can displace them behind a wall.
         if (level_id == 111) try self.populatePrisons(ls);
-        self.populateSiege(ls);
+        try self.populateSiege(ls);
         const leaders = try self.gpa.alloc(u32, pop.spawns.len);
         defer self.gpa.free(leaders);
         @memset(leaders, 0);
         for (pop.spawns, leaders) |spawn, *leader| {
             if (level_id == 108 and spawn.preset and (spawn.class_id == 362 or spawn.class_id == 312 or spawn.class_id == 306)) continue;
-            if (spawn.class_id == 545) continue; // remote cast only
+            if (spotter(spawn.class_id) or spawn.class_id == 545) continue; // remote cast only
             if (spawn.preset and siegeMarker(level_id, spawn.class_id) and ls.level != null) continue;
             if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
@@ -3150,6 +3234,15 @@ pub const GameInstance = struct {
 
         for (ls.missiles.items) |*mm| {
             if (!inRange(px, py, mm.x, mm.y)) continue;
+            if (mm.flight != null and mm.flight.?.pattern == .shell) {
+                const shell = mm.flight.?.pattern.shell;
+                if (self.tick_count != shell.launched or c.known_missiles.contains(mm.guid)) continue;
+                c.known_missiles.put(self.gpa, mm.guid, @backingInt(sim.UnitType.monster)) catch continue;
+                pw.add(sc.AssignMonster{ .guid = mm.guid, .monster_class = @intCast(shell.spotter), .x = clampU16(mm.x), .y = clampU16(mm.y), .hp_pct = 128, .body = "" });
+                const packet = monsterCastAt(mm.guid, mm.x, mm.y, mm.flight.?.skill, mm.elem_cast.?.skill_level, mm.x, mm.y);
+                pw.appendBytes(&packet);
+                continue;
+            }
             if (mm.flight != null and mm.flight.?.pattern == .taunt) {
                 // A late viewer must not restart the warning or replay the cast.
                 if (mm.flight.?.pattern.taunt.age != 0 or c.known_missiles.contains(mm.guid)) continue;
@@ -7397,6 +7490,12 @@ pub const GameInstance = struct {
                         if (!self.waveHit(m, victim)) break;
                     }
                 },
+                .ground_spike => {
+                    if (self.target(m)) |victim| {
+                        self.hitOne(m, victim);
+                        m.range_left = 1;
+                    }
+                },
                 .flames => |rate| self.impact(m, rate),
                 else => {},
             }
@@ -7419,6 +7518,57 @@ pub const GameInstance = struct {
             }
         }
 
+        fn shellImpact(self: HitCtx, m: *sim.Missile) void {
+            const missiles = &self.gi.missile_data.?;
+            const sk = &self.gi.skills.?;
+            const f = &m.flight.?;
+            const rank = m.elem_cast.?.skill_level;
+            if (f.skill == 303) {
+                f.splash = 3;
+                return self.impact(m, null);
+            }
+            const md = missiles.byName(m.hit_sub[0]) orelse return;
+            if (f.skill == 305) {
+                f.splash = sk.param(305, 1);
+                self.impact(m, null);
+                const dmg = missiles.elementalDamage(m.hit_sub[0]) orelse return;
+                const fire = self.child(m, md.id, m.x, m.y, null) orelse return;
+                fire.range_left = sk.param(305, 3) + rank * sk.param(305, 4);
+                fire.flight.?.splash = f.splash;
+                fire.flight.?.pattern = .{ .flames = sim.combat.rollInclusive(&self.gi.combat_seed, @intCast(dmg.min256(rank)), @intCast(dmg.max256(rank))) };
+                return;
+            }
+            const ball = missiles.byId(m.id) orelse return;
+            const count: usize = @intCast(std.math.clamp(switch (f.skill) {
+                287 => ball.hit_param1 + (rank - 1) * ball.hit_param2,
+                288 => sk.evalCalc(.{}, 0, 288, rank, "calc4"),
+                304 => ball.hit_param1 * 8 + ball.hit_param2 * 4,
+                else => return,
+            }, 1, 64));
+            var seed = sim.Seed.fromValue(m.guid ^ self.gi.seed);
+            const start = seed.pick(64);
+            const group = self.gi.allocGuid();
+            self.ls.waves.append(self.gi.gpa, .{ .id = group, .remaining = md.range + 1 }) catch return;
+            for (0..count) |i| {
+                const dir = start + i * 64 / count;
+                const shot = self.child(m, md.id, m.x, m.y, dir) orelse return;
+                if (f.skill == 288) {
+                    const spike = missiles.byName(md.hit_sub[0]) orelse return;
+                    shot.range_left = 2 + @as(i32, @intCast(seed.pick(12)));
+                    shot.flight.?.inactive_frames = shot.range_left;
+                    shot.flight.?.pattern = .{ .falling_spike = spike.id };
+                } else {
+                    shot.wave_id = group;
+                    if (f.skill == 304) {
+                        shot.vel = @max(1, @divTrunc(if (i % 2 == 0) md.param1 else md.param2, 4));
+                        const v = sim.skill.ringDir(dir);
+                        shot.reaim(m.x + v[0], m.y + v[1]);
+                    }
+                    shot.flight.?.pattern = .taunt_cloud;
+                }
+            }
+        }
+
         pub fn burst(self: HitCtx, m: *sim.Missile) void {
             const f = m.flight.?;
             switch (f.pattern) {
@@ -7435,6 +7585,13 @@ pub const GameInstance = struct {
                     flames.range_left = meteor.frames;
                     flames.flight.?.pattern = .{ .flames = meteor.fire256 };
                     flames.flight.?.splash = if (f.skill == 249 or f.skill == 349) flames.collide_radius else f.splash;
+                    return;
+                },
+                .shell => return self.shellImpact(m),
+                .falling_spike => |id| {
+                    if (self.blockedAt(m.x, m.y)) return;
+                    const spike = self.child(m, id, m.x, m.y, null) orelse return;
+                    spike.flight.?.pattern = .ground_spike;
                     return;
                 },
                 .shard => return self.impact(m, null),
@@ -7817,7 +7974,7 @@ pub const GameInstance = struct {
         while (index < ls.waves.items.len) {
             const w = &ls.waves.items[index];
             w.remaining -= 1;
-            if (w.remaining <= 0 or surviving == 0) {
+            if (w.remaining <= 0 or (surviving == 0 and children.items.len == 0)) {
                 w.hits.deinit(self.gpa);
                 _ = ls.waves.swapRemove(index);
             } else index += 1;
@@ -7932,7 +8089,7 @@ pub const GameInstance = struct {
 
     // Forced movement cannot route around an obstacle or snap to a nearby goal.
     fn knockMonsterBack(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *sim.Unit) void {
-        if (barricade(victim.class_id) or self.aiScript(@intCast(victim.class_id)) == .trapped_soul) return;
+        if (catapult(victim.class_id) or barricade(victim.class_id) or self.aiScript(@intCast(victim.class_id)) == .trapped_soul) return;
         const dx = std.math.sign(victim.x - caster.x);
         const dy = std.math.sign(victim.y - caster.y);
         if (dx == 0 and dy == 0) return;
@@ -8047,7 +8204,7 @@ pub const GameInstance = struct {
     }
 
     fn canBlind(self: *GameInstance, m: *const sim.Unit) bool {
-        if (barricade(m.class_id) or self.aiScript(@intCast(m.class_id)) == .trapped_soul) return false;
+        if (catapult(m.class_id) or barricade(m.class_id) or self.aiScript(@intCast(m.class_id)) == .trapped_soul) return false;
         if (!sim.select.isHostileMonster(m) or m.quest_unique) return false;
         const tables = if (self.mon_combat) |*t| t else return false;
         const row = tables.combat(@intCast(m.class_id)) orelse return false;
@@ -8293,7 +8450,7 @@ pub const GameInstance = struct {
     /// its AI + regen timers. Shared by the raise/spawn AIs. Returns the new guid (0 on alloc failure).
     /// NOTE: mutates ls.units — callers MUST re-fetch any held `*Unit` afterward.
     fn spawnHostileMonster(self: *GameInstance, ls: *LevelState, level_id: u16, class_id: i32, x: i32, y: i32) u32 {
-        if (class_id == 545) return 0;
+        if (spotter(class_id) or class_id == 545) return 0;
         const guid = self.allocGuid();
         var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
         if (!placeMonster(ls, &u)) return 0;
@@ -11330,6 +11487,11 @@ pub const GameInstance = struct {
 
         const is_pet = m.isPet();
         if (m.raven_attacks == 0 or self.tick_count < m.stunned_until) return;
+        if (catapult(m.class_id)) {
+            if (self.tick_count >= st.next_attack_tick and m.influence == null and sim.select.isHostileMonster(m))
+                self.catapultThink(ls, m, st);
+            return;
+        }
         if (self.aiScript(@intCast(m.class_id)) == .siege_tower) {
             if (self.tick_count >= st.next_attack_tick and m.rider_guid == null) {
                 st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, self.aip(435, 1))));
@@ -30726,4 +30888,97 @@ test "hostile throne curses respond to distance and resources and consume corpse
     gi.tick_count = ls.throne_next;
     gi.driveBaalWaves(&ls);
     try std.testing.expectEqual(9990, ls.units.getPtr(1).?.life());
+}
+
+test "hostile catapult shells land after the warning even when the launcher dies" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 4, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    gi.next_guid = 100;
+    for ([_]u16{ 287, 288, 303, 304, 305 }) |id| {
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        var launcher = testMonster(2, 100, 100, 100);
+        launcher.class_id = 497;
+        try ls.units.put(gpa, 2, launcher);
+        try ls.units.put(gpa, 1, testPlayer(1, 100, 140, 5000));
+        try ls.units.put(gpa, 3, testPlayer(3, 100, 140, 5000));
+        try ls.units.put(gpa, 4, testMonster(4, 100, 140, 5000));
+        const p = ls.units.getPtr(1).?;
+        try std.testing.expect(gi.launchShell(&ls, &launcher, p, id));
+        ls.units.getPtr(2).?.setLife(0);
+        ls.units.getPtr(3).?.x += 60;
+        for (0..24) |_| gi.stepMissiles(&ls);
+        try std.testing.expectEqual(5000, p.life());
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        gi.stepMissiles(&ls);
+        switch (id) {
+            287 => try std.testing.expectEqual(4, ls.missiles.items.len),
+            288 => try std.testing.expectEqual(20, ls.missiles.items.len),
+            303 => try std.testing.expect(ls.chilled.contains(1)),
+            304 => try std.testing.expect(ls.missiles.items.len > 1),
+            305 => try std.testing.expect(p.life() < 5000 and ls.missiles.items[0].id == 423),
+            else => unreachable,
+        }
+        if (id == 288) {
+            for (0..14) |_| gi.stepMissiles(&ls);
+            const spike = ls.missiles.items[0];
+            try std.testing.expectEqual(413, spike.id);
+            p.x = spike.x;
+            p.y = spike.y;
+        }
+        gi.stepMissiles(&ls);
+        if (id == 304) try std.testing.expect(ls.poison_dots.contains(1));
+        for (0..200) |_| {
+            ls.tickPoison();
+            gi.stepMissiles(&ls);
+        }
+        try std.testing.expect(p.life() < 5000);
+        try std.testing.expectEqual(5000, ls.units.getPtr(3).?.life());
+        try std.testing.expectEqual(5000, ls.units.getPtr(4).?.life());
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expectEqual(0, ls.waves.items.len);
+    }
+}
+
+test "hostile catapult spotters stay bound to the launcher in generated siege areas" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 0x01403123, 4, .normal);
+    defer gi.deinit();
+    _ = try gi.addClient(-1, "", "");
+    for ([_]u16{ 110, 111, 112, 117 }) |area| {
+        const ls = try gi.ensureLevel(area);
+        var count: usize = 0;
+        for (ls.level.?.presets) |marker| {
+            if (marker.etype == 1 and GameInstance.spotter(marker.txt_file_no)) count += 1;
+        }
+        try std.testing.expect(count > 0);
+        try std.testing.expectEqual(count, ls.spotters.items.len);
+        const point = ls.spotters.items[0];
+        const id = point.owner;
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| try std.testing.expect(!GameInstance.spotter(@intCast(u.class_id)));
+        const player = gi.allocGuid();
+        try ls.units.put(gpa, player, testPlayer(player, point.x, point.y, 1000));
+        const launcher = ls.units.getPtr(id).?;
+        try std.testing.expect(GameInstance.catapult(launcher.class_id) and sim.select.isHostileMonster(launcher));
+        _ = ls.sleeping.remove(id);
+        gi.aiThinkMonster(ls, id);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        const shell = ls.missiles.items[0];
+        try std.testing.expectEqual(point.x, shell.x);
+        try std.testing.expectEqual(point.y, shell.y);
+        try std.testing.expectEqual(id, shell.owner_id);
+        gi.aiThinkMonster(ls, id);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+        gi.tick_count = ls.ai.getPtr(id).?.next_attack_tick;
+        launcher.setLife(0);
+        gi.aiThinkMonster(ls, id);
+        try std.testing.expectEqual(1, ls.missiles.items.len);
+    }
 }

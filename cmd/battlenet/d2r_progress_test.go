@@ -3852,3 +3852,65 @@ func TestThroneEncounter(t *testing.T) {
 	}
 	t.Fatalf("throne actor %d, caster %d, closed portal %v", actor, caster, portal)
 }
+
+func TestCatapultEncounter(t *testing.T) {
+	for _, tc := range []struct {
+		area, x, y uint16
+		diff       byte
+	}{
+		{110, 4936, 5131, 0}, {111, 3586, 4982, 1}, {112, 3655, 4199, 2}, {117, 10201, 10037, 0},
+	} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			hero := d2rCharacter{Name: "Siege", Level: 90, HP: 60000, MaxHP: 60000, StarterReceived: true}
+			startProgressMode(t, hero, 0x01403123, tc.diff, 4)
+			engineTickAll(555)
+			engineClientWarp(555, 1, tc.area)
+			engineTickAll(555)
+			x, y := standNear(t, 555, 1, tc.area, tc.x, tc.y, 16)
+			markers := map[uint32]uint32{}
+			var seen uint32
+			frame := -1
+			for i := 0; i < 160; i++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xac:
+						class := binary.LittleEndian.Uint16(b[5:])
+						if class >= 516 && class <= 519 {
+							markers[binary.LittleEndian.Uint32(b[1:])] = binary.LittleEndian.Uint32(b[7:])
+						}
+					case 0x4d:
+						skill := binary.LittleEndian.Uint32(b[6:])
+						if skill != 287 && skill != 288 && (skill < 303 || skill > 305) {
+							continue
+						}
+						id := binary.LittleEndian.Uint32(b[2:])
+						pos := uint32(x) | uint32(y)<<16
+						if markers[id] != pos || binary.LittleEndian.Uint32(b[11:]) != pos || binary.LittleEndian.Uint32(b[15:]) != pos || b[10] != []byte{1, 4, 8}[tc.diff] || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+							t.Fatalf("invalid warning %x at %d,%d", b, x, y)
+						}
+						bad := bytes.Clone(b)
+						bad[11] ^= 1
+						if len(translateS2C114dToUPD(bad, 1, false)) != 0 {
+							t.Fatal("mismatched shell position accepted")
+						}
+						if seen == id {
+							t.Fatal("replayed warning")
+						}
+						if seen == 0 {
+							seen = id
+							frame = i
+						}
+					case 0x0a:
+						if seen != 0 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == seen {
+							if i-frame < 24 || i-frame > 25 {
+								t.Fatalf("warning lasted %d frames", i-frame)
+							}
+							return
+						}
+					}
+				}
+			}
+			t.Fatalf("no complete warning at %d,%d, marker %d", x, y, seen)
+		})
+	}
+}

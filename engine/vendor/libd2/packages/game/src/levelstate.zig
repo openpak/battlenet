@@ -132,6 +132,7 @@ pub const LevelState = struct {
         return null;
     }
     pub const Ward = struct { caster: u32, x: i32, y: i32, radius: i32, distance: i32, frames: i32, next: u64, end: u64 };
+    spotters: std.ArrayListUnmanaged(struct { owner: u32, x: i32, y: i32 }) = .empty,
     waves: std.ArrayListUnmanaged(Wave) = .empty,
     wards: std.ArrayListUnmanaged(Ward) = .empty,
     seals: u5 = 0,
@@ -257,6 +258,7 @@ pub const LevelState = struct {
         self.curses.deinit(gpa);
         self.aura_debuffs.deinit(gpa);
         for (self.waves.items) |*w| w.hits.deinit(gpa);
+        self.spotters.deinit(gpa);
         self.waves.deinit(gpa);
         self.wards.deinit(gpa);
         self.ground_effects.deinit(gpa);
