@@ -1208,6 +1208,26 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Afflicted and Dune Beasts in v0.18.163
+
+Bighead compares life with MonStats aip1 and uses aip3 while healthy
+or aip4 while wounded. Only a clear shot inside missile reach can
+select A2. A failed roll allows an A1 strike at contact, or a circle
+step (aip2) and continued pursuit. The decision uses the monster's
+own seed. Walking out of range during recovery preserves the deadline.
+
+Baboon uses aip2 for circling, aip3 for melee and aip4 for choosing
+A2. A hit below the aip1 threshold can start a retreat. The aip5
+bonus adds to DamageRegen during recovery and ends on contact or
+injury. Both scripts check occupancy on lateral steps. The circle
+length, A2 weighting, six-step retreat and two-interval recovery are
+estimates. Client animation and sound remain unverified.
+
+TestRangedPursuit uses area 36 class 10 on Normal (seed 0x01403123)
+and Hell (seed 7). The latter checks A2 at 8–21 subtiles. Engine tests
+cover both health branches on all difficulties, flight limits,
+recovery, melee choices and interruption.
+
 ### Random elemental attacks and Bone Armor in v0.18.162
 
 MonStats rows 310, 311, 579, 699, 700 and 726 use El1Type rand.

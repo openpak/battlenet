@@ -2473,11 +2473,16 @@ func startMonsterEncounter(t *testing.T, area, first, last uint16) (uint32, uint
 
 func startMonsterEncounterSeed(t *testing.T, area, first, last uint16, seed uint32) (uint32, uint16, uint16) {
 	t.Helper()
+	return startMonsterEncounterMode(t, area, first, last, seed, 0)
+}
+
+func startMonsterEncounterMode(t *testing.T, area, first, last uint16, seed uint32, difficulty byte) (uint32, uint16, uint16) {
+	t.Helper()
 	hero := d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true}
 	if area >= 128 && area <= 132 {
 		hero.Quests[39*2] = 1 // Complete the Summit before entering the Keep.
 	}
-	startProgressGameSeed(t, hero, seed)
+	startProgressMode(t, hero, seed, difficulty, 0)
 	engineTickAll(555)
 	engineClientWarp(555, 1, area)
 	packets, rooms, _ := engineTickAll(555)
