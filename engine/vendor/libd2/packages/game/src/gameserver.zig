@@ -816,8 +816,51 @@ pub const GameInstance = struct {
         return ls.freeNear(x, y, mask, 32) orelse ls.freeNear(ls.entry_x, ls.entry_y, mask, 16) orelse .{ .x = x, .y = y };
     }
 
-    // Some generated layouts lack the preset room or its superunique placement.
-    // Keep native placements, filling only missing objectives on walkable subtiles.
+    fn populatePrisons(self: *GameInstance, ls: *LevelState) !void {
+        const level = ls.level orelse return;
+        var count: usize = 0;
+        for (level.presets) |door| {
+            if (door.etype != 1 or door.txt_file_no != 434) continue;
+            if (count == ls.prison_doors.len) break;
+            // Each pen has one caged-fellow object marking the prisoner group.
+            for (level.presets) |pen| {
+                if (pen.etype != 2 or pen.txt_file_no != 473 or sim.select.dist2(door.x, door.y, pen.x, pen.y) > 16 * 16) continue;
+                const pt = level.toWorld(.{ .x = door.x, .y = door.y });
+                const id = self.spawnHostileMonster(ls, 111, 434, pt.x, pt.y);
+                if (id == 0) continue;
+                ls.prison_doors[count] = id;
+                const center = level.toWorld(.{ .x = pen.x, .y = pen.y });
+                for (&ls.prisoners[count], 0..) |*slot, i| {
+                    const guid = self.allocGuid();
+                    var pow = self.buildMonsterUnit(guid, 534, center.x + @as(i32, @intCast(i % 3)) * 2 - 2, center.y + @as(i32, @intCast(i / 3)) * 2, 111, false);
+                    pow.noncombatant = true;
+                    if (!placeMonster(ls, &pow)) continue;
+                    try ls.units.put(self.gpa, guid, pow);
+                    ls.settle(guid, &pow);
+                    slot.* = guid;
+                }
+                count += 1;
+                break;
+            }
+        }
+    }
+
+    fn releasePrisoners(ls: *LevelState, guid: u32) bool {
+        for (&ls.prison_doors, 0..) |*id, i| {
+            if (id.* == 0 or id.* != guid) continue;
+            id.* = 0;
+            for (ls.prisoners[i]) |prisoner| {
+                const pow = ls.units.getPtr(prisoner) orelse continue;
+                if (!pow.isAlive()) continue;
+                removeUnit(ls, prisoner);
+                ls.rescued += 1;
+            }
+            return ls.rescued == 15;
+        }
+        return false;
+    }
+
+    // Fill missing objectives on walkable subtiles, keeping native placements.
     fn ensureObjectives(self: *GameInstance, ls: *LevelState) !void {
         const objects: []const i32 = switch (ls.level_id) {
             4 => &.{ 17, 18, 19, 20, 21 },
@@ -849,7 +892,6 @@ pub const GameInstance = struct {
             73 => &.{211},
             102 => &.{242},
             105 => &.{256},
-            111 => &.{ 434, 434, 434 },
             132 => &.{544},
             133 => &.{707},
             134 => &.{708},
@@ -884,11 +926,11 @@ pub const GameInstance = struct {
                 if (mob.class_id != id) continue;
                 count += 1;
             }
-            if (count > if (id == 434) i else @as(usize, 0)) continue;
+            if (count != 0) continue;
             const pt = objectivePoint(ls, i + 3, MONSTER_MASK);
             const guid = self.spawnHostileMonster(ls, ls.level_id, id, pt.x, pt.y);
             if (ls.units.getPtr(guid)) |mob| {
-                mob.quest_unique = id != 434;
+                mob.quest_unique = true;
             }
         }
     }
@@ -1426,6 +1468,7 @@ pub const GameInstance = struct {
             try ls.objects.append(self.gpa, wo);
         }
 
+        if (level_id == 111) try self.populatePrisons(ls);
         self.populateGroups(ls, &pop);
         try self.ensureObjectives(ls);
         self.populateNamed(ls);
@@ -4692,7 +4735,7 @@ pub const GameInstance = struct {
                 if (isMercCaptain(cid)) {
                     var clr: [sc.ClearMercList.SIZE]u8 = undefined;
                     self.queueToClient(c, (sc.ClearMercList{}).encode(&clr));
-                    if (mercHireBaseForNpc(cid)) |base_id| {
+                    if (if (canHire(c, ls, cid)) mercHireBaseForNpc(cid) else null) |base_id| {
                         var i: u16 = 0;
                         while (i < 6) : (i += 1) {
                             var mb: [sc.MercForHireList.SIZE]u8 = undefined;
@@ -7392,6 +7435,7 @@ pub const GameInstance = struct {
 
     // Forced movement cannot route around an obstacle or snap to a nearby goal.
     fn knockMonsterBack(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *sim.Unit) void {
+        if (victim.class_id == 434) return;
         const dx = std.math.sign(victim.x - caster.x);
         const dy = std.math.sign(victim.y - caster.y);
         if (dx == 0 and dy == 0) return;
@@ -7501,6 +7545,7 @@ pub const GameInstance = struct {
     }
 
     fn canBlind(self: *GameInstance, m: *const sim.Unit) bool {
+        if (m.class_id == 434) return false;
         if (!sim.select.isHostileMonster(m) or m.quest_unique) return false;
         const tables = if (self.mon_combat) |*t| t else return false;
         const row = tables.combat(@intCast(m.class_id)) orelse return false;
@@ -10358,6 +10403,14 @@ pub const GameInstance = struct {
                             if (self.on_monster_death) |cb| cb(self.event_ctx, 120, @bitCast(u.class_id), u.get(.level), u.x, u.y, u.last_attacker, true, 0);
                             self.setSummitObjects(ls, false);
                         }
+                        removeUnit(ls, guid);
+                        continue;
+                    }
+                    if (ls.level_id == 111 and (u.class_id == 434 or u.class_id == 534)) {
+                        if (u.class_id == 434 and releasePrisoners(ls, guid)) {
+                            if (self.on_monster_death) |cb| cb(self.event_ctx, 111, 434, u.get(.level), u.x, u.y, u.last_attacker, true, 0);
+                        }
+                        // Neither a door nor a prisoner is loot or a usable corpse.
                         removeUnit(ls, guid);
                         continue;
                     }
@@ -13372,6 +13425,7 @@ pub const GameInstance = struct {
     }
 
     fn canHire(c: *const Client, ls: *const LevelState, npc: i32) bool {
+        if (npc == 515) return c.quests.isDone(36);
         if (npc != 150 or c.quests.isDone(2)) return true;
         const p = ls.units.get(c.player_guid) orelse return false;
         return p.get(.level) >= 9;
@@ -14129,7 +14183,7 @@ pub const GameInstance = struct {
                     _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = code, .quality = .normal, .item_level = 1 });
                 }
             },
-            36 => for ("798") |digit| {
+            36 => for ("987") |digit| {
                 _ = self.giveReward(c, ls, p, .{ .kind = .item, .item_code = .{ 'r', '0', digit, 0 }, .quality = .normal, .item_level = 1 });
             },
             else => {},
@@ -24324,4 +24378,38 @@ test "Kurast item hand-ins share credit only with eligible party members in town
     try std.testing.expectEqual(5, c.stat_pts);
     try std.testing.expectEqual(5, member.stat_pts);
     try std.testing.expect(!member.quests.isDone(19) and member.quests.isDone(17));
+}
+
+test "prison doors release only living captives in their own pen" {
+    try online.init(std.testing.allocator);
+    for ([_]u32{ 0x01403123, 1, 3, 7, 11, 42, 100, 1000 }, 0..) |seed, n| {
+        var gi = GameInstance.init(std.testing.allocator, 1, seed, 4, .normal);
+        defer gi.deinit();
+        const ls = try gi.ensureLevel(111);
+        const level = ls.level.?;
+        var doors: usize = 0;
+        for (level.presets) |marker| {
+            if (marker.etype != 1 or marker.txt_file_no != 434) continue;
+            const door = ls.units.get(ls.prison_doors[doors]) orelse return error.MissingDoor;
+            try std.testing.expect(!gi.canBlind(&door));
+            const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+            try std.testing.expect(sim.select.dist2(pt.x, pt.y, door.x, door.y) <= 64);
+            for (ls.prisoners[doors]) |id| {
+                const pow = ls.units.getPtr(id) orelse return error.MissingPrisoner;
+                try std.testing.expect(sim.select.isMonsterEnemy(pow) and !sim.select.isHostileMonster(pow));
+                try std.testing.expect(sim.select.dist2(pt.x, pt.y, pow.x, pow.y) <= 20 * 20);
+            }
+            doors += 1;
+        }
+        try std.testing.expectEqual(3, doors);
+        const ids = ls.prison_doors;
+        if (n == 0) ls.units.getPtr(ls.prisoners[2][4]).?.setLife(0);
+        for (ids, 0..) |id, i| {
+            ls.units.getPtr(id).?.setLife(0);
+            gi.sweepDeaths(ls);
+            try std.testing.expectEqual((i + 1) * 5 - @as(usize, @intFromBool(n == 0 and i == 2)), ls.rescued);
+            try std.testing.expect(!GameInstance.releasePrisoners(ls, id));
+            for (ls.prisoners[i]) |pow| try std.testing.expect(!ls.units.contains(pow));
+        }
+    }
 }

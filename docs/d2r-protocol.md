@@ -1789,6 +1789,28 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Rescue on Mount Arreat in v0.18.146
+
+In area 111, pair each type 1 preset 434 with the nearby type 2
+marker 473. Each pen has one stationary breakable door and five
+class 534 prisoners. Hostiles can target them. A door releases its
+survivors once. Neither doors nor prisoners leave loot or usable
+corpses. The level retains the rescue count through idle eviction.
+
+Only the fifteenth escape sets slot 36 bits 0–2 together for the
+killer and eligible nearby party members. Individual doors no longer
+advance the saved quest. An old mask of 7 still allows turn-in.
+Qual-Kehk (515) gives r09, r08 and r07 once, with ground overflow,
+and unlocks paid Barbarian recruitment. Revival remains available
+for an existing dead hireling. The server checks hire requests even
+if the client retains an earlier list.
+
+TestPrisonRescue checks assignments and melee destruction in one
+generated area. TestPrisonReward covers partial, ready and completed
+saves. The engine tests eight layouts, duplicate release and a casualty.
+Placement within pens is approximate. Survivors disappear when freed.
+Escape movement, portal presentation and exact party range remain open.
+
 ### Kurast quest items in v0.18.145
 
 In area 94, bookstand 193 drops Lam Esen's Tome (`bbb`). In area 78,

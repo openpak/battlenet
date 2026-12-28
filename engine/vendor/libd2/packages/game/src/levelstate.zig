@@ -138,6 +138,9 @@ pub const LevelState = struct {
     seal_kills: u3 = 0,
     diablo_due: ?u64 = null,
     diablo_spawned: bool = false,
+    prison_doors: [3]u32 = @splat(0),
+    prisoners: [3][5]u32 = @splat(@splat(0)),
+    rescued: u8 = 0,
     summit_guardians: [3]u32 = @splat(0),
 
     den_started: bool = false,

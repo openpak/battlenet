@@ -894,3 +894,104 @@ func TestKurastTomeSave(t *testing.T) {
 		t.Fatal("progress remains blocked after full save")
 	}
 }
+
+func TestPrisonRescue(t *testing.T) {
+	hero := d2rCharacter{Name: "Rescue", Level: 80, Class: 4, Strength: 60000, Dexterity: 60000, HP: 60000, MaxHP: 60000, StarterReceived: true}
+	startProgressMode(t, hero, 0x01403123, 0, 4)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Container: 1, BodyLoc: 4, Quality: 2}}, nil) {
+		t.Fatal("gear")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 111)
+	pkts, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 {
+		t.Fatal("highlands")
+	}
+	doors := map[uint32][2]uint16{}
+	prisoners := map[uint32]bool{}
+	for i := -1; i < len(rooms[0].Rooms); i++ {
+		if i >= 0 {
+			r := rooms[0].Rooms[i]
+			engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+			pkts, _, _ = engineTickAll(555)
+		}
+		for _, b := range splitGamePackets(t, pkts) {
+			if b[0] != 0xac {
+				continue
+			}
+			id := binary.LittleEndian.Uint32(b[1:])
+			switch binary.LittleEndian.Uint16(b[5:]) {
+			case 434:
+				doors[id] = [2]uint16{binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])}
+			case 534:
+				prisoners[id] = true
+			}
+		}
+		if len(doors) == 3 && len(prisoners) == 15 {
+			break
+		}
+	}
+	if len(doors) != 3 || len(prisoners) != 15 {
+		t.Fatal(doors, len(prisoners))
+	}
+	count := 0
+	for id, pt := range doors {
+		standNear(t, 555, 1, 111, pt[0]+1, pt[1], 5)
+		// Let the client learn the door GUID before the first hit can remove it.
+		engineTickAll(555)
+		for frame := 0; frame < 100; frame++ {
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, id)))
+			removed := false
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x0a && binary.LittleEndian.Uint32(b[2:]) == id {
+					removed = true
+				}
+			}
+			if removed {
+				break
+			}
+			if frame == 99 {
+				t.Fatal("door still present", id, pt)
+			}
+		}
+		count++
+		snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+		if !ok || (snap.Stages[36] == 7) != (count == 3) {
+			t.Fatal("credit", count, snap.Stages[36])
+		}
+	}
+}
+
+func TestPrisonReward(t *testing.T) {
+	for _, mode := range []string{"partial", "rescued", "claimed"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Rescue", Level: 40, Gold: 200000, StarterReceived: true}
+			hero.QuestStages[0][36] = 7
+			if mode == "partial" {
+				hero.QuestStages[0][36] = 3
+			}
+			if mode == "claimed" {
+				hero.Quests[72] = 1
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, 4)
+			npc := talkToRewardNPC(t, join, 515)
+			engineTickAll(555)
+			snap, items, merc, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || merc != nil || (snap.Completed[4]&16 != 0) != (mode != "partial") {
+				t.Fatal("completion", snap.Completed, merc)
+			}
+			if mode == "rescued" {
+				if len(items) != 3 || items[0].Code != "r09" || items[1].Code != "r08" || items[2].Code != "r07" {
+					t.Fatal("runes", items)
+				}
+			} else if len(items) != 0 {
+				t.Fatal("unexpected reward", items)
+			}
+			engineClientCmd(555, 1, goldRequest(0x36, npc, 22751))
+			_, _, merc, ok = d2Engine.checkpoint(555, 1, false)
+			if !ok || (merc != nil) != (mode != "partial") || merc != nil && merc.Kind != 561 {
+				t.Fatal("hire", merc)
+			}
+		})
+	}
+}

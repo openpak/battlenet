@@ -405,7 +405,7 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
                 if (mob.isAlive() and gs.online.isTravincalLeader(mob.super_unique_id)) break;
             } else completeQuest(hg, hc, 21);
         }
-        if (level_id == 111 and class_id == 434) client.advance(36, if (client.stages[36] & 1 == 0) 1 else if (client.stages[36] & 2 == 0) 2 else 4);
+        if (level_id == 111 and class_id == 434 and unique and ls.rescued == 15) client.advance(36, 7);
         const objective: u16 = switch (class_id) {
             45 => if (level_id == 25 and unique) 5 else 0,
             479 => if (level_id == 110 and unique) 35 else 0,
