@@ -16,6 +16,14 @@ const SkillBook = skill.SkillBook;
 /// + a SkillBook carrying their levels — so monster casts flow through the SAME table-driven path as
 /// players (castElemental / cast / castDirectElemental). Built by `resolveMonsterCaster`.
 pub const MonsterCaster = struct {
+    pub const MeleeSequence = struct {
+        length: u16 = 0,
+        count: u8 = 0,
+        hits: [3]struct { frame: u16, secondary: bool } = undefined,
+    };
+    smite: MeleeSequence = .{},
+    jab: MeleeSequence = .{},
+
     book: SkillBook = .{},
     ids: [monskill.MAX_SKILLS]u16 = undefined,
     levels: [monskill.MAX_SKILLS]i32 = undefined,
@@ -108,22 +116,45 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         if (!std.ascii.startsWithIgnoreCase(entry.mode, "seq_")) continue;
         var seq = d2data.open(gpa, "MonSeq") catch break;
         defer seq.deinit();
+        var smite: MonsterCaster.MeleeSequence = .{};
+        var jab: MonsterCaster.MeleeSequence = .{};
         for (buf[0..n]) |*ms| {
             if (!std.ascii.startsWithIgnoreCase(ms.mode, "seq_")) continue;
+            const timeline = switch (skills.idByName(ms.name) orelse 0) {
+                97 => &smite,
+                10 => &jab,
+                else => null,
+            };
             var first: ?[]const u8 = null;
+            var found_event = false;
             for (0..seq.rowCount()) |row| {
                 if (!std.ascii.eqlIgnoreCase(seq.get(row, "sequence"), ms.mode)) continue;
                 const mode = seq.get(row, "mode");
-                if (actionFor(mode) == null) continue;
+                const event = seq.getInt(u8, row, "event") orelse 0;
+                const action = actionFor(mode);
+                if (timeline) |track| {
+                    // Animation frame numbers can skip and restart. Count
+                    // sequence rows, retaining only melee impact events.
+                    if (event == 1 and (action == 10 or action == 16) and track.count < track.hits.len) {
+                        track.hits[track.count] = .{ .frame = track.length, .secondary = action == 16 };
+                        track.count += 1;
+                    }
+                    track.length += 1;
+                }
+                if (action == null) continue;
                 if (first == null) first = mode;
-                if ((seq.getInt(u8, row, "event") orelse 0) != 0) {
+                if (!found_event and event != 0) {
                     first = mode;
-                    break;
+                    found_event = true;
+                    if (timeline == null) break;
                 }
             }
             if (first) |mode| ms.mode = mode;
         }
-        return resolveMonsterCaster(skills, buf[0..n]);
+        var caster = resolveMonsterCaster(skills, buf[0..n]);
+        caster.smite = smite;
+        caster.jab = jab;
+        return caster;
     }
     return resolveMonsterCaster(skills, buf[0..n]);
 }

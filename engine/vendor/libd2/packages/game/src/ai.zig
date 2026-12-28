@@ -64,6 +64,13 @@ pub const MonsterAI = struct {
     frenzy_target: u32 = 0,
     charge: ?Charge = null,
     next_charge_check: u64 = 0,
+    melee_sequence: ?struct {
+        start: u64,
+        target: u32,
+        speed: u16,
+        skill: u16,
+        hit: u8 = 0,
+    } = null,
     scarab_jab: ?struct { due: u64, target: u32 } = null,
     hydra_rank: i32 = 0,
     next_support_tick: u64 = 0,

@@ -8838,6 +8838,10 @@ pub const GameInstance = struct {
     }
 
     fn monsterMeleeMode(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, raw256: i32, critical: bool, secondary: bool) bool {
+        return self.monsterImpact(ls, m, t, raw256, critical, secondary, 0);
+    }
+
+    fn monsterImpact(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, raw256: i32, critical: bool, secondary: bool, smite_frames: u64) bool {
         if (self.evades(ls, t, false)) return false;
         const damage = sim.combat.incomingPhysical(raw256, t);
         self.trigger(ls, t, m, .struck, 0);
@@ -8874,6 +8878,14 @@ pub const GameInstance = struct {
             sim.monai.rollPasses(&self.combat_seed, row.?.chance[@backingInt(self.difficulty)]))
         {
             t.stunned_until = @max(t.stunned_until, self.tick_count + @as(u64, @intCast(frames)));
+        }
+        if (smite_frames > 0 and t.isAlive() and (t.unit_type == .player or (!self.isBoss(t) and !t.quest_unique))) {
+            t.stunned_until = @max(t.stunned_until, self.tick_count + smite_frames);
+            if (t.unit_type == .player) {
+                self.knockPlayerBack(ls, t, t.x - m.x, t.y - m.y);
+            } else {
+                self.knockMonsterBack(ls, m, t);
+            }
         }
         self.playerHit(ls, t, damage + extra, 16);
         self.curseOnHit(ls, t, bonuses);
@@ -9276,6 +9288,7 @@ pub const GameInstance = struct {
             }
             if (tables.combat(cls)) |row| atk.critical = row.critical;
         }
+        var smite_frames: u64 = 0;
         if (skill != 0) {
             const sk = &self.skills.?;
             const mc = self.monsterCaster(@intCast(m.class_id));
@@ -9283,13 +9296,16 @@ pub const GameInstance = struct {
             const rank = mc.book.get(skill);
             if (rank <= 0) return;
             const ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + (rank - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0);
-            const ed = sk.evalCalc(mc.book, m.level(), skill, rank, "calc1");
+            // Monster Smite retains normal accuracy and block rolls. Only
+            // the stun formula applies, not the Paladin shield bonus.
+            if (skill == 97) smite_frames = @intCast(@max(0, sk.evalCalc(mc.book, m.level(), skill, rank, "calc2")));
+            const ed = if (skill == 97) 0 else sk.evalCalc(mc.book, m.level(), skill, rank, "calc1");
             atk.attack_rating = sim.combat.applyPercent(atk.attack_rating, 100 + ar, 100);
             atk.min_damage = sim.combat.applyPercent(atk.min_damage, 100 + ed, 100);
             atk.max_damage = sim.combat.applyPercent(atk.max_damage, 100 + ed, 100);
         }
         const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
-        if (!res.hit or res.blocked or !self.monsterMeleeMode(ls, m, t, res.raw_damage256, res.monster_critical, secondary)) return;
+        if (!res.hit or res.blocked or !self.monsterImpact(ls, m, t, res.raw_damage256, res.monster_critical, secondary, smite_frames)) return;
         if ((skill == 215 or skill == 328) and m.isAlive()) self.activateMonsterFrenzy(ls, m, skill);
         if (skill == 107 or skill == 352) self.knockPlayerBack(ls, t, t.x - m.x, t.y - m.y);
         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
@@ -9552,6 +9568,31 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn stepMeleeSequence(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI) void {
+        const seq = st.melee_sequence.?;
+        const id = m.unit_id;
+        st.melee_sequence = null;
+        if (!sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(id) or
+            self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(id) orelse 0)) return;
+        const target = ls.units.getPtr(seq.target) orelse return;
+        if (!sim.select.isEnemyOfCaster(m, target)) return;
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const track = if (seq.skill == 10) mc.jab else mc.smite;
+        if (seq.hit >= track.count) return;
+        const strike = track.hits[seq.hit];
+        const due = seq.start + (@as(u64, strike.frame) * 100 + seq.speed - 1) / seq.speed;
+        if (self.tick_count < due) {
+            st.melee_sequence = seq;
+            return;
+        }
+        if (self.tick_count != due or !self.monsterContact(ls, m, target)) return;
+        if (seq.hit + 1 < track.count) {
+            st.melee_sequence = seq;
+            st.melee_sequence.?.hit += 1;
+        }
+        self.monsterSwing(ls, m, target, strike.secondary, seq.skill);
+    }
+
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
@@ -9573,7 +9614,7 @@ pub const GameInstance = struct {
         const stall_value = switch (script) {
             .skeleton, .single_swing, .fetish => p[1][diff],
             .mummy => p[4][diff],
-            .minion => if (contact) p[1][diff] else p[3][diff],
+            .minion, .pinhead => if (contact) p[1][diff] else p[3][diff],
             else => 0,
         };
         const stall: u64 = if (stall_value > 0) @intCast(stall_value) else interval;
@@ -9587,9 +9628,10 @@ pub const GameInstance = struct {
                     else => 0,
                 };
                 const approach = switch (script) {
-                    .brute, .bat_demon, .fetish => 100,
+                    .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
-                    .minion => p[2][diff],
+                    .minion, .pinhead => p[2][diff],
+                    .baal_minion => p[1][diff],
                     else => p[0][diff],
                 };
                 if (d2 > aware * aware and approach < 100 and !sim.monai.rollPasses(seed, approach)) {
@@ -9605,8 +9647,8 @@ pub const GameInstance = struct {
         }
         st.approach_until = 0;
         const attack = switch (script) {
-            .zombie => 100,
-            .minion => p[0][diff],
+            .zombie, .aura_chill => 100,
+            .minion, .pinhead, .baal_minion => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -9618,7 +9660,8 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .single_swing, .fetish => false,
+            .single_swing, .fetish, .pinhead, .aura_chill => false,
+            .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .zombie => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
             else => !sim.monai.rollPasses(seed, p[3][diff]),
@@ -9627,8 +9670,29 @@ pub const GameInstance = struct {
         const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
         st.state = .attack;
         st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+        if (self.skills != null and (script == .pinhead or script == .aura_chill)) {
+            const duriel = script == .aura_chill;
+            const use_smite = sim.monai.rollPasses(seed, if (duriel) p[1][diff] else p[4][diff]);
+            if (use_smite or (duriel and sim.monai.rollPasses(seed, p[2][diff]))) {
+                const mc = self.monsterCaster(@intCast(m.class_id));
+                const track = if (use_smite) mc.smite else mc.jab;
+                if (track.count > 0) {
+                    // Keep even the closest pair of hit events on distinct ticks.
+                    const rate = @min(speed, 300);
+                    st.melee_sequence = .{
+                        .start = self.tick_count,
+                        .target = t.unit_id,
+                        .speed = @intCast(rate),
+                        .skill = if (use_smite) 97 else 10,
+                    };
+                    st.next_attack_tick = @max(st.next_attack_tick, self.tick_count + (@as(u64, track.length) * 100 + rate - 1) / rate);
+                    self.emitMonsterAction(ls, m, t, if (track.hits[0].secondary) 16 else 10);
+                    return;
+                }
+            }
+        }
         self.emitMonsterAction(ls, m, t, if (secondary) 16 else 10);
-        self.monsterSwing(ls, m, t, secondary, 0);
+        self.monsterSwing(ls, m, t, secondary, if (script == .baal_minion and secondary and self.skills != null) 97 else 0);
     }
 
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
@@ -9637,6 +9701,7 @@ pub const GameInstance = struct {
         const st = ls.ai.getPtr(guid) orelse return;
         if (st.charge != null and (!sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(guid) or
             self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(guid) orelse 0))) st.charge = null;
+        if (st.melee_sequence != null) return self.stepMeleeSequence(ls, m, st);
         if (st.scarab_jab) |jab| {
             if (self.tick_count < jab.due) return;
             st.scarab_jab = null;
@@ -9764,7 +9829,7 @@ pub const GameInstance = struct {
                 self.regurgitatorThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
             },
-            .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+            .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -9918,7 +9983,7 @@ pub const GameInstance = struct {
             },
             .aura_chill => {
                 // Duriel Holy Freeze: stamp a chill on every enemy within aura range this think, then
-                // fight through the generic loop. Only the `chilled` map is touched, so m/tgt stay valid.
+                // choose a close attack only after refreshing the aura.
                 var ait = ls.units.iterator();
                 while (ait.next()) |e| {
                     if (!sim.select.isMonsterEnemy(e.value_ptr)) continue;
@@ -9928,6 +9993,10 @@ pub const GameInstance = struct {
                         const until = self.tick_count + AURA_CHILL_FRAMES;
                         if (until > (ls.chilled.get(e.key_ptr.*) orelse 0)) ls.chilled.put(self.gpa, e.key_ptr.*, until) catch {};
                     }
+                }
+                if (in_melee and self.skills != null) {
+                    self.meleeThink(ls, m, tgt.?, st, script, true, pace.attack_interval);
+                    return;
                 }
             },
             .burrower => {
@@ -26551,4 +26620,163 @@ test "skirmish falls back to attacking when boxed in" {
     try std.testing.expectEqual(0, ls.ai.get(2).?.retreat_steps);
     try std.testing.expectEqual(1, ls.ai.get(2).?.burst_count);
     try std.testing.expectEqual(10, ls.units.get(2).?.x);
+}
+
+test "monster Smite uses sequence impact timing and rank without Paladin damage" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        for ([_]i32{ 186, 187, 188, 189, 618, 619, 211, 708, 571, 572, 573 }) |cls| {
+            const duriel = cls == 211 or cls == 708;
+            const minion = cls >= 571 and cls <= 573;
+            const row = &gi.mon_combat.?.mon[@intCast(cls)];
+            row.ai_params[0][d] = 100;
+            row.ai_params[if (duriel) 1 else if (minion) 2 else 4][d] = 100;
+            row.critical = 0;
+            row.chance[d] = 0;
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 51, false));
+            try ls.units.put(gpa, 1, testPlayer(1, 21, 20, 100000));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const player = ls.units.getPtr(1).?;
+            const m = ls.units.getPtr(2).?;
+            m.set(.item_crushingblow, 0);
+            m.set(.mindamage, 100);
+            m.set(.maxdamage, 100);
+            m.set(.tohit, 10000);
+            player.set(.level, 1);
+            const mc = gi.monsterCaster(@intCast(cls));
+            const rank: u64 = (if (duriel) @as(u64, 7) else 1) + (if (cls == 708) 0 else ([_]u64{ 0, 3, 7 })[d]);
+            try std.testing.expectEqual(@as(i32, @intCast(rank)), mc.book.get(97));
+            const delay: u64 = if (duriel) 7 else 8;
+            if (!minion) {
+                try std.testing.expectEqual(1, mc.smite.count);
+                try std.testing.expectEqual(delay, mc.smite.hits[0].frame);
+                try std.testing.expectEqual(duriel, mc.smite.hits[0].secondary);
+            }
+            var landed = false;
+            for (0..32) |_| {
+                gi.tick_count += 100;
+                const hp = player.life();
+                gi.aiThinkMonster(&ls, 2);
+                if (!minion) {
+                    try std.testing.expect(st.melee_sequence != null);
+                    gi.tick_count += delay - 1;
+                    gi.aiThinkMonster(&ls, 2);
+                    try std.testing.expectEqual(hp, player.life());
+                    gi.tick_count += 1;
+                    gi.aiThinkMonster(&ls, 2);
+                }
+                try std.testing.expect(st.melee_sequence == null);
+                if (player.life() == hp) continue;
+                try std.testing.expectEqual(gi.tick_count + 15 + (rank - 1) * 5, player.stunned_until);
+                if (!duriel and !minion) try std.testing.expectEqual(100, hp - player.life());
+                landed = true;
+                break;
+            }
+            try std.testing.expect(landed);
+        }
+    }
+}
+
+test "Duriel Jab stops when its target escapes and monster Smite cancels on stun" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, 211, 20, 20, 73, false));
+    try ls.units.put(gpa, 1, testPlayer(1, 21, 20, 100000));
+    try ls.ai.put(gpa, 2, .{});
+    const st = ls.ai.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    const m = ls.units.getPtr(2).?;
+    const row = &gi.mon_combat.?.mon[211];
+    row.ai_params[1][0] = 0;
+    row.ai_params[2][0] = 100;
+    const track = gi.monsterCaster(211).jab;
+    try std.testing.expectEqual(3, track.count);
+    for (track.hits, [_]u16{ 3, 9, 12 }, 0..) |strike, frame, i| {
+        try std.testing.expectEqual(frame, strike.frame);
+        try std.testing.expectEqual(i > 0, strike.secondary);
+    }
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(10, st.melee_sequence.?.skill);
+    gi.tick_count = 3;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(1, st.melee_sequence.?.hit);
+    const hp = player.life();
+    player.x = 50;
+    gi.tick_count = 9;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(st.melee_sequence == null);
+    player.x = 21;
+    gi.tick_count = 12;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(hp, player.life());
+    row.ai_params[1][0] = 100;
+    gi.tick_count = 100;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(97, st.melee_sequence.?.skill);
+    m.stunned_until = 103;
+    gi.tick_count = 101;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(st.melee_sequence == null);
+    gi.tick_count = 107;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(hp, player.life());
+}
+
+test "monster Smite checks accuracy and block before stun and knockback" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var m = gi.buildMonsterUnit(2, 186, 20, 20, 51, false);
+    m.set(.tohit, 1000);
+    var missed = false;
+    var blocked = false;
+    var landed = false;
+    for (1..1025) |i| {
+        var pet = testMonster(3, 21, 20, 10000);
+        pet.owner_id = 1;
+        pet.collision = pf.UnitCollision.monster(1, false, .{});
+        pet.set(.level, m.level());
+        pet.set(.toblock, 75);
+        pet.set(.armorclass, 1000);
+        gi.combat_seed = sim.Seed.fromValue(@intCast(i));
+        var probe = gi.combat_seed;
+        const expected = sim.combat.resolveMonsterAttack(sim.combat.monsterAttackFrom(&m), &pet, &probe, 0);
+        gi.monsterSwing(&ls, &m, &pet, false, 97);
+        if (!expected.hit or expected.blocked) {
+            missed = missed or !expected.hit;
+            blocked = blocked or expected.blocked;
+            try std.testing.expectEqual(0, pet.stunned_until);
+            try std.testing.expectEqual(21, pet.x);
+            try std.testing.expectEqual(10000, pet.life());
+        } else {
+            landed = true;
+            try std.testing.expectEqual(gi.tick_count + 15, pet.stunned_until);
+            try std.testing.expectEqual(22, pet.x);
+            try std.testing.expect(pet.life() < 10000);
+        }
+        if (missed and blocked and landed) return;
+    }
+    return error.IncompleteSmiteCoverage;
 }

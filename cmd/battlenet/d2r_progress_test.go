@@ -3053,3 +3053,38 @@ func TestSkirmish(t *testing.T) {
 		})
 	}
 }
+
+func TestMonsterSmite(t *testing.T) {
+	id, x, y := startMonsterEncounter(t, 51, 186, 186)
+	standNear(t, 555, 1, 51, x+1, y, 3)
+	last := -100
+	var target uint32
+	stun, push := false, false
+	for tick := 0; tick < 1800; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x6c:
+				if binary.LittleEndian.Uint32(b[1:]) == id && b[6] == 0 {
+					if b[5] != 10 {
+						t.Fatalf("unexpected Blunderbore attack %x", b)
+					}
+					target = binary.LittleEndian.Uint32(b[7:])
+					last = tick
+					stun, push = false, false
+				}
+			case 0xa7:
+				if tick-last == 8 && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == target && b[6] == 21 {
+					stun = true
+				}
+			case 0x15:
+				if tick-last == 8 && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == target {
+					push = true
+				}
+			}
+		}
+		if stun && push {
+			return
+		}
+	}
+	t.Fatalf("missing Smite impact, last attack=%d stun=%v push=%v", last, stun, push)
+}

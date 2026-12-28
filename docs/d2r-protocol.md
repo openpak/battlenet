@@ -1208,6 +1208,26 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Monster Smite and Duriel Jab in v0.18.160
+
+PinHead uses MonAI parameters 1–5 for attack, melee stall, approach,
+idle stall and Smite selection. The server reads event 1 from MonSeq
+in sequence order. Blunderbore Smite hits on row 8 (A1), Duriel Smite
+on row 7 (A2), and Duriel Jab on rows 3, 9 and 12 (A1, A2, A2).
+Rows start at zero. The server announces the opening action with 0x6C,
+keeps the original target and rechecks reach at each hit. Stun, freeze,
+loss of hostility or a missed deadline cancels the remaining sequence.
+BaalMinion uses its direct A2 Smite without a MonSeq delay.
+
+[Monster Smite](https://theamazonbasin.com/wiki/index.php/Smite)
+checks accuracy and block and omits the Paladin damage bonus. Skill
+97 calc2 sets stun length. State 21 and 0x15 report stun and player
+knockback. Tests cover six Blunderbores, three Minions of Destruction
+and both Duriels at all three difficulties. The area 51 test observes
+stun and displacement eight ticks after the attack. BaalMinion
+parameter meanings, the sequence speed cap and client animation
+timing still need direct comparisons. This does not change player Smite.
+
 ### Fetish and Bat Demon combat in v0.18.159
 
 Fetish uses MonAI attack chance, stall time, attack loop and weak
@@ -3326,7 +3346,7 @@ and a single emitted hammer at rank 20.
 
 ### Paladin shield skills in v0.18.97
 
-Smite (97) and Holy Shield (117) require an intact shield in the active
+Player Smite (97) and Holy Shield (117) require an intact shield in the active
 hands before the server spends mana or charges. Smite uses Armor.txt
 mindam/maxdam. For exports with both fields zero the fallback covers 24
 standard and 15 Paladin shield bases, using the Arreat Summit ranges.
