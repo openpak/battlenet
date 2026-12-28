@@ -93,6 +93,7 @@ pub const GroundEffect = struct {
     // Per-frame fire from a release missile is measured in 1/256 HP.
     fire256: i32 = 0,
     physical256: i32 = 0,
+    hostile: bool = false,
     owner: u32 = 0,
     book: skill.SkillBook = .{},
     skill_id: u16,
@@ -474,7 +475,9 @@ pub const LevelState = struct {
             defer tgts.deinit(gpa);
             var it = self.units.valueIterator();
             while (it.next()) |u| {
-                if (!select.isHostileMonster(u)) continue;
+                if (ge.hostile) {
+                    if (!select.isMonsterEnemy(u)) continue;
+                } else if (!select.isHostileMonster(u)) continue;
                 if (ge.cloud) |cast| {
                     const dx: i64 = u.x - ge.x;
                     const dy: i64 = u.y - ge.y;
@@ -489,7 +492,10 @@ pub const LevelState = struct {
                 const dx: i64 = u.x - ge.x;
                 const dy: i64 = u.y - ge.y;
                 if (dx * dx + dy * dy > ge.radius * ge.radius or !self.hasLineOfSight(ge.x, ge.y, u.x, u.y)) continue;
-                const damage = spell.applyResist(ge.fire256, u.get(.fireresist)) + spell.applyResist(ge.physical256, u.get(.damageresist)) + u.fire_fraction;
+                const combat = @import("combat.zig");
+                const fire = if (ge.hostile) combat.redirect256(u, ge.fire256) else ge.fire256;
+                const phys = if (ge.hostile) combat.incomingPhysical256(ge.physical256, u) else spell.applyResist(ge.physical256, u.get(.damageresist));
+                const damage = spell.applyResist(fire, u.get(.fireresist)) + phys + u.fire_fraction;
                 u.fire_fraction = @intCast(damage & 255);
                 if (damage >= 256) {
                     u.last_attacker = ge.owner;

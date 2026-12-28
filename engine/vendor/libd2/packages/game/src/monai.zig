@@ -26,6 +26,7 @@ pub const Script = enum {
     baal_taunt,
     maggot_larva,
     flying_scimitar,
+    diablo,
     summoner,
     ancient,
     siege_beast,
@@ -117,6 +118,7 @@ pub const Script = enum {
         if (eq(name, "BaalTaunt")) return .baal_taunt;
         if (eq(name, "MaggotLarva")) return .maggot_larva;
         if (eq(name, "FlyingScimitar")) return .flying_scimitar;
+        if (eq(name, "Diablo") or eq(name, "UberDiablo")) return .diablo;
         if (eq(name, "Summoner")) return .summoner;
         if (eq(name, "Ancient")) return .ancient;
         if (eq(name, "SiegeBeast")) return .siege_beast;
@@ -417,7 +419,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.stationary, Script.fromName("BaalTentacle"));
     try testing.expectEqual(Script.flying_scimitar, Script.fromName("FlyingScimitar"));
     try testing.expectEqual(Script.summoner, Script.fromName("Summoner"));
-    try testing.expectEqual(Script.generic, Script.fromName("Diablo"));
+    try testing.expectEqual(Script.diablo, Script.fromName("Diablo"));
     try testing.expectEqual(Script.izual, Script.fromName("Izual"));
     try testing.expectEqual(Script.uber_izual, Script.fromName("UberIzual"));
     try testing.expectEqual(Script.andariel, Script.fromName("Andariel"));
@@ -428,7 +430,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.passive, Script.fromName("Idle"));
     try testing.expectEqual(Script.skeleton, Script.fromName("Skeleton"));
     try testing.expectEqual(Script.zombie, Script.fromName("Zombie"));
-    try testing.expectEqual(Script.generic, Script.fromName("Diablo"));
+    try testing.expectEqual(Script.diablo, Script.fromName("UberDiablo"));
     try testing.expectEqual(Script.generic, Script.fromName(""));
 }
 

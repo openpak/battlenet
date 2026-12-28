@@ -256,7 +256,12 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			// dispatching the animation. Never reposition the local player.
 			skill := binary.LittleEndian.Uint32(pkt[6:])
 			taunt := skill == 284 && binary.LittleEndian.Uint32(pkt[11:]) == binary.LittleEndian.Uint32(pkt[15:])
-			monsterCast := op == 0x4d && pkt[1] == 1 && (skill == 44 || skill == 47 || skill == 55 || skill == 72 || skill == 132 || skill == 143 || skill == 151 || skill == 170 || taunt) && pkt[10] > 0
+			allowed := taunt
+			switch skill {
+			case 44, 47, 55, 72, 132, 143, 151, 170, 188, 193, 194, 195, 197, 198, 199, 349:
+				allowed = true
+			}
+			monsterCast := op == 0x4d && pkt[1] == 1 && allowed && pkt[10] > 0
 			if !monsterCast && (pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID) {
 				continue
 			}

@@ -3667,3 +3667,39 @@ func TestSummonerCombat(t *testing.T) {
 	}
 	t.Fatalf("Summoner %d at %d,%d cast %v", id, x, y, seen)
 }
+
+func TestDiabloCombat(t *testing.T) {
+	id, x, y := startMonsterEncounterMode(t, 136, 705, 705, 0x01403123, 2)
+	standNear(t, 555, 1, 136, x-12, y, 16)
+	seen := map[uint32]int{}
+	lightning, fire := 0, 0
+	for tick := 0; tick < 500; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x4d:
+				if b[1] != 1 || binary.LittleEndian.Uint32(b[2:]) != id {
+					continue
+				}
+				skill := binary.LittleEndian.Uint32(b[6:])
+				rank := map[uint32]byte{193: 2, 194: 2, 195: 4, 197: 2, 198: 5, 188: 8, 199: 1, 349: 5}[skill]
+				if rank == 0 || b[10] != rank || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					t.Fatalf("invalid Uber Diablo cast %x", b)
+				}
+				seen[skill]++
+			case 0x51:
+				if b[1] == 3 {
+					switch binary.LittleEndian.Uint16(b[6:]) {
+					case 172:
+						lightning++
+					case 176:
+						fire++
+					}
+				}
+			}
+		}
+		if seen[193] > 0 && lightning >= 20 && seen[195] > 0 && fire >= 64 && seen[197] > 0 {
+			return
+		}
+	}
+	t.Fatalf("Uber Diablo %d at %d,%d casts=%v lightning=%d fire=%d", id, x, y, seen, lightning, fire)
+}

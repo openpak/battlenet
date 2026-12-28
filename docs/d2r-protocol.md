@@ -1208,6 +1208,37 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Diablo combat in v0.18.177
+
+Diablo (243), Diablo Clone (333) and Uber Diablo (705) use their
+MonStats skill ranks and a shared decision loop. MonAI has no weights
+for these rows. The engine cycles eligible skills in table order and
+allows melee attacks at contact. Skill selection, the melee probability,
+charge timing, prison placement and duration are approximations.
+
+- DiabLight (193) launches missile 172 every two frames for 40 frames
+  after windup, with physical and lightning components. Losing the
+  target or sight interrupts the stream.
+- DiabCold (194) applies magic damage at contact and a 200-frame
+  chill before resistance. DiabFire (195) shares a single hit ledger
+  across 64 radial missiles and reads fire damage from missile 176.
+- DiabWall (197) leaves hostile physical and fire damage along the
+  flight path. Player-triggered trails retain their original targeting.
+  PrimeFirewall (188) uses the perpendicular flame makers.
+- DiabRun (198) checks the lane before starting and collision at each
+  step. Its physical damage comes from the skill on contact.
+- DiabPrison (199) attempts eight destructible sections (340–343)
+  without displacing blocked sections. Sections expire after 250 frames
+  or caster death and leave no loot or corpses. Recast delay is 500 frames.
+- Diablogeddon (349) uses state 145 and schedules delayed impacts (670)
+  and flames (674) around the moving caster every eight frames.
+
+The gateway accepts room-checked 0x4D monster casts for these skills.
+TestDiabloCombat checks Uber Tristram casts and projectile counts. Engine
+tests cover all three classes, hostile damage, prison removal, charge,
+chill, Prime Firewall and falling rocks. Switch rendering and sound
+for these attacks remain unverified.
+
 ### Arcane Sanctuary and Act II melee in v0.18.176
 
 The Summoner (250) uses MonAI attack, curse, element and retreat rolls,

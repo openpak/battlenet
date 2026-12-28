@@ -76,9 +76,13 @@ pub fn absorbBone(target: *Unit, damage: i32) i32 {
 }
 
 // A stream of low damage attacks must still take life through a high level shield.
+pub fn incomingPhysical256(raw256: i32, target: *Unit) i32 {
+    return applyPhysicalFor(redirect256(target, absorbBone256(target, raw256)), target);
+}
+
 pub fn incomingPhysical(raw256: i32, target: *Unit) i32 {
     const shielded = target.energy_shield != null;
-    const applied = applyPhysicalFor(redirect256(target, absorbBone256(target, raw256)), target);
+    const applied = incomingPhysical256(raw256, target);
     if (!shielded) return applied >> 8;
     const total = applied +| target.physical_fraction;
     target.physical_fraction = @intCast(total & 255);
