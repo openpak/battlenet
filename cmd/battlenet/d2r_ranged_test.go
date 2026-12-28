@@ -545,7 +545,7 @@ func TestPeerMelee(t *testing.T) {
 					continue
 				}
 				for _, b := range splitGamePackets(t, []engineS2C{p}) {
-					if (encounterTarget{19, 5742, 5740}).matches(b) {
+					if (encounterTarget{19, 5741, 5739}).matches(b) {
 						target = binary.LittleEndian.Uint32(b[1:])
 					}
 				}
@@ -553,8 +553,8 @@ func TestPeerMelee(t *testing.T) {
 			if target == 0 {
 				t.Fatal("missing Fallen")
 			}
-			engineClientPos(555, 1, 5741, 5740)
-			engineClientPos(555, 2, 5740, 5740)
+			engineClientPos(555, 1, 5740, 5739)
+			engineClientPos(555, 2, 5739, 5739)
 			engineTickAll(555)
 			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
 			attack := translateC2SUPDTo114d(goldRequest(0x0d, 1, target))

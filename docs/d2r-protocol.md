@@ -1789,6 +1789,28 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Monster spawn footprints in v0.18.140
+
+Initial spawns, pack members and newly summoned hostiles use the monster's
+collision shape when searching within 32 subtiles of the requested position.
+A small shape checks the center and four cardinal neighbors. A large one
+checks the entire 3 by 3 square. Zero-size shapes retain the point check.
+The server uses the same footprint conversion for monster escape teleports.
+Flying and door-opening masks remain specific to the monster. Passive NPCs
+keep their preset positions.
+
+Companions check the whole footprint and line of sight during the initial
+search. The search stays within eight subtiles for ordinary packs, twelve
+for named packs and five for spawner children. Checking only the center
+here could push the final placement across a wall during a second search.
+
+A diagnostic sampled successful placements before settling each unit on normal
+difficulty with seeds 0x01403123, 1, 3 and 7 in areas 2, 4, 18, 25, 43 and
+113. In v0.18.139 every center was clear, but 1,303 of 3,557 placements had
+a blocked footprint. Repeating the sample with the new check found zero of
+3,663. Placement totals can change when pack positions change. This measures
+spawn clearance only. It cannot establish client animation or later movement.
+
 ### Barrel placement in v0.18.139
 
 The act object pass generates candidate positions before the collision map

@@ -1044,7 +1044,7 @@ func TestZealSequence(t *testing.T) {
 	engineClientWarp(555, 1, 2)
 	var target uint32
 	for _, b := range collectGamePackets(t) {
-		if !(encounterTarget{19, 5742, 5740}).matches(b) {
+		if !(encounterTarget{19, 5741, 5739}).matches(b) {
 			continue
 		}
 		target = binary.LittleEndian.Uint32(b[1:])
@@ -1408,12 +1408,12 @@ func TestMonsterControl(t *testing.T) {
 
 func TestTerrorRetreat(t *testing.T) {
 	leader := [...]encounterTarget{
-		{160, 5305, 5373}, {6, 5263, 5373}, {0, 5357, 5333}, {6, 5228, 5336},
-		{15, 5303, 5285}, {53, 5262, 5335}, {15, 5307, 5392}, {0, 5339, 5373},
-		{0, 5330, 5373}, {0, 5339, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
-		{0, 5278, 5342}, {6, 5227, 5328}, {15, 5381, 5299}, {6, 5331, 5373},
-		{53, 5270, 5333}, {0, 5267, 5315}, {0, 5295, 5355}, {53, 5316, 5324},
-		{0, 5283, 5302}, {160, 5322, 5324}, {15, 5288, 5351}, {160, 5244, 5373},
+		{160, 5304, 5372}, {6, 5262, 5372}, {0, 5356, 5332}, {6, 5229, 5335},
+		{15, 5303, 5285}, {53, 5262, 5335}, {15, 5307, 5392}, {0, 5338, 5372},
+		{0, 5329, 5372}, {0, 5339, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
+		{0, 5278, 5342}, {6, 5261, 5361}, {15, 5381, 5299}, {6, 5330, 5372},
+		{53, 5270, 5333}, {0, 5268, 5314}, {0, 5295, 5355}, {53, 5316, 5324},
+		{0, 5283, 5302}, {160, 5322, 5324}, {15, 5288, 5351}, {160, 5244, 5372},
 	}
 	for seed := uint32(1); seed <= 24; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -1614,7 +1614,7 @@ func TestTimedSpells(t *testing.T) {
 			engineClientWarp(555, 1, 2)
 			var target uint32
 			var x, y uint16
-			rat := encounterTarget{63, 5573, 5929}
+			rat := encounterTarget{63, 5573, 5927}
 			if tc.seed == 3 {
 				rat = encounterTarget{63, 5029, 4718}
 			}
@@ -2564,14 +2564,14 @@ func TestWeaponReach(t *testing.T) {
 			engineClientWarp(555, 1, 2)
 			var target uint32
 			for _, b := range collectGamePackets(t) {
-				if (encounterTarget{19, 5742, 5740}).matches(b) {
+				if (encounterTarget{19, 5741, 5739}).matches(b) {
 					target = binary.LittleEndian.Uint32(b[1:])
 				}
 			}
 			if target == 0 {
 				t.Fatal("missing Fallen")
 			}
-			standNear(t, 555, 1, 2, 5738, 5740, 0)
+			standNear(t, 555, 1, 2, 5737, 5739, 0)
 			engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
 			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))
 			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
@@ -2579,8 +2579,8 @@ func TestWeaponReach(t *testing.T) {
 				t.Fatalf("unexpected melee cost for %s at four cells: %+v", code, s)
 			}
 			if code == "dir" {
-				standNear(t, 555, 1, 2, 5739, 5740, 0)
-				cmd := binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16([]byte{0x0b}, 5742), 5740)
+				standNear(t, 555, 1, 2, 5738, 5739, 0)
+				cmd := binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16([]byte{0x0b}, 5741), 5739)
 				engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
 				if s, ok = engineSnapshot(555, 1, engOpQuerySnap); !ok || s.Mana >= 100 {
 					t.Fatal("controller strike failed at three cells")
@@ -2630,14 +2630,14 @@ func TestMovingTargetReach(t *testing.T) {
 	engineClientWarp(555, 1, 2)
 	var target uint32
 	for _, b := range collectGamePackets(t) {
-		if (encounterTarget{19, 5742, 5740}).matches(b) {
+		if (encounterTarget{19, 5741, 5739}).matches(b) {
 			target = binary.LittleEndian.Uint32(b[1:])
 		}
 	}
 	if target == 0 {
 		t.Fatal("missing Fallen")
 	}
-	standNear(t, 555, 1, 2, 5737, 5740, 0)
+	standNear(t, 555, 1, 2, 5736, 5739, 0)
 	engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
 	for tick := 0; tick < 100; tick++ {
 		for _, b := range collectGamePackets(t) {
@@ -2645,7 +2645,7 @@ func TestMovingTargetReach(t *testing.T) {
 				continue
 			}
 			checkBloodMoorWalk(t, b)
-			if binary.LittleEndian.Uint16(b[6:]) != 5741 || binary.LittleEndian.Uint16(b[8:]) != 5740 {
+			if binary.LittleEndian.Uint16(b[6:]) != 5740 || binary.LittleEndian.Uint16(b[8:]) != 5739 {
 				t.Fatalf("unexpected Fallen step %x", b)
 			}
 			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))

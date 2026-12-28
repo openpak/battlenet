@@ -417,7 +417,7 @@ func TestHirelingAuraCredit(t *testing.T) {
 	engineClientWarp(555, 1, 3)
 	found := false
 	for _, b := range collectGamePackets(t) {
-		if (encounterTarget{43, 5300, 5687}).matches(b) {
+		if (encounterTarget{43, 5299, 5688}).matches(b) {
 			found = true
 			break
 		}
@@ -425,7 +425,7 @@ func TestHirelingAuraCredit(t *testing.T) {
 	if !found {
 		t.Fatal("missing Cold Plains encounter")
 	}
-	engineClientPos(555, 1, 5304, 5687)
+	engineClientPos(555, 1, 5303, 5688)
 	for tick := 3; tick < 50; tick++ {
 		engineTickAll(555)
 	}

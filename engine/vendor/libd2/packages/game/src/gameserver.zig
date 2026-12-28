@@ -893,12 +893,26 @@ pub const GameInstance = struct {
         }
     }
 
+    fn monsterFootprint(collision: pf.UnitCollision) ?sim.collision.Size {
+        const size = switch (collision.stamp) {
+            .shape => |shape| shape.footprint(),
+            .width => |width| width,
+            .box => return null,
+        };
+        return if (size == .none) .point else size;
+    }
+
     // Outdoor rosters are generated before terrain collision is attached.
     // Resolve each spawn against walls and previously placed units before
     // sending its first position. Never move a blocked spawn during a walk.
     fn placeMonster(ls: *LevelState, u: *sim.Unit) bool {
-        if (ls.level == null) return true;
-        const pos = ls.freeNear(u.x, u.y, u.collision.path_mask, 32) orelse return false;
+        const lv = ls.level orelse return true;
+        const origin = lv.fromWorld(.{ .x = u.x, .y = u.y });
+        // Use the same footprint the occupancy grid paints when the unit settles.
+        // A clear center alone can leave a shoulder inside a wall or a packmate.
+        const size = monsterFootprint(u.collision) orelse return false;
+        const at = lv.nearestFree(origin.x, origin.y, size, u.collision.path_mask, 32) orelse return false;
+        const pos = lv.toWorld(at);
         u.x = pos.x;
         u.y = pos.y;
         return true;
@@ -1033,9 +1047,9 @@ pub const GameInstance = struct {
         const count: usize = @intCast(seed.rollRange(pack.count, @as(i32, pack.max_count) + 1) + @as(i32, @backingInt(self.difficulty)));
         const x = boss.x;
         const y = boss.y;
-        const mask = self.world.?.monCollision(follower, false).path_mask | pf.Colbit.monster;
+        const collision = self.world.?.monCollision(follower, false);
         for (0..count) |_| {
-            const pt = ls.freeNear(x, y, mask, 12) orelse break;
+            const pt = companionSpot(ls, x, y, collision, 12) orelse break;
             const member = self.spawnHostileMonster(ls, ls.level_id, follower, pt.x, pt.y);
             const mob = ls.units.getPtr(member) orelse continue;
             self.promoteMonster(mob, .minion);
@@ -1193,6 +1207,28 @@ pub const GameInstance = struct {
         return @as(u64, base) * u.pack_rank.xpMultiplier();
     }
 
+    // Resolve the entire footprint inside the original search, so the final
+    // spawn cannot drift beyond the leash or onto the far side of a wall.
+    fn companionSpot(ls: *LevelState, x: i32, y: i32, collision: pf.UnitCollision, radius: i32) ?drlg.Point {
+        const Search = struct {
+            ls: *LevelState,
+            x: i32,
+            y: i32,
+            mask: u16,
+            size: sim.collision.Size,
+
+            fn accept(ctx: @This(), px: i32, py: i32) bool {
+                if (px == ctx.x and py == ctx.y) return false;
+                const lv = ctx.ls.level orelse return false;
+                const p = lv.fromWorld(.{ .x = px, .y = py });
+                if (lv.liveAt(p.x, p.y) & pf.Colbit.monster != 0) return false;
+                return lv.blockedAt(p, ctx.size, ctx.mask) == 0 and ctx.ls.hasLineOfSight(ctx.x, ctx.y, px, py);
+            }
+        };
+        const query = Search{ .ls = ls, .x = x, .y = y, .mask = collision.path_mask, .size = monsterFootprint(collision) orelse return null };
+        return @import("d2-world").ringSearch(query, x, y, radius, Search.accept);
+    }
+
     // Place companions only after all leaders have claimed their cells.
     // A group roll is local to this spawn and never advances the room,
     // combat or treasure stream. Companions do not roll packs themselves.
@@ -1227,19 +1263,7 @@ pub const GameInstance = struct {
         while (i < size + party) : (i += 1) {
             const cls = if (i < size) spawn.class_id else if (row.minion[1] >= 0) row.minion[seed.pick(2)] else row.minion[0];
             const collision = self.world.?.monCollision(cls, false);
-            const search = struct {
-                ls: *LevelState,
-                x: i32,
-                y: i32,
-                mask: u16,
-
-                fn accept(ctx: @This(), px: i32, py: i32) bool {
-                    if (px == ctx.x and py == ctx.y) return false;
-                    return ctx.ls.passable(px, py, ctx.mask) and ctx.ls.hasLineOfSight(ctx.x, ctx.y, px, py);
-                }
-            };
-            const query = search{ .ls = ls, .x = x, .y = y, .mask = collision.path_mask | pf.Colbit.monster };
-            const at = @import("d2-world").ringSearch(query, x, y, 8, search.accept) orelse continue;
+            const at = companionSpot(ls, x, y, collision, 8) orelse continue;
             const member = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
             if (spawn.unique) {
                 if (ls.units.getPtr(member)) |u| {
@@ -7806,9 +7830,7 @@ pub const GameInstance = struct {
                 if (remaining <= 0) return false;
             }
         }
-        const mask = self.world.?.monCollision(row.spawn, false).path_mask | pf.Colbit.monster;
-        const pt = ls.freeNear(m.x, m.y, mask, 5) orelse return false;
-        if (!ls.hasLineOfSight(m.x, m.y, pt.x, pt.y)) return false;
+        const pt = companionSpot(ls, m.x, m.y, self.world.?.monCollision(row.spawn, false), 5) orelse return false;
         const child = self.spawnHostileMonster(ls, ls.level_id, row.spawn, pt.x, pt.y);
         if (child == 0) return false;
         const state = ls.ai.getPtr(guid).?;
@@ -9350,11 +9372,7 @@ pub const GameInstance = struct {
         state.next_escape_check = self.tick_count + 25;
         if (self.combat_seed.pick(100) >= 50) return false;
         const mask = MONSTER_MASK | pf.Colbit.monster | pf.Colbit.player | m.collision.path_mask;
-        const size = switch (m.collision.stamp) {
-            .shape => |shape| shape.footprint(),
-            .width => |width| width,
-            .box => return false,
-        };
+        const size = monsterFootprint(m.collision) orelse return false;
         const start = self.combat_seed.pick(64);
         for (0..16) |i| {
             const direction = sim.skill.ringDir(start + 4 * i);
@@ -9363,7 +9381,7 @@ pub const GameInstance = struct {
             const after = sim.select.dist2(x, y, enemy.x, enemy.y);
             if (after <= distance or after > MONSTER_CAST_RANGE * MONSTER_CAST_RANGE) continue;
             const at = lv.fromWorld(.{ .x = x, .y = y });
-            if (lv.blockedAt(at, if (size == .none) .point else size, mask) != 0 or !ls.hasLineOfSight(m.x, m.y, x, y)) continue;
+            if (lv.blockedAt(at, size, mask) != 0 or !ls.hasLineOfSight(m.x, m.y, x, y)) continue;
             self.relocateMonster(ls, m, x, y);
             state.walk_until = self.tick_count + 8;
             state.next_attack_tick = state.walk_until;
@@ -23504,4 +23522,31 @@ test "ordinary barrel releases one monster and stays broken after terrain regene
     const obj = GameInstance.objectByGuid(restored, id).?;
     try std.testing.expectEqual(2, obj.anim_mode);
     try std.testing.expectEqual(terrain & ~@as(u16, 0x400), restored.level.?.at(pt.x, pt.y));
+}
+
+test "monster spawn rejects a clear center with a blocked shoulder or corner" {
+    var gi = GameInstance.init(std.testing.allocator, 1, 0x01403123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(2);
+    const lv = ls.level.?;
+    const entry = lv.fromWorld(.{ .x = ls.entry_x, .y = ls.entry_y });
+    const mask = pf.Colmask.monster_path;
+    const origin = lv.nearestFree(entry.x, entry.y, .big, mask, 32) orelse return error.NoClearTile;
+    const pos = lv.toWorld(origin);
+    var u = sim.Unit.init(.monster);
+    for ([_]i32{ 2, 3 }) |width| {
+        u.collision = pf.UnitCollision.monster(width, false, .{});
+        const size = GameInstance.monsterFootprint(u.collision).?;
+        u.x = pos.x;
+        u.y = pos.y;
+        const wall = drlg.Level.Rect.at(origin.x + 1, origin.y + width - 2);
+        _ = lv.editTerrain(wall, .{ .add = pf.Colbit.wall });
+        defer _ = lv.editTerrain(wall, .{ .remove = pf.Colbit.wall });
+        try std.testing.expectEqual(0, lv.blockedAt(origin, .point, mask));
+        try std.testing.expect(lv.blockedAt(origin, size, mask) != 0);
+        try std.testing.expect(GameInstance.placeMonster(ls, &u));
+        const actual = lv.fromWorld(.{ .x = u.x, .y = u.y });
+        try std.testing.expectEqual(0, lv.blockedAt(actual, size, mask));
+        try std.testing.expect(u.x != pos.x or u.y != pos.y);
+    }
 }
