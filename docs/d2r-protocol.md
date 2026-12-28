@@ -1208,6 +1208,25 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Player displacement in v0.18.190
+
+Keep movement flags until all viewers have received the frame. Clearing
+them at timer dispatch lost pre-tick skill movement for nearby players.
+The caster already had a queued 0x15 with flag 1. The gateway suppresses
+the local flag 0 echo and forwards the peer update with flag 1.
+TestPeerTeleport casts skill 54 in Blood Moor and checks the translated
+landing for the caster and a nearby observer, no duplicate in the next
+two frames and no update to a third player in town.
+
+Player knockback lifts the old occupancy stamp and checks terrain across
+the entire footprint plus both axial steps for diagonal movement. Live
+unit presence blocks the center as in player pathfinding. A shoulder can
+overlap a monster when Smite pushes the player away from a pack.
+Blocked hits keep the previous position, pickup and path. A clear push
+lands exactly one cell away and cancels pursuit of the item. The hostile
+knockback fixture exercises blocked and successful pushes with a pending
+movement timer. Teleport still searches for a free landing near its target.
+
 ### Monster displacement in v0.18.189
 
 A command can push a monster before the simulation advances. Pursuit

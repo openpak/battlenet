@@ -642,3 +642,53 @@ func checkMonsterMoveRooms(t *testing.T, skill byte) {
 		}
 	}
 }
+
+func TestPeerTeleport(t *testing.T) {
+	hero := d2rCharacter{Name: "Caster", Class: 1, Level: 45, HP: 900, MaxHP: 900, Mana: 500, MaxMana: 500, StarterReceived: true, Skills: map[uint16]uint8{54: 1}}
+	join := startProgressMode(t, hero, 3, 0, 0)
+	ids := [4]uint32{1: join.PlayerGUID}
+	for id, name := range []string{"Viewer", "Town"} {
+		hero.Name = name
+		peer, ok := engineAddClient(555, uint32(id+2), hero)
+		if !ok {
+			t.Fatal("join")
+		}
+		ids[id+2] = peer.PlayerGUID
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	engineClientWarp(555, 2, 2)
+	engineTickAll(555)
+	engineClientPos(555, 1, 5017, 4718)
+	engineClientPos(555, 2, 5018, 4718)
+	engineTickAll(555)
+	engineClientCmd(555, 1, []byte{0x3c, 54, 0, 0, 0, 255, 255, 255, 255})
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0c, 5022|4718<<16, 0)))
+	var seen [4]int
+	var landing [4][2]uint16
+	for tick := 0; tick < 3; tick++ {
+		pkts, _, _ := engineTickAll(555)
+		for _, p := range pkts {
+			for _, b := range splitGamePackets(t, []engineS2C{p}) {
+				if b[0] != 0x15 || b[1] != 0 || binary.LittleEndian.Uint32(b[2:]) != join.PlayerGUID {
+					continue
+				}
+				b = translateS2C114dToUPD(b, ids[p.ConnID], false)
+				if len(b) == 0 {
+					continue
+				}
+				if len(b) != 11 || b[10] != 1 {
+					t.Fatalf("unexpected correction %x", b)
+				}
+				if tick != 0 {
+					t.Fatalf("late reassignment at tick %d: %x", tick, b)
+				}
+				seen[p.ConnID]++
+				landing[p.ConnID] = [2]uint16{binary.LittleEndian.Uint16(b[6:]), binary.LittleEndian.Uint16(b[8:])}
+			}
+		}
+	}
+	if seen != [4]int{0, 1, 1, 0} || landing[1] != landing[2] || landing[1] != [2]uint16{5022, 4718} {
+		t.Fatalf("teleport counts %v landings %v", seen, landing)
+	}
+}

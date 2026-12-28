@@ -1156,7 +1156,7 @@ pub const GameInstance = struct {
         }
     }
 
-    fn monsterFootprint(collision: pf.UnitCollision) ?sim.collision.Size {
+    fn unitFootprint(collision: pf.UnitCollision) ?sim.collision.Size {
         const size = switch (collision.stamp) {
             .shape => |shape| shape.footprint(),
             .width => |width| width,
@@ -1177,7 +1177,7 @@ pub const GameInstance = struct {
         const origin = lv.fromWorld(.{ .x = u.x, .y = u.y });
         // Use the same footprint the occupancy grid paints when the unit settles.
         // A clear center alone can leave a shoulder inside a wall or a packmate.
-        const size = monsterFootprint(u.collision) orelse return false;
+        const size = unitFootprint(u.collision) orelse return false;
         const at = lv.nearestFree(origin.x, origin.y, size, u.collision.path_mask | spawn_mask, 32) orelse return false;
         const pos = lv.toWorld(at);
         u.x = pos.x;
@@ -1493,7 +1493,7 @@ pub const GameInstance = struct {
                 return lv.blockedAt(p, ctx.size, ctx.mask) == 0 and ctx.ls.hasLineOfSight(ctx.x, ctx.y, px, py);
             }
         };
-        const query = Search{ .ls = ls, .x = x, .y = y, .mask = collision.path_mask, .size = monsterFootprint(collision) orelse return null };
+        const query = Search{ .ls = ls, .x = x, .y = y, .mask = collision.path_mask, .size = unitFootprint(collision) orelse return null };
         return @import("d2-world").ringSearch(query, x, y, radius, Search.accept);
     }
 
@@ -2310,6 +2310,9 @@ pub const GameInstance = struct {
     /// deferred-delete + FreeUnusedItems path). Runs AFTER UpdateClients, exactly as the
     /// engine. Viewers see death before the corpse is registered for skills.
     fn processUnitUpdateFlags(self: *GameInstance, ls: *LevelState) void {
+        // Commands may move players before timers run. Keep those moves
+        // through the visibility pass for every nearby peer.
+        ls.moved.clearRetainingCapacity();
         if (ls.summitActive()) {
             for (self.clients.items) |c| {
                 if (c.level_id != 120) continue;
@@ -2643,7 +2646,6 @@ pub const GameInstance = struct {
     };
 
     fn dispatchAllTimers(self: *GameInstance, ls: *LevelState) void {
-        ls.moved.clearRetainingCapacity();
         var ctx = FireCtx{ .gi = self, .ls = ls };
         for (events.DISPATCH_ORDER) |kind| {
             if (kind == @backingInt(sim.UnitType.missile)) self.stepMissiles(ls);
@@ -3094,8 +3096,7 @@ pub const GameInstance = struct {
                 c.known.put(self.gpa, guid, .{ clampU16(u.x), clampU16(u.y) }) catch {};
             }
             self.diffStates(c, ls, pw, u);
-            // Commands can displace a monster before dispatchAllTimers clears
-            // moved. Compare the last coordinates each viewer actually saw.
+            // Compare against the last monster position each viewer saw.
             if (known and (u.unit_type == .monster or ls.moved.contains(guid))) {
                 if (u.unit_type == .monster) {
                     const last = c.known.getPtr(guid).?;
@@ -3815,7 +3816,7 @@ pub const GameInstance = struct {
                 var arrivals = src.units.valueIterator();
                 while (arrivals.next()) |pet| {
                     if (!pet.isPet() or pet.owner_id != c.player_guid or !pet.isAlive() or src.stationary.contains(pet.unit_id)) continue;
-                    const size = monsterFootprint(pet.collision) orelse return;
+                    const size = unitFootprint(pet.collision) orelse return;
                     if ((size == .big) != large) continue;
                     const mask = MONSTER_MASK | pet.collision.path_mask | pf.Colbit.monster | pf.Colbit.player;
                     const pos = lv.nearestFree(center.x, center.y, size, mask, 32) orelse return;
@@ -8312,12 +8313,16 @@ pub const GameInstance = struct {
     /// range/mana gate). No-op without a grid or a passable landing.
     fn repositionPlayer(self: *GameInstance, ls: *LevelState, c: *Client, caster: *sim.Unit, tx: i32, ty: i32) void {
         const land = ls.freeNear(tx, ty, PLAYER_MASK, TELEPORT_LANDING_RADIUS) orelse return;
+        self.placePlayer(ls, c, caster, land.x, land.y);
+    }
+
+    fn placePlayer(self: *GameInstance, ls: *LevelState, c: *Client, caster: *sim.Unit, x: i32, y: i32) void {
         c.pickup_target = 0;
         _ = ls.targets.remove(c.player_guid);
-        caster.x = land.x;
-        caster.y = land.y;
-        c.x = land.x;
-        c.y = land.y;
+        caster.x = x;
+        caster.y = y;
+        c.x = x;
+        c.y = y;
         ls.settle(c.player_guid, caster);
         ls.moved.put(self.gpa, c.player_guid, {}) catch {};
         var scratch: [16]u8 = undefined;
@@ -8426,10 +8431,10 @@ pub const GameInstance = struct {
         const x = victim.x + dx;
         const y = victim.y + dy;
         const guid = victim.unit_id;
-        const size = monsterFootprint(victim.collision) orelse return;
+        const size = unitFootprint(victim.collision) orelse return;
         ls.unsettle(guid);
         defer ls.settle(guid, victim);
-        if (!monsterStepClear(ls, victim.x, victim.y, dx, dy, size, victim.collision.path_mask)) return;
+        if (!unitStepClear(ls, victim.x, victim.y, dx, dy, size, victim.collision.path_mask)) return;
         if (ls.detours.getPtr(guid)) |route| route.clear();
         _ = ls.targets.remove(guid);
         const previous = if (ls.ai.getPtr(guid)) |state| blk: {
@@ -8672,7 +8677,7 @@ pub const GameInstance = struct {
         if (inertSummon(&u)) {
             if (ls.level) |lv| {
                 const at = lv.fromWorld(.{ .x = x, .y = y });
-                const size = monsterFootprint(u.collision) orelse return error.NoPetPosition;
+                const size = unitFootprint(u.collision) orelse return error.NoPetPosition;
                 if (lv.blockedAt(at, size, u.collision.path_mask) != 0) return error.NoPetPosition;
             }
         } else if (!placeMonster(ls, &u)) return error.NoPetPosition;
@@ -10704,15 +10709,19 @@ pub const GameInstance = struct {
 
     fn knockPlayerBack(self: *GameInstance, ls: *LevelState, target: *sim.Unit, vx: i32, vy: i32) void {
         if (target.unit_type != .player or !target.isAlive() or (vx == 0 and vy == 0)) return;
-        const x = target.x + std.math.sign(vx);
-        const y = target.y + std.math.sign(vy);
-        if (!ls.passable(x, y, PLAYER_MASK) or !ls.hasLineOfSight(target.x, target.y, x, y)) return;
+        const dx = std.math.sign(vx);
+        const dy = std.math.sign(vy);
         for (self.clients.items) |cl| {
-            if (cl.player_guid == target.unit_id) {
-                _ = ls.targets.remove(target.unit_id);
-                self.repositionPlayer(ls, cl, target, x, y);
-                return;
-            }
+            if (cl.player_guid != target.unit_id or cl.level_id != ls.level_id) continue;
+            const size = unitFootprint(target.collision) orelse return;
+            ls.unsettle(target.unit_id);
+            defer ls.settle(target.unit_id, target);
+            // Live presence blocks player path centers. A shoulder can
+            // overlap the attacking pack while the player moves away.
+            if (!unitStepClear(ls, target.x, target.y, dx, dy, .point, PLAYER_MASK)) return;
+            if (!unitStepClear(ls, target.x, target.y, dx, dy, size, PLAYER_MASK & ~sim.collision.PRESENCE_BITS)) return;
+            self.placePlayer(ls, cl, target, target.x + dx, target.y + dy);
+            return;
         }
     }
 
@@ -10938,7 +10947,7 @@ pub const GameInstance = struct {
         return lv.blockedAt(lv.fromWorld(.{ .x = x, .y = y }), size, mask) == 0;
     }
 
-    fn monsterStepClear(ls: *const LevelState, x: i32, y: i32, dx: i32, dy: i32, size: sim.collision.Size, mask: u16) bool {
+    fn unitStepClear(ls: *const LevelState, x: i32, y: i32, dx: i32, dy: i32, size: sim.collision.Size, mask: u16) bool {
         if (!monsterCellClear(ls, x + dx, y + dy, size, mask)) return false;
         return dx == 0 or dy == 0 or (monsterCellClear(ls, x + dx, y, size, mask) and monsterCellClear(ls, x, y + dy, size, mask));
     }
@@ -10957,7 +10966,7 @@ pub const GameInstance = struct {
         const x = m.x;
         const y = m.y;
         const mask = m.collision.path_mask;
-        const size = monsterFootprint(m.collision) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
         var best: i32 = -1;
         var goal: [2]i32 = undefined;
         ls.unsettle(m.unit_id);
@@ -10968,7 +10977,7 @@ pub const GameInstance = struct {
             const dx, const dy = dir;
             const diagonal = dx != 0 and dy != 0;
             const score = ((x - from_x) * dx + (y - from_y) * dy) * @as(i32, if (diagonal) 71 else 100);
-            if (score <= best or !monsterStepClear(ls, x, y, dx, dy, size, mask)) continue;
+            if (score <= best or !unitStepClear(ls, x, y, dx, dy, size, mask)) continue;
             best = score;
             goal = .{ x + dx, y + dy };
         }
@@ -11033,7 +11042,7 @@ pub const GameInstance = struct {
         const rank = mc.book.get(skill);
         if (rank <= 0 or mc.leap.count < 2 or (attack and mc.leap.count < 3) or mc.leap.length == 0) return false;
         const reach = if (attack) sk.param(skill, 2) else sk.evalCalc(mc.book, m.level(), skill, rank, "aurarangecalc");
-        const size = monsterFootprint(m.collision) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
         const dx = t.x - m.x;
         const dy = t.y - m.y;
         const steps: i32 = @intCast(@max(@abs(dx), @abs(dy)));
@@ -11108,7 +11117,7 @@ pub const GameInstance = struct {
         // remained at takeoff because a late blocker occupied the endpoint.
         st.last_teleport = self.tick_count;
         if (interrupted or self.tick_count != jump.due) return;
-        const size = monsterFootprint(m.collision) orelse return;
+        const size = unitFootprint(m.collision) orelse return;
         if (!ls.hasLineOfSight(m.x, m.y, jump.x, jump.y) or !monsterCellClear(ls, jump.x, jump.y, size, m.collision.path_mask)) return;
         ls.unsettle(m.unit_id);
         self.relocateMonster(ls, m, jump.x, jump.y);
@@ -11156,7 +11165,7 @@ pub const GameInstance = struct {
     // Seeing a target through a narrow opening does not mean the whole
     // monster fits. Stop the trace at contact, before the target's stamp.
     fn chargeLaneClear(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, rush: MonsterAI.Charge) bool {
-        const size = monsterFootprint(m.collision) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
         const row = self.mon_combat.?.combat(@intCast(m.class_id)) orelse return false;
         ls.unsettle(m.unit_id);
         defer ls.settle(m.unit_id, m);
@@ -11164,7 +11173,7 @@ pub const GameInstance = struct {
         while (i < rush.steps) : (i += 1) {
             const x, const y = rush.point(i);
             const nx, const ny = rush.point(i + 1);
-            if (!monsterStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return false;
+            if (!unitStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return false;
             if (self.meleeContact(ls, nx, ny, row.size_x, t, row.melee_rng, false) and ls.hasLineOfSight(nx, ny, t.x, t.y)) return true;
         }
         return false;
@@ -11200,10 +11209,10 @@ pub const GameInstance = struct {
         }
         if (rush.index >= rush.steps) return false;
         const nx, const ny = rush.point(rush.index + 1);
-        const size = monsterFootprint(m.collision) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
         ls.unsettle(m.unit_id);
         defer ls.settle(m.unit_id, m);
-        if (!monsterStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return false;
+        if (!unitStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return false;
         rush.index += 1;
         st.charge = rush;
         st.state = .approach;
@@ -12144,7 +12153,7 @@ pub const GameInstance = struct {
         const rank = mc.book.get(151);
         const track = mc.whirlwind;
         if (rank <= 0 or track.count == 0 or track.length == 0) return false;
-        const size = monsterFootprint(m.collision) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
         const dx = t.x - m.x;
         const dy = t.y - m.y;
         const dist: i32 = @intCast(@max(@abs(dx), @abs(dy)));
@@ -12165,7 +12174,7 @@ pub const GameInstance = struct {
             while (i < path.steps) : (i += 1) {
                 const x, const y = path.point(i);
                 const nx, const ny = path.point(i + 1);
-                if (!monsterStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) continue :lanes;
+                if (!unitStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) continue :lanes;
             }
             const speed: u16 = @intCast(@min(300, self.monsterAttackRate(ls, m)));
             st.whirlwind = .{ .path = path, .start = self.tick_count, .speed = speed };
@@ -12191,10 +12200,10 @@ pub const GameInstance = struct {
         if (frame >= track.length and path.index == path.steps and self.tick_count >= st.walk_until) return;
         if (path.index < path.steps and self.tick_count >= st.walk_until) {
             const nx, const ny = path.point(path.index + 1);
-            const size = monsterFootprint(m.collision) orelse return;
+            const size = unitFootprint(m.collision) orelse return;
             ls.unsettle(m.unit_id);
             defer ls.settle(m.unit_id, m);
-            if (!monsterStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return;
+            if (!unitStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return;
             m.x = nx;
             m.y = ny;
             path.index += 1;
@@ -13168,7 +13177,7 @@ pub const GameInstance = struct {
         state.next_escape_check = self.tick_count + 25;
         if (self.combat_seed.pick(100) >= 50) return false;
         const mask = MONSTER_MASK | pf.Colbit.monster | pf.Colbit.player | m.collision.path_mask;
-        const size = monsterFootprint(m.collision) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
         const start = self.combat_seed.pick(64);
         for (0..16) |i| {
             const direction = sim.skill.ringDir(start + 4 * i);
@@ -13201,7 +13210,7 @@ pub const GameInstance = struct {
         var lx = tx + @as(i32, @intFromFloat(@as(f32, @floatFromInt(dx)) * scale));
         var ly = ty + @as(i32, @intFromFloat(@as(f32, @floatFromInt(dy)) * scale));
         if (ls.level) |lv| {
-            const size = monsterFootprint(u.collision) orelse return false;
+            const size = unitFootprint(u.collision) orelse return false;
             const mask = MONSTER_MASK | u.collision.path_mask | pf.Colbit.monster | pf.Colbit.player;
             const p = lv.fromWorld(.{ .x = lx, .y = ly });
             const free = lv.nearestFree(p.x, p.y, size, mask, BOSS_TELEPORT_LANDING) orelse return false;
@@ -13948,7 +13957,7 @@ pub const GameInstance = struct {
         defer if (lifted) ls.settle(guid, u);
 
         const mask = u.collision.path_mask;
-        const size = if (is_player) sim.collision.Size.point else monsterFootprint(u.collision) orelse return null;
+        const size = if (is_player) sim.collision.Size.point else unitFootprint(u.collision) orelse return null;
         const pm = nv.passMapFor(mask, size) catch return null;
         const from = lv.fromWorld(.{ .x = u.x, .y = u.y });
         const to = lv.fromWorld(.{ .x = gx, .y = gy });
@@ -19545,12 +19554,6 @@ test "walk sets a target and tick moves the player toward it" {
     fixture.entry_y = 20;
     try gi.levels.put(gpa, 8, fixture);
 
-    const sink = struct {
-        fn f(_: i32, _: []const u8) isize {
-            return 0;
-        }
-    }.f;
-
     const c = try gi.addClient(-1, "", "");
     const ls = gi.levels.get(gi.level_id).?;
     const start_x = ls.units.getPtr(c.player_guid).?.x;
@@ -19560,10 +19563,22 @@ test "walk sets a target and tick moves the player toward it" {
     _ = gi.handleCommand(c, walk.encode(&buf));
     try std.testing.expect(ls.targets.contains(c.player_guid));
 
-    gi.tick(&sink);
-    const new_x = ls.units.getPtr(c.player_guid).?.x;
-    try std.testing.expect(new_x != start_x);
-    try std.testing.expect(ls.moved.contains(c.player_guid));
+    var join: [256]u8 = undefined;
+    _ = gi.buildJoinPackets(c, &join);
+    g_capture_len = 0;
+    gi.tick(&captureSink);
+    const player = ls.units.getPtr(c.player_guid).?;
+    try std.testing.expect(player.x != start_x);
+    var scratch: [16]u8 = undefined;
+    const move = (sc.ReassignPlayer{
+        .unit_type = 0,
+        .guid = c.player_guid,
+        .x = clampU16(player.x),
+        .y = clampU16(player.y),
+        .move_flag = 0,
+    }).encode(&scratch);
+    try std.testing.expect(std.mem.indexOf(u8, g_capture[0..g_capture_len], move) != null);
+    try std.testing.expect(!ls.moved.contains(c.player_guid));
 }
 
 /// A bare level for tests: `w`x`h` of open floor with nothing on it. Its origin is (0,0), so
@@ -28075,7 +28090,7 @@ test "monster spawn rejects a clear center with a blocked shoulder or corner" {
     var u = sim.Unit.init(.monster);
     for ([_]i32{ 2, 3 }) |width| {
         u.collision = pf.UnitCollision.monster(width, false, .{});
-        const size = GameInstance.monsterFootprint(u.collision).?;
+        const size = GameInstance.unitFootprint(u.collision).?;
         u.x = pos.x;
         u.y = pos.y;
         const wall = drlg.Level.Rect.at(origin.x + 1, origin.y + width - 2);
@@ -28233,6 +28248,54 @@ test "long pursuit detours keep moving around a live barrier and check new occup
         mob.y = next.y;
         if (mob.x == 110 and mob.y == 96) break;
     } else return error.PursuitStalled;
+}
+
+test "hostile knockback checks player footprint before cancelling pickup and movement" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var lv = try bareLevel(gpa, 24, 24);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{}, .x = 10, .y = 10, .pickup_target = 77 };
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+    const player = ls.units.getPtr(1).?;
+    player.collision = sim.unit.Collision.player(2);
+    ls.settle(1, player);
+    try gi.setPath(&ls, 1, 15, 10);
+    lv.cells[12 + 10 * 24] = pf.Colbit.wall;
+    gi.knockPlayerBack(&ls, player, 7, 0);
+    try std.testing.expectEqual(10, player.x);
+    gi.knockPlayerBack(&ls, player, 7, 7);
+    try std.testing.expectEqual(10, player.y);
+    try std.testing.expectEqual(77, c.pickup_target);
+    try std.testing.expect(ls.targets.contains(1) and !ls.moved.contains(1));
+    try std.testing.expectEqual(0, c.pending.items.len);
+    try std.testing.expectEqual(10, lv.units.get(1).?.at.x);
+    lv.cells[12 + 10 * 24] = 0;
+    var blocker = testMonster(2, 11, 11, 100);
+    blocker.collision = pf.UnitCollision.monster(2, false, .{});
+    ls.settle(2, &blocker);
+    gi.knockPlayerBack(&ls, player, 7, 7);
+    try std.testing.expectEqual(10, player.x);
+    try std.testing.expectEqual(77, c.pickup_target);
+    blocker.x = 12;
+    ls.settle(2, &blocker);
+    gi.knockPlayerBack(&ls, player, 7, 7);
+    gi.dispatchAllTimers(&ls);
+    try std.testing.expectEqual(11, player.x);
+    try std.testing.expectEqual(11, player.y);
+    try std.testing.expectEqual(11, lv.units.get(1).?.at.x);
+    try std.testing.expectEqual(0, c.pickup_target);
+    try std.testing.expect(!ls.targets.contains(1) and ls.moved.contains(1));
+    try std.testing.expectEqualSlices(u8, &.{ 0x15, 0, 1, 0, 0, 0, 11, 0, 11, 0, 1 }, c.pending.items);
+    gi.processUnitUpdateFlags(&ls);
+    try std.testing.expect(!ls.moved.contains(1));
 }
 
 test "hostile weapon knockback respects monster modes, active hand and missile snapshot" {
@@ -30845,7 +30908,7 @@ test "hostile flying spawns require clear terrain but retain their flight mask" 
             if (m.class_id != 15 or m.unit_type != .monster) continue;
             try std.testing.expectEqual(0x1804, m.collision.path_mask);
             const at = lv.fromWorld(.{ .x = m.x, .y = m.y });
-            const size = GameInstance.monsterFootprint(m.collision).?;
+            const size = GameInstance.unitFootprint(m.collision).?;
             // Check terrain only. Other units and objects can settle later.
             try std.testing.expectEqual(0, lv.blockedAt(at, size, pf.Colbit.wall));
             count += 1;
