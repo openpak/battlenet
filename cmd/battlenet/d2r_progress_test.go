@@ -4369,3 +4369,64 @@ func TestSummonedCompanionValkyrie(t *testing.T) {
 		})
 	}
 }
+
+func TestStationaryBarriers(t *testing.T) {
+	for _, tc := range []struct {
+		skill byte
+		class uint16
+		min   int
+	}{{28, 356, 1}, {78, 344, 2}, {88, 344, 2}} {
+		t.Run(fmt.Sprint(tc.skill), func(t *testing.T) {
+			hero := d2rCharacter{Name: "Shield", Class: 2, Level: 60, HP: 900, MaxHP: 900, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{uint16(tc.skill): 3}}
+			if tc.skill == 28 {
+				hero.Class = 0
+			}
+			startProgressGame(t, hero)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var x, y uint16
+			var foe uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac {
+					foe = binary.LittleEndian.Uint32(b[1:])
+					x = binary.LittleEndian.Uint16(b[7:])
+					y = binary.LittleEndian.Uint16(b[9:])
+					break
+				}
+			}
+			if foe == 0 {
+				t.Fatal("no enemy")
+			}
+			tx, ty := standNear(t, 555, 1, 2, x-4, y, 4)
+			standNear(t, 555, 1, 2, x-10, y, 6)
+			// Cast before the next tick can move the selected monster.
+			engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+			if tc.skill == 88 {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, foe)))
+			} else {
+				cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, uint16(tx))
+				engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, uint16(ty)))
+			}
+			seen := map[uint32]bool{}
+			center := false
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0xac || binary.LittleEndian.Uint16(b[5:]) != tc.class {
+					continue
+				}
+				seen[binary.LittleEndian.Uint32(b[1:])] = true
+				px, py := int(binary.LittleEndian.Uint16(b[7:])), int(binary.LittleEndian.Uint16(b[9:]))
+				if tc.skill == 88 {
+					dx, dy := px-int(x), py-int(y)
+					if dx*dx+dy*dy != 4 && dx*dx+dy*dy != 8 {
+						t.Fatalf("section outside prison %d,%d", dx, dy)
+					}
+				} else if px == tx && py == ty {
+					center = true
+				}
+			}
+			if len(seen) < tc.min || (tc.skill != 88 && !center) {
+				t.Fatalf("target %d,%d sections %d center %t", tx, ty, len(seen), center)
+			}
+		})
+	}
+}

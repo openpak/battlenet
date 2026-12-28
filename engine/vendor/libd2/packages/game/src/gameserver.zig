@@ -6835,6 +6835,105 @@ pub const GameInstance = struct {
         c.golem_guid = guid;
     }
 
+    fn inertSummon(u: *const sim.Unit) bool {
+        return u.isPet() and (u.class_id == 344 or u.class_id == 356);
+    }
+
+    fn castBarrier(self: *GameInstance, c: *Client, ls: *LevelState, id: u16, target: CastTarget, charge: ?ItemCharge) void {
+        const caster = ls.units.getPtr(c.player_guid) orelse return;
+        if (!caster.isAlive() or target.item or isTownLevelId(ls.level_id)) return;
+        const sk = &self.skills.?;
+        const skill = sk.byId(id) orelse return;
+        const book = c.skillBook(sk);
+        const rank = book.get(id);
+        if (rank <= 0 or (!self.resolving_trigger and self.tick_count < c.next_cast[id])) return;
+        const cost = if (charge == null and !self.resolving_trigger) online.castMana(id, rank, skill.manaCostAt(rank)) else 0;
+        if (caster.get(.mana) < cost) return;
+        const ox = caster.x;
+        const oy = caster.y;
+        var x: i32 = target.x;
+        var y: i32 = target.y;
+        if (target.guid != 0) {
+            const enemy = ls.units.getPtr(target.guid) orelse return;
+            if (!sim.select.isHostileMonster(enemy) or ls.npcs.contains(target.guid)) return;
+            x = enemy.x;
+            y = enemy.y;
+        } else if (id == 88) {
+            var it = ls.units.valueIterator();
+            var nearest: ?*sim.Unit = null;
+            var best: i64 = 6 * 6 + 1;
+            while (it.next()) |enemy| {
+                if (!sim.select.isHostileMonster(enemy) or ls.npcs.contains(enemy.unit_id)) continue;
+                const d = sim.select.dist2(x, y, enemy.x, enemy.y);
+                if (d >= best or !ls.hasLineOfSight(ox, oy, enemy.x, enemy.y)) continue;
+                best = d;
+                nearest = enemy;
+            }
+            const enemy = nearest orelse return;
+            x = enemy.x;
+            y = enemy.y;
+        }
+        if (sim.select.dist2(ox, oy, x, y) > VIEW_RADIUS * VIEW_RADIUS or !ls.hasLineOfSight(ox, oy, x, y)) return;
+
+        // Build the line across the cast direction, or leave the target
+        // inside a ring. Never search for a different tile for a section.
+        const level = caster.level();
+        const decoy = id == 28;
+        const duration = if (decoy) sk.evalCalc(book, level, id, rank, "calc2") else sk.param(id, 2);
+        const expires = self.tick_count + @as(u64, @intCast(@max(1, duration)));
+        const bonus = sk.evalCalc(book, level, id, rank, "calc1");
+        const base = if (decoy) sim.combat.applyPercent(caster.get(.maxhp), sk.evalCalc(book, level, id, rank, "calc3"), 100) else 0;
+        const cls: i32 = if (decoy) 356 else 344;
+        const ring = [_][2]i32{ .{ -2, -2 }, .{ 0, -2 }, .{ 2, -2 }, .{ 2, 0 }, .{ 2, 2 }, .{ 0, 2 }, .{ -2, 2 }, .{ -2, 0 } };
+        const count: usize = if (decoy) 1 else if (id == 88) ring.len else @intCast(std.math.clamp(sk.param(id, 3) + 1, 1, 9));
+        ls.stationary.ensureUnusedCapacity(self.gpa, @intCast(count)) catch return;
+        const dx = x - ox;
+        const dy = y - oy;
+        // Adjacent small footprints meet at Manhattan distance two.
+        const along_x = @abs(dy) * 2 < @abs(dx);
+        const along_y = @abs(dx) * 2 < @abs(dy);
+        const sx: i32 = if (along_x) 0 else -std.math.sign(dy) * @as(i32, if (along_y) 2 else 1);
+        const sy: i32 = if (along_y) 0 else std.math.sign(dx) * @as(i32, if (along_x) 2 else 1);
+        if (id == 78 and sx == 0 and sy == 0) return;
+        var placed: usize = 0;
+        var stopped = [_]bool{ false, false };
+        for (0..count) |i| {
+            const side = i % 2;
+            if (id == 78 and stopped[side]) continue;
+            const n: i32 = @intCast((i + 1) / 2);
+            const offset = if (side == 0) n else -n;
+            const px = x + if (id == 88) ring[i][0] else offset * sx;
+            const py = y + if (id == 88) ring[i][1] else offset * sy;
+            const guid = self.spawnPet(ls, ls.level_id, cls, px, py, c.player_guid) catch {
+                if (id == 78 and i == 0) return;
+                stopped[side] = true;
+                continue;
+            };
+            const pet = ls.units.getPtr(guid).?;
+            if (placed == 0 and !spendCastCost(ls, ls.units.getPtr(c.player_guid).?, cost)) {
+                removePet(ls, guid);
+                return;
+            }
+            placed += 1;
+            pet.set(.level, level);
+            const hp = @max(1, sim.combat.applyPercent(if (decoy) base else pet.get(.maxhp), 100 + bonus, 100));
+            pet.set(.maxhp, hp);
+            pet.setLife(hp);
+            pet.set(.hpregen, @divTrunc(hp * self.world.?.monDamageRegen(cls), 16));
+            ls.stationary.putAssumeCapacity(guid, expires);
+            if (decoy) {
+                sim.skill.applyAuraWithBook(sk, pet, id, rank, &self.buff_ctx.?.isc, book, level);
+                enforcePetCap(ls, c.player_guid, 356, 2);
+            }
+        }
+        if (placed == 0) return;
+        if (charge) |ch| ch.spend(self, c);
+        if (!self.resolving_trigger) {
+            c.next_cast[id] = self.tick_count + online.castDelay(id, skill.delay);
+            if (c.learned != null and self.clients.items.len > 1) self.shareSkillAction(c, ls, id, target, ox, oy);
+        }
+    }
+
     fn castSkill(self: *GameInstance, c: *Client, ls: *LevelState, skill_id: u16, target: CastTarget) void {
         const before = if (ls.units.getPtr(target.guid)) |victim| victim.life() else 0;
         defer if (ls.units.getPtr(target.guid)) |victim| {
@@ -6855,6 +6954,7 @@ pub const GameInstance = struct {
         defer if (charge != null) {
             c.learned.?.charged = null;
         };
+        if (skill_id == 28 or skill_id == 78 or skill_id == 88) return self.castBarrier(c, ls, skill_id, target, charge);
         if (skill_id == 75 or skill_id == 85 or skill_id == 90 or skill_id == 94)
             return self.castGolem(c, ls, skill_id, target, charge);
         const notify = !self.resolving_trigger and c.learned != null and self.clients.items.len > 1;
@@ -8246,7 +8346,7 @@ pub const GameInstance = struct {
 
     // Forced movement cannot route around an obstacle or snap to a nearby goal.
     fn knockMonsterBack(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *sim.Unit) void {
-        if (catapult(victim.class_id) or barricade(victim.class_id) or self.aiScript(@intCast(victim.class_id)) == .trapped_soul) return;
+        if (inertSummon(victim) or catapult(victim.class_id) or barricade(victim.class_id) or self.aiScript(@intCast(victim.class_id)) == .trapped_soul) return;
         const dx = std.math.sign(victim.x - caster.x);
         const dy = std.math.sign(victim.y - caster.y);
         if (dx == 0 and dy == 0) return;
@@ -8483,10 +8583,15 @@ pub const GameInstance = struct {
         const guid = self.allocGuid();
         var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
         u.owner_id = owner_guid;
-        // A summon claims ground with `pet` rather than `nopath`, which is what keeps it from
-        // blocking the summoner it follows around.
-        u.collision = self.world.?.monCollision(class_id, true);
-        if (!placeMonster(ls, &u)) return error.NoPetPosition;
+        // Bone sections block players and monsters. Companions let their owner pass.
+        u.collision = self.world.?.monCollision(class_id, class_id != 344);
+        if (inertSummon(&u)) {
+            if (ls.level) |lv| {
+                const at = lv.fromWorld(.{ .x = x, .y = y });
+                const size = monsterFootprint(u.collision) orelse return error.NoPetPosition;
+                if (lv.blockedAt(at, size, u.collision.path_mask) != 0) return error.NoPetPosition;
+            }
+        } else if (!placeMonster(ls, &u)) return error.NoPetPosition;
         try ls.units.put(self.gpa, guid, u);
         errdefer _ = ls.units.remove(guid);
         try ls.ai.put(self.gpa, guid, .{});
@@ -9268,7 +9373,7 @@ pub const GameInstance = struct {
             if (pet.influence) |fx| {
                 if (!liveCaster(ls, fx.caster)) ls.clearCurse(pet);
             }
-            if ((ls.traps.contains(pet.unit_id) and !liveCaster(ls, pet.owner_id)) or pet.raven_attacks == 0 or (pet.revive_until != 0 and self.tick_count >= pet.revive_until)) removePet(ls, pet.unit_id);
+            if (((inertSummon(pet) or ls.traps.contains(pet.unit_id)) and !liveCaster(ls, pet.owner_id)) or pet.raven_attacks == 0 or (pet.revive_until != 0 and self.tick_count >= pet.revive_until)) removePet(ls, pet.unit_id);
         }
         var it = ls.stationary.iterator();
         while (it.next()) |entry| {
@@ -12309,7 +12414,7 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
-        if (ls.traps.contains(guid)) return;
+        if (ls.traps.contains(guid) or inertSummon(m)) return;
         if (st.prison != null or (barricade(m.class_id) and m.class_id != 435)) return;
         if (self.tick_count < st.rock_until and self.tick_count >= st.next_rock and sim.select.isHostileMonster(m))
             self.diabloRock(ls, m, st);
@@ -14099,7 +14204,7 @@ pub const GameInstance = struct {
                 }
             }
             if (ls.units.getPtr(guid)) |u| {
-                if (!u.isPet() and ls.stationary.contains(guid)) {
+                if (inertSummon(u) or (!u.isPet() and ls.stationary.contains(guid))) {
                     removePet(ls, guid);
                     continue;
                 }
@@ -20396,12 +20501,13 @@ test "srvdofunc coverage: every player active skill produces an observable serve
         if (sd.is_passive) continue; // passives are always-on, never actively "cast"
         if (sd.doFunc() == .use_scroll_or_book) continue; // Town Portal / Identify book: client warp/reveal utility
 
-        // The standalone cold Sorceress build has no Necromancer skill ranks.
-        if (id == 68) {
+        // These casts require a learned rank absent from the standalone Sorceress.
+        const barrier = id == 28 or id == 78 or id == 88;
+        if (id == 68 or barrier) {
             c.learned = .{};
             c.learned.?.set(id, 1);
         }
-        defer if (id == 68) {
+        defer if (id == 68 or barrier) {
             c.learned = null;
         };
         c.sequence = null; // Independent casts share no pending follow-up strikes.
@@ -20458,6 +20564,25 @@ test "srvdofunc coverage: every player active skill produces an observable serve
             const first_new = gi.next_guid;
             const golem = id == 75 or id == 85 or id == 90 or id == 94;
             const hero = ls.units.getPtr(c.player_guid).?;
+            if (barrier) {
+                const lv = ls.level.?;
+                const at = lv.fromWorld(.{ .x = hero.x + 5, .y = hero.y });
+                const clear = lv.nearestFree(at.x, at.y, .big, pf.Colmask.monster_path, 16) orelse return error.NoClearTile;
+                const point = lv.toWorld(clear);
+                const enemy_unit = ls.units.getPtr(9001).?;
+                enemy_unit.x = point.x;
+                enemy_unit.y = point.y;
+                gi.castSkill(c, ls, id, .{ .guid = if (id == 88) 9001 else 0, .x = @intCast(point.x), .y = @intCast(point.y) });
+                try std.testing.expect(ls.stationary.count() > 0);
+                var sections = ls.stationary.keyIterator();
+                while (sections.next()) |section| {
+                    const pet = ls.units.getPtr(section.*).?;
+                    try std.testing.expect(section.* >= first_new and pet.owner_id == c.player_guid and GameInstance.inertSummon(pet));
+                    GameInstance.removePet(ls, section.*);
+                }
+                handled = true;
+                break;
+            }
             gi.castSkill(c, ls, id, .{ .item = id == 90, .guid = switch (id) {
                 90 => 9003,
                 70, 74, 80, 83, 95, 150 => 9002,
@@ -32591,4 +32716,84 @@ test "hostile summoned companion mage shots, mastery and Valkyrie gear" {
         try std.testing.expectEqualStrings(spear, gear.equipped.getPtr(4).?.drop.code());
     }
     try std.testing.expectEqual(0, c.equipped.count());
+}
+
+test "hostile stationary barriers use target tiles, expire and leave no corpses" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 64, 64);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    gi.next_guid = 100;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.pending.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 20, 1000));
+    try ls.units.put(gpa, 2, testMonster(2, 28, 20, 1000));
+    ls.units.getPtr(1).?.set(.level, 50);
+    ls.units.getPtr(1).?.set(.mana, 1000);
+    for ([_]u16{ 28, 68, 78, 88 }) |id| c.learned.?.set(id, 3);
+    gi.castSkill(&c, &ls, 28, .{ .x = 24, .y = 20 });
+    try std.testing.expectEqual(500, ls.stationary.get(100).?);
+    const decoy = ls.units.getPtr(100).?;
+    try std.testing.expectEqual(650, decoy.life());
+    try std.testing.expectEqual(12, decoy.get(.fireresist));
+    try std.testing.expectEqual(100, GameInstance.monsterTarget(&ls, ls.units.getPtr(2).?).?.unit_id);
+    gi.aiThinkMonster(&ls, 100);
+    try std.testing.expectEqual(24, decoy.x);
+    try std.testing.expectEqual(1000, ls.units.getPtr(2).?.life());
+    gi.tick_count = 50;
+    const mana = ls.units.getPtr(1).?.get(.mana);
+    lv.cells[18 + 64 * 20] = pf.Colbit.wall;
+    gi.castSkill(&c, &ls, 28, .{ .x = 18, .y = 20 });
+    gi.castSkill(&c, &ls, 78, .{ .x = 18, .y = 20 });
+    gi.castSkill(&c, &ls, 88, .{ .guid = 1 });
+    try std.testing.expectEqual(mana, ls.units.getPtr(1).?.get(.mana));
+    try std.testing.expect(ls.units.contains(100));
+    lv.cells[18 + 64 * 20] = 0;
+    const replacement = gi.next_guid;
+    gi.castSkill(&c, &ls, 28, .{ .x = 22, .y = 20 });
+    try std.testing.expect(!ls.units.contains(100));
+    gi.tick_count = 549;
+    gi.expireSummons(&ls);
+    try std.testing.expect(ls.units.contains(replacement));
+    gi.tick_count += 1;
+    gi.expireSummons(&ls);
+    try std.testing.expect(!ls.units.contains(replacement));
+    const wall = gi.next_guid;
+    gi.castSkill(&c, &ls, 78, .{ .x = 18, .y = 20 });
+    try std.testing.expectEqual(9, ls.stationary.count());
+    try std.testing.expectEqual(39, ls.units.getPtr(wall).?.life());
+    const center = lv.fromWorld(.{ .x = 18, .y = 20 });
+    try std.testing.expect(lv.blockedAt(center, .point, pf.Colmask.player_path) != 0);
+    ls.units.getPtr(wall).?.setLife(0);
+    gi.sweepDeaths(&ls);
+    try std.testing.expect(!ls.corpses.contains(wall) and !ls.units.contains(wall));
+    try std.testing.expectEqual(0, lv.blockedAt(center, .point, pf.Colmask.player_path));
+    gi.tick_count += 600;
+    gi.expireSummons(&ls);
+    try std.testing.expectEqual(0, ls.stationary.count());
+    lv.cells[18 + 64 * 24] = pf.Colbit.wall;
+    gi.castSkill(&c, &ls, 78, .{ .x = 18, .y = 20 });
+    try std.testing.expectEqual(6, ls.stationary.count());
+    gi.tick_count += 600;
+    gi.expireSummons(&ls);
+    const prison = gi.next_guid;
+    gi.castSkill(&c, &ls, 88, .{ .guid = 2 });
+    try std.testing.expectEqual(8, ls.stationary.count());
+    try std.testing.expectEqual(26, ls.units.getPtr(prison).?.x);
+    try std.testing.expectEqual(18, ls.units.getPtr(prison).?.y);
+    try std.testing.expectEqual(37, ls.units.getPtr(prison).?.life());
+    ls.units.getPtr(1).?.setLife(0);
+    gi.expireSummons(&ls);
+    try std.testing.expectEqual(0, ls.stationary.count());
 }

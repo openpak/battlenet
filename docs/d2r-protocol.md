@@ -1208,6 +1208,28 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Decoy and bone barriers in v0.18.187
+
+Skill 28 creates a stationary, targetable class 356 at the requested
+position. Its life uses the caster’s maximum life, calc3 and calc1.
+Resistances use aurastatcalc1–4 and the deadline uses calc2. A successful
+cast replaces only that player’s previous Decoy.
+
+Skills 78 and 88 create destructible class 344 sections with the normal
+monster collision footprint so both players and enemies must path around
+them. Bone Wall extends from the cursor perpendicular to the cast direction,
+stopping each side independently. Bone Prison accepts a hostile unit or
+searches within six subtiles of the cursor. Sections use difficulty-specific
+base life, calc1 synergies and a 600-frame lifetime. The first successful
+placement pays once for the cast. Neither skill creates usable corpses.
+All three skills reject town casts and clean up on owner death or travel.
+
+The stationary barriers simulation covers targeting, billing, blocked
+terrain, life, removal and collision cleanup. TestStationaryBarriers checks
+0xAC placement for coordinate and unit casts. The eight-section ring,
+search radius and simultaneous wall placement are implementation choices.
+Retail spacing, growth timing and visual effects remain unverified.
+
 ### Skeletons and Valkyries in v0.18.186
 
 Raise Skeletal Mage (80) snapshots a seeded element and the sumsk1calc
