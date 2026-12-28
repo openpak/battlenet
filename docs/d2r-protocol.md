@@ -1789,6 +1789,27 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Tools of the Trade in v0.18.149
+
+In the Barracks (28), place the Malus stand at the type 2 preset 108
+near the Smith (superunique 20). Operating the stand at level 8 or
+higher drops hdm once and sets mode 2. The Smith can still be alive.
+Pickup checks the character level, difficulty and personal inventory,
+including equipment, stash and cube. Only pickup sets slot 3 mask 33.
+An older save with just mask 1 can still turn in its pre-item credit.
+
+Charsi (154) consumes the backpack item and records completion and
+mask 37 before the next tick. A held item is still on the cursor and
+cannot be submitted. Eligible level 8 party members can receive credit
+outside town. A separate Malus remains available for its owner to
+return. Service 1 on 0x2e spends the deferred imbue via mask 128.
+
+TestCampaignStages and two alternate campaign seeds check ground
+pickup and hand-in. TestMalusReturn checks immediate save, older
+progress and ineligible items. Engine tests cover four maps, level
+gating, repeat operation, cursor and party credit. Party eligibility
+and exact rare item skill bonuses have not been compared in the client.
+
 ### Prison of Ice in v0.18.148
 
 Place Frozen Anya (558) at the Frozen River marker (460) near

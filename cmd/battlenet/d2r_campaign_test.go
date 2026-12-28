@@ -265,7 +265,30 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	if !ok || rings != 1 {
 		t.Fatalf("Cain reward rings %d", rings)
 	}
-	interact(locate(28, 108)[108], 2, engEventStage, 3, 1)
+	stand := locate(28, 108)[108]
+	standNear(t, 555, 1, 28, stand.x+1, stand.y, 5)
+	for range 2 {
+		engineClientCmd(555, 1, goldRequest(0x13, 2, stand.guid))
+	}
+	var malusID uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9c && b[1] == 0 && readBitsLE(b[8:], 77, 24) == binary.LittleEndian.Uint32([]byte("hdm\x00")) {
+			if malusID != 0 {
+				t.Fatal("duplicate Malus")
+			}
+			malusID = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if malusID == 0 {
+		t.Fatal("missing Malus", stand)
+	}
+	if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.Stages[3] != 0 {
+		t.Fatal("credit before pickup")
+	}
+	engineClientCmd(555, 1, goldRequest(0x16, 4, malusID, 0))
+	if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.Stages[3] != 33 {
+		t.Fatal("missing Malus pickup")
+	}
 	interact(locate(1, 1154)[1154], 1, engEventQuest, 3, 0)
 	chest := locate(60, 354)[354]
 	interact(chest, 2, engEventStage, 10, 1)

@@ -424,9 +424,6 @@ pub const Client = struct {
             26 => if (self.level_id == 38) {
                 self.advance(4, 128);
             },
-            108 => if (self.level_id == 28) {
-                self.advance(3, 1);
-            },
             354 => if (self.level_id == 60) {
                 self.advance(10, 1);
             },
@@ -480,7 +477,6 @@ pub const Client = struct {
                 if (self.stages[4] & 1 != 0) self.advance(4, 2);
                 self.finish(4, 128);
             },
-            154 => self.finish(3, 1),
             513 => self.finish(37, 4),
             515 => self.finish(36, 7),
             else => {},
@@ -979,6 +975,15 @@ pub const GameInstance = struct {
                 if ((o.class_id == id and id != 60) or (id >= 405 and id <= 407 and o.class_id >= 405 and o.class_id <= 407)) break;
             } else {
                 var pt = objectivePoint(ls, i, PLAYER_MASK);
+                if (id == 108) {
+                    if (ls.level) |level| {
+                        for (level.presets) |marker| {
+                            if (marker.etype != 2 or marker.txt_file_no != 108) continue;
+                            pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+                            break;
+                        }
+                    }
+                }
                 if (id == 558) {
                     for (ls.objects.items) |marker| {
                         if (marker.class_id != 460) continue;
@@ -3725,10 +3730,11 @@ pub const GameInstance = struct {
                 for (grid) |item| if (item.drop.item_level == self.questItemLevel() and std.mem.eql(u8, item.code[0..3], "tr2")) return;
             }
         }
-        const kurast = kurastSlot(gi.code[0..3]);
-        if (kurast) |slot| {
+        const hand_in = handInSlot(gi.code[0..3]);
+        if (hand_in) |slot| {
+            if (slot == 3 and player.get(.level) < 8) return;
             if (!player.isAlive() or c.quests.isDone(slot) or c.stages[slot] & 4 != 0 or
-                gi.drop.item_level != self.questItemLevel() or self.hasKurastItem(c, slot)) return;
+                gi.drop.item_level != self.questItemLevel() or self.hasHandInItem(c, slot)) return;
         }
         const jade = std.mem.eql(u8, gi.code[0..3], "j34");
         const bird = std.mem.eql(u8, gi.code[0..3], "g34");
@@ -3805,7 +3811,7 @@ pub const GameInstance = struct {
                 .item_seed = gi.drop.item_seed,
             }) catch return;
             if (potion) c.advance(37, 2);
-            if (kurast) |quest| c.advance(quest, if (quest == 17) 33 else 35);
+            if (hand_in) |quest| c.advance(quest, if (quest == 19) 35 else 33);
             if (jade or bird) c.advance(20, bird_items | @as(u8, if (jade) 1 else 3));
             if (gi.drop.isCharm()) self.refreshEquipmentSkills(c, player);
 
@@ -4270,6 +4276,13 @@ pub const GameInstance = struct {
             };
             if (!self.questIngredient(c, 18, code)) return;
         }
+        if (ls.level_id == 28 and o.class_id == 108) {
+            if (o.anim_mode != 0 or !player.isAlive() or player.get(.level) < 8 or c.quests.isDone(3) or self.hasHandInItem(c, 3)) return;
+            if (!self.dropHandInItem(ls, o.x, o.y, 3)) return;
+            o.anim_mode = 2;
+            self.broadcastObjectState(ls, o);
+            return;
+        }
         if (ls.level_id == 114 and o.class_id == 558) {
             self.freeAnya(c, ls, o, player);
             return;
@@ -4280,7 +4293,7 @@ pub const GameInstance = struct {
             return;
         }
         if (ls.level_id == 94 and o.class_id == 193) {
-            if (o.anim_mode != 0 or !player.isAlive() or c.quests.isDone(17) or self.hasKurastItem(c, 17)) return;
+            if (o.anim_mode != 0 or !player.isAlive() or c.quests.isDone(17) or self.hasHandInItem(c, 17)) return;
             // Objects.txt FrameCnt1 for the bookstand.
             ls.timers.setEvent(self.gpa, @intCast(self.tick_count), o.guid, @backingInt(sim.UnitType.object), .endanim, 3, 0, 0) catch return;
             o.anim_mode = 1;
@@ -4288,7 +4301,7 @@ pub const GameInstance = struct {
             return;
         }
         if (ls.level_id == 78 and o.class_id == 252) {
-            if (o.anim_mode != 0 or !player.isAlive() or c.quests.isDone(19) or c.stages[19] & 4 != 0 or self.hasKurastItem(c, 19)) return;
+            if (o.anim_mode != 0 or !player.isAlive() or c.quests.isDone(19) or c.stages[19] & 4 != 0 or self.hasHandInItem(c, 19)) return;
             ls.timers.setEvent(self.gpa, @intCast(self.tick_count), o.guid, @backingInt(sim.UnitType.object), .endanim, 8, 0, 0) catch return;
             o.anim_mode = 1;
             c.advance(19, 33);
@@ -4870,7 +4883,7 @@ pub const GameInstance = struct {
             if (o.guid != t.unit_guid) continue;
             switch (t.timer_type) {
                 .endanim => if (ls.level_id == 94 and o.class_id == 193 and o.anim_mode == 1) {
-                    o.anim_mode = if (self.dropKurastItem(ls, o.x, o.y, 17)) 2 else 0;
+                    o.anim_mode = if (self.dropHandInItem(ls, o.x, o.y, 17)) 2 else 0;
                     self.broadcastObjectState(ls, o);
                 } else if (ls.level_id == 78 and o.class_id == 252 and o.anim_mode == 1) {
                     o.anim_mode = if (self.spawnGidbinnGuard(ls, o)) 2 else 0;
@@ -10527,7 +10540,7 @@ pub const GameInstance = struct {
                         if (std.mem.indexOfScalar(u8, &u.unique_mods, Mod.cold) != null) self.enchantedRing(ls, u, true);
                     }
                     if (ls.level_id == 78 and self.gidbinn_guard == guid) {
-                        if (!self.dropKurastItem(ls, u.x, u.y, 19)) {
+                        if (!self.dropHandInItem(ls, u.x, u.y, 19)) {
                             self.gidbinn_guard = null;
                             for (ls.objects.items) |*altar| {
                                 if (altar.class_id != 252) continue;
@@ -13994,30 +14007,36 @@ pub const GameInstance = struct {
         c.claimReward(slot);
     }
 
-    fn kurastSlot(code: []const u8) ?u6 {
+    fn handInSlot(code: []const u8) ?u6 {
+        if (std.mem.eql(u8, code, "hdm")) return 3;
         if (std.mem.eql(u8, code, "bbb")) return 17;
         if (std.mem.eql(u8, code, "g33")) return 19;
         return null;
     }
 
-    fn hasKurastItem(self: *const GameInstance, c: *Client, slot: u6) bool {
+    fn hasHandInItem(self: *const GameInstance, c: *Client, slot: u6) bool {
         for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
             for (grid) |item| {
-                if (item.drop.item_level == self.questItemLevel() and kurastSlot(item.code[0..3]) == slot) return true;
+                if (item.drop.item_level == self.questItemLevel() and handInSlot(item.code[0..3]) == slot) return true;
             }
         }
         var worn = c.equipped.valueIterator();
         while (worn.next()) |item| {
-            if (item.drop.item_level == self.questItemLevel() and kurastSlot(item.code[0..3]) == slot) return true;
+            if (item.drop.item_level == self.questItemLevel() and handInSlot(item.code[0..3]) == slot) return true;
         }
         return false;
     }
 
-    fn dropKurastItem(self: *GameInstance, ls: *LevelState, x: i32, y: i32, slot: u6) bool {
+    fn dropHandInItem(self: *GameInstance, ls: *LevelState, x: i32, y: i32, slot: u6) bool {
         self.ensureItemTables() catch return false;
         const pos = ls.freeNear(x, y, PLAYER_MASK, 8) orelse return false;
         const before = ls.ground_items.items.len;
-        const code = if (slot == 17) "bbb" else "g33";
+        const code: *const [3]u8 = switch (slot) {
+            3 => "hdm",
+            17 => "bbb",
+            19 => "g33",
+            else => unreachable,
+        };
         self.spawnItemDrop(ls, pos.x, pos.y, .{ .kind = .item, .quality = .normal, .item_code = code.* ++ [_]u8{0}, .item_level = self.questItemLevel() });
         return ls.ground_items.items.len > before;
     }
@@ -14042,27 +14061,36 @@ pub const GameInstance = struct {
 
     // 1 = objective, 2 = blade picked up, 4 = returned, 8 = spoke to
     // Asheara, 32 = inventory-backed progress. Older flags lacked bit 32.
-    fn kurastTurnIn(self: *GameInstance, c: *Client, slot: u6) void {
+    fn returnQuestItem(self: *GameInstance, c: *Client, slot: u6) void {
         if (c.quests.isDone(slot) or c.stages[slot] & 4 != 0) return;
-        const expected: u8 = if (slot == 17) 1 else 3;
+        const expected: u8 = if (slot == 19) 3 else 1;
         if (c.stages[slot] & expected != expected) return;
         // A pre-item save can have objective credit without a physical item.
-        if (c.stages[slot] & 32 != 0 or self.hasKurastItem(c, slot)) {
+        if (c.stages[slot] & 32 != 0 or self.hasHandInItem(c, slot)) {
             for (c.inventory.items, 0..) |item, index| {
-                if (item.drop.item_level != self.questItemLevel() or kurastSlot(item.code[0..3]) != slot) continue;
+                if (item.drop.item_level != self.questItemLevel() or handInSlot(item.code[0..3]) != slot) continue;
                 if (c.cursor == item.guid) return;
                 self.consumeOwned(c, false, index);
                 break;
             } else return;
         }
         for (self.clients.items) |peer| {
-            if (!samePartyArea(c, peer) or peer.quests.isDone(slot) or peer.stages[slot] & 4 != 0) continue;
-            if (peer != c and self.hasKurastItem(peer, slot)) continue;
+            if (peer.quests.isDone(slot) or peer.stages[slot] & 4 != 0) continue;
+            if (slot == 3) {
+                // A party member can still be in the Barracks at hand-in.
+                if (peer != c and (c.party == 0xffff or c.party != peer.party)) continue;
+                const area = self.levels.get(peer.level_id) orelse continue;
+                const player = area.units.getPtr(peer.player_guid) orelse continue;
+                if (player.get(.level) < 8) continue;
+            } else if (!samePartyArea(c, peer)) continue;
+            if (peer != c and self.hasHandInItem(peer, slot)) continue;
             peer.advance(slot, expected | 4 | 32);
-            if (slot == 17) {
-                peer.stat_pts +|= 5;
-                peer.quests.setDone(17, true);
-                peer.completed_turnins |= @as(u64, 1) << 17;
+            // The item and reward must change in the same checkpoint, even
+            // when the player saves before the next game tick.
+            if (slot == 3 or slot == 17) {
+                if (slot == 17) peer.stat_pts +|= 5;
+                peer.quests.setDone(slot, true);
+                peer.completed_turnins |= @as(u64, 1) << slot;
             }
         }
     }
@@ -14254,11 +14282,12 @@ pub const GameInstance = struct {
     }
 
     fn townReward(self: *GameInstance, c: *Client, ls: *LevelState, npc: u32, p: *sim.Unit) void {
+        if (npc == 154 and ls.level_id == 1 and p.get(.level) >= 8) self.returnQuestItem(c, 3);
         if (ls.level_id == 75) {
             self.goldenBird(c, npc);
-            if (npc == 254) self.kurastTurnIn(c, 17);
+            if (npc == 254) self.returnQuestItem(c, 17);
             if (npc == 255 and !c.quests.isDone(19)) {
-                if (c.stages[19] & 8 != 0) c.finish(19, 12) else self.kurastTurnIn(c, 19);
+                if (c.stages[19] & 8 != 0) c.finish(19, 12) else self.returnQuestItem(c, 19);
             }
         }
         if (npc == 176 and ls.level_id == 40 and c.quests.isDone(9)) self.issueConsumable(c, 9);
@@ -24530,11 +24559,11 @@ test "Kurast item hand-ins share credit only with eligible party members in town
         c.stages[slot] = if (slot == 17) 33 else 35;
         try std.testing.expect(gi.grantQuestItem(c, if (slot == 17) "bbb" else "g33", 1));
         c.cursor = c.inventory.items[0].guid;
-        gi.kurastTurnIn(c, slot);
+        gi.returnQuestItem(c, slot);
         try std.testing.expectEqual(1, c.inventory.items.len);
         c.cursor = null;
-        gi.kurastTurnIn(c, slot);
-        gi.kurastTurnIn(c, slot);
+        gi.returnQuestItem(c, slot);
+        gi.returnQuestItem(c, slot);
         try std.testing.expectEqual(0, c.inventory.items.len);
         try std.testing.expect(member.stages[slot] & 4 != 0);
         try std.testing.expectEqual(0, other.stages[slot]);
@@ -24707,4 +24736,81 @@ test "Malah leaves one potion on the ground for a full pack" {
     const scroll = ls.ground_items.items[before + 1];
     try std.testing.expectEqualStrings("tr2", scroll.code[0..3]);
     try std.testing.expectEqual(2, scroll.drop.item_level);
+}
+
+test "Malus stand is by the Smith, requires level eight and drops one hammer" {
+    try online.init(std.testing.allocator);
+    for ([_]u32{ 0x01403123, 1, 3, 7 }) |seed| {
+        var gi = GameInstance.init(std.testing.allocator, 1, seed, 0, .nightmare);
+        defer gi.deinit();
+        gi.setLevel(28);
+        const c = try gi.addClient(-1, "", "");
+        const ls = gi.levels.get(28).?;
+        const stand = for (ls.objects.items) |*o| {
+            if (o.class_id == 108) break o;
+        } else return error.MissingStand;
+        const level = ls.level.?;
+        var units = ls.units.valueIterator();
+        const smith = while (units.next()) |u| {
+            if (u.super_unique_id == 20) break u;
+        } else return error.MissingSmith;
+        // The layout decides how far apart the stand and the Smith are.
+        // Verify both world positions against their independent markers.
+        for ([_]i32{ 108, 754 }, [_]i32{ stand.x, smith.x }, [_]i32{ stand.y, smith.y }) |id, x, y| {
+            for (level.presets) |marker| {
+                if (marker.etype != @as(i32, if (id == 108) 2 else 1) or marker.txt_file_no != id) continue;
+                const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
+                try std.testing.expectEqual(pt.x, x);
+                try std.testing.expectEqual(pt.y, y);
+                break;
+            } else return error.MissingMarker;
+        }
+        const p = ls.units.getPtr(c.player_guid).?;
+        p.x = stand.x + 1;
+        p.y = stand.y;
+        p.set(.level, 7);
+        gi.operateObject(c, ls, stand);
+        try std.testing.expectEqual(0, stand.anim_mode);
+        try std.testing.expectEqual(0, ls.ground_items.items.len);
+        p.set(.level, 8);
+        for (0..2) |_| gi.operateObject(c, ls, stand);
+        try std.testing.expectEqual(2, stand.anim_mode);
+        try std.testing.expectEqual(1, ls.ground_items.items.len);
+        const hammer = ls.ground_items.items[0];
+        try std.testing.expectEqualStrings("hdm", hammer.code[0..3]);
+        try std.testing.expectEqual(2, hammer.drop.item_level);
+        try std.testing.expectEqual(0, c.stages[3]);
+    }
+}
+
+test "Malus hand-in is atomic and credits eligible party members in the field" {
+    try online.init(std.testing.allocator);
+    var gi = GameInstance.init(std.testing.allocator, 1, 1, 0, .normal);
+    defer gi.deinit();
+    const c = try gi.addClient(-1, "", "");
+    const peer = try gi.addClient(-2, "", "");
+    const young = try gi.addClient(-3, "", "");
+    const other = try gi.addClient(-4, "", "");
+    c.party = 7;
+    peer.party = 7;
+    young.party = 7;
+    const town = gi.levels.get(1).?;
+    for (gi.clients.items) |member| town.units.getPtr(member.player_guid).?.set(.level, if (member == young) 7 else 8);
+    gi.warpClient(peer, 28);
+    try std.testing.expectEqual(28, peer.level_id);
+    const p = town.units.getPtr(c.player_guid).?;
+    try std.testing.expect(gi.grantQuestItem(c, "hdm", 1));
+    c.advance(3, 33);
+    c.cursor = c.inventory.items[c.inventory.items.len - 1].guid;
+    gi.townReward(c, town, 154, p);
+    try std.testing.expect(!c.quests.isDone(3));
+    c.cursor = null;
+    for (0..2) |_| gi.townReward(c, town, 154, p);
+    try std.testing.expect(!gi.hasHandInItem(c, 3));
+    for ([_]*Client{ c, peer }) |member| {
+        try std.testing.expectEqual(37, member.stages[3]);
+        try std.testing.expect(member.quests.isDone(3));
+        try std.testing.expectEqual(8, member.completed_turnins);
+    }
+    try std.testing.expect(!young.quests.isDone(3) and !other.quests.isDone(3));
 }

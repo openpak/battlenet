@@ -1161,3 +1161,52 @@ func TestNihlathakGamble(t *testing.T) {
 		}
 	}
 }
+
+func TestMalusReturn(t *testing.T) {
+	for _, mode := range []string{"carried", "legacy", "missing", "stashed", "wrong difficulty", "too young", "completed"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Smith", Level: 8, StarterReceived: true}
+			hero.QuestStages[0][3] = 33
+			switch mode {
+			case "legacy":
+				hero.QuestStages[0][3] = 1
+			case "too young":
+				hero.Level = 7
+			case "completed":
+				hero.Quests[6] = 1
+				hero.QuestStages[0][3] |= 128
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, 0)
+			if mode != "legacy" && mode != "missing" {
+				item := d2rSavedItem{Code: "hdm", Quality: 2, ItemLevel: 1}
+				if mode == "stashed" {
+					item.Container = 4
+				}
+				if mode == "wrong difficulty" {
+					item.ItemLevel = 2
+				}
+				if !engineLoadState(555, 1, []d2rSavedItem{item}, nil) {
+					t.Fatal("load")
+				}
+			}
+			talkToRewardNPC(t, join, 154)
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok {
+				t.Fatal("checkpoint")
+			}
+			if mode == "carried" || mode == "legacy" {
+				if snap.Completed[0]&8 == 0 || snap.Stages[3] != 37 || len(items) != 0 {
+					t.Fatal("hand-in", snap.Stages[3], snap.Completed, items)
+				}
+				hero.Quests[6] = 1
+				hero.QuestStages[0] = snap.Stages
+				view := hero.forDifficulty(0)
+				if view.clientQuests()[6] != 2 {
+					t.Fatal("imbue not offered")
+				}
+			} else if snap.Stages[3] != hero.QuestStages[0][3] || snap.Completed[0]&8 != hero.Quests[6]<<3 || mode != "missing" && len(items) != 1 {
+				t.Fatal("wrong turn-in", snap.Stages[3], snap.Completed, items)
+			}
+		})
+	}
+}
