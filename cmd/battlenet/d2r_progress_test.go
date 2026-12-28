@@ -3513,3 +3513,83 @@ func TestVultureLanding(t *testing.T) {
 	}
 	t.Fatalf("no attack up=%d down=%d steps=%d", up, down, steps)
 }
+
+func TestDefilerInfection(t *testing.T) {
+	hero := d2rCharacter{Name: "Knight", Class: 4, Level: 90, Strength: 500, Dexterity: 300, HP: 9999, MaxHP: 9999, Mana: 999, MaxMana: 999, StarterReceived: true, Skills: map[uint16]uint8{152: 20}}
+	id, x, y := startHeroEncounter(t, 123, 546, 546, 1, 0, hero)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Quality: 2, Container: 1, BodyLoc: 4, ItemLevel: 1}}, nil) {
+		t.Fatal("load axe")
+	}
+	standNear(t, 555, 1, 123, x+18, y, 6)
+	var host uint32
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 13 {
+				if b[6] != 1 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+					t.Fatalf("cast %x", b)
+				}
+				host = binary.LittleEndian.Uint32(b[7:])
+				if host == 0 || host == id {
+					t.Fatalf("host %d", host)
+				}
+			}
+			if host != 0 && b[0] == 0xa7 && b[1] == 1 && b[6] == 110 && binary.LittleEndian.Uint32(b[2:]) == host {
+				upd := translateS2C114dToUPD(b, 1, false)
+				if len(upd) != 8 || binary.LittleEndian.Uint16(upd[2:]) != 110 || binary.LittleEndian.Uint32(upd[4:]) != host {
+					t.Fatalf("marker %x", upd)
+				}
+				t.Logf("infection tick=%d caster=%d host=%d", tick, id, host)
+				checkWormHatch(t, host)
+				return
+			}
+		}
+	}
+	t.Fatalf("no marker host=%d", host)
+}
+
+func checkWormHatch(t *testing.T, host uint32) {
+	engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
+	cleared, dead := false, false
+	var worm uint32
+	moved := false
+	for tick := 0; tick < 450; tick++ {
+		if moved && !dead {
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, host)))
+		}
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x67:
+				if binary.LittleEndian.Uint32(b[1:]) == host {
+					standNear(t, 555, 1, 123, binary.LittleEndian.Uint16(b[6:])+1, binary.LittleEndian.Uint16(b[8:]), 3)
+					moved = true
+				}
+			case 0xa9:
+				if b[1] == 1 && b[6] == 110 && binary.LittleEndian.Uint32(b[2:]) == host {
+					cleared = true
+				}
+			case 0x69:
+				if b[5] == 8 && binary.LittleEndian.Uint32(b[1:]) == host {
+					if !cleared {
+						t.Fatal("death before clearing infection")
+					}
+					dead = true
+				}
+			case 0xac:
+				if binary.LittleEndian.Uint16(b[5:]) == 551 {
+					if !dead || worm != 0 {
+						t.Fatalf("unexpected hatch %x", b)
+					}
+					worm = binary.LittleEndian.Uint32(b[1:])
+					if worm == host {
+						t.Fatal("worm reused host id")
+					}
+				}
+			}
+		}
+		if worm != 0 {
+			t.Logf("hatch tick=%d worm=%d", tick, worm)
+			return
+		}
+	}
+	t.Fatalf("no hatch moved=%t cleared=%t dead=%t", moved, cleared, dead)
+}

@@ -284,6 +284,8 @@ pub const Unit = struct {
     reanimations: u8 = 0,
     rise_frames: u16 = 0,
     corpse_denied: bool = false,
+    /// Skill 300 belongs to the living host, even if the Defiler dies first.
+    pain_worm: ?u16 = null,
     revive_until: u64 = 0,
     raven_attacks: ?i32 = null,
     // These are temporary allegiances, separate from permanent pet ownership.

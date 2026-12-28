@@ -695,6 +695,7 @@ pub const GameInstance = struct {
     baal_clone_class: i32 = -2,
     hydra_class: ?u16 = null,
     suicide_class: ?u16 = null,
+    worm_base: ?u16 = null,
     // Keys point into mon_combat or a static hireling missile name.
     basic_missiles: std.StringHashMapUnmanaged(sim.missile.MissileData) = .empty,
     /// Cache of each monster CLASS's resolved castable skills (MonStats Skill1..8 -> Skills ids +
@@ -2594,17 +2595,19 @@ pub const GameInstance = struct {
     }
 
     const wisp_invis: u64 = 1 << 50;
+    const infected: u64 = 1 << 51;
 
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14, 12, 146 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14, 12, 146, 110 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
         if (self.tick_count < (ls.frozen.get(guid) orelse 0)) active |= 1 << 29;
         if (u.isAlive() and u.unit_type == .monster) {
             if (ls.ai.getPtr(guid)) |st| {
+                if (u.pain_worm != null) active |= infected;
                 if (st.wisp_hidden and sim.select.isHostileMonster(u)) active |= wisp_invis;
                 if (st.breath) |b| {
                     if (self.tick_count >= b.first and self.tick_count < b.end) active |= 1 << 49;
@@ -2712,6 +2715,12 @@ pub const GameInstance = struct {
         } else c.known_states.put(self.gpa, guid, current) catch {};
     }
 
+    // Life packs three unsigned 15-bit fields. Clamp before narrowing
+    // without modifying the simulation or persisted character values.
+    fn lifeField(value: i32) u16 {
+        return @intCast(std.math.clamp(value, 0, 0x7fff));
+    }
+
     fn diffClient(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter) void {
         // A just-warped client leads with a fresh LoadAct, then drops its old-level item/
         // missile/warp visibility (the client resets its world on LoadAct); its old units
@@ -2801,6 +2810,14 @@ pub const GameInstance = struct {
                     // corpse skills until the level actually removes it.
                     const last = c.known.getPtr(guid).?;
                     if (last[0] != 0xffff) {
+                        if (c.known_states.getPtr(guid)) |seen| {
+                            if (seen.flags & infected != 0) {
+                                var clear = [_]u8{ 0xa9, 1, 0, 0, 0, 0, 110 };
+                                std.mem.writeInt(u32, clear[2..6], guid, .little);
+                                pw.appendBytes(&clear);
+                                seen.flags &= ~infected;
+                            }
+                        }
                         var death: [12]u8 = @splat(0);
                         death[0] = 0x69;
                         std.mem.writeInt(u32, death[1..5], guid, .little);
@@ -3086,9 +3103,9 @@ pub const GameInstance = struct {
                 const stam = pu.get(.stamina);
                 pw.add(sc.Life{
                     .opcode = sc.Life.OP_LIFE,
-                    .hp = @intCast(@max(0, pu.life())),
-                    .mp = @intCast(@max(0, pu.get(.mana))),
-                    .stamina = @intCast(if (pu.get(.maxstamina) > 0) @max(0, stam) else 84),
+                    .hp = lifeField(pu.life()),
+                    .mp = lifeField(pu.get(.mana)),
+                    .stamina = if (pu.get(.maxstamina) > 0) lifeField(stam) else 84,
                     .x = clampU16(pu.x),
                     .y = clampU16(pu.y),
                 });
@@ -8102,11 +8119,16 @@ pub const GameInstance = struct {
         const guid = self.allocGuid();
         var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
         if (!placeMonster(ls, &u)) return 0;
+        // A visible spawn needs both a brain and its update timers.
+        // Reserve before inserting so a failed allocation leaves no inert unit.
+        const kind = @backingInt(sim.UnitType.monster);
+        ls.ai.ensureUnusedCapacity(self.gpa, 1) catch return 0;
+        ls.timers.immediate[kind].ensureUnusedCapacity(self.gpa, 2) catch return 0;
         ls.units.put(self.gpa, guid, u) catch return 0;
         ls.settle(guid, &u);
-        ls.ai.put(self.gpa, guid, .{}) catch {};
-        ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch {};
-        ls.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .statregen) catch {};
+        ls.ai.putAssumeCapacity(guid, .{});
+        ls.timers.trigger(self.gpa, guid, kind, .aithink) catch unreachable;
+        ls.timers.trigger(self.gpa, guid, kind, .statregen) catch unreachable;
         return guid;
     }
 
@@ -8558,6 +8580,48 @@ pub const GameInstance = struct {
 
     // Whip targets a living Minion. Bloodlust changes its existing stats,
     // while the alternate summon replaces it without a death or a loot roll.
+    fn infectAlly(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, st: *MonsterAI, interval: u64) bool {
+        if (self.tick_count < st.next_attack_tick or self.tick_count < st.next_support_tick) return false;
+        const sk = if (self.skills) |*s| s else return false;
+        const tables = if (self.world) |*w| &w.montbl else return false;
+        const cls: i32 = @intCast(caster.class_id);
+        const radius = self.aip(cls, 1);
+        if (radius <= 0) return false;
+        st.next_support_tick = self.tick_count + interval;
+        const mc = self.monsterCaster(@intCast(cls));
+        const rank = mc.book.get(300);
+        if (rank <= 0) return false;
+        const slot = std.mem.indexOfScalar(u16, mc.ids[0..mc.count], 300) orelse return false;
+        if (self.worm_base == null) self.worm_base = sim.skill.monClassByName(self.gpa, sk.summonInfo(300, rank).monster) orelse return false;
+        const base = self.worm_base.?;
+        const family = (tables.stat(cls) orelse return false).base_id;
+        const worm = base + (cls - family);
+        if (worm < base or (tables.stat(worm) orelse return false).base_id != base) return false;
+        var limit = @as(i64, radius) * radius;
+        var best: ?*sim.Unit = null;
+        var it = ls.units.valueIterator();
+        while (it.next()) |u| {
+            if (u == caster or !sim.select.isHostileMonster(u) or u.pain_worm != null or u.attacksBothSides()) continue;
+            const d2 = sim.select.dist2(caster.x, caster.y, u.x, u.y);
+            if (d2 > limit or u.quest_unique or u.super_unique_id != null or u.pack_rank != .ordinary or self.isBoss(u)) continue;
+            if (!ls.ai.contains(u.unit_id) or ls.sleeping.contains(u.unit_id) or ls.stationary.contains(u.unit_id)) continue;
+            const host = tables.stat(@intCast(u.class_id)) orelse continue;
+            if (!host.is_spawn or host.base_id == family or host.base_id == base) continue;
+            if (best) |prev| if (d2 == limit and u.unit_id > prev.unit_id) continue;
+            if (!ls.hasLineOfSight(caster.x, caster.y, u.x, u.y)) continue;
+            best = u;
+            limit = d2;
+        }
+        const target = best orelse return false;
+        target.pain_worm = @intCast(worm);
+        const rate: u64 = @intCast(self.monsterAttackRate(ls, caster));
+        st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + rate / 2) / rate);
+        st.next_support_tick = self.tick_count + interval * @as(u64, @intCast(@max(1, self.aip(cls, 2))));
+        st.state = .attack;
+        self.emitMonsterAction(ls, caster, target, mc.actions[slot]);
+        return true;
+    }
+
     fn whipMinion(self: *GameInstance, ls: *LevelState, caster: *sim.Unit, mc: *const sim.skill.MonsterCaster, radius: i32, chance: i32, interval: u64) bool {
         const sk = &self.skills.?;
         const ctx = if (self.buff_ctx) |*b| b else return false;
@@ -10208,7 +10272,7 @@ pub const GameInstance = struct {
         // MonAI uses different columns for each script. Zombie's third
         // parameter is empty. Mummies put their awareness distance first.
         const stall_value = switch (script) {
-            .vulture, .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
+            .vile_dog, .vulture, .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
             .corrupt_lancer => p[2][diff],
             .abyss_knight => p[3][diff],
             .mummy => p[4][diff],
@@ -10249,9 +10313,9 @@ pub const GameInstance = struct {
                 };
                 const approach = switch (script) {
                     .vulture => p[4][diff],
-                    .zealot, .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
+                    .defiler, .zealot, .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
-                    .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
+                    .vile_dog, .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
                     .death_mauler, .baal_minion => p[1][diff],
                     .abyss_knight => p[6][diff],
                     else => p[0][diff],
@@ -10284,9 +10348,9 @@ pub const GameInstance = struct {
         }
         st.approach_until = 0;
         const attack = switch (script) {
-            .zombie, .aura_chill => 100,
+            .defiler, .zombie, .aura_chill => 100,
             .sand_leaper, .corrupt_lancer => p[1][diff],
-            .vulture, .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
+            .vile_dog, .vulture, .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -10298,7 +10362,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .vulture, .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
+            .defiler, .vile_dog, .vulture, .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .zealot => sim.monai.rollPasses(seed, p[1][diff]),
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
@@ -10484,6 +10548,12 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .defiler => if (tgt) |enemy| {
+                if (!in_melee and sim.select.dist2(m.x, m.y, enemy.x, enemy.y) <= AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius and
+                    self.infectAlly(ls, m, st, pace.attack_interval)) return;
+                self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
+                return;
+            },
             .vulture => if (tgt) |enemy| {
                 self.vultureThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
@@ -10521,7 +10591,7 @@ pub const GameInstance = struct {
                 self.abyssThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
             },
-            .zealot, .sand_leaper, .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+            .vile_dog, .zealot, .sand_leaper, .death_mauler, .baboon, .doom_knight, .pinhead, .baal_minion, .fetish, .bat_demon, .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -12059,13 +12129,25 @@ pub const GameInstance = struct {
         var cit = ls.corpses.iterator();
         while (cit.next()) |e| {
             if (ls.units.getPtr(e.key_ptr.*)) |body| {
-                if (body.rise_frames != 0) {
-                    if (!self.nearLivingPlayer(ls, body)) continue;
-                    if (body.rise_frames == 1) {
+                // Host death and loot have finished, and its footprint is
+                // free. A blocked hatch retries once per second while the
+                // body remains. Inserting a worm can move the units map.
+                var current = body;
+                if (body.pain_worm) |worm| {
+                    if (e.value_ptr.* == CORPSE_TTL or body.corpse_denied or self.tick_count % 25 == 0) {
+                        if (self.spawnHostileMonster(ls, ls.level_id, worm, body.x, body.y) != 0) {
+                            current = ls.units.getPtr(e.key_ptr.*).?;
+                            current.pain_worm = null;
+                        }
+                    }
+                }
+                if (current.rise_frames != 0) {
+                    if (!self.nearLivingPlayer(ls, current)) continue;
+                    if (current.rise_frames == 1) {
                         rising.append(self.gpa, e.key_ptr.*) catch continue;
                         continue;
                     }
-                    body.rise_frames -= 1;
+                    current.rise_frames -= 1;
                 }
             }
             e.value_ptr.* -= 1;
@@ -28416,4 +28498,159 @@ test "hostile Vultures are unreachable in flight and land before attacking" {
             try std.testing.expect(sim.select.isHostileMonster(m));
         }
     }
+}
+
+test "hostile Defilers mark one ally and release one active Pain Worm after host death" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        gi.next_guid = 100;
+        for (546..551) |cls| {
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level_id = 123;
+            var c = Client{ .player_guid = 1, .conn = 1, .level_id = 123, .outbuf = &.{} };
+            defer c.known.deinit(gpa);
+            defer c.known_states.deinit(gpa);
+            defer c.pending.deinit(gpa);
+            defer c.known_items.deinit(gpa);
+            try gi.clients.append(gpa, &c);
+            defer gi.clients.clearRetainingCapacity();
+            try ls.units.put(gpa, 1, testPlayer(1, 42, 20, 100000));
+            const caster = gi.spawnHostileMonster(&ls, 123, @intCast(cls), 20, 20);
+            const host = gi.spawnHostileMonster(&ls, 123, 530, 26, 20);
+            const other = gi.spawnHostileMonster(&ls, 123, 439, 20, 26);
+            const pet = gi.spawnHostileMonster(&ls, 123, 530, 24, 20);
+            const worm = gi.spawnHostileMonster(&ls, 123, 551, 23, 20);
+            ls.units.getPtr(pet).?.owner_id = 1;
+            const st = ls.ai.getPtr(caster).?;
+            try c.known.put(gpa, caster, .{ 20, 20 });
+            try c.known.put(gpa, host, .{ 26, 20 });
+            try std.testing.expect(gi.infectAlly(&ls, ls.units.getPtr(caster).?, st, 15));
+            try std.testing.expectEqual(13, c.pending.items[5]);
+            try std.testing.expectEqual(host, std.mem.readInt(u32, c.pending.items[7..11], .little));
+            try std.testing.expectEqual(cls + 5, ls.units.getPtr(host).?.pain_worm.?);
+            for ([_]u32{ pet, other, worm, caster }) |id| try std.testing.expect(ls.units.getPtr(id).?.pain_worm == null);
+            try std.testing.expect(!gi.infectAlly(&ls, ls.units.getPtr(caster).?, st, 15));
+            gi.tick_count = st.next_support_tick;
+            ls.units.getPtr(other).?.quest_unique = true;
+            try std.testing.expect(!gi.infectAlly(&ls, ls.units.getPtr(caster).?, st, 15));
+            var bytes: [4096]u8 = undefined;
+            var pw = sc.PacketWriter.init(&bytes);
+            gi.diffStates(&c, &ls, &pw, ls.units.getPtr(host).?);
+            gi.diffStates(&c, &ls, &pw, ls.units.getPtr(host).?);
+            try std.testing.expectEqual(7, pw.bytes().len);
+            try std.testing.expectEqual(110, pw.bytes()[6]);
+            GameInstance.removeUnit(&ls, caster);
+            GameInstance.removeUnit(&ls, pet);
+            gi.sweepDeaths(&ls);
+            const before = ls.units.count();
+            ls.units.getPtr(host).?.setLife(0);
+            gi.sweepDeaths(&ls);
+            try std.testing.expect(ls.corpses.contains(host));
+            try std.testing.expect(ls.units.getPtr(host).?.pain_worm == null);
+            try std.testing.expectEqual(before + 1, ls.units.count());
+            var units = ls.units.valueIterator();
+            const child = while (units.next()) |u| {
+                if (u.class_id == cls + 5 and u.unit_id != worm) break u.unit_id;
+            } else return error.MissingPainWorm;
+            try std.testing.expectEqual(cls + 5, ls.units.getPtr(child).?.class_id);
+            try std.testing.expect(ls.ai.contains(child));
+            try std.testing.expectEqual(26, ls.units.getPtr(child).?.x);
+            gi.sweepDeaths(&ls);
+            try std.testing.expectEqual(before + 1, ls.units.count());
+            pw = sc.PacketWriter.init(&bytes);
+            gi.diffClient(&c, &ls, &pw);
+            var clear = [_]u8{ 0xa9, 1, 0, 0, 0, 0, 110, 0x69 };
+            std.mem.writeInt(u32, clear[2..6], host, .little);
+            try std.testing.expect(std.mem.indexOf(u8, pw.bytes(), &clear) != null);
+            const row = &gi.mon_combat.?.mon[cls + 5];
+            row.ai_params[2][d] = 100;
+            gi.aiThinkMonster(&ls, child);
+            try std.testing.expectEqual(27, ls.units.getPtr(child).?.x);
+            gi.tick_count = ls.ai.getPtr(child).?.walk_until;
+            ls.units.getPtr(1).?.x = 28;
+            row.ai_params[0][d] = 0;
+            gi.aiThinkMonster(&ls, child);
+            try std.testing.expectEqual(gi.tick_count + 10, ls.ai.getPtr(child).?.next_attack_tick);
+            gi.tick_count += 10;
+            row.ai_params[0][d] = 100;
+            gi.aiThinkMonster(&ls, child);
+            try std.testing.expectEqual(.attack, ls.ai.getPtr(child).?.state);
+        }
+    }
+}
+
+test "hostile damage updates saturate at the Life field width without changing character stats" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.known.deinit(gpa);
+    defer c.known_states.deinit(gpa);
+    try c.known.put(gpa, 1, .{ 23, 20 });
+    try ls.units.put(gpa, 1, testPlayer(1, 23, 20, 100000));
+    const player = ls.units.getPtr(1).?;
+    player.set(.maxstamina, 90000);
+    player.set(.stamina, 90000);
+    player.set(.mana, 32768);
+    var bytes: [256]u8 = undefined;
+    var pw = sc.PacketWriter.init(&bytes);
+    gi.diffClient(&c, &ls, &pw);
+    gi.diffClient(&c, &ls, &pw);
+    try std.testing.expectEqual(15, pw.bytes().len);
+    const packet = try sc.Life.decode(pw.bytes());
+    try std.testing.expectEqual(32767, packet.hp);
+    try std.testing.expectEqual(32767, packet.mp);
+    try std.testing.expectEqual(32767, packet.stamina);
+    try std.testing.expectEqual(100000, player.life());
+    try std.testing.expectEqual(32768, player.get(.mana));
+    try std.testing.expectEqual(90000, player.get(.stamina));
+    try std.testing.expectEqual(0, GameInstance.lifeField(-1));
+}
+
+test "hostile infection respects walls and blocked hatches retry without duplicating" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 123;
+    gi.next_guid = 10;
+    const caster = gi.spawnHostileMonster(&ls, 123, 546, 20, 20);
+    const host = gi.spawnHostileMonster(&ls, 123, 530, 26, 20);
+    const wall = 23 + 20 * 48;
+    lv.cells[wall] = pf.Colbit.missile_barrier;
+    try std.testing.expect(!gi.infectAlly(&ls, ls.units.getPtr(caster).?, ls.ai.getPtr(caster).?, 15));
+    lv.cells[wall] = 0;
+    gi.tick_count = 15;
+    try std.testing.expect(gi.infectAlly(&ls, ls.units.getPtr(caster).?, ls.ai.getPtr(caster).?, 15));
+    ls.units.getPtr(host).?.setLife(0);
+    @memset(lv.cells, pf.Colbit.wall);
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(2, ls.units.count());
+    try std.testing.expectEqual(551, ls.units.getPtr(host).?.pain_worm.?);
+    @memset(lv.cells, 0);
+    gi.tick_count = 25;
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(3, ls.units.count());
+    try std.testing.expect(ls.units.getPtr(host).?.pain_worm == null);
+    gi.tick_count = 50;
+    gi.sweepDeaths(&ls);
+    try std.testing.expectEqual(3, ls.units.count());
 }

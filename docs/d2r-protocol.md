@@ -1208,6 +1208,32 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Defiler infections and resource updates in v0.18.171
+
+PutridDefiler resolves Impregnate (300, srvdofunc 133) from MonStats
+and the Pain Worm base from Skills.summon. We pair classes 546–550
+with 551–555 by family offset and verify the resulting BaseId. The
+Defiler selects the closest visible ordinary spawn, breaking ties by
+GUID. It excludes other Defilers, Pain Worms, pets, bosses, inactive
+units and infected hosts. In melee it uses A1. The target receives
+state 110 after the S1 action (0x6C selector 13). The host record
+survives the caster and dormant level eviction. Viewers that saw 0xA7
+receive 0xA9 before the host death (0x69).
+
+The death sweep settles the corpse and credits the kill before spawning
+a separate hostile unit. Blocked placement retries on 25-frame boundaries
+while the corpse remains. Dynamic hostile spawns reserve AI and both
+timer slots before inserting the unit. Pain Worms and Vile Children use
+VileDog attack chance, melee delay and approach chance. TestDefilerInfection
+covers the translated cast, marker, host kill and worm assignment in area
+123. Combat tests cover all five family pairs and three difficulties.
+The mapping by family, eligible hosts and interpretation of aip1/aip2
+as radius and cooldown in decision intervals still need retail comparison.
+
+Life updates (0x18) clamp HP, MP and stamina to 0–32767 before narrowing
+to the three unsigned 15-bit fields. This avoids overflow on large stats
+and leaves the character and saved values unchanged.
+
 ### Vulture flight and targeting in v0.18.170
 
 Vulture classes 110–113 and 608 approach in high flight, land before
