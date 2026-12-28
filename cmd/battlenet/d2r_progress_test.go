@@ -4519,3 +4519,57 @@ func TestUtilityPickup(t *testing.T) {
 		})
 	}
 }
+
+func TestRunningStamina(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		op            byte
+		initial, want uint32
+	}{
+		{"run", 3, 128, 127},
+		{"walk", 1, 100, 102},
+		{"stick", 0x42, 100, 102},
+		{"exhausted", 0x42, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Runner", Level: 90, HP: 9999, MaxHP: 9999, Stamina: tc.initial, MaxStamina: 128, StarterReceived: true})
+			engineTickAll(555)
+			engineClientWarp(555, 1, 43)
+			move := func(x uint16) {
+				t.Helper()
+				if ax, ay, ok := engineAnalogPosition(555, 1, 43, x, 4717); !ok || ax != x || ay != 4717 {
+					t.Fatalf("position %d,%d want %d,4717", ax, ay, x)
+				}
+			}
+			// Alternate between adjacent open cells. Each explicit path
+			// ends on its first step, before the resource update runs.
+			for i := range 8 {
+				x := uint16(4788 + i%2)
+				move(x)
+				if tc.op != 0x42 {
+					pkt := make([]byte, 210)
+					pkt[0] = tc.op
+					binary.LittleEndian.PutUint16(pkt[1:], x^1)
+					binary.LittleEndian.PutUint16(pkt[3:], 4717)
+					engineClientCmd(555, 1, translateC2SUPDTo114d(pkt))
+				}
+				engineTickAll(555)
+			}
+			got, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok {
+				t.Fatal("snapshot")
+			}
+			if got.Stamina != tc.want {
+				t.Fatalf("stamina %d want %d", got.Stamina, tc.want)
+			}
+			if tc.initial == 0 {
+				for range 4 {
+					engineTickAll(555)
+				}
+				if got, ok = engineSnapshot(555, 1, engOpQuerySnap); !ok || got.Stamina < 1 {
+					t.Fatal("stopping did not restart recovery")
+				}
+			}
+		})
+	}
+}

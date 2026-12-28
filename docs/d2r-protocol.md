@@ -1208,6 +1208,29 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Running and stick movement in v0.18.196
+
+The point and entity paths retain the walk or run choice from 0x01–04.
+Only a successful run step outside town charges stamina. Mark the frame
+before removing a completed path so the last step counts. A 0x42 stick
+report carries a direction and position without an explicit run opcode.
+Count an accepted position change as movement for recovery. Do not infer
+running from the distance between reports. At zero stamina, movement
+prevents recovery until the character stops.
+
+The frame cost uses the [Arreat Summit armor and shield rule](https://classic.battle.net/Diablo2exp/basics/characters.shtml)
+with speed penalties from Armor.txt for intact equipped gear and
+ItemStatCost 154. The [Basin drain reference](https://d2.lc/AB/wiki/indexdd2c.html)
+describes the one-unit minimum in 1/256 stamina and the potion, town
+and shrine exceptions. See also [running controls](https://classic.battle.net/Diablo2exp/basics/controls.shtml).
+The signed fraction carries across movement and recovery. Position-only
+stick reports still lack a confirmed run indicator. This change does
+not alter path speed or infer a new client movement mode on exhaustion.
+
+TestRunningStamina exercises consecutive single-step paths, stick reports,
+exhaustion and recovery after stopping. The Zig test covers armor and
+shield weight, drain reduction and temporary protection.
+
 ### Character resources and starter skills in v0.18.195
 
 A positive saved maximum means the corresponding mana or stamina pool

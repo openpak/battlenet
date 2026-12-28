@@ -23,7 +23,7 @@ const pf = @import("d2-pathfinding");
 const Unit = unit.Unit;
 const MonsterAI = ai.MonsterAI;
 
-pub const MoveTarget = struct { x: i32, y: i32 };
+pub const MoveTarget = struct { x: i32, y: i32, running: bool = false };
 
 pub const GroundItem = struct {
     /// True until the first visibility pass after publication.

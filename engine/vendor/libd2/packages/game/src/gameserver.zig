@@ -285,6 +285,7 @@ pub const Client = struct {
     refunded: bool = false,
     mana_fraction: i64 = 0,
     stamina_fraction: i64 = 0,
+    run_frame: ?u64 = null,
     shrine: ?*const sim.shrines.Row = null,
     shrine_until: u64 = 0,
     next_cast: [sim.skill.MAX_SKILLS]u64 = @splat(0),
@@ -2097,7 +2098,13 @@ pub const GameInstance = struct {
             self.keepIdle(ls, c, u);
             c.tickRemedies(u);
             if (c.shrine != null and (!u.isAlive() or self.tick_count >= c.shrine_until)) self.clearShrine(c, u);
-            if (u.isAlive()) recoverStamina(c, u, ls.moved.contains(u.unit_id)) else c.stamina_fraction = 0;
+            if (!u.isAlive()) {
+                c.stamina_fraction = 0;
+            } else if (c.run_frame == self.tick_count and !isTownLevelId(c.level_id)) {
+                self.drainRunningStamina(c, u);
+            } else {
+                recoverStamina(c, u, ls.moved.contains(u.unit_id) or u.analog_move_frame == self.tick_count);
+            }
             if (!u.isAlive()) {
                 c.life_potion = .{};
                 c.mana_potion = .{};
@@ -2665,11 +2672,15 @@ pub const GameInstance = struct {
     }
 
     fn setPath(self: *GameInstance, ls: *LevelState, guid: u32, x: i32, y: i32) !void {
+        return self.setMovementPath(ls, guid, x, y, false);
+    }
+
+    fn setMovementPath(self: *GameInstance, ls: *LevelState, guid: u32, x: i32, y: i32, running: bool) !void {
         const kind = @backingInt(sim.UnitType.player);
         // A cancellation followed by another command in the same frame
         // can reuse its still-armed timer. Never grant a second step.
         const entry = try ls.targets.getOrPut(self.gpa, guid);
-        entry.value_ptr.* = .{ .x = x, .y = y };
+        entry.value_ptr.* = .{ .x = x, .y = y, .running = running };
         if (entry.found_existing) return;
         for (ls.timers.immediate[kind].items) |timer| {
             if (timer.unit_guid == guid and timer.timer_type == .modechange) return;
@@ -2680,11 +2691,21 @@ pub const GameInstance = struct {
 
     fn playerPathStep(self: *GameInstance, ls: *LevelState, guid: u32) bool {
         const tgt = ls.targets.get(guid) orelse return false;
-        for (self.clients.items) |c| {
-            if (c.player_guid == guid and self.tick_count < c.recovery_until) return true;
-        }
+        const owner = for (self.clients.items) |c| {
+            if (c.player_guid == guid) break c;
+        } else null;
+        if (owner) |c| if (self.tick_count < c.recovery_until) return true;
         if (ls.units.getPtr(guid)) |u| {
-            if (u.isAlive() and !self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true)) return true;
+            if (u.isAlive()) {
+                const x = u.x;
+                const y = u.y;
+                const reached = self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true);
+                // The final step removes the path before stamina is updated.
+                if (tgt.running and (x != u.x or y != u.y)) {
+                    if (owner) |c| c.run_frame = self.tick_count;
+                }
+                if (!reached) return true;
+            }
         }
         _ = ls.targets.remove(guid);
         return false;
@@ -3455,14 +3476,14 @@ pub const GameInstance = struct {
                 // opcode-gated on 0x01 and would reject a 0x03 run).
                 const x = std.mem.readInt(u16, buf[1..3], .little);
                 const y = std.mem.readInt(u16, buf[3..5], .little);
-                self.setPath(ls, c.player_guid, x, y) catch {};
+                self.setMovementPath(ls, c.player_guid, x, y, op == .run_to_location) catch {};
             },
             .walk_to_entity, .run_to_entity => {
                 // Walk (0x02) and run (0x04) share the EntityCmd payload; decode the guid
                 // directly (the opcode-gated decoders would reject the other opcode).
                 const guid = std.mem.readInt(u32, buf[5..9], .little);
                 if (ls.units.getPtr(guid)) |t| {
-                    self.setPath(ls, c.player_guid, t.x, t.y) catch {};
+                    self.setMovementPath(ls, c.player_guid, t.x, t.y, op == .run_to_entity) catch {};
                 }
             },
             .select_skill => {
@@ -4673,9 +4694,33 @@ pub const GameInstance = struct {
         return null;
     }
 
+    fn drainRunningStamina(self: *GameInstance, c: *Client, player: *sim.Unit) void {
+        if (player.get(.stamina) <= 0 or c.remedies[2].frames != 0) return;
+        if (c.shrine) |row| if (row.effect == .stamina) return;
+        var weight: i32 = 0;
+        if (c.corpse_id == 0) {
+            for ([_]u8{ 3, 4, 5 }) |slot| {
+                const it = c.equipped.getPtr(slot) orelse continue;
+                if (self.brokenGear(it)) continue;
+                self.ensureItemTables() catch continue;
+                const tables = &self.item_tables.?;
+                const ref = tables.itemRef(std.mem.sliceTo(&it.code, 0)) orelse continue;
+                if (ref.table == .armor) weight += @intCast(std.math.clamp(tables.armor.int(ref.row, "speed"), 0, 10));
+            }
+        }
+        const base = 40 * (1 + @divTrunc(weight, 10));
+        const rate = 100 - std.math.clamp(player.get(.item_staminadrainpct), -100, 100);
+        c.stamina_fraction -= @max(1, sim.combat.applyPercent(base, rate, 100));
+        const spent: i32 = @intCast(@divTrunc(-c.stamina_fraction, 256));
+        c.stamina_fraction = @rem(c.stamina_fraction, 256);
+        player.set(.stamina, @max(0, player.get(.stamina) - spent));
+        if (player.get(.stamina) == 0) c.stamina_fraction = 0;
+    }
+
     fn recoverStamina(c: *Client, player: *sim.Unit, moving: bool) void {
         const maximum = player.get(.maxstamina);
-        if (player.get(.stamina) >= maximum) {
+        if (moving and player.get(.stamina) == 0) return;
+        if (player.get(.stamina) >= maximum and c.stamina_fraction >= 0) {
             c.stamina_fraction = 0;
             return;
         }
@@ -4685,6 +4730,7 @@ pub const GameInstance = struct {
         const gain: i32 = @intCast(@divTrunc(c.stamina_fraction, 256));
         c.stamina_fraction = @rem(c.stamina_fraction, 256);
         player.set(.stamina, @min(maximum, player.get(.stamina) + gain));
+        if (player.get(.stamina) == maximum and c.stamina_fraction > 0) c.stamina_fraction = 0;
     }
 
     fn adjustShrine(player: *sim.Unit, row: *const sim.shrines.Row, sign: i32) void {
@@ -22520,6 +22566,40 @@ test "weapon combat piercing cannot hit an earlier victim again in a crowd" {
     try std.testing.expect(ctx.target(&shot) == null);
     shot.flight.?.pierced = 1;
     try std.testing.expectEqual(@as(u32, 12), ctx.target(&shot).?.unit_id);
+}
+
+test "running carries fractional drain across steps and respects gear and stamina effects" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gi.ensureLevel(1);
+    const c = try gi.addClient(1, "runner", "hero");
+    const u = ls.units.getPtr(c.player_guid).?;
+    u.set(.maxstamina, 128);
+    u.set(.stamina, 128);
+    try c.equipped.put(gpa, 3, .{ .guid = 2, .code = .{ 'r', 'n', 'g', 0 }, .x = 0, .y = 0, .w = 2, .h = 3 });
+    gi.drainRunningStamina(c, u);
+    try std.testing.expectEqual(-40, c.stamina_fraction);
+    try c.equipped.put(gpa, 5, .{ .guid = 3, .code = .{ 'l', 'r', 'g', 0 }, .x = 0, .y = 0, .w = 2, .h = 3 });
+    gi.drainRunningStamina(c, u);
+    try std.testing.expectEqual(-120, c.stamina_fraction);
+    u.set(.item_staminadrainpct, 50);
+    for (0..4) |_| gi.drainRunningStamina(c, u);
+    try std.testing.expectEqual(127, u.get(.stamina));
+    try std.testing.expectEqual(-24, c.stamina_fraction);
+    u.set(.item_staminadrainpct, 100);
+    gi.drainRunningStamina(c, u);
+    try std.testing.expectEqual(-25, c.stamina_fraction);
+    c.remedies[2].frames = 2;
+    gi.drainRunningStamina(c, u);
+    try std.testing.expectEqual(-25, c.stamina_fraction);
+    c.remedies[2].frames = 0;
+    gi.applyEffect(c, ls, .{ .grant_shrine = .stamina });
+    gi.drainRunningStamina(c, u);
+    try std.testing.expectEqual(128, u.get(.stamina));
+    try std.testing.expectEqual(-25, c.stamina_fraction);
 }
 
 test "timed shrines apply table values, replace one another and expire without persisting" {

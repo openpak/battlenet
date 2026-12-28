@@ -116,6 +116,7 @@ pub const Stat = enum(u16) {
     item_preventheal = 117,
     item_halffreezeduration = 118,
     item_cannotbefrozen = 153,
+    item_staminadrainpct = 154,
     item_deadlystrike = 141,
     item_absorbfire_percent = 142,
     item_slow = 150,
