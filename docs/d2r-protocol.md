@@ -1208,6 +1208,27 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Monster charges in v0.18.153
+
+ClawViper and ClawViperEx use MonAI aip1/2 for charge chance and range.
+ReanimatedHorde uses aip4/3. Read the actual MonStats skill and rank,
+including SerpentCharge (352) on classes 73–77 and Charge (107) on
+classes 594–598, 436–440 and 698. Both MonSeq sequences end on A2.
+Skills Param1 adds 150 to movement rate. The contact swing uses scaled
+A2 damage and attack rating with ToHit, LevToHit and calc1. A successful
+hit can displace the player one subtile if the landing is clear.
+
+Check the full footprint along the original line up to melee contact,
+then recheck each step against current occupancy. The line stays fixed
+when the target moves. Both simulation and 0x9F stat 67 use the same
+rate with chill and gear modifiers. Each 0x67 advances one cell, with
+0x6C selector 16 on contact. Aborted charges restore the normal rate.
+Interrupted or stale steps never catch up in a burst.
+
+The AI decision interval, fixed line, impact timing and knockback are
+estimates. The server uses accelerated walk packets. Client animation
+and audio still need verification.
+
 ### Self-resurrection and corpse visibility in v0.18.152
 
 MonStats 436–440 have Self-resurrect (293). We interpret aip8 as a

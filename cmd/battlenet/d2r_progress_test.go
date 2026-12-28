@@ -2785,3 +2785,59 @@ func TestCorpseReentry(t *testing.T) {
 		t.Fatal("corpse assignments", count)
 	}
 }
+
+func TestMonsterCharge(t *testing.T) {
+	for _, tc := range []struct{ area, low, high uint16 }{{58, 73, 77}, {122, 436, 440}} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.low, tc.high)
+			standNear(t, 555, 1, tc.area, x+7, y, 5)
+			active, hit := false, false
+			steps := 0
+			for tick := 0; tick < 600; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0x9f:
+						if b[1] != statVelocityPercent || binary.LittleEndian.Uint32(b[2:]) != id {
+							continue
+						}
+						rate := binary.LittleEndian.Uint16(b[6:])
+						up := translateS2C114dToUPD(b, 0, false)
+						if len(up) != 9 || binary.LittleEndian.Uint16(up[7:]) != rate {
+							t.Fatal("movement rate", rate)
+						}
+						if rate >= 250 {
+							active = true
+							steps = 0
+							hit = false
+						} else if active {
+							if steps > 0 && hit {
+								return
+							}
+							active = false
+						}
+					case 0x67:
+						if binary.LittleEndian.Uint32(b[1:]) == id {
+							checkBloodMoorWalk(t, b)
+							x, y = binary.LittleEndian.Uint16(b[6:]), binary.LittleEndian.Uint16(b[8:])
+							if active {
+								steps++
+							}
+						}
+					case 0x6c:
+						if binary.LittleEndian.Uint32(b[1:]) == id && b[5] == 16 && active {
+							hit = true
+						}
+					case 0x15:
+						if b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == id {
+							t.Fatal("monster snapped")
+						}
+					}
+				}
+				if !active && tick%60 == 59 {
+					standNear(t, 555, 1, tc.area, x-7, y, 5)
+				}
+			}
+			t.Fatalf("no charge at %d,%d active=%t steps=%d hit=%t", x, y, active, steps, hit)
+		})
+	}
+}

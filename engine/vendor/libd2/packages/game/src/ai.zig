@@ -26,8 +26,31 @@ pub const State = enum { idle, approach, attack };
 
 /// Per-monster AI state the host stores and threads back in each tick.
 pub const MonsterAI = struct {
+    pub const Charge = struct {
+        target: u32,
+        skill: u16,
+        bonus: i32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        steps: i32,
+        index: i32 = 0,
+
+        // Round both coordinates from the origin to preserve the original
+        // line even when the target moves sideways during the rush.
+        pub fn point(self: Charge, i: i32) [2]i32 {
+            return .{
+                self.x + @divFloor(self.dx * i + @divTrunc(self.steps, 2), self.steps),
+                self.y + @divFloor(self.dy * i + @divTrunc(self.steps, 2), self.steps),
+            };
+        }
+    };
+
     state: State = .idle,
     next_attack_tick: u64 = 0,
+    charge: ?Charge = null,
+    next_charge_check: u64 = 0,
     scarab_jab: ?struct { due: u64, target: u32 } = null,
     hydra_rank: i32 = 0,
     next_support_tick: u64 = 0,

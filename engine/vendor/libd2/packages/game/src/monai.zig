@@ -27,6 +27,8 @@ pub const Seed = rng.Seed;
 /// class here only when they add behavior the baseline lacks.
 pub const Script = enum {
     scarab,
+    viper,
+    horde,
     /// AI_Function1_Fallen @0x5f02c0 — scatter from a fellow monster's corpse.
     fallen,
     /// AI_Function1_FallenShaman @0x5f1440 — flee / summon / revive dead fallen / bolt.
@@ -77,6 +79,8 @@ pub const Script = enum {
     generic,
 
     pub fn fromName(name: []const u8) Script {
+        if (inAny(name, &.{ "ClawViper", "ClawViperEx" })) return .viper;
+        if (eq(name, "ReanimatedHorde")) return .horde;
         if (eq(name, "Scarab")) return .scarab;
         if (eq(name, "Fallen")) return .fallen;
         if (eq(name, "FallenShaman")) return .fallen_shaman;

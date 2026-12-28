@@ -2207,7 +2207,10 @@ pub const GameInstance = struct {
                         self.wakeMonster(ls, guid.*);
                         break;
                     }
-                } else ls.sleeping.put(self.gpa, guid.*, {}) catch {};
+                } else {
+                    if (ls.ai.getPtr(guid.*)) |state| state.charge = null;
+                    ls.sleeping.put(self.gpa, guid.*, {}) catch {};
+                }
             }
             const timers = &ls.timers.immediate[@backingInt(sim.UnitType.monster)];
             var i: usize = 0;
@@ -2641,7 +2644,7 @@ pub const GameInstance = struct {
         // restoring the default as slows expire and resending on re-entry.
         if (sim.select.isHostileMonster(u)) {
             const chill = self.chillEffect(ls, u);
-            current.velocity = @intCast(std.math.clamp(100 + u.get(.velocitypercent) + chill, 25, 300));
+            current.velocity = @intCast(self.monsterMoveRate(ls, u));
             current.attack = @intCast(std.math.clamp(100 + u.get(.item_fasterattackrate) + u.get(.attackrate) + chill, 15, 1000));
         }
         if (std.meta.eql(current, seen)) return;
@@ -9148,7 +9151,7 @@ pub const GameInstance = struct {
         return true;
     }
 
-    fn monsterSwing(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, secondary: bool, jab: bool) void {
+    fn monsterSwing(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, secondary: bool, skill: u16) void {
         var atk = sim.combat.monsterAttackFrom(m);
         if (self.mon_combat) |*tables| {
             const cls: i32 = @intCast(m.class_id);
@@ -9162,19 +9165,21 @@ pub const GameInstance = struct {
             }
             if (tables.combat(cls)) |row| atk.critical = row.critical;
         }
-        if (jab) {
+        if (skill != 0) {
             const sk = &self.skills.?;
             const mc = self.monsterCaster(@intCast(m.class_id));
-            const row = sk.rowById(10) orelse return;
-            const rank = mc.levels[0];
+            const row = sk.rowById(skill) orelse return;
+            const rank = mc.book.get(skill);
+            if (rank <= 0) return;
             const ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + (rank - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0);
-            const ed = sk.evalCalc(mc.book, m.level(), 10, rank, "calc1");
+            const ed = sk.evalCalc(mc.book, m.level(), skill, rank, "calc1");
             atk.attack_rating = sim.combat.applyPercent(atk.attack_rating, 100 + ar, 100);
             atk.min_damage = sim.combat.applyPercent(atk.min_damage, 100 + ed, 100);
             atk.max_damage = sim.combat.applyPercent(atk.max_damage, 100 + ed, 100);
         }
         const res = sim.combat.resolveMonsterAttack(atk, t, &self.combat_seed, self.blockFactor(t));
         if (!res.hit or res.blocked or !self.monsterMeleeMode(ls, m, t, res.raw_damage256, res.monster_critical, secondary)) return;
+        if (skill == 107 or skill == 352) self.knockPlayerBack(ls, t, t.x - m.x, t.y - m.y);
         if (t.unit_type == .player and self.combat_seed.pick(10) == 0) {
             for (self.clients.items) |victim| {
                 if (victim.player_guid != t.unit_id) continue;
@@ -9182,6 +9187,81 @@ pub const GameInstance = struct {
                 break;
             }
         }
+    }
+
+    fn startMonsterCharge(self: *GameInstance, ls: *LevelState, m: *sim.Unit, target: *sim.Unit, st: *MonsterAI, horde: bool, interval: u64) bool {
+        if (self.tick_count < st.next_attack_tick or self.tick_count < st.next_charge_check) return false;
+        const sk = if (self.skills) |*tables| tables else return false;
+        const cls: i32 = @intCast(m.class_id);
+        const range = self.aip(cls, if (horde) 3 else 2);
+        const distance = sim.select.dist2(m.x, m.y, target.x, target.y);
+        if (range <= 0 or distance == 0 or distance > @as(i64, range) * range or !ls.hasLineOfSight(m.x, m.y, target.x, target.y)) return false;
+        // A failed charge decision must not be rerolled every idle frame.
+        st.next_charge_check = self.tick_count + interval;
+        if (!sim.monai.rollPasses(&self.combat_seed, self.aip(cls, if (horde) 4 else 1))) return false;
+        const mc = self.monsterCaster(@intCast(cls));
+        const skill: u16 = if (mc.book.get(352) > 0) 352 else if (mc.book.get(107) > 0) 107 else return false;
+        const dx = target.x - m.x;
+        const dy = target.y - m.y;
+        const rush = MonsterAI.Charge{
+            .target = target.unit_id,
+            .skill = skill,
+            .bonus = sk.param(skill, 1),
+            .x = m.x,
+            .y = m.y,
+            .dx = dx,
+            .dy = dy,
+            .steps = @intCast(@max(@abs(dx), @abs(dy))),
+        };
+        if (!self.chargeLaneClear(ls, m, target, rush)) return false;
+        st.charge = rush;
+        return self.stepMonsterCharge(ls, m, st, interval);
+    }
+
+    // Seeing a target through a narrow opening does not mean the whole
+    // monster fits. Stop the trace at contact, before the target's stamp.
+    fn chargeLaneClear(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, rush: MonsterAI.Charge) bool {
+        const size = monsterFootprint(m.collision) orelse return false;
+        const row = self.mon_combat.?.combat(@intCast(m.class_id)) orelse return false;
+        ls.unsettle(m.unit_id);
+        defer ls.settle(m.unit_id, m);
+        var i: i32 = 0;
+        while (i < rush.steps) : (i += 1) {
+            const x, const y = rush.point(i);
+            const nx, const ny = rush.point(i + 1);
+            if (!monsterStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return false;
+            if (self.meleeContact(ls, nx, ny, row.size_x, t, row.melee_rng, false) and ls.hasLineOfSight(nx, ny, t.x, t.y)) return true;
+        }
+        return false;
+    }
+
+    fn stepMonsterCharge(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI, interval: u64) bool {
+        var rush = st.charge orelse return false;
+        st.charge = null;
+        const t = ls.units.getPtr(rush.target) orelse return false;
+        if (!sim.select.isEnemyOfCaster(m, t) or t.attacksBothSides()) return false;
+        const x, const y = rush.point(rush.index);
+        if (m.x != x or m.y != y) return false;
+        if (self.monsterContact(ls, m, t) and ls.hasLineOfSight(x, y, t.x, t.y)) {
+            st.state = .attack;
+            st.next_attack_tick = self.tick_count + interval;
+            self.emitMonsterAction(ls, m, t, 16); // both charge sequences finish on A2
+            self.monsterSwing(ls, m, t, true, rush.skill);
+            return true;
+        }
+        if (rush.index >= rush.steps) return false;
+        const nx, const ny = rush.point(rush.index + 1);
+        const size = monsterFootprint(m.collision) orelse return false;
+        ls.unsettle(m.unit_id);
+        defer ls.settle(m.unit_id, m);
+        if (!monsterStepClear(ls, x, y, nx - x, ny - y, size, m.collision.path_mask)) return false;
+        rush.index += 1;
+        st.charge = rush;
+        st.state = .approach;
+        m.x = nx;
+        m.y = ny;
+        self.recordStep(ls, m, m.unit_id, x, y, self.walkVelocity(m));
+        return true;
     }
 
     fn scarabAttack(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, interval: u64) void {
@@ -9204,13 +9284,15 @@ pub const GameInstance = struct {
             st.next_attack_tick = @max(st.next_attack_tick, due + 1);
         }
         self.emitMonsterAction(ls, m, t, if (secondary) 16 else 10);
-        self.monsterSwing(ls, m, t, secondary, jab);
+        self.monsterSwing(ls, m, t, secondary, if (jab) 10 else 0);
     }
 
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
+        if (st.charge != null and (!sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(guid) or
+            self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(guid) orelse 0))) st.charge = null;
         if (st.scarab_jab) |jab| {
             if (self.tick_count < jab.due) return;
             st.scarab_jab = null;
@@ -9218,7 +9300,7 @@ pub const GameInstance = struct {
             const target = ls.units.getPtr(jab.target) orelse return;
             if (m.isPet() or m.conversion != null or !sim.select.isEnemyOfCaster(m, target) or !self.monsterContact(ls, m, target)) return;
             self.emitMonsterAction(ls, m, target, 16);
-            self.monsterSwing(ls, m, target, true, true);
+            self.monsterSwing(ls, m, target, true, 10);
             return;
         }
         if (ls.sleeping.contains(guid) or self.tick_count < st.walk_until) return;
@@ -9257,6 +9339,13 @@ pub const GameInstance = struct {
             }
         }
 
+        if (st.charge != null) {
+            if (blind or self.tick_count != st.walk_until or !self.stepMonsterCharge(ls, m, st, pace.attack_interval)) {
+                st.charge = null;
+                st.next_charge_check = self.tick_count + pace.attack_interval;
+            }
+            return;
+        }
         const script = if (is_pet) sim.monai.Script.generic else self.aiScript(@intCast(m.class_id));
         if (script == .nest) {
             if (!blind and !taunted and m.conversion == null and !m.attacksBothSides()) _ = self.spawnerEmit(ls, guid);
@@ -9320,6 +9409,9 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .horde, .viper => if (!in_melee and tgt != null and m.influence == null) {
+                if (self.startMonsterCharge(ls, m, tgt.?, st, script == .horde, pace.attack_interval)) return;
+            },
             .scarab => if (in_melee and self.skills != null) {
                 self.scarabAttack(ls, m, tgt.?, st, pace.attack_interval);
                 return;
@@ -9580,7 +9672,7 @@ pub const GameInstance = struct {
                     const r = sim.combat.resolveAttack(m, t, &self.combat_seed, .{});
                     self.applyWeaponHit(ls, m, t, r, .{});
                 } else {
-                    self.monsterSwing(ls, m, t, false, false);
+                    self.monsterSwing(ls, m, t, false, 0);
                 }
             },
         }
@@ -9646,6 +9738,7 @@ pub const GameInstance = struct {
         m.y = y;
         ls.settle(guid, m);
         if (ls.ai.getPtr(guid)) |state| {
+            state.charge = null;
             state.last_teleport = self.tick_count;
             state.walk_rate = 0;
             state.walk_delta = .{ 0, 0 };
@@ -10466,6 +10559,11 @@ pub const GameInstance = struct {
         return row.velocity;
     }
 
+    fn monsterMoveRate(self: *GameInstance, ls: *LevelState, u: *const sim.Unit) i32 {
+        const bonus = if (ls.ai.getPtr(u.unit_id)) |st| if (st.charge) |rush| rush.bonus else 0 else 0;
+        return std.math.clamp(100 + bonus + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+    }
+
     fn recordStep(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, old_x: i32, old_y: i32, velocity: i32) void {
         if (ls.chilled.get(guid)) |end| {
             if (self.tick_count >= end) _ = ls.chilled.remove(guid);
@@ -10475,7 +10573,7 @@ pub const GameInstance = struct {
                 // At 25 Hz a diagonal subtile costs one yard, an axial
                 // subtile about 0.707 yards. Sum movement modifiers before capping.
                 const dist: i32 = if (old_x != u.x and old_y != u.y) 2500 else 1768;
-                const rate = velocity * std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
+                const rate = velocity * self.monsterMoveRate(ls, u);
                 state.walk_delta = .{ u.x - old_x, u.y - old_y };
                 state.scheduleStep(self.tick_count, dist, rate);
             }
@@ -25294,4 +25392,135 @@ test "Horde corpses survive idle eviction and reenter view dead without replayin
     try std.testing.expectEqual(12, assigned.body[0] & 15);
     gi.diffClient(&c, &view, &pw);
     try std.testing.expectEqual(assigned.wireLen(), pw.bytes().len);
+}
+
+test "monster charge uses the assigned skill, accelerated cells and one contact attack" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer viewer.known.deinit(gpa);
+    defer viewer.pending.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try viewer.known.put(gpa, 1, .{ 18, 12 });
+    try viewer.known.put(gpa, 2, .{ 10, 12 });
+    var hits: usize = 0;
+    for ([_]i32{ 73, 74, 75, 76, 77, 594, 595, 596, 597, 598, 436, 437, 438, 439, 440, 698 }) |cls| {
+        var lv = try bareLevel(gpa, 40, 40);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        var mob = gi.buildMonsterUnit(2, cls, 10, 12, 58, false);
+        mob.set(.level, 60);
+        try ls.units.put(gpa, 2, mob);
+        try ls.units.put(gpa, 1, testPlayer(1, 18, 12, 10000));
+        try ls.ai.put(gpa, 2, .{});
+        const m = ls.units.getPtr(2).?;
+        const t = ls.units.getPtr(1).?;
+        const st = ls.ai.getPtr(2).?;
+        ls.settle(2, m);
+        ls.settle(1, t);
+        viewer.pending.clearRetainingCapacity();
+        gi.tick_count = 1;
+        while (true) {
+            var probe = gi.combat_seed;
+            if (probe.pick(100) < 20) break;
+            gi.combat_seed = probe;
+        }
+        gi.aiThinkMonster(&ls, 2);
+        const charge = st.charge orelse return error.MissingCharge;
+        try std.testing.expectEqual(@as(u16, if (cls <= 77) 352 else 107), charge.skill);
+        try std.testing.expectEqual(250, gi.monsterMoveRate(&ls, m));
+        try std.testing.expectEqual(11, m.x);
+        while (st.charge != null and gi.tick_count < 150) {
+            const x = m.x;
+            const due = st.walk_until;
+            try std.testing.expect(gi.tick_count < due);
+            try std.testing.expectEqual(10000, t.life());
+            gi.tick_count = due;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(m.x == x or m.x == x + 1);
+            try std.testing.expectEqual(12, m.y);
+        }
+        try std.testing.expect(st.charge == null and st.next_attack_tick > gi.tick_count);
+        try std.testing.expectEqual(100, gi.monsterMoveRate(&ls, m));
+        try std.testing.expectEqualSlices(u8, &.{ 0x6c, 2, 0, 0, 0, 16, 0, 1, 0, 0, 0 }, viewer.pending.items[0..11]);
+        if (t.life() < 10000) {
+            hits += 1;
+            try std.testing.expectEqual(19, t.x);
+            try std.testing.expectEqual(2, t.last_attacker);
+        }
+        const life = t.life();
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(life, t.life());
+    }
+    try std.testing.expect(hits > 0);
+}
+
+test "monster charge stops at an obstruction or interruption and cannot turn after a dodge" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    for (0..6) |scenario| {
+        var lv = try bareLevel(gpa, 40, 40);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, 436, 10, 12, 122, false));
+        try ls.units.put(gpa, 1, testPlayer(1, 20, 12, 1000));
+        try ls.ai.put(gpa, 2, .{});
+        const m = ls.units.getPtr(2).?;
+        const t = ls.units.getPtr(1).?;
+        const st = ls.ai.getPtr(2).?;
+        ls.settle(2, m);
+        ls.settle(1, t);
+        gi.tick_count = 1;
+        // A shoulder-height obstruction blocks the lane without blocking sight.
+        lv.cells[15 + 13 * 40] = pf.Colbit.wall;
+        try std.testing.expect(ls.hasLineOfSight(m.x, m.y, t.x, t.y));
+        for (0..32) |_| {
+            try std.testing.expect(!gi.startMonsterCharge(&ls, m, t, st, true, 15));
+            gi.tick_count += 20;
+        }
+        try std.testing.expectEqual(10, m.x);
+        lv.cells[15 + 13 * 40] = 0;
+        for (0..128) |_| {
+            if (gi.startMonsterCharge(&ls, m, t, st, true, 15)) break;
+            gi.tick_count += 20;
+        }
+        try std.testing.expect(st.charge != null);
+        switch (scenario) {
+            0 => lv.cells[13 + 12 * 40] = pf.Colbit.wall,
+            1 => m.stunned_until = gi.tick_count + 100,
+            2 => try ls.frozen.put(gpa, 2, gi.tick_count + 100),
+            3 => {
+                t.y = 22;
+                ls.settle(1, t);
+            },
+            4 => t.setLife(0),
+            5 => gi.tick_count = st.walk_until + 100,
+            else => unreachable,
+        }
+        for (0..16) |_| {
+            if (st.charge == null) break;
+            gi.tick_count = @max(gi.tick_count, st.walk_until);
+            gi.aiThinkMonster(&ls, 2);
+        }
+        try std.testing.expect(st.charge == null);
+        try std.testing.expectEqual(12, m.y);
+        if (scenario == 3) try std.testing.expectEqual(20, m.x) else try std.testing.expect(m.x <= 12);
+        try std.testing.expectEqual(@as(i32, if (scenario == 4) 0 else 1000), t.life());
+        try std.testing.expectEqual(100, gi.monsterMoveRate(&ls, m));
+    }
 }
