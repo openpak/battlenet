@@ -1208,6 +1208,24 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Fetish and Bat Demon combat in v0.18.159
+
+Fetish uses MonAI attack chance, stall time, attack loop and weak
+threshold. Most melee variants break away after four or five swings.
+Wounded ones can retreat sooner. Class 407 retains ordinary melee
+when its attack chance is zero. Blowgun and shaman scripts stay separate.
+
+BatDemon uses the hurt threshold and disengage roll after losing life.
+Attack selection uses aip3 and aip4. A2 alone rolls the lightning
+component. Injured bats that finish retreating can roost, using aip5
+in place of DamageRegen while active. Poison, wounds and healing
+suppression still apply. Taking damage or melee contact ends the rest.
+
+The six-step retreat, two decision intervals of rest, life comparison
+between decisions and regeneration units are estimates. A blocked exit
+returns control to combat. Tests exercise all 23 rows at three
+difficulties and inspect movement and attack packets in areas 34 and 56.
+
 ### Regurgitator feeding in v0.18.158
 
 Classes 307–309 and 694 use MonStats AI parameters 1–6 for melee,

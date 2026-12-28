@@ -3011,3 +3011,45 @@ func TestRegurgitator(t *testing.T) {
 	}
 	t.Fatalf("no pursuit followed by melee, walked=%v", walked)
 }
+
+func TestSkirmish(t *testing.T) {
+	for _, tc := range []struct{ area, class uint16 }{{34, 141}, {56, 136}} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.class, tc.class)
+			standNear(t, 555, 1, tc.area, x+1, y, 3)
+			primary, secondary, steps := 0, 0, 0
+			for tick := 0; tick < 900; tick++ {
+				for _, b := range collectGamePackets(t) {
+					if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
+						continue
+					}
+					if b[0] == 0x67 {
+						checkBloodMoorWalk(t, b)
+						if primary == 4 {
+							steps++
+						}
+						continue
+					}
+					if b[6] != 0 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+						t.Fatalf("invalid attack %x", b)
+					}
+					switch b[5] {
+					case 10:
+						primary++
+					case 16:
+						secondary++
+					default:
+						t.Fatalf("unexpected mode %x", b)
+					}
+					if tc.class == 136 && primary > 0 && secondary > 0 {
+						return
+					}
+					if tc.class == 141 && primary == 5 && steps > 0 && secondary == 0 {
+						return
+					}
+				}
+			}
+			t.Fatalf("primary=%d secondary=%d steps after fourth attack=%d", primary, secondary, steps)
+		})
+	}
+}
