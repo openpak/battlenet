@@ -190,11 +190,11 @@ type stashWrite struct {
 	data  stashData
 }
 
-func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte) bool {
+func (p *gsPlayer) inventoryCheckpoint(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte) *pendingInventory {
 	groups := p.stash.groups()
 	writes := make([]stashWrite, len(groups))
 	if snap == nil || (len(groups) > 0) != (snap.SharedGold != nil) || (len(groups) > 1) != (snap.PastGold != nil) {
-		return false
+		return nil
 	}
 	balances := [2]*tabGold{snap.SharedGold, snap.PastGold}
 	for i, s := range groups {
@@ -214,21 +214,29 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 		}
 		group := int(it.Container-6) / 3
 		if group >= len(writes) {
-			return false
+			return nil
 		}
 		it.Container -= uint8(group * 3)
 		writes[group].data.Items = append(writes[group].data.Items, it)
 	}
-	if !commitCharacterState(p.subject, p.charID, snap, progress, &private, merc, p.world.difficulty, quests, writes) {
-		p.pending = &pendingInventory{
-			Snap: snap, Items: private, Merc: merc, Progress: progress,
-			Difficulty: p.world.difficulty, Quests: quests, writes: writes, stash: p.stash,
-		}
+	return &pendingInventory{
+		Snap: snap, Items: private, Merc: merc, Progress: progress,
+		Difficulty: p.world.difficulty, Quests: quests, writes: writes, stash: p.stash,
+	}
+}
+
+func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte) bool {
+	save := p.inventoryCheckpoint(snap, items, merc, progress, quests)
+	if save == nil {
+		return false
+	}
+	if !commitCharacterState(p.subject, p.charID, snap, progress, &save.Items, merc, save.Difficulty, quests, save.writes) {
+		p.pending = save
 		return false
 	}
 	p.pending = nil
 	worldsMu.Lock()
-	p.char.Items, p.char.Merc = private, merc
+	p.char.Items, p.char.Merc = save.Items, merc
 	worldsMu.Unlock()
 	return true
 }
@@ -361,6 +369,30 @@ func isGroundDrop(raw []byte) bool {
 	return len(raw) > 0 && (raw[0] == 0x17 || raw[0] == 0x47 || (raw[0] == 0x5e && len(raw) == 33 && raw[13] == 255))
 }
 
+// A walk pickup or party share may already be in the engine while its
+// tick save waits for saveMu. Capture it before debiting the drop. Keep
+// the two reads and stage adjacent, never holding the engine over storage.
+func (p *gsPlayer) stageDrop(raw []byte) (before *pendingInventory, changed, ok bool) {
+	engine := d2Engine
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	game, id := p.world.gameID, p.connID
+	items, merc, loaded := engine.stateLocked(game, id)
+	if !loaded {
+		return nil, false, false
+	}
+	snap, valid := engine.snapshotLocked(game, id, engOpQuerySnap)
+	if !valid {
+		return nil, false, false
+	}
+	before = p.inventoryCheckpoint(snap, items, merc, 0, nil)
+	if before == nil {
+		return nil, false, false
+	}
+	changed, ok = engine.dropCommandLocked(engOpStageDrop, game, id, raw)
+	return before, changed, ok
+}
+
 // The socket stops on false. Keep character writes serialized, but do not
 // block other games' ticks while storage holds up a private drop.
 func (p *gsPlayer) transferInventory(raw []byte) bool {
@@ -371,18 +403,22 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 		return false
 	}
 	game, id := p.world.gameID, p.connID
+	var before *pendingInventory
 	if drop {
-		// If a pickup or another full save failed, settle the current
-		// inventory first. A rejected drop discards its engine session.
+		// Settle a known failed save even when the new request is stale.
 		if p.pending != nil {
 			snap, items, merc, ok := d2Engine.checkpoint(game, id, false)
 			if !ok || !p.saveInventory(snap, items, merc, 0, nil) {
 				return false
 			}
 		}
-		changed, ok := d2Engine.dropCommand(engOpStageDrop, game, id, raw)
+		var changed, ok bool
+		before, changed, ok = p.stageDrop(raw)
 		if !ok {
-			engineRemoveClient(game, id)
+			if before != nil {
+				p.pending = before
+				engineRemoveClient(game, id)
+			}
 			return false
 		}
 		if !changed {
@@ -420,10 +456,9 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 	}
 	if !saved {
 		if drop {
-			// Never retry a debit whose pile will not be published.
-			p.pending = nil
-			// Discard the private pile and the unsaved owner state together.
-			// A later disconnect checkpoint must not spend that item again.
+			// Retry the pre-drop inventory on leave. The unpublished debit
+			// must never supersede a pickup already taken from the ground.
+			p.pending = before
 			engineRemoveClient(game, id)
 			log.Printf("D2GS: discarded uncommitted drop game=%d connection=%d", game, id)
 		}

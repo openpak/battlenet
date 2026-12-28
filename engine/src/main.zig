@@ -242,7 +242,6 @@ fn actBossAct(class_id: i32) ?u8 {
 }
 
 const HostedClient = struct {
-    staged: ?struct { level: u16, item: d2game.GroundItem } = null,
     conn_id: u32,
     client: *gs.Client,
     party: u16 = 0xffff,
@@ -962,14 +961,14 @@ pub fn main() !void {
                     continue;
                 }
                 if (op == OP_PUBLISH_DROP) {
-                    const drop = hc.staged orelse continue;
+                    const drop = hc.client.staged_drop orelse continue;
                     const ls = hg.gi.levels.get(drop.level) orelse continue;
                     ls.ground_items.append(gpa, drop.item) catch continue;
-                    hc.staged = null;
+                    hc.client.staged_drop = null;
                     reply[8] = 1;
                     continue;
                 }
-                if (hc.staged != null or body.len < 9) continue;
+                if (hc.client.staged_drop != null or body.len < 9) continue;
                 const cmd = body[8..];
                 const level = hc.client.level_id;
                 const ls = hg.gi.levels.get(level) orelse continue;
@@ -992,7 +991,7 @@ pub fn main() !void {
                     reply[8] = 2; // Rejected or replayed request.
                     continue;
                 }
-                hc.staged = .{ .level = level, .item = ls.ground_items.pop().? };
+                hc.client.staged_drop = .{ .level = level, .item = ls.ground_items.pop().? };
                 reply[8] = 1;
             },
             OP_CLIENT_CMD => {

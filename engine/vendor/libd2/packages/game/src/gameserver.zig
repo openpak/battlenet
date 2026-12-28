@@ -292,6 +292,7 @@ pub const Client = struct {
     recovery_until: u64 = 0,
     sequence: ?StrikeSequence = null,
     light_phase: u8 = 255,
+    staged_drop: ?struct { level: u16, item: GroundItem } = null,
     pickup_target: u32 = 0,
     pickup_until: u64 = 0,
     pickup_completed: bool = false,
@@ -2152,7 +2153,12 @@ pub const GameInstance = struct {
                 c.mana_fraction = @rem(c.mana_fraction, 300000);
                 player.set(.mana, @min(player.get(.maxmana), player.get(.mana) + gain));
             }
-            if (c.pickup_target != 0) {
+            // The gateway can roll back a failed drop to the checkpoint
+            // taken before staging. Do not consume a second ground item
+            // in that window. Leave it available to other players.
+            if (c.pickup_target != 0 and c.staged_drop != null) {
+                c.pickup_until +|= 1;
+            } else if (c.pickup_target != 0) {
                 const target = c.pickup_target;
                 c.pickup_target = 0;
                 if (self.tick_count < c.pickup_until) self.pickUpAndNotify(c, zone, target, PICKUP_RANGE);

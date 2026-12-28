@@ -2,16 +2,18 @@ package main
 
 import (
 	"encoding/binary"
+	"os"
 	"testing"
 	"time"
 )
 
 func TestMultiplayerDropSave(t *testing.T) {
 	for _, kind := range []string{"item", "cursor", "gold", "belt"} {
-		for _, mode := range []string{"saved", "rejected", "pickup-outage", "redrop-outage"} {
+		for _, mode := range []string{"saved", "rejected", "pickup-outage", "redrop-outage", "walk-redrop-outage"} {
 			name := kind + "/" + mode
 			fail := mode == "rejected"
-			outage := mode == "pickup-outage" || mode == "redrop-outage"
+			walk := mode == "walk-redrop-outage"
+			outage := mode == "pickup-outage" || mode == "redrop-outage" || walk
 			t.Run(name, func(t *testing.T) {
 				seedJoinRoster(t)
 				defer resetCharacters()
@@ -20,6 +22,9 @@ func TestMultiplayerDropSave(t *testing.T) {
 					t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
 				}
 				it := d2rSavedItem{Code: "hp1", Quality: 2, Quantity: 1}
+				if walk && kind == "item" {
+					it.Code, it.ItemLevel = "cap", 1
+				}
 				if kind == "belt" {
 					it.Container = 2
 				}
@@ -90,25 +95,60 @@ func TestMultiplayerDropSave(t *testing.T) {
 				if kind == "gold" {
 					id = ground
 				}
-				if outage {
+				restart := walk && (kind == "gold" || kind == "cursor")
+				if restart {
+					// Fail the primary write while keeping the retry directory writable.
+					if err := os.Mkdir(path+".tmp", 0700); err != nil {
+						t.Fatal(err)
+					}
+				} else if outage {
 					t.Setenv("BATTLENET_CHARACTER_STORE", path+"/invalid")
 				}
-				for range 2 {
-					engineClientCmd(555, 2, goldRequest(0x16, 4, id, 0))
+				if walk {
+					// Let the player send another command before the tick
+					// worker has checkpointed the completed walk pickup.
+					engineClientPos(555, 2, j.X-13, j.Y)
+					engineClientCmd(555, 2, translateC2SUPDTo114d(goldRequest(0x43, 4, id)))
+					completed := false
+					for range 6 {
+						_, _, events := engineTickAll(555)
+						for _, ev := range events {
+							if ev.ConnID == 2 && ev.Kind == engEventPickup {
+								completed = true
+							}
+						}
+					}
+					if !completed {
+						t.Fatal("no walk pickup event")
+					}
+				} else {
+					for range 2 {
+						engineClientCmd(555, 2, goldRequest(0x16, 4, id, 0))
+					}
+					peer.checkpointInventory()
 				}
-				peer.checkpointInventory()
 				if outage {
 					key := characterKey{"ally", ally.ID}
 					playingCharacters.Store(key, struct{}{})
 					defer playingCharacters.Delete(key)
-					if mode == "redrop-outage" {
+					if mode == "redrop-outage" || walk {
 						again := selectItemDrop(id)
+						if walk && (kind == "cursor" || kind == "belt") {
+							again = append(goldRequest(0x5e, id, 0xffffffff, 0), 255, 0)
+							for range 3 {
+								again = append(again, 255, 255, 255, 255, 0, 0)
+							}
+						}
 						if kind == "gold" {
 							again = goldRequest(0x47, 75, 25)
 						}
 						if peer.transferInventory(again) {
 							t.Fatal("redrop during outage")
 						}
+					}
+					if walk {
+						// A late tick worker must not replace the rollback checkpoint.
+						peer.checkpointInventory()
 					}
 					peer.leave()
 					if _, busy := playingCharacters.Load(key); !busy {
@@ -118,8 +158,25 @@ func TestMultiplayerDropSave(t *testing.T) {
 					if _, busy := playingCharacters.Load(key); !busy {
 						t.Fatal("failed retry released picker")
 					}
-					t.Setenv("BATTLENET_CHARACTER_STORE", path)
-					retryInventories(time.Now().Add(time.Minute))
+					if restart {
+						if err := os.Remove(path + ".tmp"); err != nil {
+							t.Fatal(err)
+						}
+						playingCharacters.Delete(key)
+						resetCharacters()
+						if gateway := os.Getenv("CHECK_GATEWAY"); gateway != "" {
+							runRecoveryGateway(t, gateway, path)
+						} else {
+							loadCharacters()
+							restoreFinalInventories()
+						}
+						if _, err := os.Stat(inventoryFile(key.id)); !os.IsNotExist(err) {
+							t.Fatal("unsettled retry journal")
+						}
+					} else {
+						t.Setenv("BATTLENET_CHARACTER_STORE", path)
+						retryInventories(time.Now().Add(time.Minute))
+					}
 					if _, busy := playingCharacters.Load(key); busy {
 						t.Fatal("successful retry retained picker")
 					}
@@ -800,4 +857,51 @@ func TestControllerCursorTravel(t *testing.T) {
 			t.Fatal("missing original stack")
 		})
 	}
+}
+
+// A walk that reaches a second item while the first drop is still private
+// must leave the pickup on the ground until the drop has been saved.
+func TestMultiplayerDropInFlight(t *testing.T) {
+	hero := d2rCharacter{Name: "Gather", StarterReceived: true, Gold: 125}
+	j := startProgressMode(t, hero, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing cap")
+	}
+	engineClientCmd(555, 1, selectItemDrop(id))
+	engineTickAll(555)
+	engineClientPos(555, 1, j.X-13, j.Y)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x43, 4, id)))
+	if changed, ok := d2Engine.dropCommand(engOpStageDrop, 555, 1, goldRequest(0x47, 125, 75)); !changed || !ok {
+		t.Fatal("stage")
+	}
+	check := func(want int) {
+		t.Helper()
+		n := 0
+		for range 6 {
+			_, _, events := engineTickAll(555)
+			for _, ev := range events {
+				if ev.Kind == engEventPickup {
+					n++
+				}
+			}
+		}
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != want || n != want {
+			t.Fatalf("items=%d pickup events=%d want %d", len(items), n, want)
+		}
+	}
+	check(0)
+	if _, ok := d2Engine.dropCommand(engOpPublishDrop, 555, 1, nil); !ok {
+		t.Fatal("publish")
+	}
+	check(1)
 }

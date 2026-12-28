@@ -4608,6 +4608,32 @@ drops. TestFinalInventoryPostgres forces the stash write to fail after
 the character update, checks transaction rollback and verifies a single
 commit after recovery. TestFinalInventoryErasure covers account deletion.
 
+### Recovering a pickup before a failed drop in v0.18.200
+
+A walk pickup can complete before the tick worker takes the character
+save lock. The socket can then attempt another drop while the roster
+still lacks the pickup. An empty retry queue does not prove the engine
+and roster match.
+
+Read QUERY_STATE and QUERY_SNAP under the same engine lock as STAGE_DROP.
+Prepare the private inventory, mercenary, gold and attached tab writes
+before staging. Release the engine lock before storage. On a stage reply
+failure or failed debit save, discard the private pile and retain that
+earlier checkpoint for the final inventory journal. Never restore this
+checkpoint after a successful debit, even if the publish reply is lost.
+A successful drop still needs only one primary write in the normal case.
+
+While a drop is staged, defer completing that player's walk pickup and
+extend its deadline one tick per deferred frame. Other players can still
+take the item. TestMultiplayerDropInFlight checks that pickup resumes
+exactly once after publication. TestMultiplayerDropSave delays the pickup
+worker, forces a failed second drop, runs a late checkpoint, and checks
+conservation of items and gold after retry or journal recovery.
+
+This covers pickups completed before staging and walk pickups during
+the write. It does not journal active ground items, guarantee recovery
+if both stores fail or cover a crash between debit and publication.
+
 ### Multiplayer drop visibility in v0.18.83
 
 The gateway stages item drops (0x17, including translated 0x5C), carried
@@ -4622,8 +4648,8 @@ failure (0). Deploy the gateway and engine together.
 
 The gateway serializes the character save, including attached shared tabs,
 before publishing once. Other worlds can tick during the write. A failed
-save disconnects the owner and discards the private entry and unsaved
-session state. Ground items remain transient. A process failure after
+save disconnects the owner and discards the private entry. See
+v0.18.200 above for recovery of earlier pickups. Ground items remain transient. A process failure after
 commit can still lose the drop, and pickup persistence is a separate save.
 
 TestMultiplayerDropSave covers accepted and failed saves with a second

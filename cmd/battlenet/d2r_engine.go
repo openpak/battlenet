@@ -673,6 +673,10 @@ func (p *d2EngineProc) snapshotLocked(gameID, connID uint32, opCode byte) (*char
 func (p *d2EngineProc) dropCommand(op byte, gameID, connID uint32, raw []byte) (changed, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.dropCommandLocked(op, gameID, connID, raw)
+}
+
+func (p *d2EngineProc) dropCommandLocked(op byte, gameID, connID uint32, raw []byte) (changed, ok bool) {
 	if !p.alive {
 		return false, false
 	}
