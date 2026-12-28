@@ -290,6 +290,7 @@ pub const Client = struct {
     pickup_target: u32 = 0,
     pickup_until: u64 = 0,
     pickup_completed: bool = false,
+    malah_ground: u32 = 0,
     stages: [48]u8 = @splat(0),
     stat_pts: u16 = 0,
     skill_pts: u16 = 0,
@@ -442,9 +443,6 @@ pub const Client = struct {
                 93 => self.advance(18, 4),
                 else => {},
             },
-            558 => if (self.level_id == 114) {
-                if (self.stages[37] & 2 != 0) self.advance(37, 4) else self.advance(37, 1);
-            },
             else => {},
         }
     }
@@ -471,7 +469,7 @@ pub const Client = struct {
         if (self.level_id != 109 or u.unit_type != .monster) return true;
         return switch (u.class_id) {
             512 => self.quests.isDone(37),
-            514 => !self.quests.isDone(37),
+            514 => !self.quests.isDone(37) and self.stages[37] & (64 | 1) == 0,
             else => true,
         };
     }
@@ -483,10 +481,7 @@ pub const Client = struct {
                 self.finish(4, 128);
             },
             154 => self.finish(3, 1),
-            513 => {
-                if (self.stages[37] & 1 != 0) self.advance(37, 2);
-                self.finish(37, 4);
-            },
+            513 => self.finish(37, 4),
             515 => self.finish(36, 7),
             else => {},
         }
@@ -984,6 +979,13 @@ pub const GameInstance = struct {
                 if ((o.class_id == id and id != 60) or (id >= 405 and id <= 407 and o.class_id >= 405 and o.class_id <= 407)) break;
             } else {
                 var pt = objectivePoint(ls, i, PLAYER_MASK);
+                if (id == 558) {
+                    for (ls.objects.items) |marker| {
+                        if (marker.class_id != 460) continue;
+                        pt = .{ .x = marker.x, .y = marker.y };
+                        break;
+                    }
+                }
                 if (id == 252) {
                     // The altar itself (251) has no selectable mode.
                     for (ls.objects.items) |altar| {
@@ -2915,6 +2917,7 @@ pub const GameInstance = struct {
                         376 => if (c.quests.isDone(27)) 2 else if (c.stages[27] & 4 != 0) 1 else 0,
                         404 => if (c.quests.isDone(18)) 2 else 0,
                         547 => if (c.canEnterKeep()) 2 else 0,
+                        558 => if (c.quests.isDone(37) or c.stages[37] & 4 != 0) 2 else 0,
                         else => if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
                     },
                     .interaction = if (o.chest == .locked) 0x80 else @truncate(o.portal_dest_level),
@@ -3580,6 +3583,7 @@ pub const GameInstance = struct {
         c.pickup_target = 0;
         c.jab = null;
         c.level_id = dest_level;
+        if (dest_level == 113 or dest_level == 114) c.advance(37, 64);
         if (dest_level == 74) c.finish(12, 0);
         c.awake_level = 0;
         c.x = dest_x;
@@ -3711,6 +3715,16 @@ pub const GameInstance = struct {
         } else return;
         const gi = ls.ground_items.items[idx];
         if (std.mem.eql(u8, gi.code[0..3], "box") and c.hasCube()) return;
+        const potion = std.mem.eql(u8, gi.code[0..3], "ice");
+        if (potion and (!player.isAlive() or c.quests.isDone(37) or c.stages[37] & 5 != 1 or
+            gi.drop.item_level != self.questItemLevel() or self.hasMalahPotion(c))) return;
+        if (std.mem.eql(u8, gi.code[0..3], "tr2")) {
+            if (!player.isAlive() or !c.quests.isDone(37) or c.stages[37] & (reward_issued | reward_used) != reward_issued or
+                gi.drop.item_level != self.questItemLevel()) return;
+            for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+                for (grid) |item| if (item.drop.item_level == self.questItemLevel() and std.mem.eql(u8, item.code[0..3], "tr2")) return;
+            }
+        }
         const kurast = kurastSlot(gi.code[0..3]);
         if (kurast) |slot| {
             if (!player.isAlive() or c.quests.isDone(slot) or c.stages[slot] & 4 != 0 or
@@ -3790,6 +3804,7 @@ pub const GameInstance = struct {
                 .drop = gi.drop, // carry the rolled identity so the item is equippable with its stats
                 .item_seed = gi.drop.item_seed,
             }) catch return;
+            if (potion) c.advance(37, 2);
             if (kurast) |quest| c.advance(quest, if (quest == 17) 33 else 35);
             if (jade or bird) c.advance(20, bird_items | @as(u8, if (jade) 1 else 3));
             if (gi.drop.isCharm()) self.refreshEquipmentSkills(c, player);
@@ -4254,6 +4269,10 @@ pub const GameInstance = struct {
                 else => return,
             };
             if (!self.questIngredient(c, 18, code)) return;
+        }
+        if (ls.level_id == 114 and o.class_id == 558) {
+            self.freeAnya(c, ls, o, player);
+            return;
         }
         c.questObject(o.class_id);
         if (ls.level_id == 4 and o.class_id >= 17 and o.class_id <= 21 and (c.quests.isDone(4) or c.stages[4] & 127 == 127)) {
@@ -12672,6 +12691,8 @@ pub const GameInstance = struct {
         // Reserve both outputs before relinquishing ownership.
         c.pending.ensureUnusedCapacity(self.gpa, if (c.cursor == si.guid) 8 * 255 else 252) catch return false;
         ls.ground_items.append(self.gpa, .{ .guid = si.guid, .code = si.code, .quantity = si.quantity, .wear = si.wear, .drop = si.drop, .x = player.x, .y = player.y }) catch return false;
+        if (ls.level_id == 109 and si.drop.item_level == self.questItemLevel() and
+            (std.mem.eql(u8, si.code[0..3], "ice") or std.mem.eql(u8, si.code[0..3], "tr2"))) c.malah_ground = si.guid;
         return true;
     }
 
@@ -13687,6 +13708,7 @@ pub const GameInstance = struct {
         if (!isTownLevelId(ls.level_id)) return;
         switch (npc.class_id) {
             147, 199, 254, 405, 512 => {},
+            514 => if (!gamble or !c.visibleInTown(npc)) return,
             148, 154, 177, 178, 202, 252, 253, 255, 257, 511, 513 => if (gamble) return,
             else => return,
         }
@@ -14144,6 +14166,12 @@ pub const GameInstance = struct {
                 if (std.mem.eql(u8, it.code[0..3], code) and it.drop.item_level == ilvl) return;
             }
         }
+        if (slot == 37 and c.level_id == 109) {
+            const town = self.levels.get(109) orelse return;
+            const player = town.units.getPtr(c.player_guid) orelse return;
+            _ = self.malahGift(c, town, player, code);
+            return;
+        }
         _ = self.grantQuestItem(c, code, ilvl);
     }
 
@@ -14171,6 +14199,60 @@ pub const GameInstance = struct {
         c.completed_turnins |= @as(u64, 1) << slot;
     }
 
+    fn isMalahPotion(self: *const GameInstance, item: StoredItem) bool {
+        return item.drop.item_level == self.questItemLevel() and std.mem.eql(u8, item.code[0..3], "ice");
+    }
+
+    fn hasMalahPotion(self: *const GameInstance, c: *Client) bool {
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+            for (grid) |item| if (self.isMalahPotion(item)) return true;
+        }
+        return false;
+    }
+
+    fn malahPotion(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit) void {
+        if (c.stages[37] & 5 != 1 or self.hasMalahPotion(c)) return;
+        if (self.malahGift(c, ls, player, "ice")) c.advance(37, 2);
+    }
+
+    fn malahGift(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, code: *const [3]u8) bool {
+        // Repeated conversations must not duplicate an unclaimed ground reward.
+        if (c.malah_ground != 0) {
+            for (ls.ground_items.items) |item| if (item.guid == c.malah_ground and std.mem.eql(u8, item.code[0..3], code)) return false;
+        }
+        const before = ls.ground_items.items.len;
+        if (!self.giveReward(c, ls, player, .{ .kind = .item, .quality = .normal, .item_code = code.* ++ [_]u8{0}, .item_level = self.questItemLevel() })) return false;
+        if (ls.ground_items.items.len > before) c.malah_ground = ls.ground_items.items[before].guid;
+        return true;
+    }
+
+    fn freeAnya(self: *GameInstance, c: *Client, ls: *LevelState, o: *const WorldObject, p: *sim.Unit) void {
+        if (!p.isAlive() or c.quests.isDone(37) or c.stages[37] & 4 != 0) return;
+        c.advance(37, 1);
+        for (c.inventory.items, 0..) |item, i| {
+            if (!self.isMalahPotion(item) or c.cursor == item.guid) continue;
+            self.consumeOwned(c, false, i);
+            break;
+        } else return;
+        // The ice is personal to each party. Other players can still do the rescue.
+        for (self.clients.items) |peer| {
+            if (!samePartyArea(c, peer) or peer.quests.isDone(37) or peer.stages[37] & 4 != 0) continue;
+            const member = ls.units.getPtr(peer.player_guid) orelse continue;
+            if (!member.isAlive() or sim.select.dist2(member.x, member.y, o.x, o.y) > 80 * 80) continue;
+            if (peer != c) {
+                for ([_]u8{ 0, 3, 4 }, [_]*std.ArrayListUnmanaged(StoredItem){ &peer.inventory, &peer.cube, &peer.stash }) |page, grid| {
+                    for (grid.items, 0..) |item, index| {
+                        if (!self.isMalahPotion(item)) continue;
+                        self.consumeGridItem(peer, .{ .page = page, .grid = grid, .index = index });
+                        break;
+                    }
+                }
+            }
+            peer.advance(37, 7);
+            if (peer.known_objects.contains(o.guid)) self.sendObjectiveState(peer, o, 2);
+        }
+    }
+
     fn townReward(self: *GameInstance, c: *Client, ls: *LevelState, npc: u32, p: *sim.Unit) void {
         if (ls.level_id == 75) {
             self.goldenBird(c, npc);
@@ -14180,7 +14262,9 @@ pub const GameInstance = struct {
             }
         }
         if (npc == 176 and ls.level_id == 40 and c.quests.isDone(9)) self.issueConsumable(c, 9);
-        if (npc == 513 and ls.level_id == 109 and c.quests.isDone(37)) self.issueConsumable(c, 37);
+        if (npc == 513 and ls.level_id == 109) {
+            if (c.quests.isDone(37)) self.issueConsumable(c, 37) else self.malahPotion(c, ls, p);
+        }
         if (ls.level_id == 103 and (npc == 246 or npc == 265) and c.stages[27] & 4 == 0 and (c.stages[27] & 2 != 0 or c.quests.isDone(22))) {
             _ = self.questIngredient(c, 27, "mss");
             return;
@@ -24550,4 +24634,77 @@ test "prison escape credits the nearby party only after the last survivor arrive
     try std.testing.expectEqual(7, ally.stages[36]);
     try std.testing.expectEqual(0, away.stages[36]);
     try std.testing.expectEqual(0, other.stages[36]);
+}
+
+test "Frozen River uses Anya's marker near Frozenstein and shares thaw only with nearby allies" {
+    try online.init(std.testing.allocator);
+    for ([_]u32{ 0x01403123, 1, 3, 7 }) |seed| {
+        var gi = GameInstance.init(std.testing.allocator, 1, seed, 4, .normal);
+        defer gi.deinit();
+        gi.setLevel(114);
+        const c = try gi.addClient(-1, "", "");
+        const peer = try gi.addClient(-2, "", "");
+        const other = try gi.addClient(-3, "", "");
+        const away = try gi.addClient(-4, "", "");
+        c.party = 3;
+        peer.party = 3;
+        away.party = 3;
+        const ls = gi.levels.get(114).?;
+        const ice = for (ls.objects.items) |*o| {
+            if (o.class_id == 558) break o;
+        } else return error.MissingIce;
+        for (ls.objects.items) |o| {
+            if (o.class_id == 460 and o.x == ice.x and o.y == ice.y) break;
+        } else return error.MissingMarker;
+        var units = ls.units.valueIterator();
+        while (units.next()) |u| {
+            if (u.super_unique_id == 59 and sim.select.dist2(u.x, u.y, ice.x, ice.y) <= 24 * 24) break;
+        } else return error.MissingGuardian;
+        for (gi.clients.items) |member| {
+            const p = ls.units.getPtr(member.player_guid).?;
+            p.x = ice.x + @as(i32, if (member == away) 81 else 1);
+            p.y = ice.y;
+        }
+        try std.testing.expect(gi.grantQuestItem(c, "ice", 1));
+        try std.testing.expect(gi.grantQuestItem(peer, "ice", 1));
+        try std.testing.expect(gi.grantQuestItem(peer, "ice", 2));
+        c.cursor = c.inventory.items[c.inventory.items.len - 1].guid;
+        const p = ls.units.getPtr(c.player_guid).?;
+        gi.freeAnya(c, ls, ice, p);
+        try std.testing.expectEqual(1, c.stages[37]);
+        c.cursor = null;
+        gi.freeAnya(c, ls, ice, p);
+        try std.testing.expectEqual(7, c.stages[37]);
+        try std.testing.expectEqual(7, peer.stages[37]);
+        try std.testing.expectEqual(0, other.stages[37]);
+        try std.testing.expectEqual(0, away.stages[37]);
+        try std.testing.expect(!gi.hasMalahPotion(c) and !gi.hasMalahPotion(peer));
+        try std.testing.expectEqual(2, peer.inventory.items[peer.inventory.items.len - 1].drop.item_level);
+    }
+}
+
+test "Malah leaves one potion on the ground for a full pack" {
+    try online.init(std.testing.allocator);
+    var gi = GameInstance.init(std.testing.allocator, 1, 1, 4, .nightmare);
+    defer gi.deinit();
+    const c = try gi.addClient(-1, "", "");
+    const ls = gi.levels.get(109).?;
+    const p = ls.units.getPtr(c.player_guid).?;
+    while (gi.grantQuestItem(c, "r01", 1)) {}
+    c.advance(37, 1);
+    const before = ls.ground_items.items.len;
+    for (0..2) |_| gi.townReward(c, ls, 513, p);
+    try std.testing.expectEqual(before + 1, ls.ground_items.items.len);
+    const potion = ls.ground_items.items[before];
+    try std.testing.expectEqualStrings("ice", potion.code[0..3]);
+    try std.testing.expectEqual(2, potion.drop.item_level);
+    try std.testing.expectEqual(3, c.stages[37]);
+    c.advance(37, 4);
+    try std.testing.expect(gi.questReward(c, 37));
+    c.quests.setDone(37, true);
+    for (0..2) |_| gi.townReward(c, ls, 513, p);
+    try std.testing.expectEqual(before + 2, ls.ground_items.items.len);
+    const scroll = ls.ground_items.items[before + 1];
+    try std.testing.expectEqualStrings("tr2", scroll.code[0..3]);
+    try std.testing.expectEqual(2, scroll.drop.item_level);
 }

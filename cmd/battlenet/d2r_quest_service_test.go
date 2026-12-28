@@ -1038,3 +1038,126 @@ func TestPrisonReward(t *testing.T) {
 		})
 	}
 }
+
+func TestFrozenRiverRescue(t *testing.T) {
+	hero := d2rCharacter{Name: "Thaw", Level: 70, Class: 4, StarterReceived: true, HP: 60000, MaxHP: 60000}
+	startProgressMode(t, hero, 0x01403123, 0, 4)
+	engineTickAll(555)
+	visit := func(thaw bool) {
+		engineClientWarp(555, 1, 114)
+		pkts, rooms, _ := engineTickAll(555)
+		if len(rooms) != 1 {
+			t.Fatal("river")
+		}
+		for i := -1; i < len(rooms[0].Rooms); i++ {
+			if i >= 0 {
+				r := rooms[0].Rooms[i]
+				engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+				pkts, _, _ = engineTickAll(555)
+			}
+			for _, b := range splitGamePackets(t, pkts) {
+				if b[0] != 0x51 || binary.LittleEndian.Uint16(b[6:]) != 558 {
+					continue
+				}
+				id := binary.LittleEndian.Uint32(b[2:])
+				x, y := binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				standNear(t, 555, 1, 114, x+1, y, 4)
+				for range 2 {
+					engineClientCmd(555, 1, goldRequest(0x13, 2, id))
+				}
+				freed := 0
+				for _, pkt := range collectGamePackets(t) {
+					if pkt[0] == 0x0e && binary.LittleEndian.Uint32(pkt[2:]) == id && binary.LittleEndian.Uint32(pkt[8:]) == 2 {
+						freed++
+					}
+				}
+				snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+				if !ok || len(items) != 0 || snap.Stages[37]&1 == 0 || (snap.Stages[37]&4 != 0) != thaw || freed > 1 || (freed == 1) != thaw {
+					t.Fatal("ice", x, y, freed, snap.Stages[37], items)
+				}
+				return
+			}
+		}
+		t.Fatal("missing ice")
+	}
+	visit(false)
+	town := func() {
+		engineClientWarp(555, 1, 109)
+		_, rooms, _ := engineTickAll(555)
+		if len(rooms) != 1 {
+			t.Fatal("town")
+		}
+		talkToRewardNPC(t, &engineJoinResult{Rooms: rooms[0].Rooms}, 513)
+		engineTickAll(555)
+	}
+	town()
+	snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
+	if !ok || snap.Stages[37]&7 != 3 || len(items) != 1 || items[0].Code != "ice" || items[0].ItemLevel != 1 {
+		t.Fatal("potion", snap.Stages[37], items)
+	}
+	hero.QuestStages[0] = snap.Stages
+	if _, ok = engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, items, nil) {
+		t.Fatal("rejoin")
+	}
+	engineTickAll(555)
+	visit(true)
+	town()
+	snap, items, _, ok = d2Engine.checkpoint(555, 1, false)
+	if !ok || snap.Completed[4]&32 == 0 || len(items) != 1 || items[0].Code != "tr2" {
+		t.Fatal("scroll", snap.Stages[37], items)
+	}
+}
+
+func TestMalahPotionRecovery(t *testing.T) {
+	for _, mode := range []string{"undiscovered", "lost", "stored", "wrong difficulty"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Potion", Level: 40, StarterReceived: true}
+			if mode != "undiscovered" {
+				hero.QuestStages[0][37] = 3
+			}
+			join := startProgressMode(t, hero, 1, 0, 4)
+			if mode == "stored" || mode == "wrong difficulty" {
+				item := d2rSavedItem{Code: "ice", Quality: 2, ItemLevel: 1, Container: 4}
+				if mode == "wrong difficulty" {
+					item.ItemLevel = 2
+				}
+				if !engineLoadState(555, 1, []d2rSavedItem{item}, nil) {
+					t.Fatal("load")
+				}
+			}
+			talkToRewardNPC(t, join, 513)
+			_, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			want := map[string]int{"undiscovered": 0, "lost": 1, "stored": 1, "wrong difficulty": 2}[mode]
+			if !ok || len(items) != want {
+				t.Fatal("replacement", items)
+			}
+		})
+	}
+}
+
+func TestNihlathakGamble(t *testing.T) {
+	hero := d2rCharacter{Name: "Gambler", Level: 40, StarterReceived: true}
+	join := startProgressMode(t, hero, 1, 0, 4)
+	id := talkToRewardNPC(t, join, 514)
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x38, 2, id)))
+	offers := 0
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9c && b[1] == 11 {
+			offers++
+		}
+	}
+	if offers != 14 {
+		t.Fatal("offers", offers)
+	}
+	engineClientWarp(555, 1, 113)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 109)
+	for _, r := range join.Rooms {
+		engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 514 {
+				t.Fatal("still present")
+			}
+		}
+	}
+}

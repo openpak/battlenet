@@ -1789,6 +1789,31 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Prison of Ice in v0.18.148
+
+Place Frozen Anya (558) at the Frozen River marker (460) near
+Frozenstein (superunique 59). A first interaction sets slot 37 bit
+mask 1. Malah (513) gives the quest potion (ice) and sets mask 2.
+Returning with it in the backpack consumes the potion and sets mask 4.
+A cursor reservation, stash or cube copy cannot thaw Anya. The server
+uses item levels 1, 2 and 3 to distinguish difficulties. Characters
+with an older mask of 3 can get the missing potion from Malah.
+
+Living party members in area 114 within 80 subtiles share credit and
+lose redundant potions of that difficulty. Only those credited see
+mode 2 on object 558. On return, Malah gives the scroll (tr2). A full
+pack places either gift on the ground. Repeated conversations check the
+current session’s ground item and personal grids before issuing another.
+Nihlathak (514) offers gambling before Crystalline Passage. Entering
+113 or 114 records mask 64 to hide him in town. Anya takes over after
+turn-in. Earlier dialogue-dependent departure timing remains unverified.
+
+TestFrozenRiverRescue exercises the round trip, rejoin and repeated
+interaction. TestMalahPotionRecovery and TestNihlathakGamble check
+replacement and town service availability. Engine tests cover four
+layouts, party distance and full-pack handling. The party range is an
+approximation. Client dialogue and thaw animation remain unverified.
+
 ### Prisoner evacuation in v0.18.147
 
 Reserve Frigid Highlands doors before placing random packs. Each
