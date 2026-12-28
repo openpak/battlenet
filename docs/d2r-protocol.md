@@ -1208,6 +1208,34 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Worldstone Keep idle attacks in v0.18.174
+
+BaalTaunt (545) is a remote cast origin. The server excludes it from
+ordinary spawns, including the area 123 umon entry. It occupies no
+cell, has no combat target, and leaves no corpse or loot. In levels
+128–130, each living player has an independent stationary timer.
+Position changes, death and level transitions reset it. A cast locks
+the player's current position. It continues there if the player leaves.
+
+The server resolves skill 284 and its missile chain from the tables.
+Controller 546 lasts 75 frames. After 25 frames it releases either
+lightning via 654 to 547 every three frames or poison via 655 to 549
+every 45 frames. Bolts share a ten-frame NextDelay. Drifting clouds
+share a hit set per pulse and apply poison over 50 frames. Hostile
+collision, line of sight, resistance and damage handling still apply.
+
+Nearby viewers receive a transient monster assignment (0xAC), a
+coordinate cast (0x4D) and removal (0x0A). The translator requires
+matching source and destination and a valid room for the cast.
+An observer arriving after launch does not replay the warning.
+TestBaalTaunt checks the three Keep floors with ranks 1, 4 and 8.
+Combat tests exercise the independent timers, both attack types on
+all difficulties, moving out of danger and cleanup.
+
+The interpretation of aip2 and aip3 as a 10–20 second idle window,
+equal attack odds and projectile geometry are estimates. Client-side
+visual selection, audio and exact timing need in-game comparison.
+
 ### Arreat Summit combat in v0.18.173
 
 The altar in area 120 starts the existing guardian encounter. MonStats

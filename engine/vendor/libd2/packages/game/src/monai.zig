@@ -20,6 +20,7 @@ pub const Seed = rng.Seed;
 /// MonStats.AI selects a decision routine. Families with the same
 /// parameter layout can share a routine while retaining their own rolls.
 pub const Script = enum {
+    baal_taunt,
     ancient,
     siege_beast,
     defiler,
@@ -104,6 +105,7 @@ pub const Script = enum {
     generic,
 
     pub fn fromName(name: []const u8) Script {
+        if (eq(name, "BaalTaunt")) return .baal_taunt;
         if (eq(name, "Ancient")) return .ancient;
         if (eq(name, "SiegeBeast")) return .siege_beast;
         if (eq(name, "PutridDefiler")) return .defiler;

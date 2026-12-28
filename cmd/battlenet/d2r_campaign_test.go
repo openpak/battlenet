@@ -776,3 +776,59 @@ func TestSummitAttacks(t *testing.T) {
 	}
 	t.Fatalf("guardians %v spin=%t leap=%t shout=%t axe=%t spinning=%t", classes, spin, leap, shout, axe, spinning)
 }
+
+func TestBaalTaunt(t *testing.T) {
+	for diff, area := range []uint16{128, 129, 130} {
+		t.Run([]string{"normal", "nightmare", "hell"}[diff], func(t *testing.T) {
+			hero := d2rCharacter{Name: "Keeper", Level: 90, HP: 60000, MaxHP: 60000, StarterReceived: true}
+			hero.Quests[39*2] = 1
+			startProgressMode(t, hero, 0x01403123, byte(diff), 4)
+			engineClientWarp(555, 1, area)
+			var actor uint32
+			var pos uint32
+			start := -1
+			for frame := 0; frame < 640; frame++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xac:
+						if binary.LittleEndian.Uint16(b[5:]) != 545 {
+							continue
+						}
+						if actor != 0 || frame < 250 {
+							t.Fatalf("duplicate or premature taunt %x at %d", b, frame)
+						}
+						actor = binary.LittleEndian.Uint32(b[1:])
+						pos = binary.LittleEndian.Uint32(b[7:])
+					case 0x4d:
+						if binary.LittleEndian.Uint32(b[6:]) != 284 {
+							continue
+						}
+						if actor == 0 || start != -1 || binary.LittleEndian.Uint32(b[2:]) != actor || b[10] != []byte{1, 4, 8}[diff] || binary.LittleEndian.Uint32(b[11:]) != pos || binary.LittleEndian.Uint32(b[15:]) != pos {
+							t.Fatalf("bad taunt %x", b)
+						}
+						if len(translateS2C114dToUPD(b, 1, false)) != 21 {
+							t.Fatal("taunt dropped")
+						}
+						if len(translateS2C114dToUPDGuarded(b, 1, false, func(x, y uint16) ([]byte, bool) { return nil, false })) != 0 {
+							t.Fatal("unloaded room")
+						}
+						bad := append([]byte(nil), b...)
+						bad[11] ^= 1
+						if len(translateS2C114dToUPD(bad, 1, false)) != 0 {
+							t.Fatal("moving taunt")
+						}
+						start = frame
+					case 0x0a:
+						if actor != 0 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == actor {
+							if start < 0 || frame-start != 75 || len(translateS2C114dToUPD(b, 1, false)) != 6 {
+								t.Fatalf("removal at %d after %d", frame, start)
+							}
+							return
+						}
+					}
+				}
+			}
+			t.Fatalf("missing taunt or cleanup in %d actor=%d cast=%d", area, actor, start)
+		})
+	}
+}

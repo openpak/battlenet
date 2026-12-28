@@ -307,6 +307,8 @@ pub const Client = struct {
     shop: [stock_limit]u32 = @splat(0),
     gambling: bool = false,
     pending_loadact: bool = false,
+    keep_idle: ?struct { x: i32, y: i32, area: u16, due: u64 } = null,
+    keep_seed: ?sim.Seed = null,
     skill_sources: [4]u32 = @splat(0xffffffff),
     left_skill: u16 = DEFAULT_SKILL,
     right_skill: u16 = DEFAULT_SKILL,
@@ -355,7 +357,7 @@ pub const Client = struct {
     known: std.AutoHashMapUnmanaged(u32, [2]u16) = .empty,
     known_states: std.AutoHashMapUnmanaged(u32, VisibleState) = .empty,
     known_items: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    known_missiles: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    known_missiles: std.AutoHashMapUnmanaged(u32, u8) = .empty,
     known_warps: std.AutoHashMapUnmanaged(u32, void) = .empty,
     known_objects: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Server-side main inventory (the INV_W x INV_H grid). A picked-up item lands here and occupies its
@@ -1261,7 +1263,7 @@ pub const GameInstance = struct {
             const code = marker.txt_file_no - base;
             const pt = level.toWorld(.{ .x = marker.x, .y = marker.y });
             const spawn = drlg.markerSpawn(world, &region, code, pt.x, pt.y, index) orelse continue;
-            if (self.aiScript(spawn.class_id) == .passive) continue;
+            if (spawn.class_id == 545 or self.aiScript(spawn.class_id) == .passive) continue;
             if (code == 5) {
                 var it = ls.units.valueIterator();
                 while (it.next()) |mob| {
@@ -1449,6 +1451,7 @@ pub const GameInstance = struct {
         @memset(leaders, 0);
         for (pop.spawns, leaders) |spawn, *leader| {
             if (level_id == 108 and spawn.preset and (spawn.class_id == 362 or spawn.class_id == 312 or spawn.class_id == 306)) continue;
+            if (spawn.class_id == 545) continue; // remote cast only
             if (level_id == 120 and spawn.class_id >= 540 and spawn.class_id <= 542) continue;
             if ((level_id == 108 and spawn.class_id == 243) or (level_id == 131 and spawn.class_id == 544)) continue;
             const guid = self.allocGuid();
@@ -1922,6 +1925,7 @@ pub const GameInstance = struct {
         for (self.clients.items) |c| {
             const ls = self.levels.get(c.level_id) orelse continue;
             const u = ls.units.getPtr(c.player_guid) orelse continue;
+            self.keepIdle(ls, c, u);
             c.tickRemedies(u);
             if (c.shrine != null and (!u.isAlive() or self.tick_count >= c.shrine_until)) self.clearShrine(c, u);
             if (u.isAlive()) recoverStamina(c, u, ls.moved.contains(u.unit_id)) else c.stamina_fraction = 0;
@@ -3075,13 +3079,22 @@ pub const GameInstance = struct {
             if (sim.missile.find(ls.missiles.items, guid)) |mm| {
                 if (inRange(px, py, mm.x, mm.y)) continue;
             }
-            pw.add(sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.missile), .guid = guid });
+            pw.add(sc.RemoveObject{ .unit_type = c.known_missiles.get(guid).?, .guid = guid });
             mi_remove.append(self.gpa, guid) catch {};
         }
         for (mi_remove.items) |guid| _ = c.known_missiles.remove(guid);
 
         for (ls.missiles.items) |*mm| {
             if (!inRange(px, py, mm.x, mm.y)) continue;
+            if (mm.flight != null and mm.flight.?.pattern == .taunt) {
+                // A late viewer must not restart the warning or replay the cast.
+                if (mm.flight.?.pattern.taunt.age != 0 or c.known_missiles.contains(mm.guid)) continue;
+                c.known_missiles.put(self.gpa, mm.guid, @backingInt(sim.UnitType.monster)) catch continue;
+                pw.add(sc.AssignMonster{ .guid = mm.guid, .monster_class = 545, .x = clampU16(mm.x), .y = clampU16(mm.y), .hp_pct = 128, .body = "" });
+                const packet = monsterCastAt(mm.guid, mm.x, mm.y, 284, mm.elem_cast.?.skill_level, mm.x, mm.y);
+                pw.appendBytes(&packet);
+                continue;
+            }
             if (!c.known_missiles.contains(mm.guid)) {
                 pw.add(sc.CreateObject{
                     .unit_type = @backingInt(sim.UnitType.missile),
@@ -3090,7 +3103,7 @@ pub const GameInstance = struct {
                     .x = clampU16(mm.x),
                     .y = clampU16(mm.y),
                 });
-                c.known_missiles.put(self.gpa, mm.guid, {}) catch {};
+                c.known_missiles.put(self.gpa, mm.guid, @backingInt(sim.UnitType.missile)) catch {};
             } else {
                 pw.add(sc.ReassignPlayer{
                     .unit_type = @backingInt(sim.UnitType.missile),
@@ -7225,6 +7238,40 @@ pub const GameInstance = struct {
         // Children join after compaction and start moving on the next tick.
         pub fn emit(self: HitCtx, m: *sim.Missile) void {
             switch (m.flight.?.pattern) {
+                .taunt => |*taunt| {
+                    taunt.age += 1;
+                    if (taunt.age < taunt.delay or @mod(taunt.age - taunt.delay, taunt.interval) != 0) return;
+                    const md = self.gi.missile_data.?.byId(taunt.child) orelse return;
+                    const angle = taunt.seed.pick(64);
+                    if (taunt.poison) {
+                        // Alternating drift speeds in fourths of a subtile.
+                        const group = self.gi.allocGuid();
+                        self.ls.waves.append(self.gi.gpa, .{ .id = group, .remaining = md.range + 1 }) catch return;
+                        var i: usize = 0;
+                        while (i < 16) : (i += @intCast(taunt.radius)) {
+                            const dir = sim.skill.ringDir(angle + i * 4);
+                            const puff = self.child(m, md.id, m.x, m.y, null) orelse return;
+                            puff.vel = @max(1, @divTrunc(if (i % 4 == 0) md.param1 else md.param2, 4));
+                            puff.reaim(m.x + dir[0], m.y + dir[1]);
+                            puff.wave_id = group;
+                            puff.flight.?.pattern = .taunt_cloud;
+                        }
+                    } else {
+                        // Start on a clear spoke and aim at the original cell,
+                        // even if the player has since moved away.
+                        for (0..8) |offset| {
+                            const dir = sim.skill.ringDir(angle + offset * 8);
+                            const x = m.x + @divTrunc(dir[0] * taunt.radius, 30);
+                            const y = m.y + @divTrunc(dir[1] * taunt.radius, 30);
+                            if (self.blockedAt(x, y) or !self.ls.hasLineOfSight(x, y, m.x, m.y)) continue;
+                            const bolt = self.child(m, md.id, x, y, angle) orelse return;
+                            bolt.reaim(m.x, m.y);
+                            bolt.release_group = m.guid;
+                            bolt.range_left += md.lev_range * (m.elem_cast.?.skill_level - 1);
+                            break;
+                        }
+                    }
+                },
                 .orb => |*orb| {
                     defer orb.age += 1;
                     if (@mod(orb.age, orb.interval) != 0) return;
@@ -7251,8 +7298,8 @@ pub const GameInstance = struct {
                     shard.flight.?.pattern = .shard;
                     shard.flight.?.splash = shard.collide_radius;
                 },
-                .spikes => {
-                    // Stationary missiles never cross a cell in traceFlight.
+                .taunt_cloud, .spikes => {
+                    // Stationary and slowly drifting effects can hit between cell crossings.
                     if (m.flight.?.inactive_frames > 0 or self.blockedAt(m.x, m.y)) return;
                     while (self.target(m)) |victim| {
                         if (!self.waveHit(m, victim)) break;
@@ -8124,6 +8171,7 @@ pub const GameInstance = struct {
     /// its AI + regen timers. Shared by the raise/spawn AIs. Returns the new guid (0 on alloc failure).
     /// NOTE: mutates ls.units — callers MUST re-fetch any held `*Unit` afterward.
     fn spawnHostileMonster(self: *GameInstance, ls: *LevelState, level_id: u16, class_id: i32, x: i32, y: i32) u32 {
+        if (class_id == 545) return 0;
         const guid = self.allocGuid();
         var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
         if (!placeMonster(ls, &u)) return 0;
@@ -8436,6 +8484,56 @@ pub const GameInstance = struct {
             member.tp_town_guid = 0;
         }
         self.setSummitObjects(ls, true);
+    }
+
+    // The invisible BaalTaunt actor is a cast origin, never an enemy
+    // occupying a cell. Each client owns its own stationary timer.
+    fn keepIdle(self: *GameInstance, ls: *LevelState, c: *Client, player: *const sim.Unit) void {
+        if (ls.level_id < 128 or ls.level_id > 130 or c.pending_loadact or !player.isAlive()) {
+            c.keep_idle = null;
+            return;
+        }
+        if (c.keep_idle) |idle| {
+            if (idle.x == player.x and idle.y == player.y and idle.area == ls.level_id) {
+                if (self.tick_count < idle.due) return;
+                _ = self.castBaalTaunt(ls, player, c.keep_seed.?.pick(2) == 1);
+            }
+        }
+        if (c.keep_seed == null) c.keep_seed = sim.Seed.fromValue(self.seed ^ player.unit_id);
+        const low = @max(1, self.aip(545, 2));
+        const high = @max(low, self.aip(545, 3));
+        const seconds = @as(u64, @intCast(low)) + c.keep_seed.?.pick(@intCast(high - low + 1));
+        c.keep_idle = .{ .x = player.x, .y = player.y, .area = ls.level_id, .due = self.tick_count + seconds * 25 };
+    }
+
+    fn castBaalTaunt(self: *GameInstance, ls: *LevelState, player: *const sim.Unit, poison: bool) bool {
+        const sk = if (self.skills) |*s| s else return false;
+        const missiles = if (self.missile_data) |*md| md else return false;
+        if (self.aiScript(545) != .baal_taunt or !sim.select.isLivePlayer(player)) return false;
+        const rank = self.monsterCaster(545).book.get(284);
+        if (rank <= 0) return false;
+        const marker = missiles.byName((sk.byId(284) orelse return false).serverMissile()) orelse return false;
+        const control = missiles.byName(if (poison) marker.sub_missile2 else marker.sub_missile1) orelse return false;
+        const name = control.hit_sub[0];
+        const child = missiles.byName(name) orelse return false;
+        const id = self.allocGuid();
+        const delay = marker.param1;
+        const interval = if (poison) marker.param3 else marker.param2;
+        if (delay < 1 or interval < 1 or marker.range <= delay or control.hit_param1 <= 0) return false;
+        ls.missiles.append(self.gpa, .{
+            .guid = id,
+            .owner_id = id,
+            .id = marker.id,
+            .x = player.x,
+            .y = player.y,
+            .range_left = marker.range,
+            .elem_cast = .{ .skill_level = rank, .dmg = missiles.elementalDamage(name) orelse return false, .e_len = missiles.effectLength(name, rank) },
+            .flight = .{ .skill = 284, .spell_hostile = true, .pattern = .{ .taunt = .{
+                .child = child.id, .delay = delay, .interval = interval, .radius = control.hit_param1,
+                .poison = poison, .seed = sim.Seed.fromValue(self.seed ^ id),
+            } } },
+        }) catch return false;
+        return true;
     }
 
     /// Drive the Throne-of-Destruction wave sequence (AI_Function1_BaalThrone @0x5ef320): spawn the next
@@ -9552,17 +9650,22 @@ pub const GameInstance = struct {
         return false;
     }
 
-    fn emitMonsterCastAt(self: *GameInstance, ls: *LevelState, m: *sim.Unit, skill: u16, rank: i32, x: i32, y: i32) void {
+    fn monsterCastAt(guid: u32, sx: i32, sy: i32, skill: u16, rank: i32, x: i32, y: i32) [21]u8 {
         var cast: [21]u8 = @splat(0);
         cast[0] = 0x4d;
         cast[1] = 1;
-        std.mem.writeInt(u32, cast[2..6], m.unit_id, .little);
+        std.mem.writeInt(u32, cast[2..6], guid, .little);
         std.mem.writeInt(u32, cast[6..10], skill, .little);
         cast[10] = @intCast(rank);
         std.mem.writeInt(u16, cast[11..13], clampU16(x), .little);
         std.mem.writeInt(u16, cast[13..15], clampU16(y), .little);
-        std.mem.writeInt(u16, cast[15..17], clampU16(m.x), .little);
-        std.mem.writeInt(u16, cast[17..19], clampU16(m.y), .little);
+        std.mem.writeInt(u16, cast[15..17], clampU16(sx), .little);
+        std.mem.writeInt(u16, cast[17..19], clampU16(sy), .little);
+        return cast;
+    }
+
+    fn emitMonsterCastAt(self: *GameInstance, ls: *LevelState, m: *sim.Unit, skill: u16, rank: i32, x: i32, y: i32) void {
+        const cast = monsterCastAt(m.unit_id, m.x, m.y, skill, rank, x, y);
         for (self.clients.items) |viewer| {
             if (viewer.level_id == ls.level_id and !viewer.pending_loadact and viewer.known.contains(m.unit_id))
                 self.queueToClient(viewer, &cast);
@@ -10987,6 +11090,7 @@ pub const GameInstance = struct {
                 }
             },
             .stationary => unreachable, // handled before pursuit
+            .baal_taunt => return, // keepIdle drives the remote caster per player.
             .passive => return, // town / neutral NPC — no combat AI
             .boss_teleport => {
                 if (tgt) |t| {
@@ -29190,5 +29294,111 @@ test "Summit Whirlwind follows a fixed lane and stops at a late obstruction" {
         try std.testing.expect(st.whirlwind == null);
         try std.testing.expectEqual(if (scenario == 0) path.x else path.x + path.dx, m.x);
         try std.testing.expectEqual(scenario == 2, t.life() < 20000);
+    }
+}
+
+test "hostile Baal taunt tracks each Keep player independently and resets on movement, death and transfer" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 4, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var a = Client{ .player_guid = 1, .conn = 1, .level_id = 128, .outbuf = &.{} };
+    var b = Client{ .player_guid = 2, .conn = 2, .level_id = 128, .outbuf = &.{} };
+    var p = testPlayer(1, 30, 30, 1000);
+    var q = testPlayer(2, 60, 60, 1000);
+    try std.testing.expectEqual(0, gi.spawnHostileMonster(&ls, 123, 545, 30, 30));
+    for ([_]u16{ 123, 127, 131, 132 }) |area| {
+        ls.level_id = area;
+        gi.keepIdle(&ls, &a, &p);
+        try std.testing.expect(a.keep_idle == null);
+    }
+    ls.level_id = 128;
+    gi.keepIdle(&ls, &a, &p);
+    gi.keepIdle(&ls, &b, &q);
+    const due = a.keep_idle.?.due;
+    try std.testing.expect(due >= 250 and due <= 500);
+    gi.tick_count = due - 1;
+    q.x += 1;
+    gi.keepIdle(&ls, &b, &q);
+    gi.keepIdle(&ls, &a, &p);
+    try std.testing.expectEqual(0, ls.missiles.items.len);
+    gi.tick_count += 1;
+    gi.keepIdle(&ls, &a, &p);
+    gi.keepIdle(&ls, &b, &q);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+    try std.testing.expectEqual(30, ls.missiles.items[0].x);
+    try std.testing.expectEqual(0, ls.units.count());
+    gi.tick_count = a.keep_idle.?.due;
+    ls.level_id = 129;
+    gi.keepIdle(&ls, &a, &p);
+    try std.testing.expect(a.keep_idle.?.due > gi.tick_count);
+    p.setLife(0);
+    gi.keepIdle(&ls, &a, &p);
+    try std.testing.expect(a.keep_idle == null);
+    q.setLife(1000);
+    b.pending_loadact = true;
+    gi.keepIdle(&ls, &b, &q);
+    try std.testing.expect(b.keep_idle == null);
+    try std.testing.expectEqual(1, ls.missiles.items.len);
+}
+
+test "hostile Baal taunt locks its origin, delays lightning and poison, and leaves no lingering emitter" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_]i32{ 1, 4, 8 }) |difficulty, rank| {
+        var gi = GameInstance.init(gpa, 1, 1, 4, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        gi.next_guid = 100;
+        for ([_]bool{ false, true }) |poison| {
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level_id = 129;
+            try ls.units.put(gpa, 1, testPlayer(1, 50, 50, 20000));
+            try ls.units.put(gpa, 2, testPlayer(2, 50, 50, 20000));
+            try ls.units.put(gpa, 3, testMonster(3, 50, 50, 20000));
+            const p = ls.units.getPtr(1).?;
+            const victim = ls.units.getPtr(2).?;
+            try std.testing.expect(gi.castBaalTaunt(&ls, p, poison));
+            const marker = ls.missiles.items[0];
+            try std.testing.expectEqual(546, marker.id);
+            try std.testing.expectEqual(rank, marker.elem_cast.?.skill_level);
+            p.x += 40;
+            var hits: usize = 0;
+            var last: u64 = 0;
+            for (1..161) |frame| {
+                gi.tick_count = frame;
+                const before = victim.life();
+                gi.stepMissiles(&ls);
+                ls.tickPoison();
+                if (frame < 25) try std.testing.expectEqual(1, ls.missiles.items.len);
+                if (frame == 25) {
+                    try std.testing.expectEqual(@as(usize, if (poison) 9 else 2), ls.missiles.items.len);
+                    try std.testing.expectEqual(@as(u16, if (poison) 549 else 547), ls.missiles.items[1].id);
+                }
+                if (frame == 26 and poison) try std.testing.expect(ls.poison_dots.contains(2));
+                if (frame <= 25) try std.testing.expectEqual(20000, victim.life());
+                if (victim.life() < before) {
+                    if (!poison) try std.testing.expect(frame >= last + 10);
+                    last = frame;
+                    hits += 1;
+                }
+                try std.testing.expectEqual(frame < 75, sim.missile.find(ls.missiles.items, marker.guid) != null);
+            }
+            try std.testing.expect(hits >= 2);
+            try std.testing.expectEqual(20000, p.life());
+            try std.testing.expectEqual(20000, ls.units.getPtr(3).?.life());
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+            try std.testing.expectEqual(0, ls.waves.items.len);
+            try std.testing.expectEqual(0, ls.poison_dots.count());
+        }
     }
 }

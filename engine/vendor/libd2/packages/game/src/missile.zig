@@ -78,6 +78,7 @@ pub const MissileData = struct {
     param3: i32 = 0,
     /// SubMissile1 — the child a per-frame emitter spawns (Frozen Orb -> frozenorbbolt). Borrows the table.
     sub_missile1: []const u8 = "",
+    sub_missile2: []const u8 = "",
 };
 
 /// CollideType bit for walls/collision map (D2 MISSILE_COLLIDE_UNITS=1, WALLS=2; the common
@@ -141,6 +142,7 @@ pub const Missiles = struct {
             .param2 = t.getInt(i32, row, "Param2") orelse 0,
             .param3 = t.getInt(i32, row, "Param3") orelse 0,
             .sub_missile1 = t.get(row, "SubMissile1"),
+            .sub_missile2 = t.get(row, "SubMissile2"),
         };
     }
 
@@ -316,6 +318,8 @@ pub const WeaponFlight = struct {
     pattern: union(enum) {
         ordinary,
         spikes,
+        taunt: struct { child: u16, delay: i32, interval: i32, radius: i32, poison: bool, seed: Seed, age: i32 = 0 },
+        taunt_cloud,
         hammer: HammerPath,
         orb: struct { child: u16, interval: i32, rotate: i32, burst_step: i32, age: i32 = 0 },
         storm: struct { child: u16, interval: i32, radius: i32, age: i32 = 0 },
