@@ -304,6 +304,8 @@ pub const Unit = struct {
     /// High flight blocks new hits. Ordinary flying movers such as
     /// Blood Hawks remain reachable throughout their approach.
     airborne: bool = false,
+    mount_guid: ?u32 = null,
+    rider_guid: ?u32 = null,
 
     noncombatant: bool = false, // Town and quest NPCs use monster units on the wire.
     /// What this unit writes into the collision grid and what stops it when it moves. The engine
@@ -334,7 +336,7 @@ pub const Unit = struct {
     }
 
     pub fn outOfReach(self: *const Unit) bool {
-        return self.submerged or self.airborne;
+        return self.submerged or self.airborne or self.mount_guid != null;
     }
 
     /// Only permanent summons use pet ownership and follow their owner on warp.

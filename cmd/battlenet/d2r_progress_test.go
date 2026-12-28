@@ -2808,7 +2808,7 @@ func TestCorpseReentry(t *testing.T) {
 }
 
 func TestMonsterCharge(t *testing.T) {
-	for _, tc := range []struct{ area, low, high uint16 }{{58, 73, 77}, {122, 436, 440}} {
+	for _, tc := range []struct{ area, low, high uint16 }{{58, 73, 77}, {122, 436, 440}, {111, 442, 442}} {
 		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
 			id, x, y := startMonsterEncounter(t, tc.area, tc.low, tc.high)
 			standNear(t, 555, 1, tc.area, x+7, y, 5)
@@ -2826,7 +2826,7 @@ func TestMonsterCharge(t *testing.T) {
 						if len(up) != 9 || binary.LittleEndian.Uint16(up[7:]) != rate {
 							t.Fatal("movement rate", rate)
 						}
-						if rate >= 250 {
+						if rate >= 250 || (tc.area == 111 && rate == 200) {
 							active = true
 							steps = 0
 							hit = false

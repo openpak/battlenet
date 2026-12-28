@@ -293,6 +293,7 @@ pub const LevelState = struct {
     /// terrain says the moment it leaves them, because the occupancy layer refcounts per bit rather
     /// than clearing. Silently does nothing for a unit with no collision profile.
     pub fn settle(self: *LevelState, guid: u32, u: *const Unit) void {
+        if (u.mount_guid != null) return self.unsettle(guid);
         const lv = self.level orelse return;
         const at = lv.fromWorld(.{ .x = u.x, .y = u.y });
         // Placing is lift-then-paint, and the reconcile calls this for every unit every tick. Most

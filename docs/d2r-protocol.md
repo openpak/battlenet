@@ -1208,6 +1208,33 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Siege Beasts and Imp riders in v0.18.172
+
+SiegeBeast uses MonStats aip2 for melee chance, aip4 for delay,
+aip3/aip5 for close and distant stomp, and aip6/aip7 for Charge
+chance and velocity bonus. Charge (107) follows the checked straight
+lane and finishes on A2 (0x6C selector 16). The sequence has an A2
+event but no corresponding weapon damage row, so the server applies
+the skill to A1 weapon damage. Stomp (301) rolls the skill's physical
+damage for each visible enemy within aurarangecalc, including pets.
+The physical resistance and hit recovery paths apply.
+
+An ordinary Imp with Imp Teleport (330) can answer a call within aip1.
+The nearest visible eligible Imp wins, with ties broken by GUID.
+The rider gets attached state 143, shares the beast's position and
+movement rate, occupies no separate cell and cannot be targeted.
+Imp Inferno (282) uses Skills fire damage, a 100–120 frame duration
+and missile 398. Death or loss of the mount stops the channel and
+returns the rider to a checked cell. Blocked landings retry.
+
+TestMonsterCharge/111 checks translated speed changes, movement
+and impact in the Frigid Highlands. Combat tests cover five beast
+classes on three difficulties, the stomp boundary and line of sight,
+weapon damage on contact, rider selection, fire and dismount.
+The AI parameter interpretation, charge reach, A1 fallback, instant
+stomp timing, rider selection and three-frame flame spacing are
+estimates. Client rendering and exact retail timing remain unverified.
+
 ### Defiler infections and resource updates in v0.18.171
 
 PutridDefiler resolves Impregnate (300, srvdofunc 133) from MonStats
