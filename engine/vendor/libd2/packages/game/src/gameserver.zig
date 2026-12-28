@@ -349,6 +349,14 @@ pub const Client = struct {
     /// as a near-permanent buff (removed on revert).
     form_skill: u16 = 0,
     charges: [charge_ids.len]Charge = @splat(.{}),
+    // Only one shadow can belong to a client. Keep its temporary armament
+    // out of the inventory, save data and per-monster AI allocations.
+    shadow: struct {
+        guid: u32 = 0,
+        left: sim.Weapon = .{},
+        claws: [2]?StoredItem = .{ null, null },
+        charges: [charge_ids.len]Charge = @splat(.{}),
+    } = .{},
 
     /// Guids of this player's active Revived monsters, oldest-first — capped at the skill's petmax
     /// (=skill level); reviving past the cap retires the oldest. Distinct from skeleton/golem pets,
@@ -3842,6 +3850,7 @@ pub const GameInstance = struct {
                 var transferred = src.ai.get(guid) orelse MonsterAI{};
                 transferred.walk_delta = .{ 0, 0 };
                 transferred.recycle = null;
+                transferred.shadow_followup = null;
                 dst.ai.putAssumeCapacity(guid, transferred);
                 self.moveEffects(src, dst, guid);
                 dst.timers.trigger(self.gpa, guid, @backingInt(sim.UnitType.monster), .aithink) catch unreachable;
@@ -5458,15 +5467,15 @@ pub const GameInstance = struct {
         return .{ .dmg = missiles.elementalDamage(name) orelse return null, .skill_level = rank, .mastery_percent = synergy };
     }
 
-    fn releaseRing(self: *GameInstance, ls: *LevelState, c: *Client, center: *const sim.Unit, id: u16, name: []const u8, n: usize) void {
+    fn releaseRing(self: *GameInstance, ls: *LevelState, owner: u32, book: sim.skill.SkillBook, center: *const sim.Unit, id: u16, name: []const u8, n: usize) void {
         const md = self.missile_data.?.byName(name) orelse return;
-        var cast = self.releaseCast(c.skillBook(&self.skills.?), id, name) orelse return;
+        var cast = self.releaseCast(book, id, name) orelse return;
         cast.e_len = self.missile_data.?.effectLength(name, cast.skill_level);
         const group = self.allocGuid();
         ls.waves.append(self.gpa, .{ .id = group, .remaining = md.range }) catch return;
         for (0..n) |i| {
             const dir = sim.skill.ringDir(i * 64 / n);
-            var shot = sim.Missile.create(md, c.player_guid, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
+            var shot = sim.Missile.create(md, owner, center.x, center.y, center.x + dir[0], center.y + dir[1], 0, 0);
             shot.guid = self.allocGuid();
             shot.release_group = group;
             shot.wave_id = group;
@@ -5479,34 +5488,36 @@ pub const GameInstance = struct {
         }
     }
 
-    fn releaseFire(self: *GameInstance, ls: *LevelState, c: *Client, center: *const sim.Unit, id: u16, name: []const u8, radius: i32) void {
+    fn releaseFire(self: *GameInstance, ls: *LevelState, owner: u32, book: sim.skill.SkillBook, center: *const sim.Unit, id: u16, name: []const u8, radius: i32) void {
         const md = self.missile_data.?.byName(name) orelse return;
-        const sk = &self.skills.?;
-        const cast = self.releaseCast(c.skillBook(sk), id, name) orelse return;
+        const cast = self.releaseCast(book, id, name) orelse return;
         const rank = cast.skill_level;
         const lo: i32 = @intCast(cast.dmg.min256(rank));
         const hi: i32 = @intCast(cast.dmg.max256(rank));
         const fire = sim.combat.applyPercent(sim.combat.rollInclusive(&self.combat_seed, lo, hi), 100 + cast.mastery_percent, 100);
         const duration = md.range;
         if (fire <= 0 or duration <= 0) return;
-        ls.ground_effects.append(self.gpa, .{ .skill_id = id, .level = rank, .fire256 = fire, .owner = c.player_guid, .x = center.x, .y = center.y, .radius = radius, .end_frame = self.tick_count + @as(u64, @intCast(duration)) }) catch {};
+        ls.ground_effects.append(self.gpa, .{ .skill_id = id, .level = rank, .fire256 = fire, .owner = owner, .x = center.x, .y = center.y, .radius = radius, .end_frame = self.tick_count + @as(u64, @intCast(duration)) }) catch {};
     }
 
     fn releaseCharges(self: *GameInstance, c: *Client, ls: *LevelState, center: *sim.Unit) void {
+        self.releaseMartial(ls, center, c.player_guid, c.skillBook(&self.skills.?), &c.charges);
+    }
+
+    fn releaseMartial(self: *GameInstance, ls: *LevelState, center: *sim.Unit, owner: u32, book: sim.skill.SkillBook, charges: *[charge_ids.len]Charge) void {
         const sk = &self.skills.?;
-        const book = c.skillBook(sk);
-        for (charge_ids, &c.charges) |id, *charge| {
+        for (charge_ids, charges) |id, *charge| {
             if (charge.count == 0) continue;
             const count = charge.count;
             charge.count -= 1;
             const rank = book.get(id);
             if (id == 280) {
                 if (count == 3) {
-                    self.releaseRing(ls, c, center, id, "royalstrikechaosice", @intCast(std.math.clamp(sk.param(id, 5), 1, 64)));
+                    self.releaseRing(ls, owner, book, center, id, "royalstrikechaosice", @intCast(std.math.clamp(sk.param(id, 5), 1, 64)));
                     continue;
                 }
                 if (count == 1) {
-                    const caster = ls.units.getPtr(c.player_guid) orelse continue;
+                    const caster = ls.units.getPtr(owner) orelse continue;
                     _ = self.fallingSpell(ls, caster, null, center.x, center.y, id, rank, book);
                     continue;
                 }
@@ -5514,21 +5525,21 @@ pub const GameInstance = struct {
                 const damage = self.releaseCast(book, id, name) orelse continue;
                 if (sim.select.isHostileMonster(center)) {
                     const hit = sim.skill.resolveElementalVsUnit(damage, center, &self.combat_seed);
-                    if (hit.applied > 0) center.last_attacker = c.player_guid;
+                    if (hit.applied > 0) center.last_attacker = owner;
                     sim.skill.applyElementalHit(hit, center);
                 }
-                self.startChain(ls, c.player_guid, center, damage, name, sk.param(id, 1), sk.param(id, 6));
+                self.startChain(ls, owner, center, damage, name, sk.param(id, 1), sk.param(id, 6));
                 continue;
             }
             if (id != 259 and id != 269 and id != 274) continue;
             const hit = sim.skill.castDirectElemental(sk, book, id, rank, center, &self.combat_seed);
             const radius = if (count >= 2 and id != 269) sk.param(id, 1) else 0;
             const freeze = if (id == 274 and count == 3) @divTrunc(sk.byId(id).?.e_len, @max(1, sk.param(id, 5))) else 0;
-            self.releaseArea(ls, c.player_guid, center, radius, hit.element, hit.raw, freeze);
-            if (id == 259 and count == 3) self.releaseFire(ls, c, center, id, "fistsoffirefirewall", sk.param(id, 2));
+            self.releaseArea(ls, owner, center, radius, hit.element, hit.raw, freeze);
+            if (id == 259 and count == 3) self.releaseFire(ls, owner, book, center, id, "fistsoffirefirewall", sk.param(id, 2));
             if (id == 269 and count >= 2) {
-                self.releaseRing(ls, c, center, id, "clawsofthundernova", 64);
-                if (count == 3) self.releaseRing(ls, c, center, id, "clawsofthunderbolt", 8);
+                self.releaseRing(ls, owner, book, center, id, "clawsofthundernova", 64);
+                if (count == 3) self.releaseRing(ls, owner, book, center, id, "clawsofthunderbolt", 8);
             }
         }
     }
@@ -6402,23 +6413,27 @@ pub const GameInstance = struct {
         var hand = caster.*;
         hand.weapon = self.handWeapon(c, id, left);
         const inactive = c.equipped.getPtr(if (left) 4 else 5) orelse return hand;
-        if (self.brokenGear(inactive)) return hand;
+        self.excludeWeapon(&hand, inactive, c.set_effects.masks[if (left) @as(usize, 4) else 5]);
+        return hand;
+    }
+
+    fn excludeWeapon(self: *GameInstance, hand: *sim.Unit, inactive: *const StoredItem, mask: u8) void {
+        if (self.brokenGear(inactive)) return;
         var stats: std.ArrayListUnmanaged(items.properties.RolledStat) = .empty;
         defer stats.deinit(self.gpa);
         self.rolledItemStats(&stats, inactive);
         for (stats.items) |rs| {
             if (rs.stat == 204 or rs.stat < 0 or rs.stat >= 512) continue;
-            if (!listActive(c.set_effects.masks[if (left) @as(usize, 4) else 5], rs.list)) continue;
-            if (rs.stat == 218) hand.stats.add(.maxdamage, -@divTrunc(rs.value * caster.get(.level), 8));
-            if (rs.stat == 248) hand.stats.add(.item_openwounds, -@divTrunc(rs.value * caster.get(.level), 8));
-            if (rs.stat == 224) hand.stats.add(.tohit, -@divTrunc(rs.value * caster.get(.level), 2));
+            if (!listActive(mask, rs.list)) continue;
+            if (rs.stat == 218) hand.stats.add(.maxdamage, -@divTrunc(rs.value * hand.get(.level), 8));
+            if (rs.stat == 248) hand.stats.add(.item_openwounds, -@divTrunc(rs.value * hand.get(.level), 8));
+            if (rs.stat == 224) hand.stats.add(.tohit, -@divTrunc(rs.value * hand.get(.level), 2));
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
                 .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .item_openwounds, .item_preventheal, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
                 else => {},
             }
         }
-        return hand;
     }
 
     fn validPair(self: *GameInstance, c: *Client, skill: u16) bool {
@@ -7704,7 +7719,7 @@ pub const GameInstance = struct {
             if (radius == 0 and !landed) return;
             if (f.skill == 27) {
                 for (self.gi.clients.items) |c| {
-                    if (c.player_guid == m.owner_id) self.gi.releaseFire(self.ls, c, victim, 27, "immolationfire", radius);
+                    if (c.player_guid == m.owner_id) self.gi.releaseFire(self.ls, c.player_guid, c.skillBook(&self.gi.skills.?), victim, 27, "immolationfire", radius);
                 }
             }
             var it = self.ls.units.valueIterator();
@@ -8515,6 +8530,209 @@ pub const GameInstance = struct {
         self.knockMonsterBack(ls, pet, victim);
     }
 
+    // MonEquip is ordered by descending unlock rank. Each slot takes its
+    // first eligible row, with the three alternatives sampled only once.
+    fn shadowGear(self: *GameInstance, owner: *Client, pet: *sim.Unit, skill: u16, rank: i32, gear: *Client) !void {
+        try self.ensureItemTables();
+        const sk = &self.skills.?;
+        var rows = try @import("d2-data").open(self.gpa, "MonEquip");
+        defer rows.deinit();
+        const name = sk.table.get(sk.rowById(skill).?, "summon");
+        const ilvl = @min(99, sk.param(skill, 5) + rank * sk.param(skill, 6));
+        var rng = items.rng.Seed.fromValue(self.seed ^ pet.unit_id);
+        for (0..rows.rowCount()) |row| {
+            if (!std.mem.eql(u8, rows.get(row, "monster"), name) or (rows.getInt(i32, row, "level") orelse 0) > rank) continue;
+            const loc = rows.get(row, "loc1");
+            const slots = [_][]const u8{ "", "head", "neck", "tors", "rarm", "larm", "rrin", "lrin", "", "", "glov" };
+            const slot: u8 = for (slots, 0..) |label, index| {
+                if (loc.len != 0 and std.mem.eql(u8, loc, label)) break @intCast(index);
+            } else continue;
+            if (gear.equipped.contains(slot)) continue;
+            const col: []const u8 = if (rows.get(row, "item3").len != 0) switch (rng.pick(3)) {
+                1 => "item2",
+                2 => "item3",
+                else => "item1",
+            } else "item1";
+            var code: [4]u8 = @splat(0);
+            const base = rows.get(row, col);
+            if (base.len == 0) {
+                // Inherit only the base type, never the owner's affixes or sockets.
+                if (owner.corpse_id != 0) continue;
+                code = (owner.equipped.getPtr(slot) orelse continue).code;
+            } else {
+                if (base.len > 4) continue;
+                @memcpy(code[0..base.len], base);
+            }
+            const quality: items.Quality = switch (rows.getInt(i32, row, "mod1") orelse 0) {
+                3 => .superior,
+                4 => .magic,
+                6 => .rare,
+                else => continue,
+            };
+            var drop = items.Drop{ .kind = .item, .item_code = code, .quality = quality, .item_level = ilvl };
+            if (!self.rollGear(&drop, .{}, &rng)) drop.quality = .normal;
+            try gear.equipped.put(self.gpa, slot, .{ .guid = 0, .code = code, .drop = drop, .item_seed = drop.item_seed, .x = 0, .y = 0, .w = 1, .h = 1 });
+        }
+    }
+
+    fn equipShadow(self: *GameInstance, owner: *Client, pet: *sim.Unit, skill: u16, rank: i32) void {
+        owner.shadow = .{ .guid = pet.unit_id };
+        var gear = Client{ .player_guid = pet.unit_id, .conn = 0, .level_id = owner.level_id, .outbuf = &.{}, .learned = .{} };
+        defer gear.equipped.deinit(self.gpa);
+        self.shadowGear(owner, pet, skill, rank, &gear) catch return;
+        gear.learned.?.set(252, @intCast(shadowRank(owner, rank, 252)));
+        var it = gear.equipped.valueIterator();
+        while (it.next()) |item| self.applyItemMods(pet, item, true);
+        pet.weapon = self.handWeapon(&gear, 0, false);
+        owner.shadow.left = self.handWeapon(&gear, 0, true);
+        owner.shadow.claws = .{ gear.equipped.get(4), gear.equipped.get(5) };
+    }
+
+    fn shadowRank(owner: *Client, summon: i32, id: u16) i32 {
+        const learned = if (owner.learned) |book| book.get(id) else 0;
+        return @max(1, @divTrunc(summon, 2) + @divTrunc(learned, 3));
+    }
+
+    fn shadowChoice(self: *GameInstance, owner: *Client, pet: *sim.Unit, st: *MonsterAI, close: bool, d2: i64) u16 {
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ pet.unit_id);
+        const rng = &st.decision_seed.?;
+        const master = pet.class_id == 418;
+        const reach: i64 = self.skills.?.param(275, 7);
+        const flight = !close and d2 <= reach * reach and self.tick_count >= st.dragon_flight_until;
+        var charged = false;
+        for (&owner.shadow.charges) |*charge| {
+            if (self.tick_count >= charge.expires) charge.* = .{};
+            if (charge.count != 0) charged = true;
+        }
+        if (master) {
+            if (!close) return if (flight and sim.monai.rollPasses(rng, self.aip(418, 3))) 275 else 266;
+            if (charged and sim.monai.rollPasses(rng, self.aip(418, 3))) return 260;
+            const attacks = [_]u16{ 259, 269, 274 };
+            const id = attacks[rng.pick(attacks.len)];
+            for (charge_ids, owner.shadow.charges) |skill, charge| {
+                if (skill == id and charge.count == 3) return 260;
+            }
+            return id;
+        }
+        // Warrior follows changes to the owner's active hands. An empty
+        // or inapplicable hand cannot grant an unlearned skill.
+        var candidates: [2]u16 = undefined;
+        var n: u32 = 0;
+        for ([_]u16{ owner.left_skill, owner.right_skill }) |id| {
+            if (owner.learned == null or owner.learned.?.get(id) <= 0) continue;
+            switch (id) {
+                259, 269, 274 => {
+                    if (!close) continue;
+                    for (charge_ids, owner.shadow.charges) |skill, charge| {
+                        if (skill == id and charge.count == 3) return 0;
+                    }
+                },
+                260 => if (!close) continue,
+                266 => {},
+                275 => if (!flight) continue,
+                else => continue,
+            }
+            candidates[n] = id;
+            n += 1;
+        }
+        return if (n == 0) 0 else candidates[rng.pick(n)];
+    }
+
+    fn shadowStrike(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, enemy: *sim.Unit, st: *MonsterAI, owner: *Client, id: u16, left: bool) void {
+        const sk = &self.skills.?;
+        var book = sim.skill.SkillBook{};
+        for ([_]u16{ 252, 259, 260, 269, 274, 275, 280 }) |skill| book.set(skill, @intCast(shadowRank(owner, st.summon_rank, skill)));
+        const rank = book.get(id);
+        const row = sk.rowById(id) orelse return;
+        var params = sim.combat.DamageParams{
+            .bonus_ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + @max(0, rank - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0),
+        };
+        if (id == 260) params.ed_percent = sim.skills_assassin.dragonClawDamagePercent(sk, book, rank);
+        if (id == 275) params.ed_percent = sk.param(id, 1) + rank * sk.param(id, 2);
+        const finisher = id == 0 or id == 260 or id == 275;
+        var release = false;
+        for (charge_ids, &owner.shadow.charges) |skill, *charge| {
+            if (self.tick_count >= charge.expires) charge.* = .{};
+            if (!finisher or charge.count == 0) continue;
+            release = true;
+            params.bonus_ar += @as(i32, charge.count) * sk.evalCalc(book, 0, skill, book.get(skill), "aurastatcalc2");
+            if (skill == 259) {
+                params.convert_to = .fire;
+                params.convert_pct = sk.evalCalc(book, 0, skill, book.get(skill), "calc1");
+            }
+        }
+        var hand = pet.*;
+        if (left) hand.weapon = owner.shadow.left;
+        if (owner.shadow.claws[@intFromBool(!left)]) |*item| self.excludeWeapon(&hand, item, 0);
+        const hit = sim.combat.resolveAttack(&hand, enemy, &self.combat_seed, params);
+        if (!hit.hit or hit.blocked) return;
+        self.applyWeaponHit(ls, pet, enemy, hit, .{});
+        if (release) self.releaseMartial(ls, enemy, owner.player_guid, book, &owner.shadow.charges);
+        for (charge_ids, &owner.shadow.charges) |skill, *charge| {
+            if (skill != id) continue;
+            charge.count = @min(3, charge.count + 1);
+            charge.expires = self.tick_count + @as(u64, @intCast(@max(1, sk.evalCalc(book, 0, id, rank, "auralencalc"))));
+        }
+    }
+
+    fn shadowCombat(self: *GameInstance, ls: *LevelState, pet: *sim.Unit, enemy: *sim.Unit, st: *MonsterAI, close: bool) void {
+        const owner = for (self.clients.items) |client| {
+            if (client.player_guid == pet.owner_id) break client;
+        } else return;
+        if (owner.shadow.guid != pet.unit_id) return;
+        if (st.shadow_followup) |next| {
+            if (self.tick_count < next.due) return;
+            st.shadow_followup = null;
+            if (next.target == enemy.unit_id and close and self.tick_count == next.due)
+                self.shadowStrike(ls, pet, enemy, st, owner, 260, true);
+            return;
+        }
+        const d2 = sim.select.dist2(pet.x, pet.y, enemy.x, enemy.y);
+        const reach: i64 = self.skills.?.param(275, 7);
+        if (!close and (d2 > reach * reach or !ls.hasLineOfSight(pet.x, pet.y, enemy.x, enemy.y))) {
+            _ = self.advanceUnit(ls, pet, pet.unit_id, enemy.x, enemy.y, 1, false, 1);
+            return;
+        }
+        if (self.tick_count < st.next_attack_tick) return;
+        const id = self.shadowChoice(owner, pet, st, close, d2);
+        if (id == 0 and !close) {
+            _ = self.advanceUnit(ls, pet, pet.unit_id, enemy.x, enemy.y, 1, false, 1);
+            return;
+        }
+        const rank = shadowRank(owner, st.summon_rank, id);
+        const sk = &self.skills.?;
+        const row = sk.rowById(id) orelse return;
+        const speed: u64 = @intCast(self.monsterAttackRate(ls, pet));
+        const interval = @max(2, (AI_CONFIG.attack_interval * 100 + speed / 2) / speed);
+        const x, const y = .{ pet.x, pet.y };
+        if (id == 275) {
+            const spot = if (ls.level != null) companionSpot(ls, enemy.x, enemy.y, pet.collision, 3) else drlg.Point{ .x = enemy.x - 1, .y = enemy.y };
+            if (spot == null or !self.meleeContact(ls, spot.?.x, spot.?.y, self.unitSize(pet), enemy, 0, false)) {
+                _ = self.advanceUnit(ls, pet, pet.unit_id, enemy.x, enemy.y, 1, false, 1);
+                return;
+            }
+            self.relocateMonster(ls, pet, spot.?.x, spot.?.y);
+            st.dragon_flight_until = self.tick_count + (sk.table.getInt(u64, row, "delay") orelse 25);
+        }
+        st.next_attack_tick = self.tick_count + interval;
+        if (id == 266) {
+            const data = self.missile_data.?.byName(sk.table.get(row, "srvmissilea")) orelse return;
+            const dmg = physicalSkillDamage(sk, row);
+            var shooter = pet.*;
+            if (owner.shadow.claws[1]) |*item| self.excludeWeapon(&shooter, item, 0);
+            shooter.stats.add(.mindamage, dmg.minAt(rank));
+            shooter.stats.add(.maxdamage, dmg.maxAt(rank));
+            var shot = sim.Missile.launch(data, &shooter, enemy, .{ .skill = id, .params = .{ .source_damage = sk.table.getInt(i32, row, "SrcDam") orelse 96 } });
+            shot.setAllegiance(pet, enemy);
+            if (!self.appendVolley(ls, pet, data, shot)) return;
+            st.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, sk.param(id, 4))));
+        }
+        if (id == 0) self.emitMonsterAttack(ls, pet, enemy, false) else self.broadcastMonsterCast(ls, pet.unit_id, monsterCastAt(pet.unit_id, x, y, id, rank, enemy.x, enemy.y));
+        if (id == 266) return;
+        if (id == 260) st.shadow_followup = .{ .target = enemy.unit_id, .due = self.tick_count + interval / 2 };
+        self.shadowStrike(ls, pet, enemy, st, owner, id, false);
+    }
+
     fn setupSummon(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, skill: u16) void {
         const pet = ls.units.getPtr(guid) orelse return;
         const owner = ls.units.getPtr(c.player_guid) orelse return;
@@ -8547,6 +8765,7 @@ pub const GameInstance = struct {
                 pet.set(.maxhp, @max(1, sim.combat.applyPercent(hp, 100 + hp_pct, 100)));
                 const beast = skill == 227 or skill == 237 or skill == 247;
                 if (shadow or beast) sim.skill.applyAuraTo(sk, pet, skill, rank, isc);
+                if (shadow) self.equipShadow(c, pet, skill, rank);
                 if (beast) {
                     const damage = physicalSkillDamage(sk, row);
                     pet.set(.mindamage, damage.minAt(rank));
@@ -12086,6 +12305,8 @@ pub const GameInstance = struct {
                 return;
             }
             if (!engaged) return;
+            if (st.summon_rank > 0 and petFamily(m.class_id) == 417)
+                return self.shadowCombat(ls, m, tgt.?, st, in_melee);
         }
 
         if (!is_pet and !blind and !taunted and !redirected) {
@@ -17605,6 +17826,10 @@ pub const GameInstance = struct {
     }
 
     fn rollMerchandiseWithOptions(self: *GameInstance, drop: *items.Drop, opts: items.item.RollOpts) bool {
+        return self.rollGear(drop, opts, &self.drop_seed);
+    }
+
+    fn rollGear(self: *GameInstance, drop: *items.Drop, opts: items.item.RollOpts, rng: *items.rng.Seed) bool {
         const tables = &self.item_tables.?;
         const ratio = items.quality.Ratio{ .v = tables.ratioRow(1, 0, 0) orelse return false };
         const flags = items.item.itemFlags(tables, drop.code());
@@ -17613,9 +17838,13 @@ pub const GameInstance = struct {
         const attempts: usize = if (original.quality == .magic or original.quality == .rare or original.quality == .crafted) 32 else 1;
         for (0..attempts) |_| {
             var candidate = original;
-            var seeds = items.item.createItemSeeds(&self.drop_seed);
+            var seeds = items.item.createItemSeeds(rng);
             candidate.item_seed = seeds.item.low;
             items.item.applyQualityAndAffixes(self.gpa, &seeds, tables, &ratio, &candidate, flags, opts, 0) catch return false;
+            if (original.quality == .superior and candidate.quality == .superior) {
+                drop.* = candidate;
+                return true;
+            }
             switch (candidate.quality) {
                 .rare, .unique, .set, .magic, .crafted => {
                     drop.* = candidate;
@@ -31814,4 +32043,108 @@ test "hostile wolf companion damage, cold, feeding, rage expiry and Grizzly stun
     gi.mon_combat.?.mon[428].ai_params[2][0] = 100;
     gi.aiThinkMonster(&ls, 102);
     try std.testing.expectEqual(gi.tick_count + 250, enemy.stunned_until);
+}
+
+test "hostile shadow companion equipment thresholds, base inheritance and loot isolation" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.equipped.deinit(gpa);
+    try c.equipped.put(gpa, 1, testSetPiece(1, "cap"));
+    try c.equipped.put(gpa, 3, testSetPiece(2, "qui"));
+    var pet = testMonster(2, 100, 100, 1000);
+    const seed = gi.drop_seed;
+    for ([_]i32{ 1, 5, 6, 9, 11, 13, 17 }, [_]usize{ 4, 5, 5, 6, 6, 7, 8 }) |rank, count| {
+        var gear = Client{ .player_guid = 2, .conn = 0, .level_id = 2, .outbuf = &.{} };
+        defer gear.equipped.deinit(gpa);
+        try gi.shadowGear(&c, &pet, 279, rank, &gear);
+        try std.testing.expectEqual(count, gear.equipped.count());
+        const armor = gear.equipped.getPtr(3).?;
+        try std.testing.expectEqualStrings("qui", armor.drop.code());
+        try std.testing.expectEqual(0, armor.drop.set_id);
+        try std.testing.expectEqual(24 + 3 * rank, armor.drop.item_level);
+        const claw = gear.equipped.getPtr(4).?;
+        try std.testing.expectEqual(@as(items.Quality, if (rank >= 11) .rare else if (rank >= 6) .magic else .superior), claw.drop.quality);
+    }
+    try std.testing.expectEqualDeep(seed, gi.drop_seed);
+    try std.testing.expectEqual(2, c.equipped.count());
+    try std.testing.expectEqual(2, c.equipped.getPtr(3).?.drop.set_id);
+}
+
+test "hostile shadow companion mirrors hands, releases independent charges, flies and throws blades" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 100;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    defer c.pending.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 100, 100, 1000));
+    try ls.units.put(gpa, 2, testMonster(2, 101, 100, 100000));
+    try ls.units.put(gpa, 3, testMonster(3, 104, 100, 100000));
+    ls.units.getPtr(1).?.set(.level, 60);
+    ls.units.getPtr(1).?.set(.mana, 1000);
+    for ([_]u16{ 259, 260, 266, 268, 269, 274, 275, 279 }) |skill| c.learned.?.set(skill, 6);
+    gi.castSkill(&c, &ls, 268, .{});
+    const pet = ls.units.getPtr(100).?;
+    const st = ls.ai.getPtr(100).?;
+    const enemy = ls.units.getPtr(2).?;
+    try std.testing.expect(pet.weapon.max_damage > 2 and c.shadow.left.max_damage > 2);
+    pet.set(.tohit, 1000000);
+    c.left_skill = 259;
+    c.right_skill = 268;
+    for (0..10) |_| {
+        gi.tick_count += 10;
+        gi.aiThinkMonster(&ls, 100);
+        if (c.shadow.charges[1].count == 3) break;
+    }
+    try std.testing.expectEqual(3, c.shadow.charges[1].count);
+    try std.testing.expect(!c.hasCharges());
+    c.left_skill = 260;
+    gi.tick_count += 10;
+    gi.aiThinkMonster(&ls, 100);
+    try std.testing.expectEqual(2, c.shadow.charges[1].count);
+    try std.testing.expectEqual(1, ls.ground_effects.items.len);
+    try std.testing.expectEqual(1, ls.ground_effects.items[0].owner);
+    gi.tick_count = st.shadow_followup.?.due;
+    const other = ls.units.getPtr(3).?;
+    const before = other.life();
+    gi.shadowCombat(&ls, pet, other, st, true);
+    try std.testing.expectEqual(before, other.life());
+    try std.testing.expect(st.shadow_followup == null);
+    enemy.x = 115;
+    other.x = 150;
+    c.left_skill = 266;
+    gi.tick_count += 20;
+    gi.aiThinkMonster(&ls, 100);
+    try std.testing.expectEqual(266, ls.missiles.items[0].flight.?.skill);
+    const hp = enemy.life();
+    for (0..20) |_| gi.stepMissiles(&ls);
+    try std.testing.expect(enemy.life() < hp);
+    c.left_skill = 275;
+    gi.tick_count = c.shadow.charges[1].expires + 1;
+    gi.aiThinkMonster(&ls, 100);
+    try std.testing.expectEqual(0, c.shadow.charges[1].count);
+    try std.testing.expectEqual(114, pet.x);
+    try std.testing.expectEqual(gi.tick_count + 25, st.dragon_flight_until);
+    c.left_skill = 0;
+    c.right_skill = 0;
+    try std.testing.expectEqual(0, gi.shadowChoice(&c, pet, st, true, 1));
+    gi.castSkill(&c, &ls, 279, .{});
+    try std.testing.expect(!ls.units.contains(100));
+    const master = ls.units.getPtr(gi.next_guid - 1).?;
+    const state = ls.ai.getPtr(master.unit_id).?;
+    try std.testing.expect(gi.shadowChoice(&c, master, state, true, 1) != 0);
+    try std.testing.expect(master.weapon.min_damage > 2 and c.shadow.left.min_damage > 2);
 }

@@ -1208,6 +1208,32 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Assassin shadow combat in v0.18.184
+
+Summons 268 and 279 use MonEquip rows for classes 417 and 418.
+The first unlocked row per slot supplies the quality and base choices.
+Empty head and torso codes use the summoner's equipped base type.
+Rolls use an independent seed, with item level from skill parameters
+5 and 6. The owner holds transient claw data and a separate charge
+array keyed to the current shadow. Replacement clears both. No shadow
+items enter inventory or character saves.
+
+Warrior checks both selected hands on each decision. Master chooses
+independently. The Switch gateway forwards monster 0x4D casts for the
+six named MonStats attacks. Fists of Fire (259), Claws of Thunder (269)
+and Blades of Ice (274) build charges on hits. Finishers reuse the
+martial arts release code with owner credit. Dragon Claw (260) checks
+the original target and contact again before the second strike. Dragon
+Flight (275) requires a free landing and observes a cooldown. Blade
+Fury (266) launches missile 506 with weapon stats captured at launch.
+
+The shadow companion simulations cover rank thresholds, isolation from
+loot rolls, charge expiry, target changes, projectile damage and flight.
+TestShadowCompanion checks both summons through player commands in the
+Blood Moor. Skill weights, rank scaling, attack timing and exact affix
+distributions remain estimates. Support for copying other Assassin
+skills and client animation fidelity remains unverified.
+
 ### Druid wolf and bear companions in v0.18.183
 
 Skills 227, 237 and 247 use the caster level and skill damage tiers.

@@ -4140,3 +4140,72 @@ func TestWolfCompanion(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowCompanion(t *testing.T) {
+	for _, summon := range []uint16{268, 279} {
+		t.Run(fmt.Sprint(summon), func(t *testing.T) {
+			hero := d2rCharacter{Name: "Night", Class: 6, Level: 60, HP: 2000, MaxHP: 2000, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{summon: 12}}
+			if summon == 268 {
+				hero.Skills[266] = 6
+			}
+			startProgressGame(t, hero)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac {
+					x = binary.LittleEndian.Uint16(b[7:])
+					y = binary.LittleEndian.Uint16(b[9:])
+					break
+				}
+			}
+			if x == 0 {
+				t.Fatal("no enemy")
+			}
+			standNear(t, 555, 1, 2, x-6, y, 6)
+			engineTickAll(555)
+			selectSkill := func(id uint16) {
+				engineClientCmd(555, 1, []byte{0x3c, byte(id), byte(id >> 8), 0, 0, 255, 255, 255, 255})
+			}
+			selectSkill(summon)
+			cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, x-3)
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, y))
+			want := uint16(418)
+			if summon == 268 {
+				want = 417
+				selectSkill(266)
+			}
+			var shadow uint32
+			for frame := 0; frame < 100; frame++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == want {
+						shadow = binary.LittleEndian.Uint32(b[1:])
+					}
+					if b[0] != 0x4d || b[1] != 1 || shadow == 0 || binary.LittleEndian.Uint32(b[2:]) != shadow {
+						continue
+					}
+					id := binary.LittleEndian.Uint32(b[6:])
+					if summon == 268 && (id != 266 || b[10] != 8) {
+						t.Fatalf("warrior used skill %d rank %d", id, b[10])
+					}
+					if summon == 279 && b[10] != 6 {
+						t.Fatalf("master rank %d", b[10])
+					}
+					switch id {
+					case 259, 260, 266, 269, 274, 275:
+					default:
+						t.Fatalf("unexpected shadow cast %d", id)
+					}
+					if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+						t.Fatalf("lost shadow cast %d", id)
+					}
+					if snap, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || snap.MaxHP != hero.MaxHP {
+						t.Fatal("shadow changed owner stats")
+					}
+					return
+				}
+			}
+			t.Fatalf("no attack from shadow %d", shadow)
+		})
+	}
+}
