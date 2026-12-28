@@ -1535,8 +1535,10 @@ func TestPsychicHammer(t *testing.T) {
 						if binary.LittleEndian.Uint32(b[1:]) != target {
 							continue
 						}
-						if binary.LittleEndian.Uint16(b[6:]) == x+1 && binary.LittleEndian.Uint16(b[8:]) == y && binary.LittleEndian.Uint16(b[10:]) == x && binary.LittleEndian.Uint16(b[12:]) == y {
+						if b[5] == 1 && binary.LittleEndian.Uint16(b[6:]) == x+1 && binary.LittleEndian.Uint16(b[8:]) == y && binary.LittleEndian.Uint16(b[10:]) == x && binary.LittleEndian.Uint16(b[12:]) == y {
 							moved++
+						} else {
+							t.Fatalf("unexpected movement during knockback at tick %d: %x", tick, b)
 						}
 					case 0xab:
 						if b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == target && b[6] < 128 {

@@ -1208,6 +1208,29 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Monster displacement in v0.18.189
+
+A command can push a monster before the simulation advances. Pursuit
+previously reversed the push before either client saw a coordinate change.
+After a clear step, discard the charge and path, synchronize the rider and
+reserve the normal step time, preserving any longer movement deadline.
+The next visibility pass must see the displaced position even at high
+speed. Each viewer gets one 0x67 walk from its last known position.
+Forced movement gives no pursuit direction or fractional time credit.
+
+Player and hireling Bash (126) now share the weapon hit path. MonStats2
+mKB gates Bash and equipment knockback. Stat 81 rolls once on eligible
+hits using small (100%), large (25%) or default (50%) flags. Exclude the
+inactive weapon and capture the modifier at missile launch. Multiple Shot
+uses its existing central-arrow trigger mask. Smite and Grizzly retain
+their own push. A Sand Leaper cannot recoil twice from one Bash.
+
+The hostile knockback tests cover the pre-tick reversal with two viewers,
+resumed pursuit, a blocked hit, size flags, immunity, hand choice and
+missile snapshots. TestPsychicHammer checks both target modes for an
+unexpected second movement. The one-cell walk and its timing are server
+approximations. Exact retail animation and displacement remain unverified.
+
 ### Telekinesis and Barbarian searches in v0.18.188
 
 Skill 43 now receives type 2 entity commands before the ordinary object

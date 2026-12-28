@@ -6313,12 +6313,14 @@ pub const GameInstance = struct {
         var costs = input;
         const source = input.launch orelse attacker;
         var wound_chance = source.get(.item_openwounds);
+        var knockback = source.get(.item_knockback);
         var prevent = source.get(.item_preventheal);
         if (input.launch == null and (input.slot == 4 or input.slot == 5)) for (self.clients.items) |c| {
             const gear = if (c.player_guid == attacker.unit_id) &c.set_effects else if (c.merc_guid == attacker.unit_id) &c.merc_sets else continue;
             if (!gear.weapons[0] and gear.weapons[1]) costs.slot = 5;
             if (!gear.weapons[1] and gear.weapons[0]) costs.slot = 4;
             wound_chance -= gear.wound[5 - costs.slot];
+            knockback -= gear.knockback[5 - costs.slot];
             prevent -= gear.prevent[5 - costs.slot];
             break;
         };
@@ -6378,10 +6380,14 @@ pub const GameInstance = struct {
             if (costs.trigger_strike) victim.killing_hand = costs.slot;
             victim.corpse_denied = source.get(.item_restinpeace) > 0;
         }
-        // A surviving Leaper recoils on weapon impact. Smite already
-        // handles displacement, and frozen monsters stay in place.
-        if (costs.skill != 97 and sim.select.isHostileMonster(victim) and self.tick_count >= (ls.frozen.get(victim.unit_id) orelse 0) and
-            self.aiScript(@intCast(victim.class_id)) == .sand_leaper) self.knockMonsterBack(ls, attacker, victim);
+        // A Leaper recoils once, even when hit by Bash. Smite and Grizzly handle their own push.
+        if (costs.skill != 97 and costs.skill != 326 and sim.select.isHostileMonster(victim) and self.tick_count >= (ls.frozen.get(victim.unit_id) orelse 0)) {
+            const innate = self.aiScript(@intCast(victim.class_id)) == .sand_leaper;
+            const bash = costs.skill == 126;
+            const gear = costs.trigger_strike and knockback > 0;
+            if (innate or ((bash or gear) and self.weaponKnockback(victim, bash)))
+                self.knockMonsterBack(ls, attacker, victim);
+        }
         if (physical == 0 or (attacker.unit_type != .player and !attacker.isPet()) or !attacker.isAlive() or victim.unit_type != .monster or victim.isPet()) return;
         const diff: sim.Difficulty = @fromBackingInt(@intCast(@backingInt(self.difficulty)));
         var heal: i32 = 0;
@@ -6510,7 +6516,7 @@ pub const GameInstance = struct {
             if (rs.stat == 224) hand.stats.add(.tohit, -@divTrunc(rs.value * hand.get(.level), 2));
             const key: sim.Stat = @fromBackingInt(@as(u16, @intCast(rs.stat)));
             switch (key) {
-                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .item_openwounds, .item_preventheal, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
+                .item_maxdamage_percent, .item_mindamage_percent, .tohit, .mindamage, .maxdamage, .firemindam, .firemaxdam, .lightmindam, .lightmaxdam, .magicmindam, .magicmaxdam, .coldmindam, .coldmaxdam, .poisonmindam, .poisonmaxdam, .poisonlength, .poison_count, .item_stupidity, .item_normaldamage, .item_tohit_percent, .item_deadlystrike, .item_openwounds, .item_preventheal, .item_knockback, .lifedrainmindam, .manadrainmindam => hand.stats.add(key, -rs.value),
                 else => {},
             }
         }
@@ -8404,6 +8410,13 @@ pub const GameInstance = struct {
         if (sim.combat.rollHit(&self.combat_seed, chance)) self.knockMonsterBack(ls, caster, victim);
     }
 
+    fn weaponKnockback(self: *GameInstance, victim: *const sim.Unit, bash: bool) bool {
+        const tables = if (self.mon_combat) |*t| t else return false;
+        const row = tables.combat(@intCast(victim.class_id)) orelse return false;
+        const chance = row.knockback_chance;
+        return chance != 0 and (bash or chance == 100 or sim.combat.rollHit(&self.combat_seed, chance));
+    }
+
     // Forced movement cannot route around an obstacle or snap to a nearby goal.
     fn knockMonsterBack(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit, victim: *sim.Unit) void {
         if (inertSummon(victim) or catapult(victim.class_id) or barricade(victim.class_id) or self.aiScript(@intCast(victim.class_id)) == .trapped_soul) return;
@@ -8419,10 +8432,21 @@ pub const GameInstance = struct {
         if (!monsterStepClear(ls, victim.x, victim.y, dx, dy, size, victim.collision.path_mask)) return;
         if (ls.detours.getPtr(guid)) |route| route.clear();
         _ = ls.targets.remove(guid);
+        const previous = if (ls.ai.getPtr(guid)) |state| blk: {
+            state.charge = null;
+            state.walk_rate = 0;
+            break :blk state.walk_until;
+        } else 0;
         victim.x = x;
         victim.y = y;
-        if (ls.ai.getPtr(guid)) |state| state.walk_delta = .{ 0, 0 };
-        ls.moved.put(self.gpa, guid, {}) catch {};
+        self.recordStep(ls, victim, guid, x - dx, y - dy, @max(1, self.walkVelocity(victim)), 100);
+        if (ls.ai.getPtr(guid)) |state| {
+            // Commands can land before the next tick's AI and visibility diff.
+            // Keep at least that frame visible, even for a one-frame step.
+            state.walk_until = @max(previous, state.walk_until, self.tick_count + 2);
+            state.walk_delta = .{ 0, 0 };
+            state.walk_remainder = 0;
+        }
     }
 
     fn physicalSkillDamage(sk: *const sim.Skills, row: usize) sim.spell.ElementalDamage {
@@ -8808,7 +8832,7 @@ pub const GameInstance = struct {
             } else if (self.tick_count < st.rage_until) params.ed_percent = sk.param(314, 2);
         }
         const hit = sim.combat.resolveAttack(pet, victim, &self.combat_seed, params);
-        self.applyWeaponHit(ls, pet, victim, hit, .{});
+        self.applyWeaponHit(ls, pet, victim, hit, .{ .skill = if (bash) 326 else 0 });
         if (!hit.hit or hit.blocked or !victim.isAlive()) return;
         if (pet.class_id == 420 and hit.damage > 0) self.applyColdTimer(ls, victim, 50, false);
         if (!bash or self.isBoss(victim) or victim.quest_unique) return;
@@ -10893,17 +10917,13 @@ pub const GameInstance = struct {
                 const ar = (sk.table.getInt(i32, row, "ToHit") orelse 0) + (rank - 1) * (sk.table.getInt(i32, row, "LevToHit") orelse 0);
                 const ed = sk.evalCalc(book, 0, id, rank, "calc1");
                 const hit = sim.combat.resolveAttack(m, t, &self.combat_seed, .{ .ed_percent = ed, .bonus_ar = ar });
-                self.applyWeaponHit(ls, m, t, hit, .{});
+                self.applyWeaponHit(ls, m, t, hit, .{ .skill = id });
                 if (!t.isAlive() or !m.isAlive()) return true;
                 if (id == 10) {
                     c.jab = .{ .due = self.tick_count + self.strikeSpacing(ls, m), .target = t.unit_id, .ed = ed, .ar = ar };
-                } else if (hit.hit and !hit.blocked and !t.quest_unique and !self.isBoss(t)) {
-                    if (id == 139) {
-                        const frames: u64 = @intCast(std.math.clamp(sk.param(id, 1) + (rank - 1) * sk.param(id, 2), 1, 250));
-                        t.stunned_until = @max(t.stunned_until, self.tick_count + frames);
-                    } else {
-                        _ = self.advanceUnit(ls, t, t.unit_id, t.x + std.math.sign(t.x - m.x), t.y + std.math.sign(t.y - m.y), 1, false, 0);
-                    }
+                } else if (id == 139 and hit.hit and !hit.blocked and !t.quest_unique and !self.isBoss(t)) {
+                    const frames: u64 = @intCast(std.math.clamp(sk.param(id, 1) + (rank - 1) * sk.param(id, 2), 1, 250));
+                    t.stunned_until = @max(t.stunned_until, self.tick_count + frames);
                 }
                 return true;
             },
@@ -14711,6 +14731,7 @@ pub const GameInstance = struct {
     const SetEffects = struct {
         weapons: [2]bool = @splat(false),
         wound: [2]i32 = @splat(0),
+        knockback: [2]i32 = @splat(0),
         prevent: [2]i32 = @splat(0),
         weapon_ed: i32 = 0,
         chances: Chances = .{},
@@ -14814,6 +14835,7 @@ pub const GameInstance = struct {
                 if (rs.stat == 252 and self.throwBase(std.mem.sliceTo(&it.code, 0)) == null) result.repair_rate[index] += rs.value;
                 if (hand != 0) switch (rs.stat) {
                     17 => result.weapon_ed += rs.value,
+                    81 => result.knockback[hand - 4] += rs.value,
                     117 => result.prevent[hand - 4] += rs.value,
                     135 => result.wound[hand - 4] += rs.value,
                     248 => result.wound[hand - 4] += @divTrunc(rs.value * level, 8),
@@ -28211,6 +28233,102 @@ test "long pursuit detours keep moving around a live barrier and check new occup
         mob.y = next.y;
         if (mob.x == 110 and mob.y == 96) break;
     } else return error.PursuitStalled;
+}
+
+test "hostile weapon knockback respects monster modes, active hand and missile snapshot" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    const tables = &gi.mon_combat.?;
+    try std.testing.expectEqual(0, tables.combat(243).?.knockback_chance);
+    try std.testing.expectEqual(25, tables.combat(11).?.knockback_chance);
+    try std.testing.expectEqual(50, tables.combat(5).?.knockback_chance);
+    try std.testing.expectEqual(100, tables.combat(19).?.knockback_chance);
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{} };
+    c.set_effects.weapons = .{ true, true };
+    c.set_effects.knockback[1] = 1;
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    var player = testPlayer(1, 10, 10, 100);
+    player.set(.item_knockback, 1);
+    var victim = testMonster(2, 12, 10, 100);
+    victim.collision = pf.UnitCollision.monster(2, false, .{});
+    const hit = sim.combat.AttackResult{ .hit = true, .raw_damage = 1, .damage = 1, .chance = 95, .ar = 100, .def = 1 };
+    victim.class_id = 243;
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .skill = 126 });
+    try std.testing.expectEqual(12, victim.x);
+    victim.class_id = 19;
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .slot = 4 });
+    try std.testing.expectEqual(12, victim.x);
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .slot = 5 });
+    try std.testing.expectEqual(13, victim.x);
+    const launch = sim.missile.LaunchStats.capture(&player);
+    player.set(.item_knockback, 0);
+    var hand = player;
+    launch.restore(&hand);
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .launch = &hand, .ranged = true, .trigger_strike = false });
+    try std.testing.expectEqual(13, victim.x);
+    gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .launch = &hand, .ranged = true });
+    try std.testing.expectEqual(14, victim.x);
+}
+
+test "hostile knockback reaches both viewers before pursuit resumes" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 20, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 20, 20, 100));
+    try ls.ai.put(gpa, 2, .{});
+    const m = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    m.class_id = 5;
+    m.collision = pf.UnitCollision.monster(2, false, .{});
+    gi.tick_count = 10;
+    var hit = sim.combat.AttackResult{ .hit = true, .blocked = true, .raw_damage = 1, .damage = 1, .chance = 95, .ar = 100, .def = 1 };
+    gi.applyWeaponHit(&ls, player, m, hit, .{ .skill = 126 });
+    try std.testing.expectEqual(20, m.x);
+    hit.blocked = false;
+    gi.applyWeaponHit(&ls, player, m, hit, .{ .skill = 126 });
+    try std.testing.expectEqual(21, m.x);
+    ls.moved.clearRetainingCapacity();
+    gi.tick_count += 1;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(21, m.x);
+    for (1..3) |conn| {
+        var c = Client{ .player_guid = 1, .conn = @intCast(conn), .level_id = 0, .outbuf = &.{} };
+        defer c.known.deinit(gpa);
+        defer c.known_states.deinit(gpa);
+        c.last_hp = player.life();
+        c.last_mana = player.get(.mana);
+        c.last_stamina = player.get(.stamina);
+        try c.known.put(gpa, 1, .{ 10, 20 });
+        try c.known.put(gpa, 2, .{ 20, 20 });
+        var packet: [128]u8 = undefined;
+        var pw = sc.PacketWriter.init(&packet);
+        gi.diffClient(&c, &ls, &pw);
+        gi.diffClient(&c, &ls, &pw);
+        try std.testing.expectEqual(22, pw.bytes().len);
+        try std.testing.expectEqualSlices(u8, &.{ 0x67, 2, 0, 0, 0, 1, 21, 0, 20, 0, 20, 0, 20, 0 }, pw.bytes()[0..14]);
+    }
+    const until = ls.ai.get(2).?.walk_until;
+    try std.testing.expect(until > gi.tick_count and until <= 30);
+    while (gi.tick_count < until) {
+        try std.testing.expectEqual(21, m.x);
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, 2);
+    }
+    try std.testing.expectEqual(20, m.x);
 }
 
 test "forced movement checks monster shoulders and both sides of diagonal knockback" {

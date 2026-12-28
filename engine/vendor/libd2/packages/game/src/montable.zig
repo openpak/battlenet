@@ -45,6 +45,7 @@ pub const MonCombat = struct {
     melee_rng: i32 = 0,
     tentacle: bool = false,
     ranged: bool = false,
+    knockback_chance: u8 = 0,
     can_teleport: bool = false,
     can_multishot: bool = false,
     switch_ai: bool = false,
@@ -242,6 +243,12 @@ pub const Tables = struct {
                     .size_x = if (mode_row) |idx| @intCast(modes.int(idx, "SizeX")) else 0,
                     .melee_rng = if (mode_row) |idx| @intCast(modes.int(idx, "MeleeRng")) else 0,
                     .ranged = mt.int(r, "rangedtype") != 0,
+                    .knockback_chance = if (mode_row) |idx| chance: {
+                        if (modes.int(idx, "mKB") == 0) break :chance 0;
+                        if (modes.int(idx, "small") != 0) break :chance 100;
+                        if (modes.int(idx, "large") != 0) break :chance 25;
+                        break :chance 50;
+                    } else 0,
                     .can_teleport = if (mode_row) |idx| modes.int(idx, "mA1") != 0 else false,
                     .corpse_selectable = if (mode_row) |idx| modes.int(idx, "corpseSel") != 0 else false,
                     .revivable = if (mode_row) |idx| modes.int(idx, "revive") != 0 else false,
