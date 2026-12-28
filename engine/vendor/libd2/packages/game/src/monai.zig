@@ -24,6 +24,9 @@ pub const Script = enum {
     izual,
     uber_izual,
     baal_taunt,
+    maggot_larva,
+    flying_scimitar,
+    summoner,
     ancient,
     siege_beast,
     defiler,
@@ -112,6 +115,9 @@ pub const Script = enum {
         if (eq(name, "Izual")) return .izual;
         if (eq(name, "UberIzual")) return .uber_izual;
         if (eq(name, "BaalTaunt")) return .baal_taunt;
+        if (eq(name, "MaggotLarva")) return .maggot_larva;
+        if (eq(name, "FlyingScimitar")) return .flying_scimitar;
+        if (eq(name, "Summoner")) return .summoner;
         if (eq(name, "Ancient")) return .ancient;
         if (eq(name, "SiegeBeast")) return .siege_beast;
         if (eq(name, "PutridDefiler")) return .defiler;
@@ -399,7 +405,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.nihlathak, Script.fromName("Nihlathak"));
     // Wave-2b: more RE-verified reclassifications + suicide rushers.
     try testing.expectEqual(Script.single_swing, Script.fromName("Wraith"));
-    try testing.expectEqual(Script.generic, Script.fromName("MaggotLarva"));
+    try testing.expectEqual(Script.maggot_larva, Script.fromName("MaggotLarva"));
     try testing.expectEqual(Script.ranged_kite, Script.fromName("Imp"));
     try testing.expectEqual(Script.burrower, Script.fromName("FrogDemon"));
     try testing.expectEqual(Script.coward, Script.fromName("Arach"));
@@ -409,8 +415,8 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.generic, Script.fromName("SummonMaster"));
     try testing.expectEqual(Script.nest, Script.fromName("GenericSpawner"));
     try testing.expectEqual(Script.stationary, Script.fromName("BaalTentacle"));
-    // The Summoner and Diablo still use the general skill rotation.
-    try testing.expectEqual(Script.generic, Script.fromName("Summoner"));
+    try testing.expectEqual(Script.flying_scimitar, Script.fromName("FlyingScimitar"));
+    try testing.expectEqual(Script.summoner, Script.fromName("Summoner"));
     try testing.expectEqual(Script.generic, Script.fromName("Diablo"));
     try testing.expectEqual(Script.izual, Script.fromName("Izual"));
     try testing.expectEqual(Script.uber_izual, Script.fromName("UberIzual"));

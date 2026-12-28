@@ -3644,3 +3644,26 @@ func TestActBossCombat(t *testing.T) {
 		})
 	}
 }
+
+func TestSummonerCombat(t *testing.T) {
+	id, x, y := startMonsterEncounter(t, 74, 250, 250)
+	standNear(t, 555, 1, 74, x-12, y, 16)
+	seen := map[uint32]bool{}
+	for tick := 0; tick < 600; tick++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] != 0x4d || b[1] != 1 || binary.LittleEndian.Uint32(b[2:]) != id {
+				continue
+			}
+			skill := binary.LittleEndian.Uint32(b[6:])
+			rank := map[uint32]byte{44: 5, 47: 5, 55: 6, 72: 4, 170: 7}[skill]
+			if rank == 0 || b[10] != rank || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+				t.Fatalf("invalid Summoner cast %x", b)
+			}
+			seen[skill] = true
+		}
+		if seen[55] && seen[170] {
+			return
+		}
+	}
+	t.Fatalf("Summoner %d at %d,%d cast %v", id, x, y, seen)
+}

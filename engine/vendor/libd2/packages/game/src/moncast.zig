@@ -24,6 +24,7 @@ pub const MonsterCaster = struct {
     pub const Spray = struct { length: u16 = 0, count: u8 = 0, frames: [16]u16 = undefined };
     spray: Spray = .{},
     smite: MeleeSequence = .{},
+    charge: MeleeSequence = .{},
     jab: MeleeSequence = .{},
     dig: MeleeSequence = .{},
     leap: MeleeSequence = .{},
@@ -57,6 +58,7 @@ pub const MonsterCaster = struct {
             const id = self.ids[slot];
             switch (id) {
                 66, 72, 87, 91, 309, 310 => return slot, // offensive curses
+                170 => return slot, // damage comes from the child missile
                 else => {},
             }
             if (id == 291) continue; // Healing Vortex is ally-only.
@@ -122,6 +124,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         var seq = d2data.open(gpa, "MonSeq") catch break;
         defer seq.deinit();
         var smite: MonsterCaster.MeleeSequence = .{};
+        var charge: MonsterCaster.MeleeSequence = .{};
         var jab: MonsterCaster.MeleeSequence = .{};
         var dig: MonsterCaster.MeleeSequence = .{};
         var spray = MonsterCaster.Spray{};
@@ -132,6 +135,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
             const id = skills.idByName(ms.name) orelse 0;
             const timeline = switch (id) {
                 97 => &smite,
+                107 => &charge,
                 10 => &jab,
                 308 => &dig,
                 132, 143 => &leap,
@@ -174,6 +178,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         var caster = resolveMonsterCaster(skills, buf[0..n]);
         caster.spray = spray;
         caster.smite = smite;
+        caster.charge = charge;
         caster.jab = jab;
         caster.dig = dig;
         caster.leap = leap;

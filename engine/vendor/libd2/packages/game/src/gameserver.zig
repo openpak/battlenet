@@ -7154,7 +7154,7 @@ pub const GameInstance = struct {
         }
 
         pub fn target(self: HitCtx, m: *const sim.Missile) ?*sim.Unit {
-            if (m.flight != null and m.flight.?.skill == 197) return null;
+            if (m.flight != null and (m.flight.?.skill == 197 or m.flight.?.skill == 170)) return null;
             const wave = if (m.wave_id != 0) self.ls.wave(m.wave_id) orelse return null else null;
             var it = self.ls.units.valueIterator();
             while (it.next()) |u| {
@@ -7203,9 +7203,18 @@ pub const GameInstance = struct {
             }) catch {};
         }
 
+        fn wallFlame(self: HitCtx, maker: *const sim.Missile) void {
+            const cast = maker.elem_cast orelse return;
+            const flame = self.child(maker, 131, maker.x, maker.y, null) orelse return;
+            const rank = cast.skill_level;
+            flame.flight.?.pattern = .{ .flames = sim.combat.rollInclusive(&self.gi.combat_seed, @intCast(cast.dmg.min256(rank)), @intCast(cast.dmg.max256(rank))) };
+            flame.flight.?.splash = flame.collide_radius;
+        }
+
         pub fn travel(self: HitCtx, m: *const sim.Missile) void {
             const f = m.flight.?;
             if (f.skill == 15 and @mod(m.range_left, 2) == 1) self.cloud(m, 2, 60);
+            if (f.skill == 170) self.wallFlame(m);
             if (f.skill == 197) {
                 const cast = m.elem_cast orelse return;
                 const rank = cast.skill_level;
@@ -10023,6 +10032,7 @@ pub const GameInstance = struct {
         const mc = self.monsterCaster(@intCast(m.class_id));
         const track = switch (seq.skill) {
             10 => mc.jab,
+            107 => mc.charge,
             308 => mc.dig,
             143 => mc.leap,
             else => mc.smite,
@@ -10099,6 +10109,29 @@ pub const GameInstance = struct {
         const ready = self.skills != null and self.missile_data != null;
         const visible = ready and ls.hasLineOfSight(m.x, m.y, t.x, t.y);
         const decision = contact or self.tick_count >= st.approach_until;
+        if (script == .summoner and ready) {
+            const reach = self.aip(cls, 8);
+            if (!visible or d2 > reach * reach) {
+                st.state = .approach;
+                _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+                return;
+            }
+            st.next_attack_tick = self.tick_count + interval;
+            st.state = .idle;
+            const close = d2 <= self.aip(cls, 7) * self.aip(cls, 7);
+            if (close and sim.monai.rollPasses(seed, self.aip(cls, 6)) and self.retreatStep(ls, m, t.x, t.y)) return;
+            if (!sim.monai.rollPasses(seed, self.aip(cls, 1))) return;
+            const skill: u16 = if (sim.monai.rollPasses(seed, self.aip(cls, 2))) 72 else if (close and self.tick_count >= st.next_nova) 44 else if (sim.monai.rollPasses(seed, self.aip(cls, 3))) 55 else if (self.tick_count >= st.next_firewall) 170 else 47;
+            const mc = self.monsterCaster(@intCast(cls));
+            const rank = mc.book.get(skill);
+            if (rank == 0 or !self.castMonsterSkill(ls, m, t, skill, rank, mc.book)) return;
+            st.state = .attack;
+            if (skill == 44) st.next_nova = self.tick_count + @as(u64, @intCast(self.aip(cls, 4)));
+            if (skill == 170) st.next_firewall = self.tick_count + @as(u64, @intCast(self.aip(cls, 5)));
+            const aim = if (skill == 44) m else t;
+            self.emitMonsterCastAt(ls, m, skill, rank, aim.x, aim.y);
+            return;
+        }
         if (script == .andariel) {
             if (decision and visible and d2 <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE) {
                 if (contact) {
@@ -10783,8 +10816,8 @@ pub const GameInstance = struct {
         const stall_value = switch (script) {
             .ancient => p[0][diff],
             .vile_dog, .vulture, .skeleton, .single_swing, .fetish, .corrupt_rogue => p[1][diff],
-            .corrupt_lancer => p[2][diff],
-            .siege_beast, .abyss_knight => p[3][diff],
+            .flying_scimitar, .corrupt_lancer => p[2][diff],
+            .maggot_larva, .siege_beast, .abyss_knight => p[3][diff],
             .mummy => p[4][diff],
             .minion, .pinhead, .doom_knight => if (contact) p[1][diff] else p[3][diff],
             else => 0,
@@ -10825,7 +10858,7 @@ pub const GameInstance = struct {
                     .vulture => p[4][diff],
                     .ancient, .siege_beast, .defiler, .zealot, .baboon, .brute, .bat_demon, .fetish, .aura_chill => 100,
                     .mummy => p[1][diff],
-                    .vile_dog, .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
+                    .maggot_larva, .vile_dog, .sand_leaper, .minion, .pinhead, .doom_knight => p[2][diff],
                     .death_mauler, .baal_minion => p[1][diff],
                     .abyss_knight => p[6][diff],
                     else => p[0][diff],
@@ -10842,7 +10875,13 @@ pub const GameInstance = struct {
                     else => false,
                 };
                 st.approach_until = self.tick_count + interval;
-                if (script == .baboon and sim.monai.rollPasses(seed, p[1][diff]) and self.circleStep(ls, m, t, seed, .{})) {
+                const circle = switch (script) {
+                    .baboon => p[1][diff],
+                    .maggot_larva => p[4][diff],
+                    .flying_scimitar => p[3][diff],
+                    else => 0,
+                };
+                if (circle > 0 and sim.monai.rollPasses(seed, circle) and self.circleStep(ls, m, t, seed, .{})) {
                     st.state = .approach;
                     return;
                 }
@@ -10859,8 +10898,8 @@ pub const GameInstance = struct {
         st.approach_until = 0;
         const attack = switch (script) {
             .defiler, .zombie, .aura_chill => 100,
-            .siege_beast, .sand_leaper, .corrupt_lancer => p[1][diff],
-            .vile_dog, .vulture, .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
+            .flying_scimitar, .siege_beast, .sand_leaper, .corrupt_lancer => p[1][diff],
+            .maggot_larva, .vile_dog, .vulture, .zealot, .death_mauler, .minion, .pinhead, .baal_minion, .doom_knight => p[0][diff],
             .fetish => if (p[0][diff] > 0) p[0][diff] else 100,
             else => p[2][diff],
         };
@@ -10872,7 +10911,7 @@ pub const GameInstance = struct {
         // Never send an A2 without an associated damage row. Mummies
         // only have the second physical attack on Normal.
         const secondary = row.a2_max[diff] > 0 and switch (script) {
-            .ancient, .defiler, .vile_dog, .vulture, .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
+            .maggot_larva, .flying_scimitar, .ancient, .defiler, .vile_dog, .vulture, .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .zealot => sim.monai.rollPasses(seed, p[1][diff]),
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
             .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
@@ -10882,7 +10921,8 @@ pub const GameInstance = struct {
         if (script == .fetish) st.burst_count +|= 1;
         const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
         st.state = .attack;
-        st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+        const recovery: u64 = if (script == .maggot_larva) @intCast(@max(1, p[1][diff])) else interval;
+        st.next_attack_tick = self.tick_count + @max(1, (recovery * 100 + speed / 2) / speed);
         if (self.skills != null) {
             const use_smite = switch (script) {
                 .pinhead => sim.monai.rollPasses(seed, p[4][diff]),
@@ -10894,9 +10934,9 @@ pub const GameInstance = struct {
                 .corrupt_lancer => p[5][diff] > 0 and sim.monai.rollPasses(seed, p[5][diff]),
                 else => false,
             };
-            if (use_smite or use_jab) {
+            if (use_smite or use_jab or script == .flying_scimitar) {
                 const mc = self.monsterCaster(@intCast(m.class_id));
-                const track = if (use_smite) mc.smite else mc.jab;
+                const track = if (use_jab) mc.jab else if (use_smite) mc.smite else mc.charge;
                 if (track.count > 0) {
                     // Keep even the closest pair of hit events on distinct ticks.
                     const rate = @min(speed, 300);
@@ -10904,7 +10944,7 @@ pub const GameInstance = struct {
                         .start = self.tick_count,
                         .target = t.unit_id,
                         .speed = @intCast(rate),
-                        .skill = if (use_smite) 97 else 10,
+                        .skill = if (use_smite) 97 else if (use_jab) 10 else 107,
                     };
                     st.next_attack_tick = @max(st.next_attack_tick, self.tick_count + (@as(u64, track.length) * 100 + rate - 1) / rate);
                     self.emitMonsterAction(ls, m, t, if (track.hits[0].secondary) 16 else 10);
@@ -11085,11 +11125,11 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
-            .andariel, .izual, .uber_izual => if (tgt) |enemy| {
+            .summoner, .andariel, .izual, .uber_izual => if (tgt) |enemy| {
                 self.bossCombat(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
-            .ancient, .siege_beast => if (tgt) |enemy| {
+            .ancient, .siege_beast, .maggot_larva, .flying_scimitar => if (tgt) |enemy| {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
@@ -11720,7 +11760,33 @@ pub const GameInstance = struct {
         return ls.missiles.items.len != before;
     }
 
+    fn vampireFirewall(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, rank: i32) bool {
+        const missiles = &self.missile_data.?;
+        const maker = missiles.byId(130) orelse return false;
+        const fire = missiles.elementalDamage("vampirefirewall") orelse return false;
+        const dx = t.x - m.x;
+        const dy = t.y - m.y;
+        // Two makers travel away from the target perpendicular to the cast.
+        ls.missiles.ensureUnusedCapacity(self.gpa, 3) catch return false;
+        for ([_]i32{ -1, 1 }) |side| {
+            var bolt = sim.Missile.create(maker, m.unit_id, t.x, t.y, t.x - side * dy, t.y + side * (if (dx == 0 and dy == 0) 1 else dx), 0, 0);
+            bolt.range_left = maker.range;
+            bolt.collide_type = 2;
+            bolt.flight = .{ .skill = 170, .spell_hostile = !m.isPet() };
+            bolt.elem_cast = .{ .skill_level = rank, .dmg = fire };
+            bolt.setAllegiance(m, t);
+            bolt.guid = self.allocGuid();
+            if (side == -1) {
+                const ctx = HitCtx{ .gi = self, .ls = ls, .children = &ls.missiles };
+                ctx.wallFlame(&bolt);
+            }
+            ls.missiles.appendAssumeCapacity(bolt);
+        }
+        return true;
+    }
+
     fn castMonsterSkill(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, cast_id: u16, lvl: i32, book: sim.skill.SkillBook) bool {
+        if (cast_id == 170) return self.vampireFirewall(ls, m, t, lvl);
         // A monster's DIRECT-AoE cast (direct spell — EType, no missile) splashes onto every
         // player + pet within MONSTER_AOE_RADIUS of the target, re-resolving the element per victim — not
         // just the primary target. (Missile / single-hit casts fall through to cast below.)
@@ -29744,4 +29810,107 @@ test "hostile Uber Izual defends, returns a cold bolt after missile damage and t
     m.stunned_until = gi.tick_count + 1;
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expectEqual(0, m.get(.skill_armor_percent));
+}
+
+test "hostile Summoner casts across the target, respects resistance and schedules separate cooldowns" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 3, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        gi.next_guid = 100;
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        try ls.units.put(gpa, 1, testPlayer(1, 35, 20, 10000));
+        try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, 250, 20, 20, 74, false));
+        try ls.units.put(gpa, 3, testPlayer(3, 35, 20, 10000));
+        try ls.units.put(gpa, 4, testPlayer(4, 38, 20, 10000));
+        try ls.ai.put(gpa, 2, .{});
+        const t = ls.units.getPtr(1).?;
+        const resistant = ls.units.getPtr(3).?;
+        resistant.set(.fireresist, 50);
+        const st = ls.ai.getPtr(2).?;
+        const row = @constCast(gi.mon_combat.?.combat(250).?);
+        row.ai_params[0][d] = 100;
+        row.ai_params[1][d] = 0;
+        row.ai_params[2][d] = 0;
+        row.ai_params[5][d] = 0;
+        gi.tick_count = 1;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(121 - 20 * d, st.next_firewall);
+        try std.testing.expectEqual(3, ls.missiles.items.len);
+        for (0..10) |_| {
+            gi.tick_count += 1;
+            gi.stepMissiles(&ls);
+        }
+        try std.testing.expect(ls.missiles.items.len >= 11);
+        var above = false;
+        var below = false;
+        for (ls.missiles.items) |shot| {
+            try std.testing.expectEqual(131, shot.id);
+            try std.testing.expectEqual(35, shot.x);
+            above = above or shot.y > 20;
+            below = below or shot.y < 20;
+        }
+        try std.testing.expect(above and below);
+        for (0..90) |_| {
+            gi.tick_count += 1;
+            gi.stepMissiles(&ls);
+        }
+        try std.testing.expectEqual(0, ls.missiles.items.len);
+        try std.testing.expect(t.life() < resistant.life() and resistant.life() < 10000);
+        try std.testing.expectEqual(10000, ls.units.getPtr(4).?.life());
+        t.x = 23;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(141, st.next_nova);
+        try std.testing.expectEqual(64, ls.missiles.items.len);
+        gi.tick_count = st.next_attack_tick;
+        row.ai_params[1][d] = 100;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expect(ls.curses.getPtr(1).?.isActive(72));
+    }
+}
+
+test "hostile larvae recover by difficulty and flying scimitars wait for their Charge event" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try online.init(gpa);
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 3, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        for ([_]u16{ 180, 181, 182, 183, 184, 680, 234 }) |cls| {
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 21, 20, 10000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 43, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const row = @constCast(gi.mon_combat.?.combat(cls).?);
+            row.ai_params[if (cls == 234) @as(usize, 1) else 0][d] = 100;
+            gi.tick_count = 1;
+            gi.aiThinkMonster(&ls, 2);
+            if (cls != 234) {
+                try std.testing.expectEqual(@as(u64, @intCast(1 + gi.aip(cls, 2))), st.next_attack_tick);
+                continue;
+            }
+            const t = ls.units.getPtr(1).?;
+            try std.testing.expectEqual(107, st.melee_sequence.?.skill);
+            try std.testing.expectEqual(10000, t.life());
+            t.x = 40;
+            gi.tick_count = 8;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(st.melee_sequence != null);
+            gi.tick_count = 9;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(st.melee_sequence == null);
+            try std.testing.expectEqual(10000, t.life());
+        }
+    }
 }

@@ -1208,6 +1208,31 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Arcane Sanctuary and Act II melee in v0.18.176
+
+The Summoner (250) uses MonAI attack, curse, element and retreat rolls,
+distance thresholds and separate timers for Frost Nova (40 frames) and
+VampireFirewall (120/100/80). The gateway forwards monster 0x4D casts
+for skills 44, 47, 55, 72 and 170 with nonzero rank and room checks.
+Nova targets the caster. Weaken uses the existing area curse path.
+Fire Wall starts at the target. Two makers (130) travel perpendicular
+to the cast, stop at cover and lay stationary flames (131) for 90 frames
+each. Fire resistance and fractional damage apply per overlapping flame.
+Vampires can also use skill 170 in their rotation.
+
+MaggotLarva (180–184, 680) uses separate approach, circle, stall, attack
+and recovery parameters. FlyingScimitar (234) uses its own approach,
+circle, stall and attack parameters. Charge uses the A1 event from
+seq_pinheadsmite and rechecks contact at impact.
+
+TestSummonerCombat checks the Arcane Sanctuary encounter and Switch
+translation. TestMaggotPursuit covers hatchling movement. Engine tests
+cover the three difficulties, wall orientation, expiry, resistance,
+curse application, cooldowns, recovery and avoiding a scimitar swing.
+Decision order, element preference, flame overlap and the use of
+Charge on contact are inferred. Client effects and sound remain unverified
+for these encounters.
+
 ### Andariel and Izual combat in v0.18.175
 
 Andariel (156) and Lilith (707) use the four difficulty-specific AI
