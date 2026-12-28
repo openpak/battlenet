@@ -2925,3 +2925,30 @@ func TestSuccubusEncounter(t *testing.T) {
 		})
 	}
 }
+
+func TestPlayerHitRecovery(t *testing.T) {
+	join := startProgressMode(t, d2rCharacter{Name: "Impact", Level: 1, Class: 4, HP: 12, MaxHP: 12}, 0x01403123, 0, 0)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	placed := false
+	for i := 0; i < 500; i++ {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0xac && !placed {
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				placed = true
+			}
+			if b[0] != 0x0d || binary.LittleEndian.Uint32(b[2:]) != join.PlayerGUID {
+				continue
+			}
+			if b[1] != 0 || b[6] != 6 || b[12] == 0 || b[12] >= 128 || !bytes.Equal(translateS2C114dToUPD(b, join.PlayerGUID, false), b) {
+				t.Fatalf("unexpected recovery packet %x", b)
+			}
+			x, y := binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
+			if ax, ay, ok := engineAnalogPosition(555, 1, 2, x+1, y); !ok || ax != x || ay != y {
+				t.Fatalf("movement during recovery at %d,%d returned %d,%d ok=%v", x, y, ax, ay, ok)
+			}
+			return
+		}
+	}
+	t.Fatal("no recovery action received")
+}

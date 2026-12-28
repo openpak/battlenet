@@ -285,6 +285,7 @@ pub const Client = struct {
     shrine: ?*const sim.shrines.Row = null,
     shrine_until: u64 = 0,
     next_cast: [sim.skill.MAX_SKILLS]u64 = @splat(0),
+    recovery_until: u64 = 0,
     sequence: ?StrikeSequence = null,
     light_phase: u8 = 255,
     pickup_target: u32 = 0,
@@ -1944,6 +1945,8 @@ pub const GameInstance = struct {
                 c.mana_potion = .{};
                 c.pickup_target = 0;
                 c.sequence = null;
+                c.recovery_until = 0;
+                player.stunned_until = 0;
                 c.charges = @splat(.{});
                 continue;
             }
@@ -2140,7 +2143,7 @@ pub const GameInstance = struct {
         if (ls.level_id == 108) self.driveSanctuary(ls);
     }
 
-    fn monsterHealth(u: *const sim.Unit) u8 {
+    fn unitHealth(u: *const sim.Unit) u8 {
         const maximum = u.get(.maxhp);
         if (maximum <= 0) return 128;
         if (u.life() <= 0) return 0;
@@ -2158,7 +2161,7 @@ pub const GameInstance = struct {
             if (u.unit_type != .monster or !u.isAlive()) continue;
             const maxhp = u.get(.maxhp);
             if (maxhp <= 0) continue;
-            const pct = monsterHealth(u);
+            const pct = unitHealth(u);
             const last = ls.hp_pct_sent.get(guid) orelse 0x80;
             if (@abs(@as(i32, pct) - @as(i32, last)) <= 4) continue;
             ls.hp_pct_sent.put(self.gpa, guid, pct) catch {};
@@ -2479,6 +2482,9 @@ pub const GameInstance = struct {
 
     fn playerPathStep(self: *GameInstance, ls: *LevelState, guid: u32) bool {
         const tgt = ls.targets.get(guid) orelse return false;
+        for (self.clients.items) |c| {
+            if (c.player_guid == guid and self.tick_count < c.recovery_until) return true;
+        }
         if (ls.units.getPtr(guid)) |u| {
             if (u.isAlive() and !self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true)) return true;
         }
@@ -3125,7 +3131,7 @@ pub const GameInstance = struct {
                     .monster_class = @intCast(@as(u16, @truncate(@as(u32, @bitCast(u.class_id))))),
                     .x = clampU16(u.x),
                     .y = clampU16(u.y),
-                    .hp_pct = monsterHealth(u),
+                    .hp_pct = unitHealth(u),
                     .body = self.assignmentBody(&body, guid, u, hire),
                 });
                 if (hire) |cl| {
@@ -3432,7 +3438,7 @@ pub const GameInstance = struct {
     pub fn analogPosition(self: *GameInstance, c: *Client, x: i32, y: i32) bool {
         const ls = self.levels.get(c.level_id) orelse return false;
         const u = ls.units.getPtr(c.player_guid) orelse return false;
-        if (!u.isAlive()) return false;
+        if (!u.isAlive() or self.tick_count < c.recovery_until) return false;
         if (ls.level) |level| {
             const pt = level.fromWorld(.{ .x = x, .y = y });
             const cell = level.at(pt.x, pt.y);
@@ -3545,6 +3551,7 @@ pub const GameInstance = struct {
 
         const removed = src.units.fetchRemove(c.player_guid).?;
         c.sequence = null;
+        c.recovery_until = 0;
         _ = src.targets.remove(c.player_guid);
         _ = src.moved.remove(c.player_guid);
         src.unsettle(c.player_guid);
@@ -4113,7 +4120,7 @@ pub const GameInstance = struct {
         return fallback;
     }
 
-    fn barrelDamage(self: *GameInstance, victim: *sim.Unit) void {
+    fn barrelDamage(self: *GameInstance, ls: *LevelState, victim: *sim.Unit) void {
         // The blast rolls against the target's level, armor and dexterity.
         // Keep current life and the inclusive upper endpoint in 8.8 units.
         const level = @max(1, victim.get(.level));
@@ -4128,6 +4135,7 @@ pub const GameInstance = struct {
         if (damage > 0) {
             victim.last_attacker = 0;
             sim.combat.applyToLife(victim, damage);
+            self.playerHit(ls, victim, damage, 16);
         }
     }
 
@@ -4153,7 +4161,7 @@ pub const GameInstance = struct {
             var units = ls.units.valueIterator();
             while (units.next()) |u| {
                 if (!u.isAlive() or (u.unit_type != .player and u.unit_type != .monster) or ls.npcs.contains(u.unit_id)) continue;
-                if (sim.select.dist2(source.x, source.y, u.x, u.y) <= 9) self.barrelDamage(u);
+                if (sim.select.dist2(source.x, source.y, u.x, u.y) <= 9) self.barrelDamage(ls, u);
             }
             for (ls.objects.items) |*other| {
                 if (other.class_id != 11 or other.operate_fn != 7 or other.anim_mode != 0) continue;
@@ -5264,6 +5272,75 @@ pub const GameInstance = struct {
 
     // The host runs at 25 frames/sec. Scale the follow-up interval with the
     // character's attack rate and diminishing equipment speed bonus.
+    fn recoveryWeapon(self: *GameInstance, c: *Client) []const u8 {
+        if (c.equipped.count() == 0) return "";
+        self.ensureItemTables() catch return "";
+        const tables = &self.item_tables.?;
+        for ([_]u8{ 4, 5 }) |slot| {
+            const item = c.equipped.getPtr(slot) orelse continue;
+            if (self.brokenGear(item)) continue;
+            const ref = tables.itemRef(std.mem.sliceTo(&item.code, 0)) orelse continue;
+            if (ref.table == .weapons) return tables.itemTable(.weapons).str(ref.row, "2handedwclass");
+        }
+        return "";
+    }
+
+    fn recoveryFrames(class: u32, form: u16, weapon: []const u8, faster: i32) u64 {
+        // Animation lengths and rates, distinct from the CharStats #gethit column.
+        const base: i32 = switch (form) {
+            223 => 4,
+            228 => 5,
+            else => ([_]i32{ 6, 8, 7, 5, 5, 7, 5 })[@min(6, class)],
+        };
+        const speed: i32 = if (form == 228) 184 else if (form == 0 and class == 5 and std.mem.eql(u8, weapon, "1hs")) 248 else if (form == 0 and class == 3 and
+            (std.mem.eql(u8, weapon, "2ht") or std.mem.eql(u8, weapon, "stf"))) 192 else 256;
+        const fhr = @as(i64, @max(0, faster));
+        const effective = @divTrunc(120 * fhr, 120 + fhr);
+        const rate = @divTrunc(speed * (50 + effective), 100);
+        return @intCast(@divTrunc(base * 256 - 1, rate));
+    }
+
+    // Probability in eighths of entering hit recovery after mitigation.
+    fn recoveryChance(damage: i32, maximum: i32, divisor: u8, stunned: bool) u8 {
+        if (maximum <= 0 or divisor == 0) return 0;
+        if (stunned) return 8;
+        const scaled = @as(i64, damage) * divisor;
+        const life: i64 = maximum;
+        if (scaled < life) return 0;
+        if (scaled < life * 2) return 3;
+        if (scaled < life * 4) return 6;
+        return 8;
+    }
+
+    fn playerHit(self: *GameInstance, ls: *LevelState, player: *sim.Unit, damage: i32, divisor: u8) void {
+        if (player.unit_type != .player or !player.isAlive() or self.tick_count < (ls.frozen.get(player.unit_id) orelse 0)) return;
+        const chance = recoveryChance(damage, player.get(.maxhp), divisor, self.tick_count < player.stunned_until);
+        if (chance == 0) return;
+        for (self.clients.items) |c| {
+            if (c.player_guid != player.unit_id or c.level_id != ls.level_id) continue;
+            if (c.sequence) |seq| {
+                const sk = if (self.skills) |*tables| tables else return;
+                const row = sk.rowById(seq.skill) orelse return;
+                if ((sk.table.getInt(i32, row, "interrupt") orelse 0) == 0) return;
+            }
+            if (chance < 8 and self.combat_seed.pick(8) >= chance) return;
+            const weapon = if (player.class_id == 3 or player.class_id == 5) self.recoveryWeapon(c) else "";
+            c.recovery_until = self.tick_count + recoveryFrames(player.class_id, c.form_skill, weapon, player.get(.item_fastergethitrate));
+            c.sequence = null;
+            var hit: [13]u8 = @splat(0);
+            hit[0] = 0x0d;
+            std.mem.writeInt(u32, hit[2..6], player.unit_id, .little);
+            hit[6] = 6;
+            std.mem.writeInt(u16, hit[7..9], clampU16(player.x), .little);
+            std.mem.writeInt(u16, hit[9..11], clampU16(player.y), .little);
+            hit[12] = unitHealth(player);
+            for (self.clients.items) |viewer| {
+                if (viewer.level_id == ls.level_id and (viewer == c or viewer.known.contains(player.unit_id))) self.queueToClient(viewer, &hit);
+            }
+            return;
+        }
+    }
+
     fn strikeSpacing(self: *GameInstance, ls: *LevelState, caster: *const sim.Unit) u64 {
         const ias = std.math.clamp(caster.get(.item_fasterattackrate), 0, 1000);
         const speed = std.math.clamp(100 + caster.get(.attackrate) + self.chillEffect(ls, caster) + @divTrunc(120 * ias, 120 + ias), 15, 250);
@@ -6344,7 +6421,7 @@ pub const GameInstance = struct {
         if (ls.units.getPtr(target.guid)) |victim| {
             if (victim.conversion != null and skill_id != 54) return;
         }
-        if (!self.resolving_trigger and c.sequence != null) return;
+        if (!self.resolving_trigger and (c.sequence != null or self.tick_count < c.recovery_until)) return;
         if ((skill_id == 97 or skill_id == 117) and self.shieldDamage(c) == null) return;
         const charge = if (target.source != 0xffffffff) self.itemCharge(c, target.source, skill_id) orelse return else null;
         if (charge) |ch| {
@@ -7255,6 +7332,12 @@ pub const GameInstance = struct {
                 return;
             }
             if (self.gi.evades(self.ls, victim, true)) return;
+            const life_before = victim.life();
+            defer if (victim.unit_type == .player and victim.life() < life_before) {
+                if (self.gi.missile_data) |*data| {
+                    if (data.byId(m.id)) |row| self.gi.playerHit(self.ls, victim, life_before - victim.life(), row.recovery_divisor);
+                }
+            };
             if (m.flight) |*f| {
                 if ((f.pattern == .shard or (f.skill == 249 and f.pattern == .meteor)) and m.dmg_max > 0) {
                     const damage = sim.combat.incomingDamage(m.rollDamage(&self.gi.combat_seed), .none, victim);
@@ -8517,6 +8600,7 @@ pub const GameInstance = struct {
             const dmg = sim.combat.incomingDamage(sim.combat.rollInclusive(&self.combat_seed, min, max), .none, u);
             if (dmg > 0) u.last_attacker = m.unit_id;
             sim.combat.applyToLife(u, dmg);
+            self.playerHit(ls, u, dmg, 16);
         }
         m.setLife(0);
     }
@@ -8777,6 +8861,7 @@ pub const GameInstance = struct {
         {
             t.stunned_until = @max(t.stunned_until, self.tick_count + @as(u64, @intCast(frames)));
         }
+        self.playerHit(ls, t, damage + extra, 16);
         self.curseOnHit(ls, t, bonuses);
         var reflected = sim.combat.thornsReturn(t, damage);
         if (ls.curses.getPtr(m.unit_id)) |curse| {
@@ -10780,6 +10865,7 @@ pub const GameInstance = struct {
             const phys = sim.combat.incomingDamage(total - half, .none, u);
             if (fire + phys > 0) u.last_attacker = source.unit_id;
             sim.combat.applyToLife(u, fire + phys);
+            self.playerHit(ls, u, fire + phys, 16);
         }
     }
 
@@ -11010,6 +11096,7 @@ pub const GameInstance = struct {
             if (d <= inner * inner) damage += sim.combat.incomingDamage(hit.rolled - fire, .none, u);
             if (damage > 0) u.last_attacker = caster.unit_id;
             sim.combat.applyToLife(u, damage);
+            self.playerHit(ls, u, damage, 16);
         }
     }
 
@@ -17936,7 +18023,7 @@ test "hostile reentry shows actual life and pending events never split" {
     gi.emitCreate(&pw, 42, &monster);
     try std.testing.expectEqual(@as(u8, 64), (try sc.AssignMonster.decode(pw.bytes())).hp_pct);
     monster.setLife(1);
-    try std.testing.expectEqual(@as(u8, 1), GameInstance.monsterHealth(&monster));
+    try std.testing.expectEqual(@as(u8, 1), GameInstance.unitHealth(&monster));
     const ls = try gi.ensureLevel(1);
     const c = try gi.addClient(1, "health", "hero");
     const player = ls.units.getPtr(c.player_guid).?;
@@ -25819,4 +25906,108 @@ test "Stygian Fury selects curses from life thresholds then fires damaging bolts
         gi.aiThinkMonster(&ls, 2);
         try std.testing.expect(ls.curses.getPtr(1).?.isActive(72));
     }
+}
+
+test "player hit recovery damage bands and animation breakpoints" {
+    const chance = GameInstance.recoveryChance;
+    for ([_]i32{ 0, 99, 100, 199, 200, 399, 400 }, [_]u8{ 0, 0, 3, 3, 6, 6, 8 }) |loss, odds| {
+        try std.testing.expectEqual(odds, chance(loss, 1600, 16, false));
+        try std.testing.expectEqual(odds, chance(loss * 2, 1600, 8, false));
+    }
+    try std.testing.expectEqual(8, chance(1, 1600, 16, true));
+    try std.testing.expectEqual(0, chance(600, 1600, 0, true));
+    const frames = GameInstance.recoveryFrames;
+    for ([_]u64{ 11, 15, 13, 9, 9, 13, 9 }, 0..) |base, class| {
+        try std.testing.expectEqual(base, frames(@intCast(class), 0, "", 0));
+    }
+    try std.testing.expectEqual(13, frames(3, 0, "2ht", 0));
+    try std.testing.expectEqual(13, frames(3, 0, "stf", 0));
+    try std.testing.expectEqual(14, frames(5, 0, "1hs", 0));
+    try std.testing.expectEqual(7, frames(5, 223, "1hs", 0));
+    try std.testing.expectEqual(13, frames(5, 228, "1hs", 0));
+    try std.testing.expectEqual(6, frames(4, 0, "", 47));
+    try std.testing.expectEqual(5, frames(4, 0, "", 48));
+    try std.testing.expectEqual(8, frames(1, 0, "", 85));
+    try std.testing.expectEqual(7, frames(1, 0, "", 86));
+}
+
+test "player hit recovery interrupts eligible actions, keeps item drops and ends on the exact frame" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureItemTables();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{}, .learned = .{} };
+    defer c.pending.deinit(gpa);
+    defer c.inventory.deinit(gpa);
+    defer c.equipped.deinit(gpa);
+    defer c.known_items.deinit(gpa);
+    var peer = Client{ .player_guid = 3, .conn = 2, .level_id = 2, .outbuf = &.{} };
+    defer peer.pending.deinit(gpa);
+    defer peer.known.deinit(gpa);
+    try gi.clients.append(gpa, &c);
+    defer gi.clients.clearRetainingCapacity();
+    try gi.clients.append(gpa, &peer);
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 400));
+    const p = ls.units.getPtr(1).?;
+    p.class_id = 4;
+    var mob = testMonster(2, 11, 10, 500);
+    gi.tick_count = 100;
+    c.sequence = .{ .skill = 106, .ed = 0, .due = 103, .spacing = 5, .hands = .{ 10, 0 }, .limit = 2 };
+    gi.playerHit(&ls, p, 100, 16);
+    try std.testing.expect(c.sequence != null);
+    try std.testing.expectEqual(0, c.recovery_until);
+    c.sequence.?.skill = 133;
+    try std.testing.expect(gi.monsterMeleeMode(&ls, &mob, p, 100 << 8, false, false));
+    try std.testing.expect(c.sequence == null);
+    try std.testing.expectEqual(109, c.recovery_until);
+    try std.testing.expectEqualSlices(u8, &.{ 13, 0, 1, 0, 0, 0, 6, 10, 0, 10, 0, 0, 96 }, c.pending.items);
+    try std.testing.expectEqual(0, peer.pending.items.len);
+    try peer.known.put(gpa, 1, .{ 10, 10 });
+    c.learned.?.set(267, 1);
+    p.set(.mana, 100);
+    gi.tick_count = 108;
+    gi.castSkill(&c, &ls, 267, .{});
+    try std.testing.expectEqual(100, p.get(.mana));
+    try std.testing.expect(!gi.analogPosition(&c, 11, 10));
+    try gi.setPath(&ls, 1, 12, 10);
+    try std.testing.expect(gi.playerPathStep(&ls, 1));
+    try std.testing.expectEqual(10, p.x);
+    try c.inventory.append(gpa, .{ .guid = 44, .code = .{ 'h', 'p', '1', 0 }, .x = 0, .y = 0, .w = 1, .h = 1 });
+    try std.testing.expectEqual(5, gi.handleCommand(&c, &.{ 0x17, 44, 0, 0, 0 }));
+    try std.testing.expectEqual(0, c.inventory.items.len);
+    try std.testing.expectEqual(44, ls.ground_items.items[0].guid);
+    gi.tick_count = 109;
+    try std.testing.expect(gi.analogPosition(&c, 11, 10));
+    gi.castSkill(&c, &ls, 267, .{});
+    try std.testing.expect(c.buffs.isActive(267));
+    var armor = StoredItem{ .guid = 45, .code = .{ 'c', 'a', 'p', 0 }, .x = 0, .y = 0, .w = 2, .h = 2 };
+    armor.drop = .{ .kind = .item, .quality = .normal, .item_code = armor.code, .sockets = 1, .item_level = 50 };
+    armor.drop.fillers[0] = Filler.fromDrop(.{ .kind = .item, .quality = .normal, .item_code = .{ 'r', '1', '3', 0 } });
+    gi.applyItemMods(p, &armor, true);
+    try std.testing.expectEqual(20, p.get(.item_fastergethitrate));
+    p.stunned_until = 116;
+    gi.playerHit(&ls, p, 1, 16);
+    try std.testing.expectEqual(116, c.recovery_until);
+    try std.testing.expectEqual(13, peer.pending.items.len);
+    gi.tick_count = 115;
+    gi.playerHit(&ls, p, 1, 16);
+    try std.testing.expectEqual(122, c.recovery_until);
+    gi.tick_count = 116;
+    gi.playerHit(&ls, p, 1, 16);
+    try std.testing.expectEqual(122, c.recovery_until);
+    gi.applyItemMods(p, &armor, false);
+    try std.testing.expectEqual(0, p.get(.item_fastergethitrate));
+    p.setLife(0);
+    gi.playerHit(&ls, p, 200, 16);
+    try std.testing.expectEqual(26, peer.pending.items.len);
+    try std.testing.expectEqual(8, gi.missile_data.?.byName("spike1").?.recovery_divisor);
+    try std.testing.expectEqual(16, gi.missile_data.?.byName("succubusmiss").?.recovery_divisor);
+    try std.testing.expectEqual(0, gi.missile_data.?.byName("firewall").?.recovery_divisor);
 }

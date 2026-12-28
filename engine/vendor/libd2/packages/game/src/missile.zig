@@ -30,6 +30,7 @@ pub const MIN_COLLIDE: i32 = 12;
 pub const MissileData = struct {
     id: u16 = 0,
     source_damage: i32 = 0,
+    recovery_divisor: u8 = 0,
     to_hit: bool = false,
     no_multishot: bool = false,
     elem_len: i32 = 0,
@@ -105,6 +106,10 @@ pub const Missiles = struct {
         return .{
             .id = @intCast(t.getInt(i32, row, "Id") orelse 0),
             .no_multishot = (t.getInt(i32, row, "NoMultiShot") orelse 0) != 0,
+            .recovery_divisor = if ((t.getInt(i32, row, "GetHit") orelse 0) == 0) 0 else switch (t.getInt(i32, row, "HitClass") orelse 0) {
+                2, 6, 10 => 8,
+                else => 16,
+            },
             .to_hit = (t.getInt(i32, row, "ToHit") orelse 0) != 0,
             .damage_param1 = t.getInt(i32, row, "dParam1") orelse 0,
             .damage_param2 = t.getInt(i32, row, "dParam2") orelse 0,

@@ -1208,6 +1208,33 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Player hit recovery in v0.18.156
+
+Surviving players can enter hit recovery after monster strikes, missiles
+with GetHit enabled, explosive barrels and monster explosions. Recovery
+uses life lost after mitigation. For ordinary hits the thresholds are
+1/16, 1/8 and 1/4 of maximum life for chances of 3/8, 6/8 and 8/8.
+Missile HitClass 2, 6 and 10 double those thresholds. Stun forces
+recovery on a qualifying strike. Poison ticks and Blood Mana costs
+do not initiate recovery. The [hit recovery mechanics reference](https://www.mannm.org/d2library/faqtoids/fhr_eng.html)
+describes the probability bands and animation speed calculation.
+
+Stat 99 changes the frame count with diminishing returns. The server
+accounts for class, Werewolf, Werebear and human Druid and Paladin
+weapon animations. Interruptible sequences stop, while skills with
+an empty interrupt field finish. Movement and manual attacks and casts
+resume at the deadline. Recovery leaves inventory commands and triggered
+skills available. Death and area transfer clear the timer.
+
+For Switch 1.0.35.0, 0x0D action 6 selects the inferred player hit mode.
+The jump at 0x4aa448 (40011fd6) uses table entry a301 for action 6,
+landing at 0x4aaad8. The mode argument is 4 at 0x4aaaec and 0x4aab18
+(81008052). The packet includes the current position and remaining life
+on a scale of 128. TestPlayerHitRecovery checks the translated packet
+and the server position during a Blood Moor hit. Exact client animation
+timing, unusual transformations and every missile exception remain
+unverified.
+
 ### Succubus and Stygian Fury attacks in v0.18.155
 
 Succubus and SuccubusWitch no longer cycle through incompatible curses.

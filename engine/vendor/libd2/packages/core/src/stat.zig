@@ -92,6 +92,7 @@ pub const Stat = enum(u16) {
     other_animrate = 69,
     item_knockback = 81,
     item_fasterattackrate = 93,
+    item_fastergethitrate = 99,
     item_fastercastrate = 105,
     item_restinpeace = 108,
     curse_resistance = 109,
