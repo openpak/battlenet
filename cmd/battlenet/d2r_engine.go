@@ -250,9 +250,9 @@ func (p *d2EngineProc) spawnLocked() error {
 		return errors.New("d2engine failed ping handshake")
 	}
 	// Older engines silently consume a position without sending a reply.
-	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 2 {
+	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 3 {
 		p.killLocked()
-		return errors.New("d2engine protocol mismatch: controller movement requires version 2")
+		return errors.New("d2engine protocol mismatch: controller movement requires version 3")
 	}
 	return nil
 }
@@ -723,7 +723,7 @@ func engineParty(gameID, connID uint32, party uint16) {
 
 // A room transition can precede this reply. Leave it queued for the
 // tick so assignment and visibility changes keep their existing order.
-func engineAnalogPosition(gameID, connID uint32, level, x, y uint16) (uint16, uint16, bool) {
+func engineAnalogPosition(gameID, connID uint32, level, x, y, stick uint16) (uint16, uint16, bool) {
 	if d2Engine == nil {
 		return 0, 0, false
 	}
@@ -732,12 +732,13 @@ func engineAnalogPosition(gameID, connID uint32, level, x, y uint16) (uint16, ui
 	if !d2Engine.alive {
 		return 0, 0, false
 	}
-	var request [14]byte
+	var request [16]byte
 	binary.LittleEndian.PutUint32(request[:4], gameID)
 	binary.LittleEndian.PutUint32(request[4:8], connID)
 	binary.LittleEndian.PutUint16(request[8:10], x)
 	binary.LittleEndian.PutUint16(request[10:12], y)
-	binary.LittleEndian.PutUint16(request[12:], level)
+	binary.LittleEndian.PutUint16(request[12:14], level)
+	binary.LittleEndian.PutUint16(request[14:], stick)
 	if d2Engine.writeFrameLocked(engOpClientPos, request[:]) != nil {
 		return 0, 0, false
 	}

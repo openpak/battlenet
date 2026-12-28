@@ -849,8 +849,8 @@ The Diablo II world is server-authoritative, so "complete" means a D2 game serve
    - A newcomer gets its own burst first. Then it gets a `59` AssignPlayer for each player already
      in town, at that player's last position, and each of them gets a `59` for the newcomer.
      Remote players get no `0B`.
-   - Stick movement `42 | u16 dir | u16 x | u16 y` goes to the others as
-     `24 | u8 0 | u32 id | u16 dir | u8 0 | u16 x | u16 y`.
+   - Stick movement `42 | u16 stick | u16 x | u16 y` goes to the others as
+     `24 | u8 0 | u32 id | u16 stick | u8 0 | u16 x | u16 y`.
    - Walk/run-to-point `01`/`03` (target @1, current @5) goes to the others as `0F | u8 0 |
      u32 id | u8 mode (01 walk, 17 run) | u16 x | u16 y | u8 0 | u16 curX | u16 curY`.
    - Nothing is echoed to the mover: the client never corrects its local player from these, and a
@@ -1076,12 +1076,13 @@ corpse expiry, object timers, occupancy and teardown while suspended.
 
 ### Controller position confirmation in v0.18.117
 
-The gateway requires engine PONG version 2. C2S 0x42 sends CLIENT_POS
-(0x06) with game and connection IDs (u32), X, Y and expected level
-(u16). The 14-byte OK reply contains the two IDs followed by the
+The gateway requires engine PONG version 3. C2S 0x42 sends CLIENT_POS
+(0x06) with game and connection IDs (u32), X, Y, expected level
+and packed stick input (u16 each). The 14-byte OK reply contains the two IDs followed by the
 actual level, X and Y. Level zero indicates no live matching player
 or a stale request. Legacy 12-byte input still checks terrain and
-has no reply. A room event before OK stays queued for the next tick.
+has no reply. Legacy 14-byte requests get a reply with no run intent.
+A room event before OK stays queued for the next tick.
 
 The engine checks the destination against the level's static player
 path mask (0x1c09). Moving units do not invalidate a reported position.
@@ -1208,6 +1209,31 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Controller running in v0.18.197
+
+Deploy the gateway and engine together. Version 2 would ignore a
+16-byte request and leave the gateway waiting for a reply.
+
+In Switch 1.0.35.0 the call at 0x2b3110 (`e8680894`) returns the
+packed stick word. The sender selects 0x42 at 0x2b3118 (`40088052`)
+and writes the word at offset one at 0x4b8d0c (`f5130478`).
+The encoder scales magnitude by 31 at 0x4cd5a8 and 0x4cd5c0
+(`01f0271e`, `0508211e`). At 0x4cd5d0–d8 (`29751e53 09250833 69621933`)
+it packs the high byte with two angle bits, five magnitude bits
+and one flag. The decoder writes that flag at 0x4cd7f4 (`69000039`).
+For nonzero magnitude the client checks it at 0x4b6e0c–14
+(`e8034039 a8010034 75008052`). The set branch selects mode 3.
+Other selections include 6 at 0x4b6e74 (`d5008052`) and 2 at
+0x4b6eb8 (`55008052`). We interpret mode 3 as running.
+
+Preserve all bits for peers. Charge at most once per simulation tick
+with a committed step outside town, bit 15 set and bits 10–14 nonzero.
+A held stick with no position change and a blocked step cost nothing.
+TestAnalogRunFlag covers these cases, full walking deflection, a stop
+with angle bits set, minimum and maximum running deflection, multiple
+steps per tick and the peer packet. The server does not extrapolate
+running between reports or change client speed at exhaustion.
+
 ### Running and stick movement in v0.18.196
 
 The point and entity paths retain the walk or run choice from 0x01–04.
@@ -1223,9 +1249,8 @@ with speed penalties from Armor.txt for intact equipped gear and
 ItemStatCost 154. The [Basin drain reference](https://d2.lc/AB/wiki/indexdd2c.html)
 describes the one-unit minimum in 1/256 stamina and the potion, town
 and shrine exceptions. See also [running controls](https://classic.battle.net/Diablo2exp/basics/controls.shtml).
-The signed fraction carries across movement and recovery. Position-only
-stick reports still lack a confirmed run indicator. This change does
-not alter path speed or infer a new client movement mode on exhaustion.
+The signed fraction carries across movement and recovery. Version 0.18.196 treated all
+stick reports as position only. See v0.18.197 above for the run flag.
 
 TestRunningStamina exercises consecutive single-step paths, stick reports,
 exhaustion and recovery after stopping. The Zig test covers armor and

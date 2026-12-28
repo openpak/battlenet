@@ -363,7 +363,7 @@ func standAwayFromNPC(t *testing.T, level, x, y uint16) {
 	t.Helper()
 	for d := uint16(30); d <= 60; d++ {
 		for _, pt := range [][2]uint16{{x + d, y}, {x - d, y}, {x, y + d}, {x, y - d}} {
-			ax, ay, ok := engineAnalogPosition(555, 1, level, pt[0], pt[1])
+			ax, ay, ok := engineAnalogPosition(555, 1, level, pt[0], pt[1], 0)
 			if !ok {
 				t.Fatalf("level changed while positioning on %d", level)
 			}

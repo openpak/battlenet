@@ -2387,7 +2387,7 @@ func TestAnalogTerrainCorrection(t *testing.T) {
 	startProgressGame(t, d2rCharacter{Name: "Camp", Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
 	engineTickAll(555)
 	engineClientWarp(555, 1, 43)
-	if _, _, ok := engineAnalogPosition(555, 1, 1, 4788, 4717); ok {
+	if _, _, ok := engineAnalogPosition(555, 1, 1, 4788, 4717, 0); ok {
 		t.Fatal("old level accepted after warp")
 	}
 	_, rooms, _ := engineTickAll(555)
@@ -2440,7 +2440,7 @@ func standNear(t *testing.T, game, conn uint32, level, x, y uint16, radius int) 
 					continue
 				}
 				tx, ty := uint16(int(x)+dx), uint16(int(y)+dy)
-				ax, ay, ok := engineAnalogPosition(game, conn, level, tx, ty)
+				ax, ay, ok := engineAnalogPosition(game, conn, level, tx, ty, 0)
 				if !ok {
 					t.Fatalf("missing position reply for level %d at %d,%d", level, tx, ty)
 				}
@@ -2997,7 +2997,7 @@ func TestPlayerHitRecovery(t *testing.T) {
 				t.Fatalf("unexpected recovery packet %x", b)
 			}
 			x, y := binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[9:])
-			if ax, ay, ok := engineAnalogPosition(555, 1, 2, x+1, y); !ok || ax != x || ay != y {
+			if ax, ay, ok := engineAnalogPosition(555, 1, 2, x+1, y, 0); !ok || ax != x || ay != y {
 				t.Fatalf("movement during recovery at %d,%d returned %d,%d ok=%v", x, y, ax, ay, ok)
 			}
 			return
@@ -4537,7 +4537,7 @@ func TestRunningStamina(t *testing.T) {
 			engineClientWarp(555, 1, 43)
 			move := func(x uint16) {
 				t.Helper()
-				if ax, ay, ok := engineAnalogPosition(555, 1, 43, x, 4717); !ok || ax != x || ay != 4717 {
+				if ax, ay, ok := engineAnalogPosition(555, 1, 43, x, 4717, 0); !ok || ax != x || ay != 4717 {
 					t.Fatalf("position %d,%d want %d,4717", ax, ay, x)
 				}
 			}
@@ -4572,4 +4572,67 @@ func TestRunningStamina(t *testing.T) {
 			}
 		})
 	}
+}
+func TestAnalogRunFlag(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Stick", Stamina: 128, MaxStamina: 128, Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
+	engineTickAll(555)
+	engineClientWarp(555, 1, 43)
+	_, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 || rooms[0].LevelID != 43 {
+		t.Fatal("lost room event before position reply")
+	}
+	w := &gsWorld{gameID: 555, engineBacked: true, players: map[uint32]*gsPlayer{}}
+	p := &gsPlayer{world: w, id: 44, connID: 1, ready: true, levelID: 43, out: make(chan []byte, 16), knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+	peer := &gsPlayer{world: w, id: 45, connID: 2, ready: true, levelID: 43, out: make(chan []byte, 16)}
+	w.players[p.id], w.players[peer.id] = p, peer
+	p.selectInitialRooms(rooms[0].Rooms, 4788, 4717)
+	move := func(stick, x uint16, accepted bool) {
+		t.Helper()
+		pkt := binary.LittleEndian.AppendUint16([]byte{0x42}, stick)
+		pkt = binary.LittleEndian.AppendUint16(pkt, x)
+		p.analogMove(binary.LittleEndian.AppendUint16(pkt, 4717))
+		for len(p.out) > 0 {
+			<-p.out
+		}
+		if !accepted {
+			if len(peer.out) != 0 {
+				t.Fatal("blocked report reached peer")
+			}
+			return
+		}
+		if len(peer.out) != 1 || p.x != x {
+			t.Fatalf("missing step %d for %#x", x, stick)
+		}
+		if b := <-peer.out; len(b) != 13 || b[0] != 0x24 || binary.LittleEndian.Uint16(b[6:]) != stick {
+			t.Fatalf("peer stick %x", b)
+		}
+	}
+	check := func(want uint32) {
+		t.Helper()
+		if got, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || got.Stamina != want {
+			t.Fatalf("snapshot ok=%v stamina=%d want %d", ok, got.Stamina, want)
+		}
+	}
+	move(0, 4788, true)
+	engineTickAll(555)
+	for _, stick := range []uint16{0x7fff, 0x83ff} {
+		for range 8 {
+			move(stick, p.x^1, true)
+			engineTickAll(555)
+		}
+		check(128)
+	}
+	for range 8 {
+		move(0xffff, p.x, true)
+		move(0xffff, 4806, false)
+		engineTickAll(555)
+	}
+	check(128)
+	for i := range 8 {
+		stick := []uint16{0x8400, 0xffff}[i%2]
+		move(stick, p.x^1, true)
+		move(stick, p.x^1, true)
+		engineTickAll(555)
+	}
+	check(127)
 }

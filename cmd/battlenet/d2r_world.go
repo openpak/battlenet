@@ -586,9 +586,9 @@ func inTown(x, y uint16) bool {
 	return x >= townMinX && x < townMaxX && y >= townMinY && y < townMaxY
 }
 
-// analogMove handles c2s 42 `42 | u16 dir | u16 curX | u16 curY`.
+// analogMove handles c2s 42 `42 | u16 stick | u16 curX | u16 curY`.
 func (p *gsPlayer) analogMove(pkt []byte) {
-	dir := binary.LittleEndian.Uint16(pkt[1:3])
+	stick := binary.LittleEndian.Uint16(pkt[1:3])
 	x, y := binary.LittleEndian.Uint16(pkt[3:5]), binary.LittleEndian.Uint16(pkt[5:7])
 	worldsMu.Lock()
 	eng, level := p.world.engineBacked, p.levelID
@@ -602,7 +602,7 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	ax, ay := x, y
 	if eng {
 		var ok bool
-		ax, ay, ok = engineAnalogPosition(p.world.gameID, p.connID, level, x, y)
+		ax, ay, ok = engineAnalogPosition(p.world.gameID, p.connID, level, x, y, stick)
 		if !ok {
 			return
 		}
@@ -626,7 +626,7 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	out := make([]byte, 13)
 	out[0] = 0x24
 	binary.LittleEndian.PutUint32(out[2:6], p.id)
-	binary.LittleEndian.PutUint16(out[6:8], dir)
+	binary.LittleEndian.PutUint16(out[6:8], stick)
 	binary.LittleEndian.PutUint16(out[9:11], x)
 	binary.LittleEndian.PutUint16(out[11:13], y)
 	p.broadcastLevelLocked(out)

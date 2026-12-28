@@ -3733,7 +3733,9 @@ pub const GameInstance = struct {
     // updated doors, independently of moving units and our own footprint.
     // A coordinate outside this room graph can only enter a real seam
     // neighbor. Never move the source unit before a successful transition.
-    pub fn analogPosition(self: *GameInstance, c: *Client, x: i32, y: i32) bool {
+    pub fn analogPosition(self: *GameInstance, c: *Client, x: i32, y: i32, stick: u16) bool {
+        // Bit 15 selects run. Bits 10..14 must indicate nonzero deflection.
+        const running = (stick & 0x8000) != 0 and (stick & 0x7c00) != 0;
         const ls = self.levels.get(c.level_id) orelse return false;
         const u = ls.units.getPtr(c.player_guid) orelse return false;
         if (!u.isAlive() or self.tick_count < c.recovery_until) return false;
@@ -3754,13 +3756,17 @@ pub const GameInstance = struct {
                     self.warpClientTo(c, dest, x, y);
                     if (c.level_id != dest) return false;
                     dst.units.getPtr(c.player_guid).?.analog_move_frame = self.tick_count + 1;
+                    if (running) c.run_frame = self.tick_count + 1;
                     return true;
                 }
                 return false;
             }
             if (cell & PLAYER_MASK != 0) return false;
         }
-        if (u.x != x or u.y != y) u.analog_move_frame = self.tick_count + 1;
+        if (u.x != x or u.y != y) {
+            u.analog_move_frame = self.tick_count + 1;
+            if (running) c.run_frame = self.tick_count + 1;
+        }
         u.x = x;
         u.y = y;
         c.pickup_target = 0;
@@ -26912,15 +26918,15 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     try src.targets.put(gpa, c.player_guid, .{ .x = sx + 3, .y = sy });
     for ([_]u16{ pf.Colbit.wall, pf.Colbit.door, 0xffff }) |block| {
         lv.cells[index] = block;
-        try std.testing.expect(!gi.analogPosition(c, sx + 1, sy));
+        try std.testing.expect(!gi.analogPosition(c, sx + 1, sy, 0));
         try std.testing.expectEqual(sx, src.units.getPtr(c.player_guid).?.x);
         try std.testing.expectEqual(sx, c.x);
         try std.testing.expectEqual(77, c.pickup_target);
         try std.testing.expect(src.targets.contains(c.player_guid));
     }
     lv.cells[index] = saved;
-    try std.testing.expect(!gi.analogPosition(c, 65535, 65535));
-    try std.testing.expect(gi.analogPosition(c, sx, sy));
+    try std.testing.expect(!gi.analogPosition(c, 65535, 65535, 0));
+    try std.testing.expect(gi.analogPosition(c, sx, sy, 0));
     try std.testing.expectEqual(0, c.pickup_target);
     try std.testing.expect(!src.targets.contains(c.player_guid));
     const landing = dst.freeNear(dst.entry_x, dst.entry_y, pf.Colmask.player_path, 32) orelse return error.NoLanding;
@@ -26931,7 +26937,7 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
     gi.freeDungeons();
     try std.testing.expect(!gi.levels.contains(2));
-    try std.testing.expect(gi.analogPosition(c, landing.x, landing.y));
+    try std.testing.expect(gi.analogPosition(c, landing.x, landing.y, 0));
     try std.testing.expectEqual(2, c.level_id);
     try std.testing.expect(!src.units.contains(c.player_guid));
     const moved = gi.levels.get(2).?.units.getPtr(c.player_guid).?;
@@ -29755,7 +29761,7 @@ test "player hit recovery interrupts eligible actions, keeps item drops and ends
     gi.tick_count = 108;
     gi.castSkill(&c, &ls, 267, .{});
     try std.testing.expectEqual(100, p.get(.mana));
-    try std.testing.expect(!gi.analogPosition(&c, 11, 10));
+    try std.testing.expect(!gi.analogPosition(&c, 11, 10, 0));
     try gi.setPath(&ls, 1, 12, 10);
     try std.testing.expect(gi.playerPathStep(&ls, 1));
     try std.testing.expectEqual(10, p.x);
@@ -29764,7 +29770,7 @@ test "player hit recovery interrupts eligible actions, keeps item drops and ends
     try std.testing.expectEqual(0, c.inventory.items.len);
     try std.testing.expectEqual(44, ls.ground_items.items[0].guid);
     gi.tick_count = 109;
-    try std.testing.expect(gi.analogPosition(&c, 11, 10));
+    try std.testing.expect(gi.analogPosition(&c, 11, 10, 0));
     gi.castSkill(&c, &ls, 267, .{});
     try std.testing.expect(c.buffs.isActive(267));
     var armor = StoredItem{ .guid = 45, .code = .{ 'c', 'a', 'p', 0 }, .x = 0, .y = 0, .w = 2, .h = 2 };

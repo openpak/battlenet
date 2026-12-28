@@ -18,7 +18,7 @@
 //!                        u8 flags, quests[96], stages[48], optional u32 stash_gold (flag 128), (u16 skill, u8 rank)[]
 //!   0x04 REMOVE_CLIENT : u32 game_id, u32 conn_id
 //!   0x05 CLIENT_CMD    : u32 game_id, u32 conn_id, raw 1.14d C2S bytes[]
-//!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y [,u16 expected_level -> OK(ids, level, x, y)]
+//!   0x06 CLIENT_POS    : u32 game_id, u32 conn_id, u16 x, u16 y [,u16 expected_level [,u16 stick] -> OK(ids, level, x, y)]
 //!   0x07 CLIENT_STAT   : u32 game_id, u32 conn_id, u16 stat_id, u16 count
 //!   0x08 CLIENT_WARP   : u32 game_id, u32 conn_id, u16 dest_level
 //!   0x09 TICK_ALL      : u32 game_id (0 = all active games)
@@ -750,7 +750,7 @@ pub fn main() !void {
         switch (op) {
             OP_PING => {
                 var p: [4]u8 = undefined;
-                std.mem.writeInt(u32, &p, 2, .little);
+                std.mem.writeInt(u32, &p, 3, .little);
                 writeFrame(REP_PONG, &p);
             },
             OP_CREATE_GAME => {
@@ -1042,17 +1042,19 @@ pub fn main() !void {
                 // Older callers send a 12-byte fire-and-forget command.
                 // Live movement requests the confirmed level and position.
                 var reply: [14]u8 = @splat(0);
-                defer if (body.len == 14) writeFrame(REP_OK, &reply);
-                if (body.len != 12 and body.len != 14) continue;
+                const report = body.len == 14 or body.len == 16;
+                defer if (report) writeFrame(REP_OK, &reply);
+                if (body.len != 12 and !report) continue;
                 @memcpy(reply[0..8], body[0..8]);
                 const hg = games.get(std.mem.readInt(u32, body[0..4], .little)) orelse continue;
                 const hc = hg.clients.getPtr(std.mem.readInt(u32, body[4..8], .little)) orelse continue;
                 const c = hc.client;
                 const old = c.level_id;
-                if (body.len == 14 and std.mem.readInt(u16, body[12..14], .little) != old) continue;
+                if (report and std.mem.readInt(u16, body[12..14], .little) != old) continue;
                 const x = std.mem.readInt(u16, body[8..10], .little);
                 const y = std.mem.readInt(u16, body[10..12], .little);
-                _ = hg.gi.analogPosition(c, x, y);
+                const stick = if (body.len == 16) std.mem.readInt(u16, body[14..16], .little) else 0;
+                _ = hg.gi.analogPosition(c, x, y, stick);
                 if (c.level_id != old) emitLevelRooms(gpa, hg, hc);
                 const ls = hg.gi.levels.get(c.level_id) orelse continue;
                 const u = ls.units.getPtr(c.player_guid) orelse continue;
