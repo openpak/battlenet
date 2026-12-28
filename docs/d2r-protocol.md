@@ -1208,6 +1208,28 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Cursor reservations after travel in v0.18.191
+
+LoadAct replayed a held item in its original grid while the server
+still reserved the cursor. A subsequent Y drop of another item failed,
+and a delayed 0x5C with page 255 and position 0 could drop the old
+selection, even from a personal stash in another area.
+
+After all destination landings succeed, release the cursor before
+transferring the player. Keep the saved grid, stack and GUID unchanged.
+The private grids replay during LoadAct. For shared tabs, close the
+local selection, retire the local representation and restore action 4
+under the original tab owner. Recalculate carried charm effects before
+copying the player. Rejected transitions keep the reservation intact.
+
+TestControllerCursorTravel covers a quest-locked transition followed by
+successful travel from each grid, stale release, dropping another item
+and checking the saved stack. TestDeathReturn checks a selected starter
+tome through death and town revival. TestCarriedCharms checks the skill
+cost after a selected charm returns to the backpack. These are server
+and packet checks. The shared-tab cursor graphic with no room in any
+private grid remains unverified on the client.
+
 ### Player displacement in v0.18.190
 
 Keep movement flags until all viewers have received the frame. Clearing

@@ -12,7 +12,7 @@ func TestCarriedCharms(t *testing.T) {
 		page  uint32
 		cost  uint32
 	}{
-		{"backpack", 42, 0, 23}, {"underlevel", 41, 0, 24}, {"cube", 90, 3, 24}, {"cursor", 90, 255, 24}, {"returned", 90, 1, 23}, {"torch", 90, 0, 0},
+		{"backpack", 42, 0, 23}, {"underlevel", 41, 0, 24}, {"cube", 90, 3, 24}, {"cursor", 90, 255, 24}, {"returned", 90, 1, 23}, {"travel", 90, 0, 23}, {"torch", 90, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			startProgressGame(t, d2rCharacter{Name: "Charm", Level: tc.level, Class: 1, Mana: 200, MaxMana: 200, HP: 900, MaxHP: 900, StarterReceived: true, Skills: map[uint16]uint8{54: 1}})
@@ -32,6 +32,18 @@ func TestCarriedCharms(t *testing.T) {
 			}
 			if id == 0 {
 				t.Fatal("missing charm")
+			}
+			if tc.name == "travel" {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, id, 3, 0, 0)))
+				selected := false
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == id {
+						selected = true
+					}
+				}
+				if !selected {
+					t.Fatal("charm not selected")
+				}
 			}
 			engineClientWarp(555, 1, 2)
 			_, rooms, _ := engineTickAll(555)

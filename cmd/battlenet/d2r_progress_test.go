@@ -176,16 +176,31 @@ func TestDeathReturn(t *testing.T) {
 			worlds[555] = old
 		}
 	}()
-	engineTickAll(555)
+	if !engineLoadState(555, 1, nil, nil) {
+		t.Fatal("load starter")
+	}
+	var tome uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			tome = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if tome == 0 {
+		t.Fatal("missing starter tome")
+	}
 	engineClientWarp(555, 1, 2)
-	placed := false
+	placed, selected := false, false
 	for i := 0; i < 500 && !p.dead; i++ {
 		for _, b := range collectGamePackets(t) {
 			if b[0] == 0xac && !placed {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, tome, 0, 0, 0)))
 				p.x = binary.LittleEndian.Uint16(b[7:]) + 1
 				p.y = binary.LittleEndian.Uint16(b[9:])
 				engineClientPos(555, 1, p.x, p.y)
 				placed = true
+			}
+			if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == tome {
+				selected = true
 			}
 			if b[0] == 0x0d && b[6] == 8 {
 				p.id = binary.LittleEndian.Uint32(b[2:])
@@ -194,6 +209,9 @@ func TestDeathReturn(t *testing.T) {
 				dispatchEngineS2C(engineS2C{GameID: 555, ConnID: 1, Raw114d: b})
 			}
 		}
+	}
+	if !selected {
+		t.Fatal("tome never selected before death")
 	}
 	if !p.dead || p.id == 0 || p.diedAt.IsZero() {
 		t.Fatal("death missing")
@@ -269,6 +287,11 @@ func TestDeathReturn(t *testing.T) {
 	if s, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || s.HP != s.MaxHP || s.HP == 0 {
 		t.Fatal("host did not heal")
 	}
+	checkDropSequence(t, tome, "place ")
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x5c, tome, 0xffffffff, 255, 0)))
+	checkDropSequence(t, tome, "")
+	engineClientCmd(555, 1, selectItemDrop(tome))
+	checkDropPackets(t, tome)
 }
 
 // Only the owner retires the inventory instance. Reusing the ID on

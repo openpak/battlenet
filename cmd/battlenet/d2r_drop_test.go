@@ -665,3 +665,105 @@ func TestBarrelEncounter(t *testing.T) {
 		})
 	}
 }
+
+func TestControllerCursorTravel(t *testing.T) {
+	for name, page := range map[string]uint8{"backpack": 0, "cube": 3, "personal": 4, "shared": 8} {
+		t.Run(name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Travel", Field4: 2, Level: 30, HP: 500, MaxHP: 500, StarterReceived: true}
+			player := startProgressMode(t, hero, 0x01403123, 0, 0).PlayerGUID
+			items := []d2rSavedItem{
+				{Code: "key", Quality: 2, ItemLevel: 1, Quantity: 3, Container: page, X: 2, Y: 1},
+				{Code: "r01", Quality: 2, ItemLevel: 1, X: 4, Y: 1},
+			}
+			owner := player
+			if page == 8 {
+				seedJoinRoster(t)
+				defer resetCharacters()
+				t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+				registered, _ := addCharacter("owner", hero)
+				s := acquireStash("owner", registered)
+				if s == nil {
+					t.Fatal("stash lease")
+				}
+				defer s.release()
+				if !engineLoadTabs(555, 1, items, nil, s) {
+					t.Fatal("load shared")
+				}
+				owner = s.ids[2]
+			} else {
+				if page == 3 {
+					items = append(items, d2rSavedItem{Code: "box", Quality: 2, ItemLevel: 1})
+				}
+				if !engineLoadState(555, 1, items, nil) {
+					t.Fatal("load items")
+				}
+			}
+			var held, other uint32
+			var x, y uint16
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+				if b[0] != 0x9d || b[1] != 4 {
+					continue
+				}
+				switch readBitsLE(b[13:], 49, 4) {
+				case 2:
+					held = binary.LittleEndian.Uint32(b[4:])
+				case 4:
+					other = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if x == 0 || held == 0 || other == 0 {
+				t.Fatal("missing items or stash")
+			}
+			engineClientPos(555, 1, x+1, y)
+			send := func(op byte, words ...uint32) {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(op, words...)))
+			}
+			if page == 8 {
+				send(0x46, held, owner, 2|1<<16)
+			} else {
+				send(0x19, held, 2, 1, uint32(page))
+			}
+			selected := false
+			for _, b := range collectGamePackets(t) {
+				if ((b[0] == 0x9d && b[1] == 5) || (b[0] == 0x9c && b[1] == 1)) && binary.LittleEndian.Uint32(b[4:]) == held {
+					selected = true
+				}
+			}
+			if !selected {
+				t.Fatal("cursor pickup")
+			}
+			engineClientWarp(555, 1, 73) // quest locked
+			send(0x5c, other, 0xffffffff, 0, 4|1<<16)
+			checkDropSequence(t, other, "")
+			engineClientWarp(555, 1, 2)
+			restored := 0
+			for tick := 0; tick < 2; tick++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9d && b[1] == 4 && binary.LittleEndian.Uint32(b[4:]) == held && binary.LittleEndian.Uint32(b[9:]) == owner && readBitsLE(b[13:], 49, 4) == 2 && readBitsLE(b[13:], 53, 4) == 1 {
+						restored++
+					}
+				}
+			}
+			if restored != 1 {
+				t.Fatalf("original cell restored %d times", restored)
+			}
+			send(0x5c, held, owner, 255, 0) // delayed release of the former selection
+			checkDropSequence(t, held, "")
+			send(0x5c, other, 0xffffffff, 0, 4|1<<16)
+			checkDropPackets(t, other)
+			saved, _, ok := engineQueryState(555, 1)
+			if !ok || len(saved) != len(items)-1 {
+				t.Fatalf("checkpoint %v", saved)
+			}
+			for _, it := range saved {
+				if it.Code == "key" && it.Container == page && it.X == 2 && it.Y == 1 && it.Quantity == 3 {
+					return
+				}
+			}
+			t.Fatal("missing original stack")
+		})
+	}
+}

@@ -3826,6 +3826,9 @@ pub const GameInstance = struct {
             ready = true;
         }
 
+        // A failed landing keeps the selection. Only a committed area
+        // change restores the reserved cell and permits new selections.
+        self.releaseTravelCursor(c, src, player);
         const removed = src.units.fetchRemove(c.player_guid).?;
         c.sequence = null;
         c.recovery_until = 0;
@@ -15768,6 +15771,23 @@ pub const GameInstance = struct {
             }
         }
         return c.gridSource(ls, id);
+    }
+
+    fn releaseTravelCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit) void {
+        const id = c.cursor orelse return;
+        const source = cursorSource(c, ls, id);
+        c.cursor = null;
+        const src = source orelse return;
+        const it = &src.grid.items[src.index];
+        // LoadAct replays the private grids. Shared tabs use a separate
+        // owner and need an explicit handoff from the local cursor.
+        if (src.page >= 6) {
+            self.closeLocalCursor(c, it, src.page);
+            self.retireOwnedItem(c, id);
+            self.emitForGuid(c, c.shared_ids[src.page - 6], false, 4, it, 0, it.x, it.y, 5);
+        } else if (src.page == 0 and it.drop.isCharm()) {
+            self.refreshEquipmentSkills(c, player);
+        }
     }
 
     fn placeSharedCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, src: Client.GridSource, page: u32, x: u8, y: u8) bool {
