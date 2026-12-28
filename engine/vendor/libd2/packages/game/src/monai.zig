@@ -22,6 +22,8 @@ pub const Seed = rng.Seed;
 pub const Script = enum {
     corrupt_rogue,
     corrupt_lancer,
+    megademon,
+    frozen_horror,
     bighead,
     baboon,
     doom_knight,
@@ -94,6 +96,8 @@ pub const Script = enum {
     pub fn fromName(name: []const u8) Script {
         if (eq(name, "CorruptRogue")) return .corrupt_rogue;
         if (eq(name, "CorruptLancer")) return .corrupt_lancer;
+        if (eq(name, "Megademon")) return .megademon;
+        if (eq(name, "FrozenHorror")) return .frozen_horror;
         if (eq(name, "Bighead")) return .bighead;
         if (eq(name, "Baboon")) return .baboon;
         if (eq(name, "DoomKnight")) return .doom_knight;
@@ -357,7 +361,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     // Wave-2 reclassifications (RE-verified, not name-guessed).
     try testing.expectEqual(Script.ranged_kite, Script.fromName("CorruptArcher"));
     try testing.expectEqual(Script.ranged_kite, Script.fromName("SkeletonMage"));
-    try testing.expectEqual(Script.generic, Script.fromName("FrozenHorror"));
+    try testing.expectEqual(Script.frozen_horror, Script.fromName("FrozenHorror"));
     try testing.expectEqual(Script.spawner, Script.fromName("VileMother"));
     try testing.expectEqual(Script.generic, Script.fromName("Vulture"));
     try testing.expectEqual(Script.blood_raven, Script.fromName("BloodRaven"));

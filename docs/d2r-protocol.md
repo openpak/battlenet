@@ -1208,6 +1208,30 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Monster breath attacks in v0.18.164
+
+Megademon and FrozenHorror use separate MonAI parameters for casting,
+closing, melee and waiting. Megademon also uses aip5 to circle and
+aip6 to delay recasts. Fetish Shamans check revival before breathing
+fire. Skills 178, 319 and 323 use srvdofunc 95. Each monster sends
+one attack action and a state 12 interval. The server schedules
+projectiles from srvmissilea with damage, HitShift and cold duration
+from Missiles. Difficulty bonuses apply to the assigned skill rank.
+Each pulse can hit a given victim once.
+
+The [data guide](https://wolfieeiflow.github.io/diabloiidatafileguide/)
+describes calc3 as the missile density control. This implementation uses
+it as a frame interval during calc2 frames, starting at InfernoAnim.
+The first Frozen Horror release matches the A2 event at sequence frame 9.
+Initial delay, tracking and recast timing remain estimates. A stun,
+freeze, loss of sight or movement out of range cancels further releases.
+Shots already in flight continue. An expired release is never replayed.
+
+TestMonsterBreath checks the action and state deadlines for class 501
+in area 113 and class 362 in area 108. Engine tests cover all three
+difficulties, hit effects, interruption and missed deadlines. Client
+animation, sound and exact retail timings remain unverified.
+
 ### Afflicted and Dune Beasts in v0.18.163
 
 Bighead compares life with MonStats aip1 and uses aip3 while healthy

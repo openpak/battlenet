@@ -2211,7 +2211,10 @@ pub const GameInstance = struct {
                         break;
                     }
                 } else {
-                    if (ls.ai.getPtr(guid.*)) |state| state.charge = null;
+                    if (ls.ai.getPtr(guid.*)) |state| {
+                        state.charge = null;
+                        state.breath = null;
+                    }
                     ls.sleeping.put(self.gpa, guid.*, {}) catch {};
                 }
             }
@@ -2585,11 +2588,18 @@ pub const GameInstance = struct {
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
-        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14 };
+        const ids = [_]u8{ 23, 156, 9, 19, 60, 61, 113, 153, 157, 159, 114, 56, 59, 57, 27, 53, 21, 17, 10, 33, 34, 36, 37, 40, 44, 43, 175, 176, 11, 1, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 180, 30, 35, 46, 49, 28, 141, 103, 14, 12 };
         const guid = u.unit_id;
         var active: u64 = 0;
         if (self.tick_count < (ls.chilled.get(guid) orelse 0)) active |= 1 << 28;
         if (self.tick_count < (ls.frozen.get(guid) orelse 0)) active |= 1 << 29;
+        if (u.isAlive() and u.unit_type == .monster) {
+            if (ls.ai.getPtr(guid)) |st| {
+                if (st.breath) |b| {
+                    if (self.tick_count >= b.first and self.tick_count < b.end) active |= 1 << 49;
+                }
+            }
+        }
         if (u.bone_armor256 > 0) active |= 1 << 48;
         if (u.conversion != null) active |= 1 << 15;
         if (self.tick_count < u.stunned_until) active |= 1 << 16;
@@ -9709,6 +9719,97 @@ pub const GameInstance = struct {
         return self.retreatStep(ls, m, m.x + side * (m.y - t.y), m.y - side * (m.x - t.x));
     }
 
+    fn beginBreath(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, id: u16, interval: u64) bool {
+        const sk = if (self.skills) |*s| s else return false;
+        const missiles = if (self.missile_data) |*md| md else return false;
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const slot = std.mem.indexOfScalar(u16, mc.ids[0..mc.count], id) orelse return false;
+        const rank = mc.levels[slot];
+        const sd = sk.byId(id) orelse return false;
+        const md = missiles.byName(sd.serverMissile()) orelse return false;
+        const reach = @min(MONSTER_CAST_RANGE, @divTrunc(md.vel * md.range, 16) + @max(1, md.size));
+        if (rank <= 0 or sim.select.dist2(m.x, m.y, t.x, t.y) > reach * reach or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return false;
+        const frames = sk.evalCalc(mc.book, m.level(), id, rank, "calc2");
+        const density = sk.evalCalc(mc.book, m.level(), id, rank, "calc3");
+        if (frames <= 0 or density <= 0) return false;
+        const row = self.mon_combat.?.combat(@intCast(m.class_id)) orelse return false;
+        const start = self.tick_count + row.inferno_anim;
+        const end = start + @as(u64, @intCast(frames));
+        st.breath = .{ .target = t.unit_id, .skill = id, .first = start, .next = start, .end = end, .spacing = @intCast(density), .reach = reach };
+        st.state = .attack;
+        st.approach_until = 0;
+        st.next_attack_tick = end + interval;
+        if (id == 319) st.next_inferno = self.tick_count + @as(u64, @intCast(@max(1, self.aip(@intCast(m.class_id), 6))));
+        self.emitMonsterAction(ls, m, t, mc.actions[slot]);
+        return true;
+    }
+
+    fn stepBreath(self: *GameInstance, ls: *LevelState, m: *sim.Unit, st: *MonsterAI, blind: bool) void {
+        const b = st.breath.?;
+        st.breath = null;
+        if (self.tick_count >= b.end or self.tick_count > b.next or blind or m.influence != null or !sim.select.isHostileMonster(m) or m.attacksBothSides()) return;
+        const t = ls.units.getPtr(b.target) orelse return;
+        if (!sim.select.isEnemyOfCaster(m, t) or !t.isAlive() or sim.select.dist2(m.x, m.y, t.x, t.y) > b.reach * b.reach or !ls.hasLineOfSight(m.x, m.y, t.x, t.y)) return;
+        if (self.tick_count < b.next) {
+            st.breath = b;
+            return;
+        }
+        const mc = self.monsterCaster(@intCast(m.class_id));
+        const name = (self.skills.?.byId(b.skill) orelse return).serverMissile();
+        const missiles = &self.missile_data.?;
+        const md = missiles.byName(name) orelse return;
+        const rank = mc.book.get(b.skill);
+        var bolt = sim.Missile.launch(md, m, t, .{ .spell_hostile = true });
+        bolt.elem_cast = monsterSpell(m, .{
+            .skill_level = rank,
+            .dmg = missiles.elementalDamage(name) orelse return,
+            .e_len = missiles.effectLength(name, rank),
+        });
+        bolt.setAllegiance(m, t);
+        if (!self.spellFlight(ls, &bolt, md, true, b.skill, mc.book) or !self.appendVolley(ls, m, md, bolt)) return;
+        st.breath = b;
+        st.breath.?.next += b.spacing;
+    }
+
+    fn breathThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, cold: bool, contact: bool, interval: u64) void {
+        if (self.tick_count < st.next_attack_tick) return;
+        const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
+        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+            st.state = .idle;
+            st.approach_until = 0;
+            return;
+        }
+        const cls: i32 = @intCast(m.class_id);
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        if (contact or self.tick_count >= st.approach_until) {
+            const stall: u64 = if (cold) @intCast(@max(1, self.aip(cls, 4))) else interval;
+            const chance = self.aip(cls, if (cold) 3 else if (contact) 2 else 1);
+            if (self.tick_count >= st.next_inferno and d2 <= MONSTER_CAST_RANGE * MONSTER_CAST_RANGE and sim.monai.rollPasses(seed, chance) and
+                self.beginBreath(ls, m, t, st, if (cold) 323 else 319, interval)) return;
+            if (contact) {
+                st.approach_until = 0;
+                if (sim.monai.rollPasses(seed, self.aip(cls, if (cold) 1 else 3))) {
+                    const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
+                    st.state = .attack;
+                    st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+                    self.emitMonsterAttack(ls, m, t, false);
+                    self.monsterSwing(ls, m, t, false, 0);
+                    return;
+                }
+                if (!cold and sim.monai.rollPasses(seed, self.aip(cls, 5)) and self.circleStep(ls, m, t, seed)) return;
+            }
+            if (contact or !sim.monai.rollPasses(seed, self.aip(cls, if (cold) 2 else 4))) {
+                st.state = .idle;
+                st.next_attack_tick = self.tick_count + stall;
+                return;
+            }
+            st.approach_until = self.tick_count + interval;
+        }
+        st.state = .approach;
+        _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+    }
+
     fn bigheadThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
@@ -9874,6 +9975,8 @@ pub const GameInstance = struct {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
         const st = ls.ai.getPtr(guid) orelse return;
+        if (st.breath != null and (ls.sleeping.contains(guid) or self.tick_count < m.stunned_until or
+            self.tick_count < (ls.frozen.get(guid) orelse 0) or m.influence != null or m.conversion != null or m.isPet())) st.breath = null;
         if (st.charge != null and (!sim.select.isHostileMonster(m) or m.influence != null or ls.sleeping.contains(guid) or
             self.tick_count < m.stunned_until or self.tick_count < (ls.frozen.get(guid) orelse 0))) st.charge = null;
         if (st.melee_sequence != null) return self.stepMeleeSequence(ls, m, st);
@@ -9913,6 +10016,7 @@ pub const GameInstance = struct {
             }
         }
         const blind = if (ls.curses.getPtr(guid)) |list| (list.isActive(71) or list.isActive(264)) and self.canBlind(m) else false;
+        if (st.breath != null) return self.stepBreath(ls, m, st, blind);
         var pace = AI_CONFIG;
         if (!is_pet) {
             if (self.mon_combat) |*tables| {
@@ -10013,6 +10117,10 @@ pub const GameInstance = struct {
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
             },
+            .megademon, .frozen_horror => if (tgt) |enemy| {
+                self.breathThink(ls, m, enemy, st, script == .frozen_horror, in_melee, pace.attack_interval);
+                return;
+            },
             .bighead => if (tgt) |enemy| {
                 self.bigheadThink(ls, m, enemy, st, in_melee, pace.attack_interval);
                 return;
@@ -10108,6 +10216,8 @@ pub const GameInstance = struct {
                         return;
                     }
                 }
+                if (script == .fetish_shaman and self.tick_count >= st.next_attack_tick and tgt != null and
+                    self.beginBreath(ls, m, tgt.?, st, 178, pace.attack_interval)) return;
             },
             .nest => unreachable,
             .spawner => {
@@ -10366,6 +10476,7 @@ pub const GameInstance = struct {
         ls.settle(guid, m);
         if (ls.ai.getPtr(guid)) |state| {
             state.charge = null;
+            state.breath = null;
             state.last_teleport = self.tick_count;
             state.walk_rate = 0;
             state.walk_delta = .{ 0, 0 };
@@ -10563,6 +10674,8 @@ pub const GameInstance = struct {
         const rot = ls.cast_rotation.get(m.unit_id) orelse 0;
         const slot = mc.nextCastSlot(&self.skills.?, rot) orelse return false;
         const cast_id = mc.ids[slot];
+        // These sustained attacks are scheduled by the monster AI.
+        if (cast_id == 178 or cast_id == 319 or cast_id == 323) return false;
         const lvl = mc.levels[slot];
         const dx = t.x - m.x;
         const dy = t.y - m.y;
@@ -23668,6 +23781,7 @@ test "Wraiths, larvae and Frozen Horrors pursue players outside casting range" {
         try ls.units.put(gpa, 9000, testPlayer(9000, 46, 20, 200));
         const id = gi.spawnHostileMonster(&ls, 4, cls, 12, 20);
         ls.syncOccupancy(gpa);
+        if (cls == 501) gi.mon_combat.?.mon[501].ai_params[1][0] = 100;
         if (cls == 38) ls.ai.getPtr(id).?.decision_seed = sim.Seed.fromValue(1);
         const before = gi.combat_seed;
         gi.aiThinkMonster(&ls, id);
@@ -27325,5 +27439,79 @@ test "hostile Afflicted and Dune Beasts choose attacks and movement by health" {
         t.x = m.x + 1;
         gi.aiThinkMonster(&ls, 2);
         try std.testing.expectEqual(0, st.roost_until);
+    }
+}
+
+test "hostile breath attacks release timed elemental missiles and stop on interruption" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, [_]i32{ 0, 3, 7 }) |difficulty, bonus| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        try gi.ensureSkillTables();
+        _ = try gi.ensureWorld();
+        for ([_]i32{ 501, 360, 278 }, [_]u16{ 323, 319, 178 }, [_]u16{ 493, 675, 144 }, [_]i32{ 4, 6, 7 }, [_]u64{ 9, 10, 11 }) |cls, skill, missile, level, windup| {
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 28, 20, 100000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 20, 20, 113, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const m = ls.units.getPtr(2).?;
+            const t = ls.units.getPtr(1).?;
+            gi.tick_count = 0;
+            try std.testing.expect(gi.beginBreath(&ls, m, t, st, skill, 10));
+            try std.testing.expectEqual(windup, st.breath.?.first);
+            try std.testing.expectEqual(windup + 15, st.breath.?.end);
+            if (skill == 319) try std.testing.expectEqual(@as(u64, @intCast(gi.aip(cls, 6))), st.next_inferno);
+            for (1..windup + 16) |frame| {
+                gi.tick_count = frame;
+                gi.aiThinkMonster(&ls, 2);
+                const count = if (frame < windup) 0 else 1 + @min(14, frame - windup) / @as(usize, if (skill == 178) 3 else 2);
+                try std.testing.expectEqual(count, ls.missiles.items.len);
+            }
+            try std.testing.expect(st.breath == null);
+            for (ls.missiles.items) |shot| {
+                try std.testing.expectEqual(missile, shot.id);
+                try std.testing.expectEqual(level + bonus, shot.elem_cast.?.skill_level);
+                try std.testing.expectEqual(if (skill == 323) sim.spell.Element.cold else sim.spell.Element.fire, shot.elem_cast.?.dmg.etype);
+                try std.testing.expect(shot.elem_cast.?.dmg.min256(level + bonus) > 0);
+            }
+            const before = t.life();
+            for (0..35) |_| gi.stepMissiles(&ls);
+            try std.testing.expect(t.life() < before);
+            try std.testing.expectEqual(skill == 323, ls.chilled.contains(1));
+            try std.testing.expectEqual(0, ls.missiles.items.len);
+            // Stop after the first pulse. Already released shots still travel.
+            gi.tick_count += 100;
+            try std.testing.expect(gi.beginBreath(&ls, m, t, st, skill, 10));
+            gi.tick_count += windup;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(1, ls.missiles.items.len);
+            gi.tick_count += 1;
+            m.stunned_until = gi.tick_count + 5;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expect(st.breath == null);
+            const hp = t.life();
+            for (0..35) |_| gi.stepMissiles(&ls);
+            try std.testing.expect(t.life() < hp);
+            for (0..4) |reason| {
+                gi.tick_count += 100;
+                st.* = .{};
+                t.x = 28;
+                try std.testing.expect(gi.beginBreath(&ls, m, t, st, skill, 10));
+                gi.tick_count += windup;
+                switch (reason) {
+                    0 => m.stunned_until = gi.tick_count + 10,
+                    1 => t.x = 50,
+                    2 => try ls.frozen.put(gpa, 2, gi.tick_count + 10),
+                    else => gi.tick_count += 1,
+                }
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expect(st.breath == null);
+                try std.testing.expectEqual(0, ls.missiles.items.len);
+            }
+        }
     }
 }

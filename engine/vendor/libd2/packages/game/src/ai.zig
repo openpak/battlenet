@@ -66,6 +66,16 @@ pub const MonsterAI = struct {
     frenzy_target: u32 = 0,
     charge: ?Charge = null,
     next_charge_check: u64 = 0,
+    next_inferno: u64 = 0,
+    breath: ?struct {
+        target: u32,
+        skill: u16,
+        first: u64,
+        next: u64,
+        end: u64,
+        spacing: u64,
+        reach: i32,
+    } = null,
     melee_sequence: ?struct {
         start: u64,
         target: u32,

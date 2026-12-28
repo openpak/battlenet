@@ -3175,3 +3175,48 @@ func TestKnightEncounter(t *testing.T) {
 	}
 	t.Fatal("missing Abyss Knight cast")
 }
+
+func TestMonsterBreath(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		area, class uint16
+		action      byte
+		windup      int
+		seed        uint32
+	}{
+		{"Horror", 113, 501, 16, 9, 0x01403123},
+		{"VenomLord", 108, 362, 13, 10, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, x, y := startMonsterEncounterSeed(t, tc.area, tc.class, tc.class, tc.seed)
+			standNear(t, 555, 1, tc.area, x+9, y, 4)
+			action, start := -1, -1
+			for tick := 0; tick < 300; tick++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x6c && binary.LittleEndian.Uint32(b[1:]) == id && b[5] == tc.action && b[6] == 0 {
+						if action >= 0 && start >= 0 {
+							t.Fatal("duplicate breath animation")
+						}
+						action = tick
+					}
+					if action < 0 || (b[0] != 0xa7 && b[0] != 0xa9) || b[1] != 1 || binary.LittleEndian.Uint32(b[2:]) != id || b[6] != 12 {
+						continue
+					}
+					if b[0] == 0xa7 {
+						if tick-action != tc.windup {
+							t.Fatalf("windup %d, want %d", tick-action, tc.windup)
+						}
+						start = tick
+					} else if start >= 0 {
+						if tick-start != 15 {
+							t.Fatalf("duration %d", tick-start)
+						}
+						t.Logf("action %d, start %d, end %d", action, start, tick)
+						return
+					}
+				}
+			}
+			t.Fatalf("missing breath sequence action=%d start=%d", action, start)
+		})
+	}
+}
