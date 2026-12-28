@@ -1408,11 +1408,11 @@ func TestMonsterControl(t *testing.T) {
 
 func TestTerrorRetreat(t *testing.T) {
 	leader := [...]encounterTarget{
-		{160, 5304, 5372}, {6, 5262, 5372}, {0, 5356, 5332}, {6, 5229, 5335},
-		{15, 5303, 5285}, {53, 5263, 5335}, {15, 5306, 5392}, {0, 5338, 5372},
-		{0, 5329, 5372}, {0, 5340, 5331}, {160, 5305, 5359}, {0, 5329, 5358},
+		{160, 5304, 5372}, {6, 5261, 5373}, {0, 5356, 5332}, {6, 5228, 5335},
+		{15, 5303, 5285}, {53, 5262, 5334}, {15, 5306, 5392}, {0, 5338, 5372},
+		{0, 5329, 5372}, {0, 5339, 5332}, {160, 5305, 5359}, {0, 5329, 5358},
 		{0, 5277, 5342}, {6, 5261, 5361}, {15, 5381, 5299}, {6, 5330, 5372},
-		{53, 5268, 5333}, {0, 5268, 5314}, {0, 5295, 5355}, {53, 5316, 5324},
+		{53, 5268, 5333}, {0, 5268, 5314}, {0, 5295, 5355}, {53, 5316, 5323},
 		{0, 5283, 5302}, {160, 5323, 5324}, {15, 5288, 5351}, {160, 5244, 5372},
 	}
 	for seed := uint32(1); seed <= 24; seed++ {
@@ -1433,10 +1433,12 @@ func TestTerrorRetreat(t *testing.T) {
 				}
 				target = binary.LittleEndian.Uint32(b[1:])
 				x, y = int(binary.LittleEndian.Uint16(b[7:]))+1, int(binary.LittleEndian.Uint16(b[9:]))
-				// These two flying enemies start over terrain the caster cannot enter.
+				// Use open ground for flying targets. Approach from the west on seed 10 to leave an escape route.
 				switch seed {
 				case 7:
 					x, y = 5289, 5374
+				case 10:
+					x, y = 5338, 5332
 				case 15:
 					x, y = 5374, 5291
 				}
@@ -2951,4 +2953,37 @@ func TestPlayerHitRecovery(t *testing.T) {
 		}
 	}
 	t.Fatal("no recovery action received")
+}
+
+func TestMeleeFamilies(t *testing.T) {
+	for _, tc := range []struct{ area, class uint16 }{{2, 5}, {4, 0}, {8, 28}} {
+		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+			id, x, y := startMonsterEncounter(t, tc.area, tc.class, tc.class)
+			standNear(t, 555, 1, tc.area, x+1, y, 3)
+			primary, secondary, last := 0, 0, -15
+			for tick := 0; tick < 1200; tick++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] != 0x6c || binary.LittleEndian.Uint32(b[1:]) != id {
+						continue
+					}
+					if tick-last < 15 || b[6] != 0 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+						t.Fatalf("invalid attack at tick %d after %d, packet %x", tick, last, b)
+					}
+					last = tick
+					switch b[5] {
+					case 10:
+						primary++
+					case 16:
+						secondary++
+					default:
+						t.Fatalf("unexpected melee mode %x", b)
+					}
+				}
+				if primary > 0 && secondary > 0 {
+					return
+				}
+			}
+			t.Fatalf("class %d primary=%d secondary=%d", tc.class, primary, secondary)
+		})
+	}
 }

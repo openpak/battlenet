@@ -1208,6 +1208,29 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Monster pursuit and melee selection in v0.18.157
+
+Skeleton, Zombie, Brute, Mummy, Minion, Wraith, Goatman and Swarm use
+their MonAI parameter layouts and difficulty-specific MonStats values.
+Each monster rolls its own decisions independently of combat damage.
+A successful pursuit decision lasts one AI interval. Movement continues
+through the ordinary one-cell collision and velocity checks. A failed
+roll schedules a retry after the stall time. Zombie and Mummy awareness
+distances bypass the approach roll at close range.
+
+The 0x6C selector matches the attack resolved on the server (10 for A1,
+16 for A2). The second swing uses its own attack rating and damage.
+Do not select it when the difficulty has no A2 damage, including Mummies
+on Nightmare and Hell. El1Mode now distinguishes both swings for damage
+and stun. Examples include skeleton5 lightning on A2 and snowyeti1–4
+stun on A1. The interpretation of the attack probabilities, awareness
+and decision timing remains approximate.
+
+The engine tests exercise 64 classes on three difficulties with 64
+attacks per class and difficulty, plus deterministic effect and retry
+checks. TestMeleeFamilies checks both selectors and attack spacing in
+areas 2, 4 and 8.
+
 ### Player hit recovery in v0.18.156
 
 Surviving players can enter hit recovery after monster strikes, missiles

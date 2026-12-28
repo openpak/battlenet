@@ -8840,8 +8840,8 @@ pub const GameInstance = struct {
             extra = sim.combat.applyPercent(@divTrunc(t.life(), divisor), 100 - resist, 100);
         }
         const row = if (self.mon_combat) |*tables| tables.combat(@intCast(m.class_id)) else null;
-        const element = if (row) |r| r.melee_element else .none;
-        const amount = if (!secondary and row != null and (element != .none or row.?.resource != .none)) self.rollMonsterElement(m, row.?) orelse 0 else 0;
+        const element = if (row) |r| (if (secondary) r.secondary_element else r.melee_element) else .none;
+        const amount = if (row != null and (element != .none or (!secondary and row.?.resource != .none))) self.rollMonsterElement(m, row.?) orelse 0 else 0;
         const frames = if (row) |r| r.elem_len[@backingInt(self.difficulty)] else 0;
         const bonuses = self.rollBonuses(m);
         var effects = self.monsterElements(ls, t, m.attackOwner(), element, amount, frames, self.ghostlyCold(m), critical);
@@ -8856,7 +8856,8 @@ pub const GameInstance = struct {
         if (damage + extra > 0) t.last_attacker = m.attackOwner();
         sim.combat.applyToLife(t, damage + extra);
         if (effects.chill > 0) self.applyColdTimer(ls, t, effects.chill, false);
-        if (secondary and row != null and row.?.secondary_stun and frames > 0 and t.isAlive() and
+        const stun = if (row) |r| (if (secondary) r.stun_mode == .secondary else r.stun_mode == .primary) else false;
+        if (stun and frames > 0 and t.isAlive() and
             sim.monai.rollPasses(&self.combat_seed, row.?.chance[@backingInt(self.difficulty)]))
         {
             t.stunned_until = @max(t.stunned_until, self.tick_count + @as(u64, @intCast(frames)));
@@ -9416,6 +9417,82 @@ pub const GameInstance = struct {
         self.monsterSwing(ls, m, t, secondary, if (jab) 10 else 0);
     }
 
+    fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
+        const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
+        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+            st.state = .idle;
+            st.approach_until = 0;
+            return;
+        }
+        if (self.tick_count < st.next_attack_tick) return;
+        const cls: i32 = @intCast(m.class_id);
+        const row = self.mon_combat.?.combat(cls) orelse return;
+        const diff = @backingInt(self.difficulty);
+        // Idle monsters must not advance another unit's combat rolls.
+        if (st.decision_seed == null) st.decision_seed = sim.Seed.fromValue(self.seed ^ m.unit_id);
+        const seed = &st.decision_seed.?;
+        const p = row.ai_params;
+        // MonAI uses different columns for each script. Zombie's third
+        // parameter is empty. Mummies put their awareness distance first.
+        const stall_value = switch (script) {
+            .skeleton, .single_swing => p[1][diff],
+            .mummy => p[4][diff],
+            .minion => if (contact) p[1][diff] else p[3][diff],
+            else => 0,
+        };
+        const stall: u64 = if (stall_value > 0) @intCast(stall_value) else interval;
+        if (!contact) {
+            // A movement decision lasts across the individual collision
+            // steps. Rolling every subtile penalizes fast monsters.
+            if (self.tick_count >= st.approach_until) {
+                const aware = switch (script) {
+                    .zombie => p[1][diff],
+                    .mummy => p[0][diff],
+                    else => 0,
+                };
+                const approach = switch (script) {
+                    .brute => 100,
+                    .mummy => p[1][diff],
+                    .minion => p[2][diff],
+                    else => p[0][diff],
+                };
+                if (d2 > aware * aware and approach < 100 and !sim.monai.rollPasses(seed, approach)) {
+                    st.state = .idle;
+                    st.next_attack_tick = self.tick_count + stall;
+                    return;
+                }
+                st.approach_until = self.tick_count + interval;
+            }
+            st.state = .approach;
+            _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
+            return;
+        }
+        st.approach_until = 0;
+        const attack = switch (script) {
+            .zombie => 100,
+            .minion => p[0][diff],
+            else => p[2][diff],
+        };
+        if (attack < 100 and !sim.monai.rollPasses(seed, attack)) {
+            st.state = .idle;
+            st.next_attack_tick = self.tick_count + stall;
+            return;
+        }
+        // Never send an A2 without an associated damage row. Mummies
+        // only have the second physical attack on Normal.
+        const secondary = row.a2_max[diff] > 0 and switch (script) {
+            .single_swing => false,
+            .zombie => sim.monai.rollPasses(seed, p[3][diff]),
+            .minion => !sim.monai.rollPasses(seed, p[4][diff]),
+            else => !sim.monai.rollPasses(seed, p[3][diff]),
+        };
+        const speed: u64 = @intCast(self.monsterAttackRate(ls, m));
+        st.state = .attack;
+        st.next_attack_tick = self.tick_count + @max(1, (interval * 100 + speed / 2) / speed);
+        self.emitMonsterAction(ls, m, t, if (secondary) 16 else 10);
+        self.monsterSwing(ls, m, t, secondary, 0);
+    }
+
     fn aiThinkMonster(self: *GameInstance, ls: *LevelState, guid: u32) void {
         const m = ls.units.getPtr(guid) orelse return;
         if (m.unit_type != .monster or !m.isAlive() or m.noncombatant) return;
@@ -9539,6 +9616,10 @@ pub const GameInstance = struct {
         // Per-monster AI-script behavior (MonStats.AI) — faithful ports (sim.monai) layered ahead of
         // the generic loop. They add what the baseline lacks: the Fallen scatter, the shaman's revive.
         if (!is_pet and !blind and !taunted and !redirected) switch (script) {
+            .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => if (tgt) |enemy| {
+                self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
+                return;
+            },
             .horde, .viper => if (!in_melee and tgt != null and m.influence == null) {
                 if (self.startMonsterCharge(ls, m, tgt.?, st, script == .horde, pace.attack_interval)) return;
             },
@@ -18927,7 +19008,9 @@ test "weapon combat zombie must finish walking before melee and respects difficu
     gi.tick_count = 40;
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expectEqual(53, st.next_attack_tick);
-    ls.units.getPtr(1).?.x = 30;
+    // Keep the target inside Hell zombie1's awareness distance so the
+    // movement timing check is independent of the distant approach roll.
+    ls.units.getPtr(1).?.x = 24;
     gi.tick_count = 53;
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expectEqual(7, zombie.x);
@@ -23158,7 +23241,28 @@ test "Wraiths, larvae and Frozen Horrors pursue players outside casting range" {
         try ls.units.put(gpa, 9000, testPlayer(9000, 46, 20, 200));
         const id = gi.spawnHostileMonster(&ls, 4, cls, 12, 20);
         ls.syncOccupancy(gpa);
+        if (cls == 38) ls.ai.getPtr(id).?.decision_seed = sim.Seed.fromValue(1);
+        const before = gi.combat_seed;
         gi.aiThinkMonster(&ls, id);
+        if (cls == 38) {
+            try std.testing.expectEqualDeep(before, gi.combat_seed);
+            // The seeded Wraith fails its first approach roll. It must
+            // hold the decision until the table's stall interval expires.
+            const st = ls.ai.getPtr(id).?;
+            try std.testing.expectEqual(12, st.next_attack_tick);
+            for (1..12) |frame| {
+                gi.tick_count = frame;
+                gi.aiThinkMonster(&ls, id);
+                try std.testing.expectEqual(12, ls.units.getPtr(id).?.x);
+                try std.testing.expectEqual(12, st.next_attack_tick);
+            }
+            for (1..9) |attempt| {
+                gi.tick_count = 12 * attempt;
+                gi.aiThinkMonster(&ls, id);
+                if (ls.moved.contains(id)) break;
+                try std.testing.expectEqual(gi.tick_count + 12, st.next_attack_tick);
+            }
+        }
         try std.testing.expect(ls.units.getPtr(id).?.x > 12);
         try std.testing.expect(ls.moved.contains(id));
         try std.testing.expect(ls.ai.getPtr(id).?.walk_until > gi.tick_count);
@@ -26010,4 +26114,97 @@ test "player hit recovery interrupts eligible actions, keeps item drops and ends
     try std.testing.expectEqual(8, gi.missile_data.?.byName("spike1").?.recovery_divisor);
     try std.testing.expectEqual(16, gi.missile_data.?.byName("succubusmiss").?.recovery_divisor);
     try std.testing.expectEqual(0, gi.missile_data.?.byName("firewall").?.recovery_divisor);
+}
+
+test "melee families pursue and use only attacks available at their difficulty" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        var viewer = Client{ .player_guid = 3, .conn = 1, .level_id = 0, .outbuf = &.{} };
+        defer viewer.pending.deinit(gpa);
+        defer viewer.known.deinit(gpa);
+        try gi.clients.append(gpa, &viewer);
+        defer gi.clients.clearRetainingCapacity();
+        try viewer.known.put(gpa, 1, .{ 26, 10 });
+        try viewer.known.put(gpa, 2, .{ 10, 10 });
+        var tested: usize = 0;
+        for (gi.mon_combat.?.mon, 0..) |row, idx| {
+            const cls: i32 = @intCast(idx);
+            const script = gi.aiScript(cls);
+            switch (script) {
+                .skeleton, .zombie, .brute, .mummy, .minion, .single_swing => {},
+                else => continue,
+            }
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 26, 10, 10000000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 10, 10, 4, false));
+            try ls.ai.put(gpa, 2, .{});
+            const st = ls.ai.getPtr(2).?;
+            const target = ls.units.getPtr(1).?;
+            const m = ls.units.getPtr(2).?;
+            var attacks: u32 = 0;
+            var secondary: u32 = 0;
+            for (0..256) |_| {
+                viewer.pending.clearRetainingCapacity();
+                const old_x = m.x;
+                gi.aiThinkMonster(&ls, 2);
+                try std.testing.expect(@abs(m.x - old_x) <= 1);
+                if (viewer.pending.items.len != 0) {
+                    const b = viewer.pending.items;
+                    try std.testing.expectEqual(16, b.len);
+                    try std.testing.expectEqual(0x6c, b[0]);
+                    try std.testing.expect(b[5] == 10 or b[5] == 16);
+                    try std.testing.expect(gi.monsterContact(&ls, m, target));
+                    try std.testing.expect(st.next_attack_tick > gi.tick_count);
+                    attacks += 1;
+                    if (b[5] == 16) secondary += 1;
+                    if (attacks >= 64) break;
+                }
+                gi.tick_count = @max(gi.tick_count + 1, st.next_attack_tick, st.walk_until);
+            }
+            try std.testing.expectEqual(64, attacks);
+            try std.testing.expect(target.life() < 10000000);
+            const both = row.a2_max[d] > 0 and row.ai_params[3][d] < 100;
+            try std.testing.expectEqual(both, secondary > 0);
+            try std.testing.expect(secondary < attacks);
+            tested += 1;
+        }
+        try std.testing.expectEqual(64, tested);
+    }
+}
+
+test "melee modes isolate skeleton lightning and Snow Yeti stun" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var m = testMonster(2, 10, 10, 1000);
+    var t = testPlayer(1, 11, 10, 1000);
+    m.class_id = 4;
+    m.set(.level, 60);
+    const row = &gi.mon_combat.?.mon[4];
+    try std.testing.expectEqual(.lightning, row.secondary_element);
+    try std.testing.expectEqual(60, row.chance[0]);
+    row.chance[0] = 100;
+    try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &t, 0, false, false));
+    try std.testing.expectEqual(1000, t.life());
+    try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &t, 0, false, true));
+    try std.testing.expect(t.life() < 1000);
+    for (446..450) |cls| {
+        m.class_id = @intCast(cls);
+        t.stunned_until = 0;
+        gi.tick_count += 10;
+        try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &t, 0, false, true));
+        try std.testing.expectEqual(0, t.stunned_until);
+        try std.testing.expect(gi.monsterMeleeMode(&ls, &m, &t, 0, false, false));
+        try std.testing.expectEqual(gi.tick_count + 50 * (cls - 445), t.stunned_until);
+    }
 }

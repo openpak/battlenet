@@ -17,15 +17,15 @@ const rng = @import("rng.zig");
 
 pub const Seed = rng.Seed;
 
-/// AI-script identity parsed from MonStats.AI, collapsed to the BEHAVIOR class the host applies.
-///
-/// `.generic` is not "unhandled" — it is the deliberate mapping for the many AI scripts whose
-/// observable behavior (walk toward the target, melee/cast when in range, pace when idle) the host's
-/// baseline `decideMonster` loop already reproduces faithfully. RE'd and confirmed equivalent so far:
-/// Skeleton (@0x5efcf0), Zombie (@0x5efe20), Goatman (@0x5f12a0), Brute (@0x5efb80, its HP-scaled
-/// "mode 7" is walk-to-unit/approach, not a flee), CorruptRogue (@0x5f0b00). Scripts get their own
-/// class here only when they add behavior the baseline lacks.
+/// MonStats.AI selects a decision routine. Families with the same
+/// parameter layout can share a routine while retaining their own rolls.
 pub const Script = enum {
+    skeleton,
+    zombie,
+    brute,
+    mummy,
+    minion,
+    single_swing,
     succubus,
     stygian_fury,
     blood_lord,
@@ -77,12 +77,16 @@ pub const Script = enum {
     /// Non-combat: town folk and neutral critters with no aggression (Idle/None/Npc*/Towner/Vendor).
     /// The host runs no attack loop for these.
     passive,
-    /// Approach + melee/cast — the host baseline `decideMonster` loop is a faithful match for the many
-    /// plain aggressive monsters (skeletons, goatmen, brutes, demons, casters, act-boss melee, ...).
-    /// This is the explicit classification for everything not carved out above, not a fallthrough.
+    /// Default pursuit and melee or spell rotation.
     generic,
 
     pub fn fromName(name: []const u8) Script {
+        if (eq(name, "Skeleton")) return .skeleton;
+        if (eq(name, "Zombie")) return .zombie;
+        if (eq(name, "Brute")) return .brute;
+        if (eq(name, "Mummy")) return .mummy;
+        if (eq(name, "Minion")) return .minion;
+        if (inAny(name, &.{ "Goatman", "Wraith", "Swarm" })) return .single_swing;
         if (inAny(name, &.{ "ClawViper", "ClawViperEx" })) return .viper;
         if (eq(name, "ReanimatedHorde")) return .horde;
         if (eq(name, "Succubus")) return .succubus;
@@ -340,7 +344,7 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.ally_support, Script.fromName("Overseer"));
     try testing.expectEqual(Script.nihlathak, Script.fromName("Nihlathak"));
     // Wave-2b: more RE-verified reclassifications + suicide rushers.
-    try testing.expectEqual(Script.generic, Script.fromName("Wraith"));
+    try testing.expectEqual(Script.single_swing, Script.fromName("Wraith"));
     try testing.expectEqual(Script.generic, Script.fromName("MaggotLarva"));
     try testing.expectEqual(Script.ranged_kite, Script.fromName("Imp"));
     try testing.expectEqual(Script.burrower, Script.fromName("FrogDemon"));
@@ -360,9 +364,8 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.passive, Script.fromName("Towner"));
     try testing.expectEqual(Script.passive, Script.fromName("Vendor"));
     try testing.expectEqual(Script.passive, Script.fromName("Idle"));
-    // Plain approach-melee scripts are explicitly the faithful generic baseline.
-    try testing.expectEqual(Script.generic, Script.fromName("Skeleton"));
-    try testing.expectEqual(Script.generic, Script.fromName("Zombie"));
+    try testing.expectEqual(Script.skeleton, Script.fromName("Skeleton"));
+    try testing.expectEqual(Script.zombie, Script.fromName("Zombie"));
     try testing.expectEqual(Script.generic, Script.fromName("Diablo"));
     try testing.expectEqual(Script.generic, Script.fromName(""));
 }

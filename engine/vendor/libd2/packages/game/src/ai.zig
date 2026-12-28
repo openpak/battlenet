@@ -49,6 +49,8 @@ pub const MonsterAI = struct {
 
     state: State = .idle,
     next_attack_tick: u64 = 0,
+    approach_until: u64 = 0,
+    decision_seed: ?@import("rng.zig").Seed = null,
     frenzy_until: u64 = 0,
     frenzy_speed: i32 = 0,
     frenzy_hits_left: u8 = 0,
