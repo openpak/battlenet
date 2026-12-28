@@ -46,6 +46,7 @@ pub const Table = struct {
     /// (@0x584420) calls on interact. Data-observed families: 1 casket/sarcophagus,
     /// 2 shrine, 3 urn/basket, 4 chest, 8 door, 14 corpse, 22 well.
     operate: []i32,
+    lockable_chest: []bool,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Table) void {
@@ -53,6 +54,7 @@ pub const Table = struct {
         self.allocator.free(self.coll);
         self.allocator.free(self.light);
         self.allocator.free(self.operate);
+        self.allocator.free(self.lockable_chest);
     }
 
     /// OperateFn for an objects.txt row (0 = not operable / id out of range).
@@ -114,6 +116,9 @@ pub fn load(gpa: std.mem.Allocator) !Table {
     const operate = try gpa.alloc(i32, max_id);
     errdefer gpa.free(operate);
     @memset(operate, 0);
+    const lockable_chest = try gpa.alloc(bool, max_id);
+    errdefer gpa.free(lockable_chest);
+    @memset(lockable_chest, false);
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const slot: usize = if (has_id)
@@ -132,6 +137,8 @@ pub fn load(gpa: std.mem.Allocator) !Table {
             .is_corpse = t.int(i, "SubClass") & 4 != 0,
         };
         operate[slot] = @intCast(t.int(i, "OperateFn"));
+        // Lockable alone also marks quest objects, portals and scenery.
+        lockable_chest[slot] = operate[slot] == 4 and t.int(i, "InitFn") == 3 and t.int(i, "Lockable") != 0;
         // Brightest lit mode -> emit diameter; engine radius = (Lit>>1) clamped
         // to 18 subtiles. Color is Red/Green/Blue verbatim.
         var max_lit: i64 = 0;
@@ -147,7 +154,7 @@ pub fn load(gpa: std.mem.Allocator) !Table {
             .radius = radius,
         };
     }
-    return .{ .cel = cel, .coll = coll, .light = light, .operate = operate, .allocator = gpa };
+    return .{ .cel = cel, .coll = coll, .light = light, .operate = operate, .lockable_chest = lockable_chest, .allocator = gpa };
 }
 
 const testing = std.testing;

@@ -60,6 +60,7 @@ pub const Tables = struct {
         /// columns MonLvl1Ex/2Ex/3Ex (TXT_Levels_GetMonLvlForDifficulty reads these for
         /// LoD; classic uses MonLvl1/2/3). Drives mlvl-scaled rolls (chest-tier bucket).
         monlvl: [3]i64,
+        monlvl1: i64 = 0,
     };
 
     pub fn level(self: *const Tables, id: i64) ?Level {
@@ -95,6 +96,7 @@ pub const Tables = struct {
             .offset_x = t.int(row, "OffsetX"),
             .offset_y = t.int(row, "OffsetY"),
             .depend = t.int(row, "Depend"),
+            .monlvl1 = t.int(row, "MonLvl1"),
             .monlvl = .{ t.int(row, "MonLvl1Ex"), t.int(row, "MonLvl2Ex"), t.int(row, "MonLvl3Ex") },
         };
     }

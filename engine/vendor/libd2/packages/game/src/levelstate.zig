@@ -68,6 +68,7 @@ pub const WorldObject = struct {
     y: i32,
     operate_fn: i32 = 0,
     anim_mode: u8 = 0,
+    chest: enum { none, unlocked, locked } = .none,
     /// For shrine objects: the Shrines.txt function rolled once at spawn (flat-uniform, gated
     /// by LevelMin — see shrines.Table.pick) and the effect it grants on operate. `.none`
     /// for non-shrines / unassigned. `shrine_reset_min` is that row's re-enable delay.

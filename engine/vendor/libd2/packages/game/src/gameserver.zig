@@ -1353,6 +1353,8 @@ pub const GameInstance = struct {
         // Faithful class id + world-subtile position from the DRLG object population; their
         // footprints are already blocked in the path grid. Interaction arms reset timers.
         self.ensureShrineTables() catch {};
+        const area = world.ctx.act.level(level_id);
+        const lock_chance: u32 = @intCast(std.math.clamp(8 + @divTrunc(if (area) |lv| lv.monlvl1 else 0, 2), 0, 100));
         for (pop.objects) |o| {
             const guid = self.allocGuid();
             var wo = WorldObject{
@@ -1362,6 +1364,12 @@ pub const GameInstance = struct {
                 .y = o.y,
                 .operate_fn = o.operate_fn,
             };
+            const eligible = world.objtbl.lockable_chest;
+            if (o.class_id >= 0 and o.class_id < eligible.len and eligible[@intCast(o.class_id)]) {
+                // Keep the lock stable across visits and independent of area load order.
+                var chest_seed = sim.Seed.fromValue(self.seed ^ (@as(u32, level_id) << 16) ^ @as(u32, @bitCast(o.x)) *% 0x9e3779b9 ^ @as(u32, @bitCast(o.y)));
+                wo.chest = if (chest_seed.pick(100) < lock_chance) .locked else .unlocked;
+            }
             // Roll a shrine object's function once at spawn (Objects_InitFn01 @0x54f9d0):
             // flat-uniform over Shrines.txt gated by LevelMin vs this level. We use the "any"
             // category (Objects.txt Parm=0) until the object Parm is surfaced from the DRLG,
@@ -2743,7 +2751,7 @@ pub const GameInstance = struct {
                         547 => if (c.canEnterKeep()) 2 else 0,
                         else => if (o.operate_fn == 23 or o.portal_dest_level != 0) 2 else o.anim_mode,
                     },
-                    .interaction = @truncate(o.portal_dest_level),
+                    .interaction = if (o.chest == .locked) 0x80 else @truncate(o.portal_dest_level),
                 });
             }
             c.known_objects.put(self.gpa, o.guid, {}) catch {};
@@ -3840,6 +3848,24 @@ pub const GameInstance = struct {
         ls.diablo_spawned = self.spawnHostileMonster(ls, 108, 243, pt.x, pt.y) != 0;
     }
 
+    fn unlockChest(self: *GameInstance, c: *Client, player: *const sim.Unit) bool {
+        if (player.class_id == 6) return true; // Assassin
+        for (c.inventory.items, 0..) |*item, index| {
+            if (item.guid == c.cursor or item.quantity <= 0 or !std.mem.eql(u8, item.code[0..3], "key")) continue;
+            c.pending.ensureUnusedCapacity(self.gpa, 252 + sc.ObjectState.SIZE) catch return false;
+            if (item.quantity == 1) {
+                self.consumeOwned(c, false, index);
+            } else {
+                item.quantity -= 1;
+                item.drop.quantity = item.quantity;
+                self.emitOwnedItemPage(c, 4, item, 0, item.x, item.y, 1);
+            }
+            c.pickup_completed = true; // checkpoint the inventory change on the next tick
+            return true;
+        }
+        return false;
+    }
+
     fn operateObject(self: *GameInstance, c: *Client, ls: *LevelState, o: *WorldObject) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const dx = player.x - o.x;
@@ -3956,6 +3982,18 @@ pub const GameInstance = struct {
                     o.anim_mode = 1;
                 }
             }
+            return;
+        }
+        if (o.chest != .none) {
+            if (o.anim_mode != 0 or !player.isAlive()) return;
+            const locked = o.chest == .locked;
+            if (locked and !self.unlockChest(c, player)) return;
+            o.chest = .unlocked;
+            o.anim_mode = 2;
+            self.broadcastObjectState(ls, o);
+            const roll = self.drop_seed.pick(100);
+            if (locked or roll >= 25) self.rollChestDrops(ls, o.x, o.y);
+            if (locked) self.rollChestDrops(ls, o.x, o.y);
             return;
         }
         // Resolve the interaction to Effects (sim.object.operate) and apply each. The decision logic
@@ -23242,4 +23280,57 @@ test "hireling death preserves other players' poison and cleans up old areas on 
     try std.testing.expectEqual(peer.player_guid, left.last_attacker);
     try std.testing.expectEqual(100, right.life());
     try std.testing.expect(!field.poison_dots.contains(b));
+}
+
+test "locked chest requires a backpack key once and lets an Assassin keep it" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 2;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{} };
+    defer c.inventory.deinit(gpa);
+    defer c.cube.deinit(gpa);
+    defer c.stash.deinit(gpa);
+    defer c.pending.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 1, 1, 100));
+    const player = ls.units.getPtr(1).?;
+    player.class_id = 3;
+    const key = StoredItem{ .guid = 9, .code = .{ 'k', 'e', 'y', 0 }, .quantity = 2, .x = 0, .y = 0, .w = 1, .h = 1 };
+    try c.cube.append(gpa, key);
+    try c.stash.append(gpa, key);
+    var chest = WorldObject{ .guid = 99, .class_id = 5, .x = 2, .y = 1, .operate_fn = 4, .chest = .locked };
+    gi.operateObject(&c, &ls, &chest);
+    try std.testing.expectEqual(0, chest.anim_mode);
+    try c.inventory.append(gpa, key);
+    c.cursor = key.guid;
+    gi.operateObject(&c, &ls, &chest);
+    c.cursor = null;
+    player.x = 100;
+    gi.operateObject(&c, &ls, &chest);
+    try std.testing.expect(!c.pickup_completed and chest.chest == .locked);
+    player.x = 1;
+    gi.operateObject(&c, &ls, &chest);
+    gi.operateObject(&c, &ls, &chest);
+    try std.testing.expect(c.pickup_completed and chest.chest == .unlocked);
+    try std.testing.expectEqual(2, chest.anim_mode);
+    try std.testing.expectEqual(1, c.inventory.items[0].quantity);
+    try std.testing.expectEqual(1, c.inventory.items[0].drop.quantity);
+    c.pickup_completed = false;
+    chest.anim_mode = 0;
+    chest.chest = .locked;
+    player.class_id = 6;
+    gi.operateObject(&c, &ls, &chest);
+    try std.testing.expectEqual(2, chest.anim_mode);
+    try std.testing.expect(!c.pickup_completed);
+    try std.testing.expectEqual(1, c.inventory.items.len);
+    chest.anim_mode = 0;
+    chest.chest = .locked;
+    player.class_id = 0;
+    gi.operateObject(&c, &ls, &chest);
+    try std.testing.expectEqual(0, c.inventory.items.len);
+    try std.testing.expect(c.pickup_completed);
+    try std.testing.expectEqual(2, c.cube.items[0].quantity);
+    try std.testing.expectEqual(2, c.stash.items[0].quantity);
 }

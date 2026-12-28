@@ -489,3 +489,99 @@ func TestControllerCursorDrop(t *testing.T) {
 		})
 	}
 }
+
+func TestLockedChest(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		class           uint8
+		keys, remaining int32
+	}{{"stack", 3, 2, 1}, {"last", 0, 1, 0}, {"assassin", 6, 0, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Opener", Class: uint64(tc.class), Level: 60, StarterReceived: true, HP: 5000, MaxHP: 5000}
+			startProgressGame(t, hero)
+			hero.Name = "Viewer"
+			hero.Class = 3
+			if _, ok := engineAddClient(555, 2, hero); !ok {
+				t.Fatal("join")
+			}
+			if tc.keys > 0 && !engineLoadState(555, 1, []d2rSavedItem{{Code: "key", Quantity: tc.keys, Quality: 2, ItemLevel: 1}}, nil) {
+				t.Fatal("load keys")
+			}
+			engineTickAll(555)
+			const x, y = 5409, 5663
+			for conn := uint32(1); conn <= 2; conn++ {
+				engineClientWarp(555, conn, 2)
+				standNear(t, 555, conn, 2, x, y, 4)
+			}
+			find := func(mode, flags byte) uint32 {
+				packets, _, _ := engineTickAll(555)
+				var chest uint32
+				for _, p := range packets {
+					if p.ConnID != 1 {
+						continue
+					}
+					for _, b := range splitGamePackets(t, []engineS2C{p}) {
+						if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 139 && binary.LittleEndian.Uint16(b[8:]) == x && binary.LittleEndian.Uint16(b[10:]) == y {
+							if b[12] != mode || b[13] != flags {
+								t.Fatalf("mode and flags %x", b)
+							}
+							chest = binary.LittleEndian.Uint32(b[2:])
+						}
+					}
+				}
+				if chest == 0 {
+					t.Fatal("missing Blood Moor chest")
+				}
+				return chest
+			}
+			id := find(0, 128)
+			open := translateC2SUPDTo114d(goldRequest(0x41, id, 0, 0))
+			engineClientCmd(555, 2, open)
+			engineClientCmd(555, 1, open)
+			engineClientCmd(555, 1, open)
+			engineClientCmd(555, 2, open)
+			packets, _, events := engineTickAll(555)
+			var opens [3]int
+			for _, p := range packets {
+				for _, b := range splitGamePackets(t, []engineS2C{p}) {
+					if b[0] == 0x0e && binary.LittleEndian.Uint32(b[2:]) == id && binary.LittleEndian.Uint32(b[8:]) == 2 {
+						opens[p.ConnID]++
+					}
+				}
+			}
+			if opens != [3]int{0, 1, 1} {
+				t.Fatalf("opens %v", opens)
+			}
+			saves := 0
+			for _, ev := range events {
+				if ev.Kind == engEventPickup {
+					if ev.ConnID != 1 {
+						t.Fatal("saved wrong player")
+					}
+					saves++
+				}
+			}
+			if (tc.keys == 0 && saves != 0) || (tc.keys > 0 && saves != 1) {
+				t.Fatalf("checkpoints %d", saves)
+			}
+			_, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			wantItems := 0
+			if tc.remaining > 0 {
+				wantItems = 1
+			}
+			if !ok || len(items) != wantItems {
+				t.Fatalf("saved %d items, want %d", len(items), wantItems)
+			}
+			if wantItems == 1 && (items[0].Code != "key" || items[0].Quantity != tc.remaining) {
+				t.Fatalf("remaining keys %+v", items)
+			}
+			engineClientWarp(555, 1, 1)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			standNear(t, 555, 1, 2, x, y, 4)
+			if find(2, 0) != id {
+				t.Fatal("chest replaced")
+			}
+		})
+	}
+}

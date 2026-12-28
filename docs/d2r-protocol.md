@@ -1789,6 +1789,28 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Ordinary chest locks in v0.18.137
+
+Only the 43 Objects.txt rows with Lockable set, InitFn 3 and OperateFn
+4 enter the lock roll. Quest chests and portals keep their own handlers.
+Use 8 plus half the area's Levels.txt MonLvl1, rounded down, as the
+percentage. The game seed, area and coordinates determine the roll.
+This keeps locks stable across visits without claiming retail RNG order.
+
+The 1.0.35.0 object handler reads packet byte 13 at 0x2e9408 (09344039),
+stores it at 0x2e9410 (e9030039) and calls 0x4603f0 at 0x2e9418
+(f6db0594). The interpretation of bit 7 as locked and the normal chest
+drop rules follow the [classic object analysis](https://github.com/IgorKonovalov/diablo-2-recompilation/blob/main/docs/specs/objects/README.md).
+On success clear the lock, broadcast 0x0E mode 2 once and roll the
+treasure class twice. An unlocked ordinary chest skips the roll 25%
+of the time. Individual treasure rolls can still return no items.
+
+Follow the [key rules](https://classic.battle.net/diablo2exp/items/basics.shtml)
+for Assassins and backpack keys. Decrement the stack or remove its last
+key and request an inventory checkpoint through event 7. A cursor-held
+stack is reserved. TestLockedChest checks two players, replay, saving
+and re-entry in the Blood Moor. Client display remains unverified.
+
 ### Controller stack and Cube targets (v0.18.1)
 
 Both 21-byte commands carry the source GUID at offset 1 and target GUID at
