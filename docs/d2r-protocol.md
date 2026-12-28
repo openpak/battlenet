@@ -1789,6 +1789,29 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Kurast quest items in v0.18.145
+
+In area 94, bookstand 193 drops Lam Esen's Tome (`bbb`). In area 78,
+Objects.txt marks the Gidbinn decoy (252) selectable and the altar
+(251) nonselectable. The decoy spawns a Champion or Unique Rat Man
+(class 141). Only that guardian's death drops `g33`. The two object
+timers use FrameCnt1 (3 and 8 frames). The guardian roll, timing and
+fallback position approximate retail behavior.
+
+Quest slots 17 and 19 use 0x20 for physical items. Pickup sets 0x01 for
+the tome or 0x03 for the blade. Activating the decoy alone sets 0x01 in
+slot 19. Hand-in checks backpack ownership and difficulty, removes the
+item, and sets 0x04. Previously earned flags without 0x20 still work.
+Party members in Kurast Docks without their own copy share hand-in
+credit. Exact party boundaries remain unverified.
+
+Alkor awards five attribute points immediately. A partial save cannot
+persist spent points before the inventory checkpoint. After Ormus accepts
+the Gidbinn, Asheara supplies a free Iron Wolf only if no living or dead
+hireling is owned and sets 0x08. Returning to Ormus grants a ring at
+item level 21, 35 or 75 by difficulty. Placed Iron Wolves in Kurast
+Docks have no hostile AI. Recruited Iron Wolves keep their owner and AI.
+
 ### Golden Bird in v0.18.144
 
 Act III areas 76–102 select the first Champion, Unique or Super Unique

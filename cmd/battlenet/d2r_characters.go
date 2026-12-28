@@ -580,6 +580,16 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 			continue
 		}
 		c := roster[i].withDefaults()
+		// Points from the tome may already be spent on attributes. Defer
+		// partial writes until the inventory and reward commit together.
+		if items == nil && snap != nil && difficulty <= 2 && snap.Stages[17]&4 != 0 && c.QuestStages[difficulty][17]&4 == 0 {
+			if c.Flags&4 != 0 && snap.Level > 0 && snap.HP == 0 {
+				c.HP = 0
+				c.Flags |= 8
+				return commitRosterLocked(subject, i, c, nil)
+			}
+			return false
+		}
 		if snap != nil {
 			if snap.Level > 0 {
 				c.Level = snap.Level

@@ -247,7 +247,6 @@ const HostedClient = struct {
     client: *gs.Client,
     party: u16 = 0xffff,
     gold: u32 = 0,
-    stat_pts: u16 = 0,
     stamina: u32 = 84,
     maxstamina: u32 = 84,
 };
@@ -292,7 +291,6 @@ fn completeQuest(hg: *HostedGame, hc: *HostedClient, slot: u16) void {
         else => 0,
     };
     hc.client.skill_pts +|= points;
-    if (slot == 17) hc.stat_pts +|= 5;
     emitEvent(hg.game_id, hc.conn_id, 5, slot, hc.client.skill_pts);
 }
 
@@ -397,7 +395,6 @@ fn onMonsterDeath(ctx_opt: ?*anyopaque, level_id: u16, class_id: i32, mlvl: i32,
             client.advance(27, 2);
             _ = hg.gi.questIngredient(client, 27, "mss");
         }
-        if (level_id == 78 and class_id == 143 and client.stages[19] & 1 != 0 and unique) client.advance(19, 2);
         if (level_id == 83 and class_id >= 345 and class_id <= 347 and unique) {
             // The Council may already be dead when the player frees bag space.
             // Retain stage credit for the orb interaction in that case.
@@ -438,7 +435,7 @@ fn checkLevelUp(hg: *HostedGame, hc: *HostedClient, ls: *d2game.LevelState) void
             u.set(.level, cur_lvl);
             hg.gi.refreshEquipmentSkills(hc.client, u);
             hg.gi.levelTrigger(ls, u);
-            hc.stat_pts +|= 5;
+            hc.client.stat_pts +|= 5;
             hc.client.skill_pts +|= 1;
             const class: d2game.derive.Class = @fromBackingInt(@intCast(@as(u8, @intCast(u.class_id))));
             const old = d2game.derive.derive(class, cur_lvl - 1, u.get(.vitality), u.get(.energy));
@@ -681,7 +678,7 @@ fn sendSnapshot(hg: *HostedGame, hc: *HostedClient) void {
     std.mem.writeInt(u32, payload[37..41], hc.maxstamina, .little);
     std.mem.writeInt(u32, payload[41..45], gold, .little);
     std.mem.writeInt(u32, payload[45..49], hc.client.experience, .little);
-    std.mem.writeInt(u16, payload[49..51], hc.stat_pts, .little);
+    std.mem.writeInt(u16, payload[49..51], hc.client.stat_pts, .little);
     std.mem.writeInt(u16, payload[51..53], hc.client.skill_pts, .little);
     payload[53] = levelToAct(hc.client.level_id);
     @memcpy(payload[54..102], &hc.client.stages);
@@ -884,11 +881,11 @@ pub fn main() !void {
                 }
                 cl.experience = xp;
                 cl.skill_pts = skill_pts;
+                cl.stat_pts = stat_pts;
                 const hc = HostedClient{
                     .conn_id = conn_id,
                     .client = cl,
                     .gold = gold,
-                    .stat_pts = stat_pts,
                     .stamina = stamina,
                     .maxstamina = maxstamina,
                 };
@@ -1095,7 +1092,7 @@ pub fn main() !void {
                                 }
                             }
                         }
-                        const spend = if (stat_id < 4) @min(count, hc.stat_pts) else 0;
+                        const spend = if (stat_id < 4) @min(count, hc.client.stat_pts) else 0;
                         if (spend > 0) {
                             if (hg.gi.levels.get(hc.client.level_id)) |ls| {
                                 if (ls.units.getPtr(hc.client.player_guid)) |u| {
@@ -1122,7 +1119,7 @@ pub fn main() !void {
                                         },
                                         else => {},
                                     }
-                                    hc.stat_pts -= spend;
+                                    hc.client.stat_pts -= spend;
                                 }
                             }
                         }

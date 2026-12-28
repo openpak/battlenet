@@ -696,3 +696,201 @@ func TestGoldenBirdExchange(t *testing.T) {
 		})
 	}
 }
+
+func TestKurastDrops(t *testing.T) {
+	for _, tc := range []struct {
+		area, obj   uint16
+		code        string
+		slot, stage byte
+	}{{94, 193, "bbb", 17, 33}, {78, 252, "g33", 19, 35}} {
+		t.Run(tc.code, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Temple", Level: 80, Class: 4, Strength: 60000, Dexterity: 60000, HP: 60000, MaxHP: 60000, StarterReceived: true}
+			startProgressMode(t, hero, 0x01403123, 0, 2)
+			if !engineLoadState(555, 1, []d2rSavedItem{{Code: "gix", Container: 1, BodyLoc: 4, Quality: 2}}, nil) {
+				t.Fatal("gear")
+			}
+			engineTickAll(555)
+			engineClientWarp(555, 1, tc.area)
+			pkts, rooms, _ := engineTickAll(555)
+			if len(rooms) != 1 {
+				t.Fatal("area", tc.area)
+			}
+			var obj uint32
+			var x, y uint16
+			for i := -1; i < len(rooms[0].Rooms) && obj == 0; i++ {
+				if i >= 0 {
+					r := rooms[0].Rooms[i]
+					engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+					pkts, _, _ = engineTickAll(555)
+				}
+				for _, b := range splitGamePackets(t, pkts) {
+					if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == tc.obj {
+						obj = binary.LittleEndian.Uint32(b[2:])
+						x = binary.LittleEndian.Uint16(b[8:])
+						y = binary.LittleEndian.Uint16(b[10:])
+						break
+					}
+				}
+			}
+			if obj == 0 {
+				t.Fatal("missing selectable object", tc.obj)
+			}
+			standNear(t, 555, 1, tc.area, x, y, 5)
+			for range 2 {
+				engineClientCmd(555, 1, goldRequest(0x13, 2, obj))
+			}
+			var guard, drop uint32
+			for frame := 0; frame < 140 && drop == 0; frame++ {
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 141 && len(b) > 14 && readBitsLE(b[13:], 6, 2) != 0 {
+						if guard != 0 || frame < 6 {
+							t.Fatal("duplicate or premature guardian")
+						}
+						guard = binary.LittleEndian.Uint32(b[1:])
+						standNear(t, 555, 1, tc.area, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]), 4)
+					}
+					if b[0] == 0x9c && b[1] == 0 && readBitsLE(b[8:], 77, 24) == binary.LittleEndian.Uint32([]byte(tc.code+"\x00")) {
+						if drop != 0 || tc.slot == 19 && guard == 0 {
+							t.Fatal("duplicate or premature quest drop")
+						}
+						drop = binary.LittleEndian.Uint32(b[4:])
+					}
+				}
+				if guard != 0 && drop == 0 {
+					engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(6, 1, guard)))
+				}
+			}
+			if drop == 0 {
+				t.Fatal("no quest drop", obj, x, y, guard)
+			}
+			snap, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || snap.Stages[tc.slot] == tc.stage {
+				t.Fatal("credit before pickup")
+			}
+			engineClientCmd(555, 1, goldRequest(0x16, 4, drop, 0))
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.Stages[tc.slot] != tc.stage {
+				t.Fatal("pickup", snap, items)
+			}
+			for _, item := range items {
+				if item.Code == tc.code && item.ItemLevel == 1 {
+					return
+				}
+			}
+			t.Fatal("missing quest item", items)
+		})
+	}
+}
+
+func TestKurastTome(t *testing.T) {
+	for _, mode := range []string{"carried", "legacy", "missing", "stashed", "wrong difficulty", "already done"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Tome", Level: 24, StatPts: 2, StarterReceived: true}
+			hero.QuestStages[0][17] = 33
+			if mode == "legacy" {
+				hero.QuestStages[0][17] = 1
+			}
+			if mode == "already done" {
+				hero.Quests[34] = 1
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, 2)
+			if mode != "legacy" && mode != "missing" {
+				item := d2rSavedItem{Code: "bbb", Quality: 2, ItemLevel: 1}
+				if mode == "wrong difficulty" {
+					item.ItemLevel = 2
+				}
+				if mode == "stashed" {
+					item.Container = 4
+				}
+				if !engineLoadState(555, 1, []d2rSavedItem{item}, nil) {
+					t.Fatal("load")
+				}
+			}
+			talkToRewardNPC(t, join, 254)
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, true)
+			if !ok {
+				t.Fatal("checkpoint")
+			}
+			if mode == "carried" || mode == "legacy" {
+				if snap.StatPts != 7 || snap.Completed[2]&2 == 0 || len(items) != 0 {
+					t.Fatal("reward", snap, items)
+				}
+			} else if snap.StatPts != 2 || mode != "missing" && len(items) != 1 {
+				t.Fatal("unexpected claim", snap, items)
+			}
+		})
+	}
+}
+
+func TestKurastBlade(t *testing.T) {
+	for diff, ilvl := range []uint8{21, 35, 75} {
+		t.Run([]string{"normal", "nightmare", "hell"}[diff], func(t *testing.T) {
+			hero := d2rCharacter{Name: "Blade", Level: 55, Gold: 900, StarterReceived: true, Field4: 2}
+			hero.QuestStages[diff][19] = 35
+			hero = hero.forDifficulty(byte(diff))
+			join := startProgressMode(t, hero, 0x01403123, byte(diff), 2)
+			items := []d2rSavedItem{{Code: "g33", Quality: 2, ItemLevel: byte(diff + 1)}}
+			var merc *d2rMerc
+			if diff == 1 {
+				merc = &d2rMerc{Kind: 338, Level: 7, NameID: 1019, HireID: 1019}
+			}
+			if !engineLoadState(555, 1, items, merc) {
+				t.Fatal("load")
+			}
+			for i, npc := range []uint16{255, 252, 255, 255} {
+				if npc == 252 {
+					standNear(t, 555, 1, 75, 5034, 5090, 6)
+				}
+				talkToRewardNPC(t, join, npc)
+				engineTickAll(555)
+				snap, inventory, hire, ok := d2Engine.checkpoint(555, 1, true)
+				if !ok || snap.Gold != 900 || snap.Stages[19]&4 == 0 {
+					t.Fatal("hand-in", i, snap)
+				}
+				if i >= 1 {
+					if hire == nil || diff == 1 && (hire.Kind != 338 || hire.Alive) || diff != 1 && (hire.Kind != 359 || !hire.Alive) {
+						t.Fatal("hireling", hire)
+					}
+				}
+				if i < 2 {
+					if len(inventory) != 0 || snap.Completed[2]&8 != 0 {
+						t.Fatal("premature ring", i, inventory)
+					}
+				} else if snap.Completed[2]&8 == 0 || len(inventory) != 1 || inventory[0].Code != "rin" || inventory[0].Quality != 6 || inventory[0].ItemLevel != ilvl {
+					t.Fatal("ring", i, inventory)
+				}
+				hero.QuestStages[diff] = snap.Stages
+				hero.Quests[38] = snap.Completed[2] >> 3 & 1
+				join, ok = engineAddClient(555, 1, hero)
+				if !ok || !engineLoadState(555, 1, inventory, hire) {
+					t.Fatal("rejoin", i)
+				}
+			}
+		})
+	}
+}
+
+func TestKurastTomeSave(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	c, _ := addCharacter("owner", d2rCharacter{Name: "Learn", Level: 20, Strength: 30})
+	snap := charSnapshot{Level: 20, Strength: 35, HP: 100, MaxHP: 100}
+	snap.Stages[17] = 37
+	snap.Completed[2] = 2
+	if saveCharacterSnapshot("owner", c.ID, &snap, 0, nil, nil, 1) {
+		t.Fatal("partial save granted spent points")
+	}
+	items := []d2rSavedItem{}
+	if !saveCharacterSnapshot("owner", c.ID, &snap, 0, &items, nil, 1) {
+		t.Fatal("inventory save")
+	}
+	resetCharacters()
+	loadCharacters()
+	saved, ok := findCharacter("owner", c.ID)
+	if !ok || saved.Strength != 35 || saved.QuestStages[1][17] != 37 || saved.HigherQuests[0][34]&1 == 0 || saved.Quests[34] != 0 {
+		t.Fatal("lost tome reward")
+	}
+	if !saveCharacterSnapshot("owner", c.ID, &snap, 0, nil, nil, 1) {
+		t.Fatal("progress remains blocked after full save")
+	}
+}
