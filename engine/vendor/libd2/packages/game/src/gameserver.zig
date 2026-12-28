@@ -23481,7 +23481,7 @@ test "ordinary barrel releases one monster and stays broken after terrain regene
     defer gi.deinit();
     const ls = try gi.ensureLevel(18);
     const ordinary = for (ls.objects.items) |*obj| {
-        if (obj.class_id == 7 and obj.x == 10150 and obj.y == 5127) break obj;
+        if (obj.class_id == 7 and obj.x == 10148 and obj.y == 5129) break obj;
     } else return error.MissingBarrel;
     const id = ordinary.guid;
     const level = ls.level.?;

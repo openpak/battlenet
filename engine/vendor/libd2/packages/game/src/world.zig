@@ -674,6 +674,79 @@ pub const World = struct {
         return self.drlgType(level_id) == DRLG_WILDERNESS;
     }
 
+    fn scatteredBarrel(o: realdrlg.ObjSpawn) bool {
+        return !o.preset and (o.class_id == 7 or o.class_id == 11);
+    }
+
+    // ObjGrp runs before the collision grid exists. Resolve its barrel candidates
+    // once, before parking the act or stamping any dynamic object collision.
+    fn placeBarrels(self: *World, lv: *const Level, group: *realdrlg.LevelObjects) !void {
+        for (group.objs) |o| {
+            if (scatteredBarrel(o)) break;
+        } else return;
+
+        const mask = wd.Colmask.placement | wd.Colmask.player_path;
+        var occupied: std.AutoHashMapUnmanaged(Point, void) = .empty;
+        defer occupied.deinit(self.gpa);
+        for (group.objs) |o| {
+            if (!scatteredBarrel(o)) try occupied.put(self.gpa, lv.fromWorld(.{ .x = o.x, .y = o.y }), {});
+        }
+
+        // Reserve clear rolls first so retries cannot steal a later valid tile.
+        const retry = try self.gpa.alloc(bool, group.objs.len);
+        defer self.gpa.free(retry);
+        var anchors: std.AutoHashMapUnmanaged(u16, Point) = .empty;
+        defer anchors.deinit(self.gpa);
+        for (group.objs, retry) |o, *pending| {
+            pending.* = false;
+            if (!scatteredBarrel(o)) continue;
+            const p = lv.fromWorld(.{ .x = o.x, .y = o.y });
+            pending.* = true;
+            const room = lv.rooms.atSubtile(p.x, p.y) orelse continue;
+            if (lv.at(p.x, p.y) & mask != 0 or (try occupied.getOrPut(self.gpa, p)).found_existing) continue;
+            try anchors.put(self.gpa, room, p);
+            pending.* = false;
+        }
+
+        const Seed = @import("rng.zig").Seed;
+        var seed = Seed.fromValue(self.seed ^ @as(u32, @bitCast(group.level_id)));
+        var count: usize = 0;
+        for (group.objs, retry) |candidate, pending| {
+            var o = candidate;
+            if (pending) {
+                const p = lv.fromWorld(.{ .x = o.x, .y = o.y });
+                const room = lv.rooms.atSubtile(p.x, p.y) orelse continue;
+                const rect = lv.rooms.rooms[room];
+                const anchor = anchors.get(room);
+                // Both barrel rows have Xspace = Yspace = 2. Try each neighbor
+                // once, then use a bounded room roll if no neighbor fits.
+                const dx = [_]i32{ -2, 0, 2, -2, 2, -2, 0, 2 };
+                const dy = [_]i32{ -2, -2, -2, 0, 0, 2, 2, 2 };
+                const start = seed.pick(8);
+                const tries: usize = if (anchor != null) 8 else 0;
+                const chosen = for (0..tries + 2) |i| {
+                    const d = (start + i) % 8;
+                    const q = if (i < tries) Point{
+                        .x = anchor.?.x + dx[d],
+                        .y = anchor.?.y + dy[d],
+                    } else Point{
+                        .x = rect.x * SUBTILES_PER_TILE + @as(i32, @intCast(seed.pick(@intCast(rect.w * SUBTILES_PER_TILE)))),
+                        .y = rect.y * SUBTILES_PER_TILE + @as(i32, @intCast(seed.pick(@intCast(rect.h * SUBTILES_PER_TILE)))),
+                    };
+                    if (lv.rooms.atSubtile(q.x, q.y) != room or lv.at(q.x, q.y) & mask != 0) continue;
+                    if (!(try occupied.getOrPut(self.gpa, q)).found_existing) break q;
+                } else continue;
+                try anchors.put(self.gpa, room, chosen);
+                const pos = lv.toWorld(chosen);
+                o.x = pos.x;
+                o.y = pos.y;
+            }
+            group.objs[count] = o;
+            count += 1;
+        }
+        if (count != group.objs.len) group.objs = try self.gpa.realloc(group.objs, count);
+    }
+
     fn ensureAct(self: *World, act_no: i32) !*ActData {
         if (self.acts.get(act_no)) |ad| return ad;
         const ad = try self.gpa.create(ActData);
@@ -690,6 +763,10 @@ pub const World = struct {
         // Every level of the act as a live map. One pass, interiors included — the host no
         // longer regenerates a level a second time just to learn where its walls are.
         try self.map.loadAct(&self.ctx, act_no);
+        for (objs.levels) |*group| {
+            const lv = self.map.level(group.level_id) orelse continue;
+            try self.placeBarrels(lv, group);
+        }
         ad.* = .{ .act_no = act_no, .rooms = rooms, .objs = objs };
         try self.acts.put(self.gpa, act_no, ad);
         for (self.map.levels.items) |lv| {
@@ -1104,4 +1181,69 @@ fn loadTestMapData() !void {
     @import("d2-drlg").ds1_data.bytes = data.blob("ds1_blob.bin");
     @import("d2-formats").dt1_data.bytes = data.blob("dt1_blob.bin");
     try std.testing.expect(@import("d2-drlg").ds1_data.bytes.len > 0 and @import("d2-formats").dt1_data.bytes.len > 0);
+}
+
+test "scattered barrels occupy clear distinct terrain in the Crypt" {
+    var world = try World.init(std.testing.allocator, 0x01403123, .normal);
+    defer world.deinit();
+    var pop = try world.populated(18);
+    defer pop.deinit(std.testing.allocator);
+    const lv = pop.level.?;
+    var blocked: usize = 0;
+    var total: usize = 0;
+    for (pop.objects, 0..) |o, i| {
+        if (o.class_id != 7 and o.class_id != 11) continue;
+        const pt = lv.fromWorld(.{ .x = o.x, .y = o.y });
+        const cell = lv.at(pt.x, pt.y);
+        total += 1;
+        if (cell & (wd.Colmask.placement | wd.Colmask.player_path) != 0) blocked += 1;
+        for (pop.objects, 0..) |other, j| {
+            if (i != j) try std.testing.expect(o.x != other.x or o.y != other.y);
+        }
+    }
+    try std.testing.expect(total > 9);
+    try std.testing.expectEqual(0, blocked);
+}
+
+test "scattered barrel placement respects act terrain and reproduces after unload" {
+    const gpa = std.testing.allocator;
+    var world = try World.init(gpa, 0x01403123, .normal);
+    defer world.deinit();
+    var tested: usize = 0;
+    for (0..5) |index| {
+        const act: i32 = @intCast(index);
+        const ad = try world.ensureAct(act);
+        var original: std.ArrayListUnmanaged(realdrlg.ObjSpawn) = .empty;
+        defer original.deinit(gpa);
+        for (ad.objs.levels) |group| {
+            const lv = try world.levelMap(@intCast(group.level_id)) orelse continue;
+            for (group.objs, 0..) |o, i| {
+                if (!World.scatteredBarrel(o)) continue;
+                try original.append(gpa, o);
+                const p = lv.fromWorld(.{ .x = o.x, .y = o.y });
+                try std.testing.expect(lv.rooms.atSubtile(p.x, p.y) != null);
+                try std.testing.expectEqual(0, lv.at(p.x, p.y) & (wd.Colmask.placement | wd.Colmask.player_path));
+                for (group.objs, 0..) |other, j| {
+                    if (i != j) try std.testing.expect(o.x != other.x or o.y != other.y);
+                }
+            }
+        }
+        world.releaseAct(act);
+        if (original.items.len == 0) continue;
+        tested += original.items.len;
+        const rebuilt = try world.ensureAct(act);
+        var seen: usize = 0;
+        for (rebuilt.objs.levels) |group| {
+            if (world.map.level(group.level_id) == null) continue;
+            for (group.objs) |o| {
+                if (!World.scatteredBarrel(o)) continue;
+                try std.testing.expect(seen < original.items.len);
+                try std.testing.expectEqualDeep(original.items[seen], o);
+                seen += 1;
+            }
+        }
+        try std.testing.expectEqual(original.items.len, seen);
+        world.releaseAct(act);
+    }
+    try std.testing.expect(tested > 30);
 }

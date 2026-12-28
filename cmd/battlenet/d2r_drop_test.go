@@ -591,7 +591,7 @@ func TestBarrelEncounter(t *testing.T) {
 		name        string
 		class, x, y uint16
 		frames      int
-	}{{"explosive", 11, 10145, 5086, 10}, {"ordinary", 7, 10150, 5127, 11}} {
+	}{{"explosive", 11, 10145, 5086, 10}, {"ordinary", 7, 10150, 5131, 11}} {
 		t.Run(tc.name, func(t *testing.T) {
 			hero := d2rCharacter{Name: "Opener", Class: 3, Dexterity: 1, Level: 60, StarterReceived: true, HP: 5000, MaxHP: 5000}
 			startProgressGame(t, hero)
@@ -661,9 +661,7 @@ func TestBarrelEncounter(t *testing.T) {
 					t.Fatalf("frame %d updates %v", frame, count)
 				}
 			}
-			if tc.class == 11 {
-				standNear(t, 555, 1, 18, tc.x, tc.y, 0)
-			}
+			standNear(t, 555, 1, 18, tc.x, tc.y, 0)
 		})
 	}
 }

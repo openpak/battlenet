@@ -1789,6 +1789,25 @@ fraction, including when a viewer enters an ongoing fight. S2C 0xAB uses
 the same calculation. Apply player hpregen at 1/256 HP per point per frame
 in the living player loop. Monster regeneration stays on the timer queue.
 
+### Barrel placement in v0.18.139
+
+The act object pass generates candidate positions before the collision map
+exists. Once terrain is loaded, reserve fixed objects and accepted scattered
+barrels before retrying rejected candidates. Classes 7 and 11 require a room,
+a unique tile and a clear placement and player path mask. Preserve authored
+preset positions. Retry within the original room using the two-subtile spacing
+from both Objects.txt rows, then two bounded room rolls. Omit a candidate if
+no attempt succeeds. A separate seed keeps retries out of combat, loot and
+other object rolls. This approximates cluster placement. Exact retail cluster
+counts, spacing order and random draw order remain unverified.
+
+For normal Crypt seed 0x01403123, the original 30 rolls included 15 wall
+cells and six preset markers. The regression checks every resulting barrel
+against the terrain before stamping collision. TestBarrelEncounter checks
+two clients observing the relocated ordinary barrel at (10150, 5131) and
+the original explosive barrel at (10145, 5086), including movement onto both
+tiles after destruction.
+
 ### Barrel interactions in v0.18.138
 
 Direct object interaction and targeted attacks on unit type 2 share a single
