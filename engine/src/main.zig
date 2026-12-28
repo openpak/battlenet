@@ -611,7 +611,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     for (hc.client.merc_gear) |it| hire_items += @intFromBool(it != null);
     var tab_items: usize = 0;
     for (&hc.client.shared) |*tab| tab_items += tab.items.len;
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + tab_items + hc.client.equipped.count() + hire_items));
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + tab_items + hc.client.equipped.count() + hire_items + @as(usize, @intFromBool(hc.client.iron_core != null))));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
@@ -633,6 +633,7 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     for (&hc.client.merc_gear, 0..) |*gear, slot| {
         if (gear.*) |*it| appendSerializedItem(gpa, &out, 5, @intCast(slot), it) catch return;
     }
+    if (hc.client.iron_core) |*item| appendSerializedItem(gpa, &out, gs.GameInstance.iron_container, hc.client.iron_rank, item) catch return;
     writeFrame(REP_CLIENT_STATE, out.items);
 }
 
@@ -1305,6 +1306,7 @@ pub fn main() !void {
                         if (hg.gi.levels.get(hc.client.level_id)) |zone| {
                             if (zone.units.getPtr(hc.client.player_guid)) |player| hg.gi.refreshEquipmentSkills(hc.client, player);
                         }
+                        hg.gi.restoreIron(hc.client);
                         if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
                         if (shared) {
                             hc.client.shared_gold = gold;

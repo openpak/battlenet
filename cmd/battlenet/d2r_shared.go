@@ -130,9 +130,12 @@ func (s *stashLease) valid(subject string, id uint64) bool {
 	return current == s && subject == s.subject && id == s.hero && sharedTabs[subject][s.mode].Version == s.version
 }
 
+// Iron Golem uses one private item record. BodyLoc stores the cast rank.
+const ironGolemContainer = 255
+
 func (s *stashLease) restore(c d2rCharacter) ([]d2rSavedItem, bool) {
 	for _, it := range c.Items {
-		if it.Container > 5 {
+		if it.Container > 5 && it.Container != ironGolemContainer {
 			return nil, false
 		}
 	}
@@ -203,7 +206,7 @@ func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc 
 		private = nil
 	}
 	for _, it := range items {
-		if it.Container <= 5 {
+		if it.Container <= 5 || it.Container == ironGolemContainer {
 			if len(groups) > 0 {
 				private = append(private, it)
 			}

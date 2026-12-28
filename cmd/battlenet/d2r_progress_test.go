@@ -4209,3 +4209,126 @@ func TestShadowCompanion(t *testing.T) {
 		})
 	}
 }
+
+func TestGolemCompanion(t *testing.T) {
+	hero := d2rCharacter{Name: "Forge", Class: 2, Level: 50, HP: 900, MaxHP: 900, Mana: 900, MaxMana: 900, StarterReceived: true, Skills: map[uint16]uint8{75: 5, 85: 5, 90: 5, 94: 5}}
+	var saved []d2rSavedItem
+	if !t.Run("cast", func(t *testing.T) {
+		startProgressGame(t, hero)
+		axe := d2rSavedItem{Code: "hax", Quality: 2, ItemLevel: 12, ItemSeed: 4567, Quantity: 1}
+		if !engineLoadState(555, 1, []d2rSavedItem{axe}, nil) {
+			t.Fatal("load axe")
+		}
+		var id uint32
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9d && b[1] == 4 {
+				id = binary.LittleEndian.Uint32(b[4:])
+			}
+		}
+		if id == 0 {
+			t.Fatal("missing axe")
+		}
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x5c, id, 0, 0, 0)))
+		checkDropPackets(t, id)
+		engineClientCmd(555, 1, []byte{0x3c, 90, 0, 0, 0, 255, 255, 255, 255})
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 4, id)))
+		var spawned, consumed bool
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 291 {
+				spawned = true
+			}
+			if b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == id {
+				consumed = true
+			}
+		}
+		if !spawned || !consumed {
+			t.Fatalf("iron golem %t, consumed %t", spawned, consumed)
+		}
+		var ok bool
+		saved, _, ok = engineQueryState(555, 1)
+		if !ok || len(saved) != 1 || saved[0].Container != ironGolemContainer || saved[0].BodyLoc != 5 || saved[0].Code != "hax" || saved[0].ItemSeed != axe.ItemSeed {
+			t.Fatalf("iron record %+v", saved)
+		}
+	}) {
+		return
+	}
+	t.Run("restore", func(t *testing.T) {
+		j := startProgressMode(t, hero, 0x01403123, 0, 0)
+		hero.Items = saved
+		items, ok := (*stashLease)(nil).restore(hero)
+		if !ok || len(items) != 1 {
+			t.Fatal("private record missing")
+		}
+		bad := items[0]
+		bad.Code = "wnd"
+		if engineLoadState(555, 1, []d2rSavedItem{bad}, nil) || engineLoadState(555, 1, []d2rSavedItem{items[0], items[0]}, nil) {
+			t.Fatal("invalid core accepted")
+		}
+		if !engineLoadState(555, 1, items, nil) {
+			t.Fatal("restore")
+		}
+		var prior uint32
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == 291 {
+				prior = binary.LittleEndian.Uint32(b[1:])
+			}
+			if b[0] == 0x9d && b[1] == 4 {
+				t.Fatal("material duplicated in inventory")
+			}
+		}
+		if prior == 0 {
+			t.Fatal("missing restored golem")
+		}
+		for _, tc := range []struct {
+			id    byte
+			class uint16
+		}{{75, 289}, {85, 290}, {94, 292}} {
+			engineClientCmd(555, 1, []byte{0x3c, tc.id, 0, 0, 0, 255, 255, 255, 255})
+			cmd := binary.LittleEndian.AppendUint16([]byte{0x0c}, j.X+2)
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint16(cmd, j.Y))
+			var next uint32
+			var removed bool
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0xac && binary.LittleEndian.Uint16(b[5:]) == tc.class {
+					next = binary.LittleEndian.Uint32(b[1:])
+				}
+				if b[0] == 0x0a && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == prior {
+					removed = true
+				}
+			}
+			if !removed || next == 0 {
+				t.Fatalf("replacement %d removed %t new %d", tc.id, removed, next)
+			}
+			prior = next
+		}
+		if state, _, ok := engineQueryState(555, 1); !ok || len(state) != 0 {
+			t.Fatalf("retired golem persisted %+v", state)
+		}
+	})
+}
+
+func TestGolemCompanionPrivateSave(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+	hero, _ := addCharacter("owner", d2rCharacter{Name: "Forge", Class: 2, Field4: 2, StarterReceived: true})
+	lease := acquireStash("owner", hero)
+	if lease == nil {
+		t.Fatal("stash lease")
+	}
+	defer lease.release()
+	p := &gsPlayer{subject: "owner", charID: hero.ID, stash: lease, world: &gsWorld{}}
+	core := d2rSavedItem{Code: "hax", Container: ironGolemContainer, BodyLoc: 5, ItemSeed: 4567, Quality: 2}
+	rune := d2rSavedItem{Code: "r01", Container: 7, Quality: 2}
+	if !p.saveInventory(&charSnapshot{SharedGold: &tabGold{}}, []d2rSavedItem{rune, core}, nil, 0, nil) {
+		t.Fatal("save")
+	}
+	got, ok := findCharacter("owner", hero.ID)
+	if !ok || len(got.Items) != 1 || got.Items[0] != core {
+		t.Fatal("golem left character save")
+	}
+	all, ok := lease.restore(got)
+	if !ok || len(all) != 2 || all[0] != core || all[1] != rune {
+		t.Fatal("shared page contaminated")
+	}
+}

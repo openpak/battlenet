@@ -94,6 +94,14 @@ pub fn redirectWhole(target: *Unit, raw: i32, element: Element) i32 {
 }
 
 pub fn incomingDamage(raw: i32, element: Element, target: *Unit) i32 {
+    if (element == .fire and target.isPet() and target.class_id == 292 and target.isAlive()) {
+        const absorb = std.math.clamp(target.get(.item_absorbfire_percent), 0, 100);
+        if (absorb > 0) {
+            const gain = applyPercent(@max(0, raw), absorb, 100);
+            target.setLife(@min(target.get(.maxhp), target.life() +| gain));
+            return applyDamageComponent(raw - gain, element, target).applied;
+        }
+    }
     const remaining = if (element == .none) absorbBone(target, raw) else raw;
     return applyDamageComponent(redirectWhole(target, remaining, element), element, target).applied;
 }

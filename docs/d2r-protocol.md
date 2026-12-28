@@ -1208,6 +1208,37 @@ Baal waves, the Ancients and selected quest encounters. See v0.18.114
 for map markers. Random names and component variations remain approximate. Packet tests verify framing and decoded fields.
 Rendering, client effects and gameplay sound remain unverified.
 
+### Necromancer summons in v0.18.185
+
+The existing single golem slot covers skills 75, 85, 90 and 94. Direct
+casts now place at the selected point. Replacement and billing follow
+successful placement. Summon life uses calc1, with Golem Mastery and
+synergies from the summoner's book. Skeletons and skeletal mages also
+apply their life multipliers and Summon Resist.
+
+Clay melee contact reduces attack and movement rates for 750 frames.
+Blood drains physical damage actually dealt and shares the recovery
+with the owner. Healing potions and rejuvenation transfer a fraction
+of actual healing back. Iron applies thorns and material modifiers.
+Fire absorbs incoming fire through the direct damage path and pulses
+Holy Fire against hostiles with summoner credit.
+
+Iron requires an entity cast (0x06 or 0x0D, unit type 4) against a
+known, visible ground item within 40 subtiles. Weapons and armor need
+bit 0x02 of bitfield1 and no quest flag. Removal cancels pending pickup
+and sends 0x0A to observers without a pickup sound. The private save
+record uses container 255, BodyLoc for the cast rank and the existing
+item fields for the material. The engine restores after equipment
+bonuses and retries blocked placements. Death, unsummon and replacement
+clear the record. Older builds cannot load this new container.
+
+TestGolemCompanion covers casting, rejoin and replacement through the
+engine. TestGolemCompanionPrivateSave checks shared stash separation.
+The hostile golem companion simulations check rejection, damage,
+ownership and expiry. Slow duration, cast range and absorption order
+are estimates. Item-triggered skills and all healing sources have
+not been verified for parity.
+
 ### Assassin shadow combat in v0.18.184
 
 Summons 268 and 279 use MonEquip rows for classes 417 and 418.
