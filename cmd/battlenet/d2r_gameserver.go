@@ -264,6 +264,7 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 // A failed inventory transfer ends the session without executing any
 // subsequent commands against a character that could not be saved.
 func (player *gsPlayer) runCommands(commands <-chan []byte, engineBacked bool, remote string) bool {
+	var reported [256]bool
 	for pkt := range commands {
 		id := pkt[0]
 		worldsMu.Lock()
@@ -272,6 +273,12 @@ func (player *gsPlayer) runCommands(commands <-chan []byte, engineBacked bool, r
 		worldsMu.Unlock()
 		if dead && id != 0x3f {
 			continue
+		}
+		if player.stash != nil && !reported[id] {
+			reported[id] = true
+			if layout := player.stash.transferLayout(pkt); layout != "" {
+				log.Printf("D2GS shared controls: %s", layout)
+			}
 		}
 		switch id {
 		case 0x2F: // reached an NPC: open its dialog and heal in town

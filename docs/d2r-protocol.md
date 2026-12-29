@@ -5111,6 +5111,19 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Shared controller diagnostics in v0.18.207
+
+The v0.18.206 synthetic 0x58 test passed but holding Y over equipped
+arrows in a private Switch 1.0.35.0 game still left the stack equipped.
+Tapping A returned all 136 arrows to the backpack.
+
+For a session with attached shared tabs, the gateway records the first
+0x53 through 0x58 and 0x5E command of each kind under D2GS shared controls.
+Use these records to compare owner category, page, cell and slot with
+the inferred layouts. They indicate a request, not a committed transfer.
+Check both saves separately. TestSharedGearLayout checks the categories,
+redaction of unexpected values and rejection of partial commands.
+
 ### Depositing equipped items in v0.18.206
 
 On v0.18.205 a Switch 1.0.35.0 client equipped 136 arrows from Shared

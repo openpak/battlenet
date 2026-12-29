@@ -367,6 +367,63 @@ func saveStashesDB(subject string, c d2rCharacter, writes []stashWrite) error {
 	return tx.Commit(ctx)
 }
 
+// Describe the shape of an experimental controller transfer without
+// retaining account, character, item or owner identifiers. Values outside
+// known page, slot and cell ranges are reported as unknown.
+func (s *stashLease) transferLayout(pkt []byte) string {
+	if s == nil || len(pkt) == 0 {
+		return ""
+	}
+	op := pkt[0]
+	switch op {
+	case 0x54, 0x55, 0x56, 0x57, 0x58, 0x53, 0x5e:
+	default:
+		return ""
+	}
+	if len(pkt) != clientPacketSizes[op] {
+		return ""
+	}
+	word := func(i int) uint32 { return binary.LittleEndian.Uint32(pkt[i:]) }
+	field := func(n uint32) string {
+		if n <= 16 || n == 255 {
+			return fmt.Sprint(n)
+		}
+		if n == 65535 || n == 0xffffffff {
+			return "auto"
+		}
+		return "other"
+	}
+	cell := func(n uint32) string { return field(n&65535) + "," + field(n>>16) }
+	owner := func(n uint32) string {
+		if n == 0 || n == 0xffffffff {
+			return "none"
+		}
+		if slices.Contains(s.ids[:], n) {
+			return "current"
+		}
+		if s.past != nil && slices.Contains(s.past.ids[:], n) {
+			return "past"
+		}
+		return "other"
+	}
+	switch op {
+	case 0x54:
+		return fmt.Sprintf("move from=%s at=%s to=%s cell=%s", field(word(5)), cell(word(9)), field(word(13)), cell(word(17)))
+	case 0x55:
+		return fmt.Sprintf("transfer owner=%s from=%s at=%s to=%s cell=%s direction=%s", owner(word(5)), field(word(9)), cell(word(13)), field(word(17)), cell(word(21)), field(word(25)))
+	case 0x58:
+		return fmt.Sprintf("unequip owner=%s page=%s slot=%s cell=%s", owner(word(5)), field(word(9)), field(word(13)), cell(word(17)))
+	case 0x5e:
+		return fmt.Sprintf("belt removal owner=%s page=%s slot=%s cell=%s", owner(word(5)), field(uint32(pkt[13])), field(uint32(pkt[14])), cell(word(9)))
+	default:
+		at := 5
+		if op == 0x57 {
+			at = 9
+		}
+		return fmt.Sprintf("placement op=%#x owner=%s page=%s at=%s slot=%s", op, owner(word(at)), field(word(at+4)), cell(word(at+8)), field(word(at+12)))
+	}
+}
+
 // Both private and shared tabs use page 4. Let the engine validate
 // the registered owner while the gateway holds back placement packets.
 func isStashBeltMove(raw []byte) bool {

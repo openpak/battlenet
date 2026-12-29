@@ -1238,3 +1238,26 @@ func TestSharedGearBeltOverflow(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedGearLayout(t *testing.T) {
+	s := &stashLease{ids: [3]uint32{123456, 123457, 123458}, past: &stashLease{ids: [3]uint32{123459, 123460, 123461}}}
+	for _, tc := range []struct {
+		pkt  []byte
+		want string
+	}{
+		{goldRequest(0x58, 999999, 123456, 4, 5, 0x10002), "unequip owner=current page=4 slot=5 cell=2,1"},
+		{goldRequest(0x55, 999999, 123459, 255, 5, 4, 0, 0), "transfer owner=past from=255 at=5,0 to=4 cell=0,0 direction=0"},
+		{goldRequest(0x57, 999999, 777777, 555555, 4, 0, 5, 0), "placement op=0x57 owner=other page=4 at=0,0 slot=5"},
+		{goldRequest(0x58, 999999, 0, 999999, 999999, 0xffffffff), "unequip owner=none page=other slot=other cell=auto,auto"},
+		{goldRequest(0x17, 999999), ""},
+	} {
+		if got := s.transferLayout(tc.pkt); got != tc.want {
+			t.Fatalf("got %q want %q", got, tc.want)
+		}
+		for i := range tc.pkt {
+			if s.transferLayout(tc.pkt[:i]) != "" {
+				t.Fatal("logged partial command")
+			}
+		}
+	}
+}
