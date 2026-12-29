@@ -907,6 +907,24 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Fallen melee decisions in v0.18.210
+
+Before this change a class 19 Fallen in the seeded Blood Moor encounter
+sent 80 primary attacks in 1,200 ticks and no secondary attacks. After a
+failed or unnecessary retreat the host used the generic melee loop.
+
+Keep pursuit and corpse avoidance. At contact use the monster's own
+decision seed and the difficulty column of MonStats. Interpret aip3 as
+the attack percentage and aip4 as the conditional secondary percentage
+when A2 damage exists. These are inferred from MonAI and the class rows.
+For fallen1 on Normal the chances are 50% and 20% respectively. A skipped
+swing waits the AI delay without sending 0x6C. Modes 10 and 16 use the
+corresponding damage row. Do not use the command parameter as a chase roll.
+
+TestMeleeFamilies checks both modes through the gateway. The engine
+test checks 128 decisions per variant and difficulty. These checks do
+not establish exact retail probabilities or client audio playback.
+
 ### Pursuit in crowded areas in v0.18.125
 
 A Far Oasis hatchling repeatedly spent its entire 2,000-node search

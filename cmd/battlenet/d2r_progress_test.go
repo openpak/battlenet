@@ -3007,8 +3007,8 @@ func TestPlayerHitRecovery(t *testing.T) {
 }
 
 func TestMeleeFamilies(t *testing.T) {
-	for _, tc := range []struct{ area, class uint16 }{{2, 5}, {4, 0}, {8, 28}} {
-		t.Run(fmt.Sprint(tc.area), func(t *testing.T) {
+	for _, tc := range []struct{ area, class uint16 }{{2, 5}, {2, 19}, {4, 0}, {8, 28}} {
+		t.Run(fmt.Sprintf("%d-%d", tc.area, tc.class), func(t *testing.T) {
 			id, x, y := startMonsterEncounter(t, tc.area, tc.class, tc.class)
 			standNear(t, 555, 1, tc.area, x+1, y, 3)
 			primary, secondary, last := 0, 0, -15

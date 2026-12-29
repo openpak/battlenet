@@ -12544,7 +12544,7 @@ pub const GameInstance = struct {
             .maggot_larva, .flying_scimitar, .ancient, .defiler, .vile_dog, .vulture, .sand_leaper, .death_mauler, .single_swing, .fetish, .pinhead, .aura_chill, .corrupt_lancer, .corrupt_rogue, .doom_knight, .abyss_knight => false,
             .zealot => sim.monai.rollPasses(seed, p[1][diff]),
             .baal_minion => sim.monai.rollPasses(seed, p[2][diff]),
-            .baboon, .zombie => sim.monai.rollPasses(seed, p[3][diff]),
+            .baboon, .zombie, .fallen => sim.monai.rollPasses(seed, p[3][diff]),
             .minion => !sim.monai.rollPasses(seed, p[4][diff]),
             else => !sim.monai.rollPasses(seed, p[3][diff]),
         };
@@ -12903,6 +12903,13 @@ pub const GameInstance = struct {
                     if (sim.select.nearestMatching(&pit, m.x, m.y, sim.select.isLivePlayer)) |p| {
                         if (self.retreatStep(ls, m, p.x, p.y)) return;
                     }
+                }
+                // Use the ordinary chase until contact. The Fallen command
+                // roll (aip1) is not an approach chance. In melee, aip3
+                // gates the swing and aip4 selects the second attack.
+                if (in_melee) {
+                    self.meleeThink(ls, m, tgt.?, st, script, true, pace.attack_interval);
+                    return;
                 }
             },
             .fallen_shaman => {
@@ -30074,6 +30081,54 @@ test "melee families pursue and use only attacks available at their difficulty" 
             tested += 1;
         }
         try std.testing.expectEqual(64, tested);
+    }
+}
+
+test "Fallen gate each swing and choose the matching attack for every difficulty" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]drlg.Difficulty{ .normal, .nightmare, .hell }, 0..) |difficulty, d| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, difficulty);
+        defer gi.deinit();
+        try gi.ensureMonCombat();
+        _ = try gi.ensureWorld();
+        var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+        defer viewer.pending.deinit(gpa);
+        defer viewer.known.deinit(gpa);
+        try gi.clients.append(gpa, &viewer);
+        defer gi.clients.clearRetainingCapacity();
+        try viewer.known.put(gpa, 1, .{ 12, 10 });
+        try viewer.known.put(gpa, 2, .{ 10, 10 });
+        var tested: usize = 0;
+        for (gi.mon_combat.?.mon, 0..) |row, idx| {
+            const cls: i32 = @intCast(idx);
+            if (gi.aiScript(cls) != .fallen) continue;
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            try ls.units.put(gpa, 1, testPlayer(1, 12, 10, 10000000));
+            try ls.units.put(gpa, 2, gi.buildMonsterUnit(2, cls, 10, 10, 2, false));
+            var seed = sim.Seed.fromValue(37);
+            try ls.ai.put(gpa, 2, .{ .decision_seed = seed });
+            const st = ls.ai.getPtr(2).?;
+            for (0..128) |_| {
+                viewer.pending.clearRetainingCapacity();
+                const attack = sim.monai.rollPasses(&seed, row.ai_params[2][d]);
+                const secondary = attack and row.a2_max[d] > 0 and sim.monai.rollPasses(&seed, row.ai_params[3][d]);
+                gi.aiThinkMonster(&ls, 2);
+                const b = viewer.pending.items;
+                if (attack) {
+                    try std.testing.expectEqual(16, b.len);
+                    try std.testing.expectEqual(0x6c, b[0]);
+                    try std.testing.expectEqual(@as(u8, if (secondary) 16 else 10), b[5]);
+                } else {
+                    try std.testing.expectEqual(0, b.len);
+                }
+                try std.testing.expectEqual(gi.tick_count + @as(u64, @intCast(row.ai_delay[d])), st.next_attack_tick);
+                gi.tick_count = st.next_attack_tick;
+            }
+            tested += 1;
+        }
+        try std.testing.expectEqual(8, tested);
     }
 }
 
