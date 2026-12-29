@@ -265,7 +265,22 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 	}
 	var travel []engineLevelRooms
 	var issued []uint32
+	var staff uint32
+	var staffEvents string
 	record := func(b []byte) {
+		if staff != 0 {
+			switch {
+			case b[0] == 0x9d && binary.LittleEndian.Uint32(b[4:]) == staff:
+				switch b[1] {
+				case 5:
+					staffEvents += "hold "
+				case 4:
+					staffEvents += "place "
+				}
+			case b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == staff:
+				staffEvents += "remove "
+			}
+		}
 		if b[0] == 0x0a && b[1] == 4 {
 			id := binary.LittleEndian.Uint32(b[2:])
 			for i, guid := range issued {
@@ -450,9 +465,21 @@ func testCampaignStages(t *testing.T, seed uint32, tomb uint16) {
 		record(b)
 	}
 	checkStaff(1)
-	send(goldRequest(0x54, newest(), 3, 0, 0, 9))
-	pos("hst")
+	staffID := newest()
+	send(goldRequest(0x54, staffID, 3, 0, 0, 9))
+	cell := pos("hst")
+	if seed == 0x01403123 {
+		// Pick up the completed staff before using the holder. Its cursor
+		// must be cleared before the transition to Duriel's chamber.
+		collectGamePackets(t)
+		staff = staffID
+		send(goldRequest(0x19, staff, cell&0xffff, cell>>16, 0))
+	}
 	interact(holder, 2, engEventQuest, 10, 0)
+	if staff != 0 && staffEvents != "hold place remove " {
+		t.Fatalf("staff turn-in order %q", staffEvents)
+	}
+	staff = 0
 	checkStaff(0)
 	if len(travel) == 0 || travel[0].LevelID != 73 {
 		t.Fatal("missing Duriel chamber")

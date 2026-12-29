@@ -4353,14 +4353,13 @@ pub const GameInstance = struct {
     }
 
     fn consumeQuestItems(self: *GameInstance, c: *Client, ls: *LevelState, codes: []const *const [3]u8) void {
-        for ([_]*std.ArrayListUnmanaged(StoredItem){ &c.inventory, &c.cube, &c.stash }) |grid| {
+        for ([_]*std.ArrayListUnmanaged(StoredItem){ &c.inventory, &c.cube, &c.stash }, [_]u8{ 0, 3, 4 }) |grid, page| {
             var i = grid.items.len;
             while (i > 0) {
                 i -= 1;
                 for (codes) |code| {
                     if (!std.mem.eql(u8, grid.items[i].code[0..3], code)) continue;
-                    const item = grid.orderedRemove(i);
-                    self.retireOwnedItem(c, item.guid);
+                    self.consumeGridItem(c, .{ .grid = grid, .page = page, .index = i });
                     break;
                 }
             }
@@ -17242,8 +17241,7 @@ pub const GameInstance = struct {
             self.retireOwnedItem(c, removed.guid);
             self.shiftBelt(c, removed.x);
         } else {
-            const removed = c.inventory.orderedRemove(i);
-            self.retireOwnedItem(c, removed.guid);
+            self.consumeGridItem(c, .{ .grid = &c.inventory, .page = 0, .index = i });
         }
     }
 
@@ -18954,9 +18952,9 @@ pub const GameInstance = struct {
                 if (tbl.int(ref.row, "quest") != 0 or tbl.int(ref.row, "cost") <= 0) return 0x0c;
                 const price = self.merchantPrices(c, p, npc.class_id, si, ref).resale;
                 if (@as(i64, p.get(.gold)) + price > 10000 * p.get(.level)) return 0x0c;
-                const sold = c.inventory.orderedRemove(index);
-                if (sold.drop.isCharm()) self.refreshEquipmentSkills(c, p);
-                self.retireOwnedItem(c, guid);
+                const charm = si.drop.isCharm();
+                self.consumeOwned(c, false, index);
+                if (charm) self.refreshEquipmentSkills(c, p);
                 self.setGold(c, p, p.get(.gold) + price);
                 return 1;
             }

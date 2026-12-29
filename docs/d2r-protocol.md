@@ -4665,6 +4665,21 @@ send the heartbeat alone. No heartbeat field has been verified as a
 character identifier. An old dial beginning after another reservation
 is advertised remains ambiguous.
 
+### Held sales and quest items in v0.18.229
+
+A successful sale of a held backpack item now queues the local 0x9D
+action 4 at its reserved position before 0x0A removes the GUID. The insert
+clears the controller cursor. It does not create another saved item or
+publish a ground drop. A sale without a cursor still sends only the
+removal for that item. Quest cleanup uses the same ordering for held
+items in the backpack, Cube and personal stash (source pages 0, 3 and 4).
+
+TestVendorHeldSale selects three keys with 0x19 and sends the 0x33
+sale twice. It checks one placement, one removal, an empty inventory
+and 66 gold. TestCampaignStages checks the held Horadric Staff during
+turn-in and travel to level 73. These tests inspect packets and engine
+state. They do not check the cursor graphic on the client.
+
 ### Merchant inventory in v0.18.41
 
 Opening a shop with 0x38 action 1 selects supplies from the merchant's

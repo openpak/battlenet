@@ -445,7 +445,16 @@ func TestVendorModifiers(t *testing.T) {
 	}
 }
 
+func TestVendorHeldSale(t *testing.T) {
+	checkResaleCursor(t, d2rSavedItem{Code: "key", Quantity: 3, Quality: 2, X: 2, Y: 1}, 66, true)
+}
+
 func checkResale(t *testing.T, gearItem d2rSavedItem, want uint32) {
+	t.Helper()
+	checkResaleCursor(t, gearItem, want, false)
+}
+
+func checkResaleCursor(t *testing.T, gearItem d2rSavedItem, want uint32, held bool) {
 	t.Helper()
 	startProgressGame(t, d2rCharacter{Name: "Seller", Level: 70, StarterReceived: true})
 	if !engineLoadState(555, 1, []d2rSavedItem{gearItem}, nil) {
@@ -467,12 +476,29 @@ func checkResale(t *testing.T, gearItem d2rSavedItem, want uint32) {
 	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
 	send(goldRequest(0x2f, npc))
 	send(goldRequest(0x38, 1, npc))
+	if held {
+		send(goldRequest(0x19, item, uint32(gearItem.X), uint32(gearItem.Y), 0))
+		picked := false
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9d && b[1] == 5 && binary.LittleEndian.Uint32(b[4:]) == item {
+				picked = true
+			}
+		}
+		if !picked {
+			t.Fatal("missing cursor pickup before sale")
+		}
+	}
 	req := make([]byte, 24)
 	req[0] = 0x33
 	binary.LittleEndian.PutUint32(req[5:], item)
 	binary.LittleEndian.PutUint32(req[9:], npc)
 	send(req)
 	send(req)
+	if held {
+		checkDropSequence(t, item, "place remove ")
+	} else {
+		checkDropSequence(t, item, "remove ")
+	}
 	gear, _, ok := engineQueryState(555, 1)
 	if !ok || len(gear) != 0 {
 		t.Fatal("sale failed")
