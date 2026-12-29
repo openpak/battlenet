@@ -2497,6 +2497,22 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Ranged retreat near cover in v0.18.218
+
+A Quill Rat with a clear shot could retreat behind cover, lose line
+of sight and walk straight back before firing. On a mapped level,
+shooters retreating with a basic shot in range keep the usual path
+when the next step preserves a clear missile trace. Otherwise rank
+adjacent retreat cells by separation and check the footprint, diagonal
+clearance and line of sight. If none qualify, continue the attack
+decision from the current position. Other retreat scripts keep their
+existing movement rules.
+
+TestQuillRatRetreat uses Blood Moor seed 3415649835. The rat starting
+at (5052, 4672) used to step from (5049, 4687) to (5048, 4686) and
+return before each shot. The test requires retreat and multiple
+secondary attacks without retracing a step between shots.
+
 ### Close pursuit through groups in v0.18.217
 
 On Blood Moor seed 2802362286 the Fallen starting at (4700, 4800)

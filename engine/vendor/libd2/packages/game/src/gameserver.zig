@@ -11106,6 +11106,27 @@ pub const GameInstance = struct {
     }
 
     fn retreatAtSpeed(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32, speed: StepSpeed) bool {
+        return self.retreatFrom(ls, m, from_x, from_y, speed, false);
+    }
+
+    fn retreatShooter(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *const sim.Unit) void {
+        const x = m.x;
+        const y = m.y;
+        // Keep the ordinary path when it already provides a clear shot.
+        if (self.pathStep(ls, m, m.unit_id, 2 * x - t.x, 2 * y - t.y, false, 1)) |next| {
+            if (next.x == x and next.y == y) return;
+            if (ls.hasLineOfSight(next.x, next.y, t.x, t.y)) {
+                m.x = next.x;
+                m.y = next.y;
+                self.recordStep(ls, m, m.unit_id, x, y, self.walkVelocity(m), 100);
+                ls.settle(m.unit_id, m);
+                return;
+            }
+        }
+        _ = self.retreatFrom(ls, m, t.x, t.y, .{}, true);
+    }
+
+    fn retreatFrom(self: *GameInstance, ls: *LevelState, m: *sim.Unit, from_x: i32, from_y: i32, speed: StepSpeed, keep_sight: bool) bool {
         const run_velocity = speed.run_velocity;
         const x = m.x;
         const y = m.y;
@@ -11122,6 +11143,7 @@ pub const GameInstance = struct {
             const diagonal = dx != 0 and dy != 0;
             const score = ((x - from_x) * dx + (y - from_y) * dy) * @as(i32, if (diagonal) 71 else 100);
             if (score <= best or !unitStepClear(ls, x, y, dx, dy, size, mask)) continue;
+            if (keep_sight and !ls.hasLineOfSight(x + dx, y + dy, from_x, from_y)) continue;
             best = score;
             goal = .{ x + dx, y + dy };
         }
@@ -13059,7 +13081,14 @@ pub const GameInstance = struct {
                         // must still reach the normal attack decision.
                         if (self.tick_count < st.next_attack_tick) return;
                         if (ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
-                            _ = self.advanceUnit(ls, m, guid, m.x - dx, m.y - dy, AI_CONFIG.monster_step, false, 0);
+                            // A shooter that backs behind cover has to undo
+                            // the step before every shot. Keep a clear lane
+                            // or fire from here if no retreat preserves it.
+                            if (ls.level != null and self.basicShotInRange(ls, m, t) != null) {
+                                self.retreatShooter(ls, m, t);
+                            } else {
+                                _ = self.advanceUnit(ls, m, guid, m.x - dx, m.y - dy, AI_CONFIG.monster_step, false, 0);
+                            }
                             if (st.walk_until > self.tick_count) {
                                 st.close_after_retreat = true;
                                 return;

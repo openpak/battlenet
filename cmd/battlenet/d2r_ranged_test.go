@@ -272,6 +272,48 @@ func TestThrowRepair(t *testing.T) {
 
 // Both maps have a quill rat with a clear line of fire to the west.
 // Compare the paired events before and after the Switch packet translator.
+func TestQuillRatRetreat(t *testing.T) {
+	// The diagonal retreat from (5049,4687) used to lose sight of
+	// the player. The rat retraced that step before every shot.
+	startProgressGameSeed(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}, 3415649835)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var rat uint32
+	var shots, retreats int
+	var from uint32
+	placed := false
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				if !placed {
+					engineClientPos(555, 1, 5053, 4688)
+					placed = true
+				}
+				if binary.LittleEndian.Uint16(b[5:]) == 63 && binary.LittleEndian.Uint16(b[7:]) == 5052 && binary.LittleEndian.Uint16(b[9:]) == 4672 {
+					rat = binary.LittleEndian.Uint32(b[1:])
+				}
+			case 0x67:
+				if rat != 0 && binary.LittleEndian.Uint32(b[1:]) == rat && shots > 0 {
+					if binary.LittleEndian.Uint32(b[6:]) == from {
+						t.Fatalf("rat retraced its retreat before firing at tick %d", tick)
+					}
+					from = binary.LittleEndian.Uint32(b[10:])
+					retreats++
+				}
+			case 0x6c:
+				if rat != 0 && binary.LittleEndian.Uint32(b[1:]) == rat && b[5] == 16 {
+					shots++
+					from = 0
+				}
+			}
+		}
+	}
+	if shots < 2 || retreats == 0 {
+		t.Fatalf("rat %d fired %d shots with %d retreat steps", rat, shots, retreats)
+	}
+}
+
 func TestQuillRatAttackMode(t *testing.T) {
 	for _, tc := range []struct {
 		name string
