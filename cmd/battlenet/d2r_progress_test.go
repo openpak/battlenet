@@ -115,6 +115,64 @@ func TestBloodMoorMovement(t *testing.T) {
 	}
 }
 
+func TestArrivalCombat(t *testing.T) {
+	for _, hp := range []uint32{1, 40} {
+		t.Run(fmt.Sprint(hp), func(t *testing.T) {
+			join := startProgressMode(t, d2rCharacter{Name: "Camp", Level: 1, Class: 1, HP: hp, MaxHP: 40, StarterReceived: true}, 0x01403123, 0, 0)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			// Reach two zombies before the first visibility update.
+			engineClientPos(555, 1, 5675, 5764)
+			seen := map[uint32]bool{}
+			swings := map[uint32]bool{}
+			deaths := 0
+			life := hp
+			for _, b := range collectGamePackets(t) {
+				switch b[0] {
+				case 0xac:
+					id := binary.LittleEndian.Uint32(b[1:])
+					if seen[id] {
+						t.Fatalf("duplicate assignment %d", id)
+					}
+					seen[id] = true
+				case 0x6c:
+					if binary.LittleEndian.Uint32(b[7:]) != join.PlayerGUID {
+						continue
+					}
+					id := binary.LittleEndian.Uint32(b[1:])
+					if !seen[id] || swings[id] || deaths != 0 || !bytes.Equal(translateS2C114dToUPD(b, join.PlayerGUID, false), b) {
+						t.Fatalf("attack order %x", b)
+					}
+					swings[id] = true
+				case 0x0d:
+					if b[6] == 8 && binary.LittleEndian.Uint32(b[2:]) == join.PlayerGUID {
+						if len(swings) == 0 || binary.LittleEndian.Uint16(b[7:]) != 5675 || binary.LittleEndian.Uint16(b[9:]) != 5764 {
+							t.Fatalf("death order or position %x", b)
+						}
+						if !bytes.Equal(translateS2C114dToUPD(b, join.PlayerGUID, false), b) {
+							t.Fatal("death lost during translation")
+						}
+						deaths++
+					}
+				case 0x18:
+					life = readBitsLE(b, 8, 15)
+					if len(swings) == 0 || life == 0 && deaths != 1 {
+						t.Fatal("life update preceded combat")
+					}
+				}
+			}
+			if (hp == 1 && (len(swings) != 1 || deaths != 1 || life != 0)) || (hp == 40 && (len(swings) != 2 || deaths != 0 || life != 39)) {
+				t.Fatalf("hp=%d swings=%v deaths=%d", life, swings, deaths)
+			}
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x6c || b[0] == 0x0d && b[6] == 8 {
+					t.Fatalf("replayed arrival action %x", b)
+				}
+			}
+		})
+	}
+}
+
 func TestCombatAndDeath(t *testing.T) {
 	startProgressGame(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 1, MaxHP: 40})
 	engineTickAll(555)

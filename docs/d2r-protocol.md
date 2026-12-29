@@ -2497,6 +2497,27 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### First-frame combat after travel in v0.18.216
+
+AI can act before a viewer receives the first unit assignments. The
+previous visibility check discarded the swing or cast but applied
+damage. A lethal hit before the local player returned to the known
+unit map could also skip the death transition.
+
+Hold 0x6C and 0x4D for viewers missing an assignment or loading the
+destination. Check the viewer, area, visibility and range at flush.
+Assign the required units before the action in that same update.
+Register the local player even when dead on arrival so the ordinary
+0x0D mode 8 and 0x18 life update follow the attack. The gateway still
+suppresses local 0x59. Clear held actions after all viewers have been
+processed. There is no replay on a later visit.
+
+TestArrivalCombat places a player at (5675, 5764) in area 2 on seed
+0x01403123 before the first tick after warp. At 40 life, two zombies
+swing and the player has 39 life left. At 1 life, one swing precedes
+one death. The engine test checks cast visibility for two viewers.
+These packet checks do not establish client animation or audio playback.
+
 ### Pursuit around moving obstacles in v0.18.215
 
 A small target movement used to discard an extended route. A fresh

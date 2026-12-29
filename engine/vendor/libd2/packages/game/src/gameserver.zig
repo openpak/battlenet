@@ -703,6 +703,7 @@ pub const GameInstance = struct {
     path_buf: std.ArrayListUnmanaged(pf.Point) = .empty,
     extended_search_frame: ?u64 = null,
     clients: std.ArrayListUnmanaged(*Client) = .empty,
+    arrival_actions: std.ArrayListUnmanaged(ArrivalAction) = .empty,
 
     /// The map-generation world (one reused d2-drlg Ctx + per-act cache). Lazily built
     /// on first level generation. Routes outdoor (wilderness) levels through the act
@@ -783,6 +784,7 @@ pub const GameInstance = struct {
     pub fn deinit(self: *GameInstance) void {
         for (self.clients.items) |c| c.deinit(self.gpa);
         self.clients.deinit(self.gpa);
+        self.arrival_actions.deinit(self.gpa);
         var it = self.levels.valueIterator();
         while (it.next()) |lp| {
             lp.*.deinit(self.gpa);
@@ -2777,6 +2779,7 @@ pub const GameInstance = struct {
     /// The engine splits build (UpdateClients) from the TASK-path FlushAllClientPackets
     /// @0x52e440; the host writes straight to the socket, so build+flush are one pass.
     fn updateClients(self: *GameInstance, writeFn: *const fn (i32, []const u8) isize) void {
+        defer self.arrival_actions.clearRetainingCapacity();
         for (self.clients.items) |c| {
             const ls = self.levels.get(c.level_id) orelse continue;
             var pw = sc.PacketWriter.init(c.outbuf);
@@ -2959,6 +2962,21 @@ pub const GameInstance = struct {
         return @intCast(std.math.clamp(value, 0, 0x7fff));
     }
 
+    // AI runs before visibility. Keep actions involving newly visible units
+    // until this frame's assignments, without replaying them on later entry.
+    const ArrivalAction = struct {
+        viewer: u32,
+        level: u16,
+        actor: u32,
+        target: ?u32,
+        packet: union(enum) { swing: [16]u8, cast: [21]u8 },
+    };
+
+    fn actionUnit(c: *const Client, guid: u32) bool {
+        const pos = c.known.get(guid) orelse return false;
+        return pos[0] != 0xffff;
+    }
+
     fn diffClient(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter) void {
         // A just-warped client leads with a fresh LoadAct, then drops its old-level item/
         // missile/warp visibility (the client resets its world on LoadAct); its old units
@@ -3033,6 +3051,15 @@ pub const GameInstance = struct {
                 }
             }
         }
+        // A lethal hit can precede the first post-warp player assignment.
+        // The gateway already owns the local player and filters local 0x59.
+        if (!c.known.contains(c.player_guid)) {
+            if (ls.units.getPtr(c.player_guid)) |p| {
+                if (!p.isAlive()) c.known.put(self.gpa, c.player_guid, .{ clampU16(p.x), clampU16(p.y) }) catch {};
+            }
+        }
+        var deaths: std.ArrayListUnmanaged(*const sim.Unit) = .empty;
+        defer deaths.deinit(self.gpa);
         // Exits: known units gone/dead/out of range.
         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
         defer to_remove.deinit(self.gpa);
@@ -3068,18 +3095,7 @@ pub const GameInstance = struct {
                     continue;
                 }
                 if (unit.unit_type == .player and !unit.isAlive() and inRange(px, py, unit.x, unit.y)) {
-                    const last = c.known.getPtr(guid).?;
-                    if (last[0] != 0xffff) {
-                        // Switch action 8 reads coordinates, including for a local death.
-                        var death: [13]u8 = @splat(0);
-                        death[0] = 0x0d;
-                        std.mem.writeInt(u32, death[2..6], guid, .little);
-                        death[6] = 8;
-                        std.mem.writeInt(u16, death[7..9], clampU16(unit.x), .little);
-                        std.mem.writeInt(u16, death[9..11], clampU16(unit.y), .little);
-                        pw.appendBytes(&death);
-                        last[0] = 0xffff;
-                    }
+                    if (actionUnit(c, guid)) deaths.append(self.gpa, unit) catch {};
                     continue;
                 }
                 if (unit.unit_type == .player and unit.isAlive() and c.known.get(guid).?[0] == 0xffff) {
@@ -3167,6 +3183,31 @@ pub const GameInstance = struct {
                     .move_flag = if (u.unit_type == .player and guid == c.player_guid) 0 else 1,
                 });
             }
+        }
+
+        // Preserve assignment order, then show the attack before its victim falls.
+        for (self.arrival_actions.items) |event| {
+            if (event.viewer != c.player_guid or event.level != ls.level_id) continue;
+            if (!actionUnit(c, event.actor)) continue;
+            if (event.target) |target| {
+                if (!actionUnit(c, target)) continue;
+            }
+            switch (event.packet) {
+                .swing => |packet| pw.appendBytes(&packet),
+                .cast => |packet| pw.appendBytes(&packet),
+            }
+        }
+
+        for (deaths.items) |unit| {
+            const last = c.known.getPtr(unit.unit_id) orelse continue;
+            var death: [13]u8 = @splat(0);
+            death[0] = 0x0d;
+            std.mem.writeInt(u32, death[2..6], unit.unit_id, .little);
+            death[6] = 8;
+            std.mem.writeInt(u16, death[7..9], clampU16(unit.x), .little);
+            std.mem.writeInt(u16, death[9..11], clampU16(unit.y), .little);
+            pw.appendBytes(&death);
+            last[0] = 0xffff;
         }
 
         // Outgoing warps the client hasn't seen -> AssignLevelWarp (UNIT_TILE = 5).
@@ -10838,7 +10879,13 @@ pub const GameInstance = struct {
         std.mem.writeInt(u16, swing[12..14], clampU16(m.x), .little);
         std.mem.writeInt(u16, swing[14..16], clampU16(m.y), .little);
         for (self.clients.items) |viewer| {
-            if (viewer.level_id == ls.level_id and viewer.known.contains(guid) and viewer.known.contains(t.unit_id)) {
+            if (viewer.level_id != ls.level_id) continue;
+            if (viewer.pending_loadact or !viewer.known.contains(guid) or !viewer.known.contains(t.unit_id)) {
+                self.arrival_actions.append(self.gpa, .{
+                    .viewer = viewer.player_guid, .level = ls.level_id, .actor = guid,
+                    .target = t.unit_id, .packet = .{ .swing = swing },
+                }) catch {};
+            } else {
                 // Pending actions flush before the regular state diff.
                 if (viewer.known_states.getPtr(guid)) |seen| {
                     if (seen.flags & wisp_invis != 0) {
@@ -11198,8 +11245,13 @@ pub const GameInstance = struct {
 
     fn broadcastMonsterCast(self: *GameInstance, ls: *LevelState, guid: u32, cast: [21]u8) void {
         for (self.clients.items) |viewer| {
-            if (viewer.level_id == ls.level_id and !viewer.pending_loadact and viewer.known.contains(guid))
-                self.queueToClient(viewer, &cast);
+            if (viewer.level_id != ls.level_id) continue;
+            if (viewer.pending_loadact or !viewer.known.contains(guid)) {
+                self.arrival_actions.append(self.gpa, .{
+                    .viewer = viewer.player_guid, .level = ls.level_id, .actor = guid,
+                    .target = null, .packet = .{ .cast = cast },
+                }) catch {};
+            } else self.queueToClient(viewer, &cast);
         }
     }
 
@@ -24854,6 +24906,45 @@ test "homing projectiles track elapsed flight independently of global frames" {
         if (i >= 2) try std.testing.expectEqual(i >= 6, ls.missiles.items[1].vy > 0);
         gi.tick_count += 1;
     }
+}
+
+test "arrival casts follow assignment once for nearby viewers only" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    const ls = try gpa.create(LevelState);
+    ls.* = testLevelState();
+    try gi.levels.put(gpa, 0, ls);
+    for (1..3) |id| {
+        const c = try gpa.create(Client);
+        c.* = .{
+            .player_guid = @intCast(id),
+            .conn = @intCast(id),
+            .level_id = 0,
+            .outbuf = try gpa.alloc(u8, OUT_BUF),
+            .x = if (id == 1) 20 else 200,
+            .y = 20,
+        };
+        try gi.clients.append(gpa, c);
+    }
+    try ls.units.put(gpa, 3, testMonster(3, 25, 20, 100));
+    const cast = GameInstance.monsterCastAt(3, 25, 20, 47, 1, 20, 20);
+    gi.broadcastMonsterCast(ls, 3, cast);
+    const Sink = struct {
+        var writes: usize = 0;
+        fn write(conn: i32, b: []const u8) isize {
+            std.debug.assert(conn == 1 and b[0] == 0xac);
+            std.debug.assert(b.len == b[12] + 21 and b[b[12]] == 0x4d);
+            std.debug.assert(std.mem.readInt(u32, b[b[12]..][2..6], .little) == 3);
+            writes += 1;
+            return @intCast(b.len);
+        }
+    };
+    gi.updateClients(Sink.write);
+    try std.testing.expectEqual(1, Sink.writes);
+    try std.testing.expectEqual(0, gi.arrival_actions.items.len);
+    gi.updateClients(Sink.write);
+    try std.testing.expectEqual(1, Sink.writes);
 }
 
 test "crowded visibility sends each monster walk exactly once in whole packets" {
