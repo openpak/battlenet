@@ -440,6 +440,23 @@ incorrectly. An empty `appearance` is filled with the client's `0xff`
 defaults, after which the class-specific appearance builder runs. This needs
 a live render check before adding optional act/equipment/progression data.
 
+### Duplicate character labels in v0.18.225
+
+In a Switch 1.0.35.0 client trial with three same-name Barbarians
+and a Sorceress, selecting the newest Barbarian moved all three
+above the Sorceress. Play returned to the oldest Barbarian even
+though the newest had the highest saved rank.
+
+Before ranking the list, label later case-insensitive duplicates
+on the response copy with a numeric suffix starting at -2. Skip
+labels matching any real name on the account or an earlier label.
+Trim the base at UTF-8 boundaries to fit the 15-byte display budget.
+Only CharacterSummary field 2 changes. Game entry, checkpoints,
+conversion and deletion still use the original ID. The stored and
+in-game names stay intact. Labels can change with roster membership.
+TestDuplicateHeroLabels covers collisions, multibyte names, rank
+changes, account separation and reload.
+
 ### Character list order in v0.18.224
 
 ReadCharacterList returns playable characters first, most recently

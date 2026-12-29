@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -444,10 +446,48 @@ func accountCharacters(subject string) []d2rCharacter {
 	return append([]d2rCharacter(nil), charRosters[subject]...)
 }
 
+// The Switch menu groups heroes by name even when their IDs differ.
+// Label only the response copy, in creation order before sorting by rank.
+// Reserve every real name first, including names with a numeric suffix.
+func labelDuplicateHeroes(roster []d2rCharacter) {
+	if len(roster) < 2 {
+		return
+	}
+	used := make(map[string]bool, len(roster))
+	for _, c := range roster {
+		used[strings.ToLower(c.Name)] = true
+	}
+	next := make(map[string]int, len(roster))
+	for i, c := range roster {
+		key := strings.ToLower(c.Name)
+		if next[key] == 0 {
+			next[key] = 2
+			continue
+		}
+		for {
+			suffix := "-" + strconv.Itoa(next[key])
+			next[key]++
+			base := c.Name
+			for len(base)+len(suffix) > 15 && len(base) > 0 {
+				_, n := utf8.DecodeLastRuneInString(base)
+				base = base[:len(base)-n]
+			}
+			label := base + suffix
+			folded := strings.ToLower(label)
+			if !used[folded] {
+				used[folded] = true
+				roster[i].Name = label
+				break
+			}
+		}
+	}
+}
+
 // Keep storage order stable for imports and checkpoints. Only order the
 // detached response. Legacy saves tie at zero until selected.
 func characterList(subject string) []d2rCharacter {
 	roster := accountCharacters(subject)
+	labelDuplicateHeroes(roster)
 	slices.SortStableFunc(roster, func(a, b d2rCharacter) int {
 		if a.fallen() != b.fallen() {
 			if a.fallen() {

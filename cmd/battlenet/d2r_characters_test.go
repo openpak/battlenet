@@ -775,3 +775,44 @@ func TestRosterPreferencePostgres(t *testing.T) {
 		t.Fatal("failed selection changed preference")
 	}
 }
+
+func TestDuplicateHeroLabels(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	resetCharacters()
+	t.Cleanup(resetCharacters)
+	names := []string{"Kord", "Kord", "KORD-2", "kord", "abcdefghijkléro", "abcdefghijkléro", "abcdefghijklmno", "abcdefghijklmno"}
+	labels := []string{"Kord", "Kord-3", "KORD-2", "kord-4", "abcdefghijkléro", "abcdefghijkl-2", "abcdefghijklmno", "abcdefghijklm-2"}
+	for _, name := range names {
+		addCharacter("one", d2rCharacter{Name: name})
+	}
+	addCharacter("two", d2rCharacter{Name: "Kord"})
+	for _, id := range []uint64{2, 4, 1} {
+		if !preferCharacter("one", id, true) {
+			t.Fatal("select")
+		}
+		body, _ := handleCharacterRPC(&gatewaySession{subject: "one"}, d2rHeader{method: charReadList})
+		rows := repeatedField(t, body, 2)
+		if len(rows) != len(names) {
+			t.Fatal("missing summaries")
+		}
+		for i, row := range rows {
+			v, b := decodeTestFields(t, row)
+			if i == 0 && v[1] != id {
+				t.Fatal("wrong selection")
+			}
+			if got := string(b[2]); got != labels[v[1]-1] {
+				t.Fatalf("id %d got %q", v[1], got)
+			}
+		}
+	}
+	resetCharacters()
+	loadCharacters()
+	for i, c := range accountCharacters("one") {
+		if c.Name != names[i] {
+			t.Fatal("stored name changed")
+		}
+	}
+	if characterList("two")[0].Name != "Kord" {
+		t.Fatal("cross-account label")
+	}
+}
