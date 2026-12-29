@@ -2497,6 +2497,19 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Belt removal and replacement in v0.18.212
+
+When the waist slot loses capacity, send each overflow potion’s belt
+removal and backpack placement (engine actions 15 and 4) before removing
+the worn belt. Work from the highest slot down so a lower removal cannot
+shift another pending potion in the same column. Reserve the old belt’s
+backpack rectangle during placement, including when a swap reuses the
+incoming belt’s cells. The ground drop and Shared paths use the same
+ordering without reserving a backpack rectangle for the belt.
+
+TestBeltResize checks packet order, repeated commands, full backpacks,
+retained rows, placement and reload. Switch rendering remains unverified.
+
 ### Movement during inventory saves in v0.18.211
 
 The socket worker previously waited for a full inventory checkpoint

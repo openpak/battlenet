@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -334,9 +335,13 @@ func TestBeltResize(t *testing.T) {
 				t.Fatal("load")
 			}
 			var worn, small uint32
+			slots := map[uint32]int{}
 			for _, b := range collectGamePackets(t) {
 				if b[0] != 0x9d {
 					continue
+				}
+				if b[1] == 14 {
+					slots[binary.LittleEndian.Uint32(b[4:])] = int(readBitsLE(b[13:], 49, 4))
 				}
 				if b[1] == 6 {
 					worn = binary.LittleEndian.Uint32(b[4:])
@@ -345,7 +350,7 @@ func TestBeltResize(t *testing.T) {
 					small = binary.LittleEndian.Uint32(b[4:])
 				}
 			}
-			if small == 0 || worn == 0 {
+			if small == 0 || worn == 0 || len(slots) != 3 {
 				t.Fatal("belt ids")
 			}
 			var req []byte
@@ -414,8 +419,45 @@ func TestBeltResize(t *testing.T) {
 				}
 				return got
 			}
-			if mode == "drop" {
-				checkDropPackets(t, worn)
+			type event struct {
+				item   string
+				action byte
+			}
+			var events []event
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == worn {
+					events = append(events, event{"retire", 0x0a})
+					continue
+				}
+				if b[0] != 0x9d && b[0] != 0x9c {
+					continue
+				}
+				id := binary.LittleEndian.Uint32(b[4:])
+				if slot, ok := slots[id]; ok {
+					events = append(events, event{map[int]string{4: "middle", 12: "top"}[slot], b[1]})
+				} else if id == worn {
+					events = append(events, event{"old", b[1]})
+				} else if id == small && b[1] == 6 {
+					events = append(events, event{"new", 6})
+				}
+			}
+			wantEvents := []event{{"top", 15}, {"top", 4}}
+			if mode != "smaller" {
+				wantEvents = append(wantEvents, event{"middle", 15}, event{"middle", 4})
+			}
+			switch mode {
+			case "drop":
+				wantEvents = append(wantEvents, event{"retire", 0x0a}, event{"old", 0})
+			case "full", "fullswap":
+				wantEvents = nil
+			default:
+				wantEvents = append(wantEvents, event{"old", 8}, event{"old", 4})
+				if mode == "smaller" {
+					wantEvents = append(wantEvents, event{"new", 6})
+				}
+			}
+			if !slices.Equal(events, wantEvents) {
+				t.Fatalf("events %v want %v", events, wantEvents)
 			}
 			items := check()
 			if _, ok := engineRemoveClient(555, 1); !ok {

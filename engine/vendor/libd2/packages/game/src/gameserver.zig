@@ -15240,6 +15240,7 @@ pub const GameInstance = struct {
         } else if (shared) {
             self.retireOwnedItem(c, guid);
         } else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, page + 1);
+        if (slot == 8) self.unloadOverflow(c, capacity, if (dest == 0) displaced else null);
         if (displaced) |prev| {
             if (slot <= 10) self.applyItemMods(player, &prev, false);
             if (dest >= 6) self.retireOwnedItem(c, prev.guid) else self.emitOwnedItem(c, 8, &prev, 1, old_slot, 0);
@@ -15257,7 +15258,6 @@ pub const GameInstance = struct {
         if (slot <= 10) self.applyItemMods(player, &si, true);
         self.refreshEquipmentSkills(c, player);
         self.emitOwnedItem(c, 6, &si, 1, slot, 0);
-        if (slot == 8) self.unloadOverflow(c, capacity);
         return true;
     }
 
@@ -15569,7 +15569,9 @@ pub const GameInstance = struct {
                     var removed = si;
                     removed.x = pos[0];
                     removed.y = pos[1];
-                    if (!self.reserveOverflow(c, 4, if (container == 0) removed else null)) return false;
+                    const reserved = if (container == 0) removed else null;
+                    if (!self.reserveOverflow(c, 4, reserved)) return false;
+                    self.unloadOverflow(c, 4, reserved);
                 }
                 _ = c.equipped.remove(src_slot);
                 if (src_slot <= 10) if (ls.units.getPtr(c.player_guid)) |p| {
@@ -15599,7 +15601,6 @@ pub const GameInstance = struct {
                 c.inventory.append(self.gpa, si) catch return false;
                 self.emitOwnedItemPage(c, 0x04, &si, 0, si.x, si.y, 1);
             }
-            if (src_slot == 8) self.unloadOverflow(c, 4);
             if (si.drop.isCharm()) {
                 if (ls.units.getPtr(c.player_guid)) |unit| self.refreshEquipmentSkills(c, unit);
             }
@@ -16380,7 +16381,7 @@ pub const GameInstance = struct {
         c.pending.ensureUnusedCapacity(self.gpa, (8 + 2 * c.belt.items.len) * 255) catch return;
         if (slot == 8) {
             if (!self.reserveOverflow(c, 4, null)) return;
-            self.unloadOverflow(c, 4);
+            self.unloadOverflow(c, 4, null);
         }
         _ = c.equipped.remove(slot);
         if (slot <= 10) self.applyItemMods(player, &item, false);
@@ -16508,14 +16509,23 @@ pub const GameInstance = struct {
         return false;
     }
 
-    fn unloadOverflow(self: *GameInstance, c: *Client, capacity: u32) void {
-        var i: usize = 0;
-        while (i < c.belt.items.len) {
-            if (c.belt.items[i].x < capacity) {
-                i += 1;
-                continue;
-            }
-            var it = c.belt.orderedRemove(i);
+    // Empty disappearing rows while the client still has the old belt.
+    // Keep its destination occupied until the caller places it for real.
+    fn unloadOverflow(self: *GameInstance, c: *Client, capacity: u32, removed: ?StoredItem) void {
+        const reserved = c.inventory.items.len;
+        if (removed) |item| c.inventory.appendAssumeCapacity(item);
+        defer if (removed != null) {
+            _ = c.inventory.orderedRemove(reserved);
+        };
+
+        // Removing a lower potion first can shift higher ones down its column.
+        var slot: u32 = 16;
+        while (slot > capacity) {
+            slot -= 1;
+            const index = for (c.belt.items, 0..) |item, i| {
+                if (item.x == slot) break i;
+            } else continue;
+            var it = c.belt.orderedRemove(index);
             const pos = c.invFindSlot(1, 1) orelse unreachable;
             self.emitOwnedItemPage(c, 0x0f, &it, 2, it.x, 0, 0);
             it.x = pos[0];
@@ -16860,7 +16870,7 @@ pub const GameInstance = struct {
             if (si.guid != id) return;
             if (slot == 8 and !self.reserveOverflow(c, 4, null)) return;
             if (!self.publishDrop(c, ls, player, si)) return;
-            if (slot == 8) self.unloadOverflow(c, 4);
+            if (slot == 8) self.unloadOverflow(c, 4, null);
             _ = c.equipped.remove(slot);
             if (slot <= 10) self.applyItemMods(player, &si, false);
             self.refreshEquipmentSkills(c, player);
