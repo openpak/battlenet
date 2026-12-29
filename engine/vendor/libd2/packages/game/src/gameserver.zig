@@ -15160,20 +15160,27 @@ pub const GameInstance = struct {
     }
 
     fn equipReplacing(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, slot: u8, old_slot: u8, destination: ?[2]u8) bool {
+        const source = (if (c.cursor == guid) cursorSource(c, ls, guid) else c.gridSource(ls, guid)) orelse return false;
+        return self.equipFromGrid(c, ls, source, slot, old_slot, destination);
+    }
+
+    fn equipFromGrid(self: *GameInstance, c: *Client, ls: *LevelState, source: Client.GridSource, slot: u8, old_slot: u8, destination: ?[2]u8) bool {
         if (slot == 0 or slot > 12) return false;
         const player = ls.units.getPtr(c.player_guid) orelse return false;
-        const source = c.gridSource(ls, guid) orelse return false;
+        const shared = source.page >= 6;
+        if (shared and (!nearStash(ls, player) or c.shared_ids[source.page - 6] == 0)) return false;
         const page = source.page;
         const grid = source.grid;
         const i = source.index;
         const si = grid.items[i];
+        const guid = si.guid;
         const opposite = slot != old_slot;
         if (opposite and ((slot != 4 and slot != 5) or old_slot != 9 - slot or c.equipped.contains(slot))) return false;
         if (!self.canWear(c, player, si, slot, opposite)) return false;
         const old = c.equipped.get(old_slot);
         if (opposite and self.handsCompatible(player.class_id, &si, &(old orelse return false))) return false;
         const held = c.cursor == guid;
-        c.pending.ensureUnusedCapacity(self.gpa, 6 * 255) catch return false;
+        c.pending.ensureUnusedCapacity(self.gpa, 24 * 255) catch return false;
         // A selected storage item can leave its reserved cells after walking
         // away, but displaced gear must never be deposited remotely.
         c.equipped.ensureUnusedCapacity(self.gpa, 1) catch return false;
@@ -15195,7 +15202,15 @@ pub const GameInstance = struct {
                     dest = page;
                     break :place pos;
                 }
-                if (page != 0 and c.canAccessGrid(ls, page)) {
+                // A manual swap leaves the previous item on the player's
+                // cursor, backed by a backpack cell. Past tabs never accept it.
+                if (shared and !held and page < 9 and self.shareable(prev)) {
+                    if (c.storageSlot(page, prev.*, si.x, si.y)) |pos| {
+                        dest = page;
+                        break :place pos;
+                    }
+                }
+                if (!shared and page != 0 and c.canAccessGrid(ls, page)) {
                     if (c.storageSlot(page, prev.*, si.x, si.y)) |pos| {
                         dest = page;
                         break :place pos;
@@ -15210,13 +15225,19 @@ pub const GameInstance = struct {
         const capacity = if (slot == 8) self.beltSize(si) else 16;
         if (slot == 8 and !self.reserveOverflow(c, capacity, if (dest == 0) displaced else null)) return false;
         committed = true;
-        if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, page + 1);
+        if (held) {
+            c.cursor = null;
+        } else if (shared) {
+            self.retireOwnedItem(c, guid);
+        } else self.emitOwnedItemPage(c, 5, &si, 0, si.x, si.y, page + 1);
         if (displaced) |prev| {
             if (slot <= 10) self.applyItemMods(player, &prev, false);
-            self.emitOwnedItem(c, 8, &prev, 1, old_slot, 0);
+            if (dest >= 6) self.retireOwnedItem(c, prev.guid) else self.emitOwnedItem(c, 8, &prev, 1, old_slot, 0);
             if (opposite) _ = c.equipped.remove(old_slot);
             if (dest == 0) c.inventory.appendAssumeCapacity(prev) else grid.appendAssumeCapacity(prev);
-            self.emitOwnedItemPage(c, 4, &prev, 0, prev.x, prev.y, dest + 1);
+            if (dest >= 6) {
+                self.emitForGuid(c, c.shared_ids[dest - 6], false, 4, &prev, 0, prev.x, prev.y, 5);
+            } else self.emitOwnedItemPage(c, 4, &prev, 0, prev.x, prev.y, dest + 1);
             if (held) {
                 c.cursor = prev.guid;
                 self.emitOwnedItemPage(c, 5, &prev, 4, 0, 0, dest + 1);
@@ -16319,11 +16340,21 @@ pub const GameInstance = struct {
                 0x57 => 13,
                 else => return,
             };
-            const source = c.gridSource(ls, guid) orelse return;
-            const item = source.grid.items[source.index];
             const page = std.mem.readInt(u32, cmd[offset..][0..4], .little);
+            const source = c.gridSource(ls, guid) orelse shared: {
+                if (cmd[0] == 0x54 or page != 4 or c.cursor != null or !nearStash(ls, player)) return;
+                const owner = std.mem.readInt(u32, cmd[offset - 4 ..][0..4], .little);
+                if (owner == 0 or owner == 0xffffffff) return;
+                const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
+                const grid = &c.shared[tab];
+                for (grid.items, 0..) |it, i| {
+                    if (it.guid == guid) break :shared Client.GridSource{ .page = @intCast(tab + 6), .grid = grid, .index = i };
+                }
+                return;
+            };
+            const item = source.grid.items[source.index];
             const xy = std.mem.readInt(u32, cmd[offset + 4 ..][0..4], .little);
-            if (page != source.page or xy != (@as(u32, item.x) | (@as(u32, item.y) << 16))) return;
+            if ((source.page < 6 and page != source.page) or xy != (@as(u32, item.x) | (@as(u32, item.y) << 16))) return;
             if (cmd[0] != 0x54) {
                 if (c.corpse_id != 0) return;
                 const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[offset + 8 ..][0..4], .little)) orelse return;
@@ -16341,7 +16372,8 @@ pub const GameInstance = struct {
                         return;
                     }
                 }
-                _ = self.equipItem(c, ls, guid, slot);
+                if (source.page >= 6 and cmd[0] == 0x56 and c.equipped.contains(slot)) return;
+                _ = self.equipFromGrid(c, ls, source, slot, slot, null);
                 return;
             }
         }

@@ -1015,3 +1015,131 @@ func sharedBeltTransfer(t *testing.T, manual bool) {
 	check(2, 2, 0, 1)
 	verify(14, player)
 }
+
+func TestSharedGear(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		mode := "quick"
+		if manual {
+			mode = "held"
+		}
+		t.Run(mode, func(t *testing.T) {
+			c := seedPast(t)
+			c.Level, c.Strength = 50, 80
+			sharedTabs["owner"]["0:7"].Items[0].Code = "cap"
+			s := acquireStash("owner", c)
+			if s == nil || s.past == nil {
+				t.Fatal("tabs")
+			}
+			defer s.release()
+			player := startProgressMode(t, c, 0x01403123, 0, 0).PlayerGUID
+			p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+			if !engineLoadTabs(555, 1, []d2rSavedItem{
+				{Code: "aqv", Quantity: 136, Quality: 2, Container: 6, X: 2, Y: 1},
+				{Code: "hlm", Quality: 2, Container: 7},
+				{Code: "cap", Quantity: 1, Quality: 2, Container: 9},
+				{Code: "skp", Quality: 2, Container: 1, BodyLoc: 1},
+			}, nil, s) {
+				t.Fatal("load")
+			}
+			var x, y uint16
+			var arrows, capID, helm, current uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+				if b[0] != 0x9d {
+					continue
+				}
+				id := binary.LittleEndian.Uint32(b[4:])
+				switch binary.LittleEndian.Uint32(b[9:]) {
+				case s.ids[0]:
+					arrows = id
+				case s.ids[1]:
+					current = id
+				case s.past.ids[0]:
+					capID = id
+				case player:
+					if b[1] == 6 {
+						helm = id
+					}
+				}
+			}
+			if current == 0 || arrows == 0 || capID == 0 || helm == 0 || x == 0 {
+				t.Fatal("missing gear")
+			}
+			send := func(op byte, args ...uint32) {
+				t.Helper()
+				raw := translateC2SUPDTo114d(goldRequest(op, args...))
+				if len(raw) == 0 || (op != 0x46 && !isStashEquip(raw)) || !p.transferInventory(raw) {
+					t.Fatalf("transfer %#x", op)
+				}
+			}
+			check := func(code string, page, loc byte) {
+				t.Helper()
+				hero, ok := findCharacter("owner", c.ID)
+				if !ok {
+					t.Fatal("hero")
+				}
+				got, ok := s.restore(hero)
+				if !ok || len(got) != 4 {
+					t.Fatal("lost items")
+				}
+				for _, it := range got {
+					if it.Code == code && it.Container == page && it.BodyLoc == loc && (code != "aqv" || it.Quantity == 136) {
+						return
+					}
+				}
+				t.Fatalf("%s not at %d/%d", code, page, loc)
+			}
+			const cell = 2 | 1<<16
+			engineClientPos(555, 1, x+1, y)
+			send(0x1a, arrows, 5)
+			send(0x56, arrows, s.ids[1], 4, cell, 5)
+			send(0x56, arrows, s.ids[0], 4, cell+1, 5)
+			check("aqv", 6, 0)
+			if manual {
+				send(0x46, arrows, s.ids[0], cell)
+			}
+			equip := func() {
+				if manual {
+					send(0x1a, arrows, 5)
+				} else {
+					send(0x56, arrows, s.ids[0], 4, cell, 5)
+				}
+			}
+			engineClientPos(555, 1, x+65, y)
+			equip()
+			check("aqv", 6, 0)
+			engineClientPos(555, 1, x+1, y)
+			equip()
+			equip()
+			check("aqv", 1, 5)
+			seen := 0
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 6 && binary.LittleEndian.Uint32(b[4:]) == arrows && binary.LittleEndian.Uint32(b[9:]) == player {
+					seen++
+				}
+			}
+			if seen != 1 {
+				t.Fatalf("equipped %d times", seen)
+			}
+			if manual {
+				send(0x46, capID, s.past.ids[0], 0)
+				send(0x1d, capID, arrows, 1)
+				check("cap", 9, 0)
+				send(0x1d, capID, helm, 1)
+			} else {
+				send(0x57, capID, arrows, s.past.ids[0], 4, 0, 1, 0)
+				check("cap", 9, 0)
+				send(0x57, capID, helm, s.past.ids[0], 4, 0, 1, 0)
+			}
+			check("cap", 1, 1)
+			check("skp", 0, 0)
+			if !manual {
+				send(0x57, current, capID, s.ids[1], 4, 0, 1, 0)
+				check("hlm", 1, 1)
+				check("cap", 7, 0)
+			}
+		})
+	}
+}

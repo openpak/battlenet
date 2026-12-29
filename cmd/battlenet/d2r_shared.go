@@ -377,6 +377,22 @@ func isStashBeltMove(raw []byte) bool {
 		(len(raw) == 33 && raw[0] == 0x5e && raw[13] == 4)
 }
 
+// Held equipment commands identify the item without naming its tab.
+func isStashEquip(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	switch raw[0] {
+	case 0x1a, 0x1b, 0x1d:
+		return true
+	case 0x56:
+		return len(raw) == 21 && binary.LittleEndian.Uint32(raw[9:]) == 4
+	case 0x57:
+		return len(raw) == 29 && binary.LittleEndian.Uint32(raw[13:]) == 4
+	}
+	return false
+}
+
 func isGroundDrop(raw []byte) bool {
 	return len(raw) > 0 && (raw[0] == 0x17 || raw[0] == 0x47 || (raw[0] == 0x5e && len(raw) == 33 && raw[13] == 255))
 }

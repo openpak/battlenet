@@ -5111,6 +5111,26 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Equipping shared items in v0.18.205
+
+On v0.18.204, a Switch 1.0.35.0 client in a private game offered Equip
+for a stack of 136 arrows on Shared page 1. Holding A left the stack on
+the tab. Selecting it and pressing A over the empty hand left it on the
+cursor. Placing it in the backpack and holding A equipped all 136.
+
+Resolve a selected 0x46 item from its reserved cell for 0x1A, 0x1B
+and 0x1D. For the page 4 quick commands 0x56 and 0x57, check the tab
+owner at +5 or +9, the item ID and the original cell. Check stash range
+again at equip time. Use the same character and tab transaction and
+placement barrier as other shared transfers.
+
+A held swap reserves backpack room for the previous item on the cursor.
+A quick swap can return shareable gear to a current tab. Fall back to the
+backpack for Past or when the previous item cannot go on that page.
+TestSharedGear checks both ways to equip the quiver, replay, stale IDs,
+position, range and helmet swaps. This does not cover a two-hand exchange
+that displaces two items at once. Shared tabs remain experimental.
+
 ### Held shared potions in v0.18.204
 
 After 0x46 selects a shared item, allow 0x23 to place it into an empty
