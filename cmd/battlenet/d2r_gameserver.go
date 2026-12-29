@@ -312,7 +312,9 @@ func (player *gsPlayer) runCommands(commands <-chan []byte, engineBacked bool, r
 					engineClientCmd(player.world.gameID, player.connID, raw)
 					switch raw[0] {
 					case 0x1b, 0x1e, 0x5a, 0x4e, 0x50, 0x51, 0x5b, 0x5d, 0x5e, 0x53, 0x1d, 0x54, 0x56, 0x57, 0x58, 0x16, 0x18, 0x1a, 0x1c, 0x20, 0x24, 0x26, 0x27, 0x21, 0x28, 0x29, 0x2a, 0x2e, 0x32, 0x33, 0x35, 0x36, 0x62:
-						player.checkpointInventory()
+						// Keep the socket worker free for movement. Drops
+						// and shared transfers above still wait for commit.
+						player.queueTickSave(tickSave{inventory: true})
 					}
 				}
 			}
@@ -343,6 +345,9 @@ func (player *gsPlayer) runCommands(commands <-chan []byte, engineBacked bool, r
 		case 0x3B: // allocate skill point (3B | u16 skillId | u16 pad)
 			if len(pkt) >= 3 {
 				skillID := binary.LittleEndian.Uint16(pkt[1:3])
+				// A preceding Book of Skill can supply this point.
+				// learnSkill checks the cached rank and unspent balance.
+				player.waitForTickSaves()
 				player.learnSkill(skillID, engineBacked)
 			}
 		case 0x3C: // select active skill

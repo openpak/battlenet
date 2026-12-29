@@ -2497,6 +2497,28 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Movement during inventory saves in v0.18.211
+
+The socket worker previously waited for a full inventory checkpoint
+after ordinary pickups and backpack moves. The heartbeat and simulation
+could keep running while the player's following stick reports waited.
+
+Keep gameplay commands in order. Schedule ordinary inventory saves on
+the connection's existing save worker. Adjacent inventory requests and
+pickup notifications share a pending read of the latest engine state.
+The worker takes saveMu before reading that state and holds it through
+the write. Leave drains accepted jobs before the final snapshot. An
+abrupt process failure can still lose changes since the last durable
+write. Ground drops and Shared transfers keep their synchronous commit
+checks. Skill allocation waits for pending saves because it reads the
+cached point balance, which a Book of Skill can change.
+
+TestSlowInventoryKeepsMovement holds charMu across a controller pickup,
+two moves and a stick report. A peer receives 0x24 before the write
+resumes. Reloading the file finds one cap at the final cell.
+TestInventoryBeforeSkillSpend consumes a book and immediately spends
+its point on Fire Bolt. No protocol, configuration or database changes.
+
 ### Storage waits and multiplayer frames in v0.18.105
 
 The 25 Hz dispatcher previously waited for character saves. A slow

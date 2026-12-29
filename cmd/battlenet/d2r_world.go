@@ -51,9 +51,9 @@ var playingCharacters sync.Map
 // Tick work belongs to one connection. Never hold the queue lock during
 // engine IPC or storage. The final checkpoint drains accepted work first.
 type tickSave struct {
-	event          engineEvent
-	waypoints      [12]byte
-	unlock, fallen bool
+	event                     engineEvent
+	waypoints                 [12]byte
+	unlock, fallen, inventory bool
 }
 
 type gsPlayer struct {
@@ -1521,7 +1521,9 @@ func dispatchEngineEvent(ev engineEvent) {
 		p.char.XP = ev.Arg2
 		worldsMu.Unlock()
 		p.send(buildStatU32(statExperience, ev.Arg2))
-	case engEventBossKill, engEventDeathChange, engEventPickup, engEventLevelUp, engEventStage, engEventQuest, engEventActClear:
+	case engEventPickup:
+		p.queueTickSave(tickSave{inventory: true})
+	case engEventBossKill, engEventDeathChange, engEventLevelUp, engEventStage, engEventQuest, engEventActClear:
 		p.queueTickSave(tickSave{event: ev})
 	}
 }
@@ -1532,15 +1534,24 @@ func (p *gsPlayer) queueTickSave(job tickSave) {
 	if p.tickClosed {
 		return
 	}
-	// The engine repeats unconfirmed death piles. Consecutive pickup
-	// notifications also need just one fresh full inventory read.
-	if n := len(p.tickQueue); n > 0 && (job.event.Kind == engEventPickup || job.event.Kind == engEventDeathChange) && p.tickQueue[n-1] == job {
+	// The engine repeats unconfirmed death piles. Consecutive inventory
+	// commands and pickup notifications need only one fresh full read.
+	if n := len(p.tickQueue); n > 0 && (job.inventory || job.event.Kind == engEventDeathChange) && p.tickQueue[n-1] == job {
 		return
 	}
 	p.tickQueue = append(p.tickQueue, job)
 	if p.tickDone == nil {
 		p.tickDone = make(chan struct{})
 		go p.runTickSaves()
+	}
+}
+
+func (p *gsPlayer) waitForTickSaves() {
+	p.tickMu.Lock()
+	done := p.tickDone
+	p.tickMu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
@@ -1567,7 +1578,7 @@ func (p *gsPlayer) applyTickSave(job tickSave) {
 		p.checkpointEvent(&ev)
 		return
 	}
-	if ev.Kind == engEventPickup {
+	if job.inventory {
 		p.checkpointInventory()
 		return
 	}

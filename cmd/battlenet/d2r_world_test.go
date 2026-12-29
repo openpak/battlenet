@@ -395,12 +395,7 @@ func TestFailedDropStopsQueuedCommands(t *testing.T) {
 func dispatchAndWait(ev engineEvent) {
 	dispatchEngineEvent(ev)
 	if p := lookupWorldPlayer(ev.GameID, ev.ConnID); p != nil {
-		p.tickMu.Lock()
-		done := p.tickDone
-		p.tickMu.Unlock()
-		if done != nil {
-			<-done
-		}
+		p.waitForTickSaves()
 	}
 }
 
@@ -659,5 +654,109 @@ func TestHeartbeatBeforeQueuedUpdates(t *testing.T) {
 		if b != byte(i+1) {
 			t.Fatalf("update %d arrived out of order", i+1)
 		}
+	}
+}
+
+func TestSlowInventoryKeepsMovement(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	hero, _ := addCharacter("runner", d2rCharacter{Name: "Runner", StarterReceived: true})
+	j := startProgressMode(t, hero, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing cap")
+	}
+	engineClientCmd(555, 1, selectItemDrop(id))
+	engineTickAll(555)
+	w := &gsWorld{gameID: 555, engineBacked: true}
+	p := &gsPlayer{world: w, connID: 1, id: j.PlayerGUID, subject: "runner", charID: hero.ID, char: hero, levelID: j.LevelID, ready: true, out: make(chan []byte, 16)}
+	peer := &gsPlayer{world: w, id: p.id + 1, levelID: j.LevelID, ready: true, out: make(chan []byte, 16)}
+	w.players = map[uint32]*gsPlayer{p.id: p, peer.id: peer}
+	commands := make(chan []byte, 6)
+	commands <- binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, id)
+	// Pick up the cap and move it twice before the roster can be written.
+	for _, x := range []uint32{2, 4} {
+		selectCap := make([]byte, 17)
+		selectCap[0] = 0x19
+		binary.LittleEndian.PutUint32(selectCap[1:], id)
+		commands <- selectCap
+		put := bytes.Clone(selectCap)
+		put[0] = 0x18
+		binary.LittleEndian.PutUint32(put[5:], x)
+		commands <- put
+	}
+	move := binary.LittleEndian.AppendUint16([]byte{0x42, 1, 0}, j.X-1)
+	commands <- binary.LittleEndian.AppendUint16(move, j.Y)
+	close(commands)
+	charMu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- p.runCommands(commands, true, "test") }()
+	select {
+	case b := <-peer.out:
+		if len(b) != 13 || b[0] != 0x24 || binary.LittleEndian.Uint32(b[2:]) != p.id || binary.LittleEndian.Uint16(b[9:]) != j.X-1 {
+			t.Errorf("movement %x", b)
+		}
+		p.tickMu.Lock()
+		if len(p.tickQueue) > 1 {
+			t.Errorf("unmerged inventory jobs: %d", len(p.tickQueue))
+		}
+		p.tickMu.Unlock()
+	case <-time.After(time.Second):
+		t.Error("inventory save blocked the following movement")
+	}
+	charMu.Unlock()
+	if !<-done {
+		t.Fatal("command worker failed")
+	}
+	p.waitForTickSaves()
+	resetCharacters()
+	loadCharacters()
+	c, ok := findCharacter("runner", hero.ID)
+	if !ok || len(c.Items) != 1 || c.Items[0].Code != "cap" || c.Items[0].X != 4 {
+		t.Fatalf("wrong saved inventory: %+v", c.Items)
+	}
+}
+
+func TestInventoryBeforeSkillSpend(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	hero := d2rCharacter{Name: "Book", Class: 1, Level: 10, StarterReceived: true, Field4: 2}
+	hero.Quests[18] = 1
+	hero.QuestStages[0][9] = 8
+	hero.Items = []d2rSavedItem{{Code: "ass", Quality: 2, ItemLevel: 1}}
+	hero, _ = addCharacter("reader", hero)
+	j := startProgressMode(t, hero.forDifficulty(0), 0x01403123, 0, 1)
+	if !engineLoadState(555, 1, hero.Items, nil) {
+		t.Fatal("load book")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing book")
+	}
+	p := &gsPlayer{world: &gsWorld{gameID: 555, engineBacked: true}, connID: 1, id: j.PlayerGUID, subject: "reader", charID: hero.ID, char: hero, class: 1, out: make(chan []byte, 16)}
+	commands := make(chan []byte, 2)
+	commands <- goldRequest(0x20, id, 0, 0)
+	commands <- []byte{0x3b, 36, 0, 0, 0}
+	close(commands)
+	if !p.runCommands(commands, true, "test") {
+		t.Fatal("commands")
+	}
+	p.waitForTickSaves()
+	saved, ok := findCharacter("reader", hero.ID)
+	if !ok || len(saved.Items) != 0 || saved.SkillPts != 0 || saved.Skills[36] != 1 {
+		t.Fatalf("items=%d points=%d fire bolt=%d", len(saved.Items), saved.SkillPts, saved.Skills[36])
 	}
 }
