@@ -2497,6 +2497,21 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Delayed stash commands in v0.18.213
+
+Personal and Shared both use page 4. A gear transfer can preserve the
+GUID and packed cell across owners. Resolve the owner at +5 for quick
+equip (0x56) and +9 for swap (0x57) before searching either grid.
+A controller drop (0x5C, hosted 0x17) with an explicit tab ID at +5
+cannot fall through to personal gear after leaving that tab. Personal
+requests still accept the player GUID, zero and 0xffffffff. Quick move
+(0x54) has no owner field and continues to use local storage.
+
+TestSharedGearStaleOwner moves a cap from Shared through the head slot
+into the same Personal cell. It checks the saved item and absence of
+item updates after a delayed request, then repeats the action with the
+current owner. These are synthetic controller commands.
+
 ### Belt removal and replacement in v0.18.212
 
 When the waist slot loses capacity, send each overflow potion’s belt

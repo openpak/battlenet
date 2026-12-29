@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"reflect"
@@ -1014,6 +1015,98 @@ func sharedBeltTransfer(t *testing.T, manual bool) {
 	send(goldRequest(0x53, potion, owner, 4, cell, 2))
 	check(2, 2, 0, 1)
 	verify(14, player)
+}
+
+func TestSharedGearStaleOwner(t *testing.T) {
+	for _, op := range []byte{0x56, 0x57, 0x5c} {
+		t.Run(fmt.Sprintf("%02x", op), func(t *testing.T) {
+			seedJoinRoster(t)
+			defer resetCharacters()
+			t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+			c, _ := addCharacter("owner", d2rCharacter{Name: "Wardrobe", Field4: 2, Level: 50, Strength: 80, StarterReceived: true})
+			s := acquireStash("owner", c)
+			defer s.release()
+			player := startProgressMode(t, c, 0x01403123, 0, 0).PlayerGUID
+			p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+			items := []d2rSavedItem{{Code: "cap", Quality: 2, Container: 6, X: 2, Y: 1}}
+			if op == 0x57 {
+				items = append(items, d2rSavedItem{Code: "hlm", Quality: 2})
+			}
+			if !engineLoadTabs(555, 1, items, nil, s) {
+				t.Fatal("load")
+			}
+			var x, y uint16
+			var capID, helm uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+				if b[0] == 0x9d && b[1] == 4 {
+					switch binary.LittleEndian.Uint32(b[9:]) {
+					case s.ids[0]:
+						capID = binary.LittleEndian.Uint32(b[4:])
+					case player:
+						helm = binary.LittleEndian.Uint32(b[4:])
+					}
+				}
+			}
+			if capID == 0 || x == 0 || op == 0x57 && helm == 0 {
+				t.Fatal("missing gear or stash")
+			}
+			engineClientPos(555, 1, x+1, y)
+			send := func(op byte, args ...uint32) {
+				t.Helper()
+				raw := translateC2SUPDTo114d(goldRequest(op, args...))
+				if len(raw) == 0 || !p.transferInventory(raw) {
+					t.Fatalf("transfer %x", op)
+				}
+			}
+			const cell = 2 | 1<<16
+			send(0x56, capID, s.ids[0], 4, cell, 1)
+			send(0x58, capID, player, 1, 4, cell)
+			if op == 0x57 {
+				send(0x56, helm, 0xffffffff, 0, 0, 1)
+			}
+			check := func(page byte) {
+				t.Helper()
+				hero, ok := findCharacter("owner", c.ID)
+				if !ok {
+					t.Fatal("hero")
+				}
+				for _, it := range hero.Items {
+					if it.Code == "cap" && it.Container == page && (page != 4 || it.X == 2 && it.Y == 1) {
+						return
+					}
+				}
+				t.Fatalf("missing cap on page %d", page)
+			}
+			check(4)
+			act := func(owner uint32) {
+				switch op {
+				case 0x56:
+					send(op, capID, owner, 4, cell, 1)
+				case 0x57:
+					send(op, capID, helm, owner, 4, cell, 1, cell)
+				case 0x5c:
+					send(op, capID, owner, 4, cell)
+				}
+			}
+			collectGamePackets(t)
+			act(s.ids[0])
+			check(4)
+			for _, b := range collectGamePackets(t) {
+				if (b[0] == 0x9c || b[0] == 0x9d) && binary.LittleEndian.Uint32(b[4:]) == capID || b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == capID {
+					t.Fatalf("stale owner caused item update %x", b[:2])
+				}
+			}
+			act(player)
+			if op == 0x5c {
+				checkDropPackets(t, capID)
+			} else {
+				check(1)
+			}
+		})
+	}
 }
 
 func TestSharedGear(t *testing.T) {

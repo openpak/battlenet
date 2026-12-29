@@ -16420,11 +16420,13 @@ pub const GameInstance = struct {
                 else => return,
             };
             const page = std.mem.readInt(u32, cmd[offset..][0..4], .little);
-            const source = c.gridSource(ls, guid) orelse shared: {
-                if (cmd[0] == 0x54) return;
-                const owner = std.mem.readInt(u32, cmd[offset - 4 ..][0..4], .little);
-                break :shared sharedGearSource(c, ls, guid, owner, page) orelse return;
-            };
+            // Quick moves have no owner field. Equip and swap name the
+            // source owner even when Personal and Shared use the same cell.
+            const owner = if (cmd[0] == 0x54) 0 else std.mem.readInt(u32, cmd[offset - 4 ..][0..4], .little);
+            const source = if (personalItemOwner(c, owner))
+                c.gridSource(ls, guid) orelse return
+            else
+                sharedGearSource(c, ls, guid, owner, page) orelse return;
             const item = source.grid.items[source.index];
             const xy = std.mem.readInt(u32, cmd[offset + 4 ..][0..4], .little);
             if ((source.page < 6 and page != source.page) or xy != (@as(u32, item.x) | (@as(u32, item.y) << 16))) return;
@@ -16621,6 +16623,11 @@ pub const GameInstance = struct {
             }
         }
         return result;
+    }
+
+    // Gear and drop packets also use zero for an unspecified owner.
+    fn personalItemOwner(c: *const Client, owner: u32) bool {
+        return owner == 0 or owner == 0xffffffff or owner == c.player_guid;
     }
 
     fn personalGridOwner(c: *const Client, page: u8, owner: u32) bool {
@@ -16863,6 +16870,9 @@ pub const GameInstance = struct {
                 }
             }
         }
+        // A delayed Shared request must never fall back to a personal
+        // item that has since moved to the same page and position.
+        if (!personalItemOwner(c, source)) return;
         if (page == 255 and !held) {
             if (pos == 0 or pos > 12 or c.corpse_id != 0) return;
             const slot: u8 = @intCast(pos);
@@ -16879,9 +16889,7 @@ pub const GameInstance = struct {
         }
         const src = c.gridSource(ls, id) orelse return;
         const si = src.grid.items[src.index];
-        if (held) {
-            if (source != 0 and source != 0xffffffff and source != c.player_guid) return;
-        } else {
+        if (!held) {
             if (packet.len == 5 and si.pickup_cancelled) return;
             if (page != src.page) return;
             if (packet.len == 17 and pos != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
