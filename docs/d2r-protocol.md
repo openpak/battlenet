@@ -2497,6 +2497,24 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Pursuit around moving obstacles in v0.18.215
+
+A small target movement used to discard an extended route. A fresh
+short search could reverse the previous step or leave the monster
+waiting on the 25-frame retry timer. Reuse the route while the new
+goal is within eight subtiles on each axis of the original goal,
+matching the existing goal search radius. A changed goal forces a
+new search for the final eight steps. Displacement and new occupants
+still invalidate the route. Probe the intervening cells with the
+mover's collision footprint and resume normal pathfinding when a
+direct approach opens. The probe never authorizes a step by itself.
+
+The solo zombie regression checks the second step at frame 19 after
+a one-subtile target movement, then removes the obstacle and checks
+for melee contact. A second regression alternates goals for 60 frames
+and checks that only one extended search is needed. The drift limit
+is a server tuning choice. No client or configuration changes.
+
 ### Mobile target selection near walls in v0.18.214
 
 When multiple enemies are within the mobile AI’s aggression radius,
@@ -3181,7 +3199,7 @@ When the 2,000-node search has no closer partial step and reaches its
 limit, one monster per game frame can retry with a 20,000-node budget.
 Each monster waits at least 25 ticks between extended searches. A cached
 detour checks each new step against live occupants and is discarded on
-obstruction, displacement or a change of destination.
+obstruction or displacement. See v0.18.215 for destination changes.
 
 Run `zig build test-game test-movement` from `engine/` with
 `BATTLENET_D2_DATA_DIR` pointing to the extracted game data.

@@ -14024,6 +14024,22 @@ pub const GameInstance = struct {
         return mc;
     }
 
+    const goal_snap_radius = 8;
+
+    // A cached detour can outlive a closed door or a blocking pack.
+    // Probe the intermediate cells with the mover's full footprint. The
+    // target can occupy the last cell. A* still chooses the actual step.
+    fn openApproach(pm: *const pf.PassMap, from: pf.Point, to: pf.Point) bool {
+        const dx = to.x - from.x;
+        const dy = to.y - from.y;
+        const span: i32 = @intCast(@max(@abs(dx), @abs(dy)));
+        var i: i32 = 1;
+        while (i < span) : (i += 1) {
+            if (!pm.passable(from.x + @divTrunc(dx * i, span), from.y + @divTrunc(dy * i, span))) return false;
+        }
+        return true;
+    }
+
     /// Where `u` should stand after moving `step` subtiles along the route to (tx,ty), in WORLD
     /// subtiles — A* over the level's live map, so the route bends around whoever is standing in the
     /// way and not just around walls. Null when there is no map, no route, or the target is out of a
@@ -14073,7 +14089,13 @@ pub const GameInstance = struct {
                 if (d.index < d.route.len) {
                     const next = d.route[d.index];
                     const previous = d.route[d.index - 1];
-                    if (std.meta.eql(previous, from) and std.meta.eql(d.target, to) and pm.passable(next.x, next.y)) {
+                    // Bound drift from the original goal, not the last update.
+                    // Replan the final approach to a moving target.
+                    const drift = @max(@abs(d.target.x - to.x), @abs(d.target.y - to.y));
+                    const close_goal = drift == 0 or (drift <= goal_snap_radius and d.route.len - d.index > goal_snap_radius);
+                    if (close_goal and std.meta.eql(previous, from) and pm.passable(next.x, next.y) and
+                        !openApproach(pm, from, to))
+                    {
                         d.index += 1;
                         if (d.index == d.route.len) d.clear();
                         return lv.toWorld(next);
@@ -14085,7 +14107,7 @@ pub const GameInstance = struct {
         self.path_buf.clearRetainingCapacity();
         var opts = pf.astar.Options{
             .snap_radius = 1,
-            .goal_snap_radius = 8,
+            .goal_snap_radius = goal_snap_radius,
             .max_nodes = if (is_player) PLAYER_PATH_NODES else MONSTER_PATH_NODES,
             .allow_partial = !is_player,
             .compress = false,
@@ -28670,6 +28692,81 @@ test "large and small monster clearance is symmetric and releases on death" {
     try std.testing.expectEqual(0, lv.blockedAt(near, .big, mask & ~pf.Colbit.pet));
     lv.units.lift(4);
     try std.testing.expect(pm.passable(10, 10));
+}
+
+test "solo pursuit detours keep zombie walk timing through a moving obstruction" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 192, 192);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var zombie = testMonster(2, 94, 96, 100);
+    zombie.class_id = 5;
+    try ls.units.put(gpa, 2, zombie);
+    try ls.ai.put(gpa, 2, .{});
+    try ls.units.put(gpa, 1, testPlayer(1, 102, 96, 1000));
+    try lv.units.place(3, .{ .x = 96, .y = 96 }, .{ .box = .{ .w = 1, .h = 121 } }, pf.Colbit.nopath);
+    const m = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    const state = ls.ai.getPtr(2).?;
+    gi.tick_count = 1;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(1, gi.extended_search_frame.?);
+    const y = m.y;
+    player.x += 1;
+    gi.tick_count = state.walk_until - 1;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(y, m.y);
+    gi.tick_count += 1;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(2, @abs(m.y - 96));
+    lv.units.lift(3);
+    const x = m.x;
+    gi.tick_count = state.walk_until;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(x + 1, m.x);
+    for (0..400) |_| {
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, 2);
+        if (state.state == .attack) break;
+    } else return error.NoAttack;
+    try std.testing.expect(gi.monsterContact(&ls, m, player));
+}
+
+test "pursuit detours survive small target movements and end when the lane opens" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |opens| {
+        var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+        defer gi.deinit();
+        var lv = try bareLevel(gpa, 192, 192);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        var mob = testMonster(2, 94, 96, 100);
+        try lv.units.place(3, .{ .x = 96, .y = 96 }, .{ .box = .{ .w = 1, .h = 165 } }, pf.Colbit.nopath);
+        for (0..256) |frame| {
+            gi.tick_count += 1;
+            if (opens and frame == 1) lv.units.lift(3);
+            const goal: i32 = if (!opens and frame % 2 == 1 and frame < 60) 111 else 110;
+            const next = gi.pathStep(&ls, &mob, 2, goal, 96, false, 1) orelse return error.PursuitPaused;
+            try std.testing.expectEqual(0, lv.blockedAt(next, .small, pf.Colmask.monster_path));
+            try std.testing.expectEqual(1, @max(@abs(mob.x - next.x), @abs(mob.y - next.y)));
+            if (opens and frame == 1) {
+                try std.testing.expect(next.x > mob.x);
+                try std.testing.expectEqual(0, ls.detours.get(2).?.route.len);
+            }
+            mob.x = next.x;
+            mob.y = next.y;
+            if (mob.x == goal and mob.y == 96) break;
+        } else return error.PursuitStalled;
+        try std.testing.expectEqual(1, gi.extended_search_frame.?);
+    }
 }
 
 test "long pursuit detours keep moving around a live barrier and check new occupants" {
