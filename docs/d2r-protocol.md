@@ -1076,7 +1076,7 @@ corpse expiry, object timers, occupancy and teardown while suspended.
 
 ### Controller position confirmation in v0.18.117
 
-The gateway requires engine PONG version 3. C2S 0x42 sends CLIENT_POS
+The gateway requires engine PONG version 4. C2S 0x42 sends CLIENT_POS
 (0x06) with game and connection IDs (u32), X, Y, expected level
 and packed stick input (u16 each). The 14-byte OK reply contains the two IDs followed by the
 actual level, X and Y. Level zero indicates no live matching player
@@ -4577,7 +4577,7 @@ also refuses to replace a missing roster while recovery files remain.
 A failure before the journal is written, loss of the volume or simultaneous
 primary and journal write failures can still lose progress. Look for
 `inventory retry memory only` before restarting. This mechanism covers
-failed final saves, not active games or items left on the ground.
+failed final saves. Version 0.18.201 also protects unpublished drops.
 
 TestFinalInventoryRestart checks two fresh processes per scenario,
 including replay after a completed write, changed owner, changed tab,
@@ -4608,6 +4608,36 @@ drops. TestFinalInventoryPostgres forces the stash write to fail after
 the character update, checks transaction rollback and verifies a single
 commit after recovery. TestFinalInventoryErasure covers account deletion.
 
+### Unpublished drop recovery in v0.18.201
+
+Deploy both binaries together. The gateway requires engine PONG version 4.
+Keep the character store parent writable even with PostgreSQL. An item,
+belt or gold drop requires a synced recovery file before the roster debit.
+The file holds the earlier inventory and matches the expected post-debit
+character fingerprint and tab versions. A failed journal write stops the
+drop before the debit. A restart after the debit and before release
+restores the earlier inventory through the existing retry worker. Past
+tabs may only reverse the single missing item at the matching version,
+with unchanged balances and all remaining items intact.
+
+PUBLISH_DROP appends the pile. The gateway keeps the engine lock until
+it removes the journal and syncs the directory. No tick or pickup can
+observe the append in between. RETRACT_DROP (0x13, same IDs and reply
+as 0x11) can undo only the immediately preceding append for those IDs.
+Every request consumes this opportunity. An uncertain reply or cleanup
+failure triggers retraction. If retraction cannot be confirmed the
+gateway stops the engine to prevent a duplicate. The character retry
+retains the original inventory. Slow directory sync can delay ticks.
+
+TestMultiplayerDropRestart checks interruption after debit, after append,
+after release and after a newer save. It also checks failed journal setup
+and removal. TestMultiplayerDropPastRecovery checks the withdrawal-only
+exception with file and PostgreSQL rosters. Both tests replay recovery
+twice. This is process restart recovery on intact storage. A released
+pile is transient even if the server stops before the next visible frame.
+Loss of the journal volume, host power failure and simultaneous storage
+failures remain outside this guarantee.
+
 ### Recovering a pickup before a failed drop in v0.18.200
 
 A walk pickup can complete before the tick worker takes the character
@@ -4619,8 +4649,8 @@ Read QUERY_STATE and QUERY_SNAP under the same engine lock as STAGE_DROP.
 Prepare the private inventory, mercenary, gold and attached tab writes
 before staging. Release the engine lock before storage. On a stage reply
 failure or failed debit save, discard the private pile and retain that
-earlier checkpoint for the final inventory journal. Never restore this
-checkpoint after a successful debit, even if the publish reply is lost.
+earlier checkpoint for the final inventory journal. Version 0.18.201 also protects
+the interval between the debit and release.
 A successful drop still needs only one primary write in the normal case.
 
 While a drop is staged, defer completing that player's walk pickup and
@@ -4632,7 +4662,7 @@ conservation of items and gold after retry or journal recovery.
 
 This covers pickups completed before staging and walk pickups during
 the write. It does not journal active ground items, guarantee recovery
-if both stores fail or cover a crash between debit and publication.
+if both stores fail or persist items already released for pickup.
 
 ### Multiplayer drop visibility in v0.18.83
 
@@ -4649,8 +4679,8 @@ failure (0). Deploy the gateway and engine together.
 The gateway serializes the character save, including attached shared tabs,
 before publishing once. Other worlds can tick during the write. A failed
 save disconnects the owner and discards the private entry. See
-v0.18.200 above for recovery of earlier pickups. Ground items remain transient. A process failure after
-commit can still lose the drop, and pickup persistence is a separate save.
+v0.18.200 above for recovery of earlier pickups. Released items remain transient.
+Pickup persistence is a separate save.
 
 TestMultiplayerDropSave covers accepted and failed saves with a second
 player and a store reload. TestMultiplayerDropVisibility checks early pickup

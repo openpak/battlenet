@@ -183,3 +183,155 @@ func runRecoveryGateway(t *testing.T, gateway, path string) {
 		t.Fatalf("gateway failed before roster recovery completed: %v", err)
 	}
 }
+
+// Stop between the real engine stage, durable debit and first observable
+// frame. The replacement process sees only the roster and journal.
+func TestMultiplayerDropRestart(t *testing.T) {
+	for _, step := range []string{"debit", "appended", "released", "retract", "unwritable", "superseded"} {
+		t.Run(step, func(t *testing.T) {
+			seedJoinRoster(t)
+			defer resetCharacters()
+			hero, _ := addCharacter("owner", d2rCharacter{Name: "Gather", Gold: 125, StarterReceived: true})
+			startProgressMode(t, hero, 0x01403123, 0, 0)
+			if !engineLoadState(555, 1, nil, nil) {
+				t.Fatal("load")
+			}
+			p := &gsPlayer{subject: "owner", charID: hero.ID, world: &gsWorld{gameID: 555}, connID: 1}
+			before, changed, ok := p.stageDrop(goldRequest(0x47, 125, 75))
+			if !ok || !changed || before.Snap.Gold != 125 {
+				t.Fatal("stage")
+			}
+			snap, items, merc, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || snap.Gold != 50 {
+				t.Fatal("debit")
+			}
+			if step == "unwritable" {
+				if err := os.WriteFile(inventoryDir(), []byte("file"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if p.saveWithDrop(snap, items, merc, 0, nil, before) {
+					t.Fatal("unprotected drop")
+				}
+				if err := os.Remove(inventoryDir()); err != nil {
+					t.Fatal(err)
+				}
+			} else if !p.saveWithDrop(snap, items, merc, 0, nil, before) {
+				t.Fatal("save")
+			}
+			want := uint32(125)
+			switch step {
+			case "appended":
+				if _, ok := d2Engine.dropCommand(engOpPublishDrop, 555, 1, nil); !ok {
+					t.Fatal("append")
+				}
+			case "released":
+				if !d2Engine.publishSavedDrop(555, 1, hero.ID) {
+					t.Fatal("release")
+				}
+				if _, ok := d2Engine.dropCommand(engOpRetractDrop, 555, 2, nil); ok {
+					t.Fatal("unrelated connection retracted drop")
+				}
+				if _, ok := d2Engine.dropCommand(engOpRetractDrop, 555, 1, nil); ok {
+					t.Fatal("late retraction")
+				}
+				want = 50
+			case "retract":
+				path := inventoryFile(hero.ID)
+				if err := os.Rename(path, path+".saved"); err != nil {
+					t.Fatal(err)
+				}
+				if d2Engine.publishSavedDrop(555, 1, hero.ID) {
+					t.Fatal("missing undo file accepted")
+				}
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9c && b[1] == 0 {
+						t.Fatal("failed release leaked a pile")
+					}
+				}
+				if err := os.Rename(path+".saved", path); err != nil {
+					t.Fatal(err)
+				}
+			case "superseded":
+				snap.Gold = 41
+				if !p.saveInventory(snap, items, merc, 0, nil) {
+					t.Fatal("newer save")
+				}
+				want = 41
+			}
+			d2Engine.close()
+			for range 2 {
+				resetCharacters()
+				if gateway := os.Getenv("CHECK_GATEWAY"); gateway != "" {
+					runRecoveryGateway(t, gateway, charStorePath())
+				} else {
+					loadCharacters()
+					restoreFinalInventories()
+				}
+				resetCharacters()
+				loadCharacters()
+				saved, ok := findCharacter("owner", hero.ID)
+				if !ok || saved.Gold != want {
+					t.Fatalf("gold=%d want %d", saved.Gold, want)
+				}
+				if _, err := os.Stat(inventoryFile(hero.ID)); !os.IsNotExist(err) {
+					t.Fatal("unsettled drop")
+				}
+			}
+		})
+	}
+}
+
+func TestMultiplayerDropPastRecovery(t *testing.T) {
+	for _, db := range []bool{false, true} {
+		t.Run(map[bool]string{false: "file", true: "postgres"}[db], func(t *testing.T) {
+			c := seedPast(t)
+			if db {
+				url := os.Getenv("TEST_DATABASE_URL")
+				if url == "" {
+					t.Skip("requires PostgreSQL")
+				}
+				ctx := context.Background()
+				st, err := openRewardsStore(ctx, url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				if _, err = st.pool.Exec(ctx, charSchema+"TRUNCATE d2r_shared_stash,d2r_characters,d2r_char_state"); err != nil {
+					t.Fatal(err)
+				}
+				rewardsDB = st
+				defer func() { rewardsDB = nil }()
+				resetCharacters()
+				loadCharacters()
+			}
+			s := acquireStash("owner", c)
+			defer s.release()
+			if s == nil || s.past == nil {
+				t.Fatal("missing tabs")
+			}
+			p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{}, stash: s}
+			snap := &charSnapshot{Level: 1, Gold: 500, SharedGold: &tabGold{}, PastGold: &tabGold{100, 0, 500}}
+			items, ok := s.restore(c)
+			if !ok || len(items) != 1 || items[0].Container != 9 {
+				t.Fatal("past item")
+			}
+			before := p.inventoryCheckpoint(snap, items, nil, 0, nil)
+			if !p.saveWithDrop(snap, nil, nil, 0, nil, before) {
+				t.Fatal("debit")
+			}
+			if len(sharedTabs["owner"][s.past.mode].Items) != 0 {
+				t.Fatal("debit not saved")
+			}
+			s.release()
+			for range 2 {
+				resetCharacters()
+				loadCharacters()
+				restoreFinalInventories()
+				tab := sharedTabs["owner"][s.past.mode]
+				if len(tab.Items) != 1 || tab.Items[0].Code != "r01" || tab.Gold != (tabGold{100, 0, 500}) || tab.Version != s.past.version+1 {
+					t.Fatalf("past items=%d version=%d", len(tab.Items), tab.Version)
+				}
+			}
+		})
+	}
+}

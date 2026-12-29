@@ -186,8 +186,9 @@ func (s *stashLease) registration(player uint32, x, y uint16) []byte {
 }
 
 type stashWrite struct {
-	lease *stashLease
-	data  stashData
+	undoDrop bool
+	lease    *stashLease
+	data     stashData
 }
 
 func (p *gsPlayer) inventoryCheckpoint(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte) *pendingInventory {
@@ -226,11 +227,15 @@ func (p *gsPlayer) inventoryCheckpoint(snap *charSnapshot, items []d2rSavedItem,
 }
 
 func (p *gsPlayer) saveInventory(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte) bool {
+	return p.saveWithDrop(snap, items, merc, progress, quests, nil)
+}
+
+func (p *gsPlayer) saveWithDrop(snap *charSnapshot, items []d2rSavedItem, merc *d2rMerc, progress uint64, quests *[96]byte, before *pendingInventory) bool {
 	save := p.inventoryCheckpoint(snap, items, merc, progress, quests)
 	if save == nil {
 		return false
 	}
-	if !commitCharacterState(p.subject, p.charID, snap, progress, &save.Items, merc, save.Difficulty, quests, save.writes) {
+	if !commitWithDrop(p.subject, p.charID, snap, progress, &save.Items, merc, save.Difficulty, quests, save.writes, before) {
 		p.pending = save
 		return false
 	}
@@ -288,7 +293,11 @@ func commitRosterLocked(subject string, index int, c d2rCharacter, writes []stas
 			return false
 		}
 		if i == 1 && !withdrawalOnly(previous[s.mode], w.data) {
-			return false
+			// Only reverse one unpublished withdrawal at this exact tab version.
+			prev := previous[s.mode]
+			if !w.undoDrop || prev.Gold != w.data.Gold || len(w.data.Items) != len(prev.Items)+1 || !withdrawalOnly(w.data, prev) {
+				return false
+			}
 		}
 		w.data.Version = s.version + 1
 		modes[s.mode] = w.data
@@ -437,7 +446,7 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 	if !drop {
 		d2Engine.tickGate.RUnlock()
 	}
-	saved := ok && p.saveInventory(snap, items, merc, 0, nil)
+	saved := ok && p.saveWithDrop(snap, items, merc, 0, nil, before)
 	if !drop {
 		worldsMu.Lock()
 		if saved {
@@ -464,12 +473,16 @@ func (p *gsPlayer) transferInventory(raw []byte) bool {
 		}
 		return false
 	}
-	p.applySnapshot(snap)
-	if drop {
-		if _, ok := d2Engine.dropCommand(engOpPublishDrop, game, id, nil); !ok {
-			log.Printf("D2GS: failed to publish saved drop game=%d connection=%d", game, id)
-			return false
+	if drop && !d2Engine.publishSavedDrop(game, id, p.charID) {
+		before.UndoDrop = true
+		for i := range before.writes {
+			before.writes[i].undoDrop = true
 		}
+		p.pending = before
+		engineRemoveClient(game, id)
+		log.Printf("D2GS: restoring unpublished drop game=%d connection=%d", game, id)
+		return false
 	}
+	p.applySnapshot(snap)
 	return true
 }

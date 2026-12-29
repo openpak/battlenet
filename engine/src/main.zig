@@ -29,6 +29,7 @@
 //!
 //!   0x10 STAGE_DROP    : game and client, validated drop command (0x17, 0x47, 0x5E)
 //!   0x11 PUBLISH_DROP  : game and client. Both return OK with both IDs and a status byte.
+//!   0x13 RETRACT_DROP : game, client. Valid only immediately after PUBLISH_DROP.
 //!   0x12 DEATH_GOLD   : game, client and u32 pending death pile ID. Same reply as PUBLISH_DROP.
 //! Responses / Events (d2engine -> Go):
 //!   0x81 GAME_CREATED  : u32 game_id, u8 ok
@@ -94,6 +95,7 @@ const OP_PARTY: u8 = 0x0F;
 const OP_STAGE_DROP: u8 = 0x10;
 const OP_PUBLISH_DROP: u8 = 0x11;
 const OP_DEATH_GOLD: u8 = 0x12;
+const OP_RETRACT_DROP: u8 = 0x13;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
@@ -732,6 +734,9 @@ pub fn main() !void {
 
     var req_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer req_buf.deinit(gpa);
+    // Retraction is safe only while no other request (including a tick)
+    // has had a chance to observe the last append.
+    var published: ?struct { ids: [8]u8, level: u16 } = null;
 
     while (true) {
         var len_bytes: [4]u8 = undefined;
@@ -745,11 +750,13 @@ pub fn main() !void {
 
         const op = req_buf.items[0];
         const body = req_buf.items[1..];
+        const last = published;
+        published = null;
 
         switch (op) {
             OP_PING => {
                 var p: [4]u8 = undefined;
-                std.mem.writeInt(u32, &p, 3, .little);
+                std.mem.writeInt(u32, &p, 4, .little);
                 writeFrame(REP_PONG, &p);
             },
             OP_CREATE_GAME => {
@@ -949,7 +956,7 @@ pub fn main() !void {
                     }
                 }
             },
-            OP_STAGE_DROP, OP_PUBLISH_DROP, OP_DEATH_GOLD => {
+            OP_STAGE_DROP, OP_PUBLISH_DROP, OP_RETRACT_DROP, OP_DEATH_GOLD => {
                 var reply: [9]u8 = @splat(0);
                 defer writeFrame(REP_OK, &reply);
                 if (body.len < 8) continue;
@@ -960,10 +967,19 @@ pub fn main() !void {
                     if (body.len == 12 and hg.gi.publishDeathGold(hc.client, std.mem.readInt(u32, body[8..12], .little))) reply[8] = 1;
                     continue;
                 }
+                if (op == OP_RETRACT_DROP) {
+                    const prev = last orelse continue;
+                    if (!std.mem.eql(u8, body, &prev.ids)) continue;
+                    const ls = hg.gi.levels.get(prev.level) orelse continue;
+                    _ = ls.ground_items.pop() orelse continue;
+                    reply[8] = 1;
+                    continue;
+                }
                 if (op == OP_PUBLISH_DROP) {
                     const drop = hc.client.staged_drop orelse continue;
                     const ls = hg.gi.levels.get(drop.level) orelse continue;
                     ls.ground_items.append(gpa, drop.item) catch continue;
+                    published = .{ .ids = body[0..8].*, .level = drop.level };
                     hc.client.staged_drop = null;
                     reply[8] = 1;
                     continue;

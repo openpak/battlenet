@@ -10,6 +10,7 @@ import (
 // Before logout the next successful full checkpoint supersedes this one.
 // After logout the retry worker is the sole writer.
 type pendingInventory struct {
+	UndoDrop   bool `json:",omitempty"`
 	Snap       *charSnapshot
 	Items      []d2rSavedItem
 	Merc       *d2rMerc

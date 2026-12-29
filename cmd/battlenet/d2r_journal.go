@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Only failed final saves need a second store. The primary roster remains
+// Failed final saves and unpublished debits share a journal. The roster remains
 // authoritative if another save or a previous retry already replaced it.
 type inventoryJournal struct {
 	Format  int
@@ -206,11 +206,59 @@ func (j *inventoryJournal) reserve(key characterKey) error {
 		} else {
 			p.stash.past = s
 		}
-		p.writes = append(p.writes, stashWrite{lease: s, data: tab.Next})
+		p.writes = append(p.writes, stashWrite{lease: s, data: tab.Next, undoDrop: p.UndoDrop})
 	}
 	if _, busy := playingCharacters.LoadOrStore(key, p); busy {
 		p.stash.release()
 		return fmt.Errorf("character already reserved")
 	}
 	return nil
+}
+
+// Called under charMu immediately before the debit. Match the result
+// of that commit, including the version bump on every attached tab.
+// A crash before commit leaves a nonmatching journal.
+func journalDrop(subject string, after d2rCharacter, before *pendingInventory) error {
+	base, err := inventoryBase(subject, after)
+	if err != nil {
+		return err
+	}
+	j := inventoryJournal{Format: 1, Base: base, Pending: *before}
+	j.Pending.UndoDrop = true
+	for _, w := range before.writes {
+		j.Tabs = append(j.Tabs, journalTab{Mode: w.lease.mode, Version: w.lease.version + 1, Next: w.data})
+	}
+	return j.write(after.ID)
+}
+
+// No other command may see the pile until its undo record is gone.
+// Both the write-ahead file and the roster are saved outside this lock.
+func (e *d2EngineProc) publishSavedDrop(game, conn uint32, hero uint64) bool {
+	dir, err := os.Open(inventoryDir())
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	status, received := e.dropStatusLocked(engOpPublishDrop, game, conn, nil)
+	if received && status == 0 {
+		return false
+	}
+	if received && status == 1 {
+		if err = os.Remove(inventoryFile(hero)); err == nil {
+			err = dir.Sync()
+		}
+		if err == nil {
+			return true
+		}
+		log.Printf("D2GS: failed to clear drop journal character=%d: %v", hero, err)
+	}
+	// A missing or malformed reply cannot establish whether the append
+	// occurred. Retract before the next request can observe a pile.
+	if _, ok := e.dropCommandLocked(engOpRetractDrop, game, conn, nil); !ok && e.alive {
+		// The engine cannot safely serve a pile with a live recovery record.
+		e.killLocked()
+	}
+	return false
 }

@@ -48,6 +48,7 @@ const (
 	engOpStageDrop    = 0x10
 	engOpPublishDrop  = 0x11
 	engOpDeathGold    = 0x12
+	engOpRetractDrop  = 0x13
 
 	engRepGameCreated  = 0x81
 	engRepOK           = 0x82
@@ -249,10 +250,10 @@ func (p *d2EngineProc) spawnLocked() error {
 		p.killLocked()
 		return errors.New("d2engine failed ping handshake")
 	}
-	// Older engines silently consume a position without sending a reply.
-	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 3 {
+	// Older engines cannot retract a drop if journal cleanup fails.
+	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 4 {
 		p.killLocked()
-		return errors.New("d2engine protocol mismatch: controller movement requires version 3")
+		return errors.New("d2engine protocol mismatch: drop recovery requires version 4")
 	}
 	return nil
 }
@@ -677,20 +678,26 @@ func (p *d2EngineProc) dropCommand(op byte, gameID, connID uint32, raw []byte) (
 }
 
 func (p *d2EngineProc) dropCommandLocked(op byte, gameID, connID uint32, raw []byte) (changed, ok bool) {
+	status, received := p.dropStatusLocked(op, gameID, connID, raw)
+	return received && status == 1, received && (status == 1 || (op == engOpStageDrop && status == 2))
+}
+
+// Distinguish an explicit rejection from a lost publication reply.
+func (p *d2EngineProc) dropStatusLocked(op byte, gameID, connID uint32, raw []byte) (byte, bool) {
 	if !p.alive {
-		return false, false
+		return 0, false
 	}
 	body := binary.LittleEndian.AppendUint32(nil, gameID)
 	body = binary.LittleEndian.AppendUint32(body, connID)
 	body = append(body, raw...)
 	if err := p.writeFrameLocked(op, body); err != nil {
-		return false, false
+		return 0, false
 	}
 	reply, data, err := p.responseLocked()
 	if err != nil || reply != engRepOK || len(data) != 9 || !bytes.Equal(data[:8], body[:8]) {
-		return false, false
+		return 0, false
 	}
-	return data[8] == 1, data[8] == 1 || (op == engOpStageDrop && data[8] == 2)
+	return data[8], true
 }
 
 func engineClientCmd(gameID, connID uint32, raw114d []byte) {

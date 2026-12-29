@@ -584,6 +584,10 @@ func saveCharacterSnapshot(subject string, id uint64, snap *charSnapshot, minPro
 }
 
 func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte, writes []stashWrite) bool {
+	return commitWithDrop(subject, id, snap, minProgression, items, merc, difficulty, quests, writes, nil)
+}
+
+func commitWithDrop(subject string, id uint64, snap *charSnapshot, minProgression uint64, items *[]d2rSavedItem, merc *d2rMerc, difficulty byte, quests *[96]byte, writes []stashWrite, before *pendingInventory) bool {
 	if subject == "" || id == 0 {
 		return false
 	}
@@ -709,6 +713,12 @@ func commitCharacterState(subject string, id uint64, snap *charSnapshot, minProg
 		}
 		if minProgression > c.Progression {
 			c.Progression = minProgression
+		}
+		if before != nil {
+			if err := journalDrop(subject, c, before); err != nil {
+				log.Printf("D2GS: cannot protect drop character=%d: %v", id, err)
+				return false
+			}
 		}
 		return commitRosterLocked(subject, i, c, writes)
 	}
