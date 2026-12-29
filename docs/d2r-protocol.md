@@ -5186,6 +5186,15 @@ truncated records. The engine's internal 0x9D events remain unchanged.
 No database conversion is needed. The same translation covers initial
 inventory restore, belt refills and belt removal.
 
+### Explicit Classic creation in v0.18.228
+
+Switch 1.0.35.0 selected Classic with field 4 equal to 1. Accept
+that value alongside the earlier omitted field for Classic classes
+0 through 4. Preserve the original value on disk. Existing characters
+keep their previous inventories and grant status. TestStartingItems
+now covers both Classic encodings and Expansion in 68 cases across
+48 class and mode combinations.
+
 ### Classic, Hardcore and Ladder starting equipment in v0.18.227
 
 With `BATTLENET_D2_STARTING_EQUIPMENT` unset, CreateCharacter accepts

@@ -438,7 +438,7 @@ func TestDefaultStarterGrant(t *testing.T) {
 		flags, kind uint64
 		kit         bool
 	}{
-		{"", 0, 2, true}, {"", 0, 0, true}, {"", 0, 1, false}, {"", 4, 2, true}, {"", 64, 2, true}, {"", 68, 2, true}, {"", 32, 2, false},
+		{"", 0, 2, true}, {"", 0, 0, true}, {"", 0, 1, true}, {"", 0, 3, false}, {"", 4, 2, true}, {"", 64, 2, true}, {"", 68, 2, true}, {"", 32, 2, false},
 		{"0", 0, 2, false}, {"trial", 0, 2, false}, {"invalid", 0, 2, false}, {"1", 4, 0, true},
 	} {
 		t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", tc.mode)
@@ -516,7 +516,7 @@ func TestInvalidStarterRequest(t *testing.T) {
 		}
 	}
 	for _, class := range []uint64{5, 6} {
-		if (d2rCharacter{Class: class}).supportsStartingKit() {
+		if (d2rCharacter{Class: class}).supportsStartingKit() || (d2rCharacter{Class: class, Field4: 1}).supportsStartingKit() {
 			t.Fatal("expansion-only class got a Classic kit")
 		}
 	}
@@ -528,10 +528,10 @@ func TestStartingItems(t *testing.T) {
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
 	defer resetCharacters()
-	for _, kind := range []uint64{0, 2} {
+	for _, kind := range []uint64{0, 1, 2} {
 		for _, flags := range []uint64{0, 4, 64, 68} {
 			for class, weapon := range []string{"jav", "sst", "wnd", "ssd", "hax", "clb", "ktr"} {
-				if kind == 0 && class >= 5 {
+				if kind != 2 && class >= 5 {
 					continue
 				}
 				t.Run(fmt.Sprintf("kind%d/flags%d/%s", kind, flags, weapon), func(t *testing.T) {
@@ -540,7 +540,9 @@ func TestStartingItems(t *testing.T) {
 					wantFlags := flags
 					if kind != 0 {
 						body = append(body, pbVarint(4, kind)...)
-						wantFlags |= 0x20
+						if kind == 2 {
+							wantFlags |= 0x20
+						}
 					}
 					s := &gatewaySession{subject: "starter"}
 					resp, _ := handleCharacterRPC(s, d2rHeader{method: charCreate, body: body})
@@ -908,6 +910,7 @@ func TestStarterSeasonAndConversion(t *testing.T) {
 	session := &gatewaySession{subject: "season"}
 	body := append(pbBytes(1, []byte("Hero")), pbVarint(2, 4)...)
 	body = append(body, pbVarint(3, 0x44)...)
+	body = append(body, pbVarint(4, 1)...)
 	resp, _ := handleCharacterRPC(session, d2rHeader{method: charCreate, body: body})
 	fields, _ := decodeTestFields(t, resp)
 	id := fields[1]

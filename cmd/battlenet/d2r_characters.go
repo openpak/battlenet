@@ -37,7 +37,7 @@ const (
 // {1 string name, 2 varint class, 3 varint flags, 4 varint kind} — read off
 // the wire. A classic create sent 0a07 "Hansolo" 10 04 18 00 (no field 4);
 // an expansion create sent 0a07 "Hansolo" 10 04 18 00 20 02 (field 4 = 2).
-// Field 4's name is unsettled; its value is preserved verbatim.
+// Switch 1.0.35.0 also sends explicit Classic (field 4 = 1).
 //
 // Gameplay progression fields (Strength..Waypoints) are persisted in Postgres
 // d2r_characters JSONB alongside the roster metadata; zero values default to
@@ -180,7 +180,7 @@ func (c d2rCharacter) supportsStartingKit() bool {
 		return false
 	}
 	switch c.Field4 {
-	case 0:
+	case 0, 1:
 		return c.Class < 5 // Classic excludes Druid and Assassin.
 	case 2:
 		return c.Class < uint64(len(classStartingTable))
