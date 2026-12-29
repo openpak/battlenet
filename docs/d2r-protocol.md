@@ -4608,6 +4608,24 @@ drops. TestFinalInventoryPostgres forces the stash write to fail after
 the character update, checks transaction rollback and verifies a single
 commit after recovery. TestFinalInventoryErasure covers account deletion.
 
+### Drop publication and simulation in v0.18.202
+
+The gateway takes charMu before the engine lock. It releases the engine
+lock as soon as the undo file is unlinked. Other games can advance and
+players can claim the pile during the directory sync. Character saves
+still wait for that sync. A slow unlink can still delay simulation.
+
+An uncertain publish reply or failed unlink still requires retraction.
+After unlink, the gateway retries a failed directory sync once. It logs
+a second failure and leaves the drop released because another player may
+already have it. A host power loss could restore a stale undo file if
+the deletion did not reach disk.
+
+TestMultiplayerDropSlowSync pauses the flush, checks Blood Moor movement
+and attacks in a second game and checks that two pickup attempts credit
+75 gold once. TestMultiplayerDropRestart covers repeated sync errors
+without refunding the owner on process restart.
+
 ### Unpublished drop recovery in v0.18.201
 
 Deploy both binaries together. The gateway requires engine PONG version 4.
@@ -4620,8 +4638,8 @@ restores the earlier inventory through the existing retry worker. Past
 tabs may only reverse the single missing item at the matching version,
 with unchanged balances and all remaining items intact.
 
-PUBLISH_DROP appends the pile. The gateway keeps the engine lock until
-it removes the journal and syncs the directory. No tick or pickup can
+PUBLISH_DROP appends the pile. In v0.18.201 the gateway kept the engine lock until
+it removed the journal and synced the directory. No tick or pickup could
 observe the append in between. RETRACT_DROP (0x13, same IDs and reply
 as 0x11) can undo only the immediately preceding append for those IDs.
 Every request consumes this opportunity. An uncertain reply or cleanup

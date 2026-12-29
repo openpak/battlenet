@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"strings"
@@ -187,7 +188,7 @@ func runRecoveryGateway(t *testing.T, gateway, path string) {
 // Stop between the real engine stage, durable debit and first observable
 // frame. The replacement process sees only the roster and journal.
 func TestMultiplayerDropRestart(t *testing.T) {
-	for _, step := range []string{"debit", "appended", "released", "retract", "unwritable", "superseded"} {
+	for _, step := range []string{"debit", "appended", "released", "sync-error", "retract", "unwritable", "superseded"} {
 		t.Run(step, func(t *testing.T) {
 			seedJoinRoster(t)
 			defer resetCharacters()
@@ -224,6 +225,12 @@ func TestMultiplayerDropRestart(t *testing.T) {
 				if _, ok := d2Engine.dropCommand(engOpPublishDrop, 555, 1, nil); !ok {
 					t.Fatal("append")
 				}
+			case "sync-error":
+				calls := 0
+				if !d2Engine.releaseDrop(555, 1, hero.ID, func() error { calls++; return os.ErrPermission }) || calls != 2 {
+					t.Fatal("sync failure undid a released drop")
+				}
+				want = 50
 			case "released":
 				if !d2Engine.publishSavedDrop(555, 1, hero.ID) {
 					t.Fatal("release")
@@ -334,4 +341,109 @@ func TestMultiplayerDropPastRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultiplayerDropSlowSync(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	hero, _ := addCharacter("owner", d2rCharacter{Name: "Giver", Gold: 125, StarterReceived: true})
+	join := startProgressMode(t, hero, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, nil, nil) {
+		t.Fatal("load")
+	}
+	picker, _ := addCharacter("picker", d2rCharacter{Name: "Picker", StarterReceived: true})
+	if _, ok := engineAddClient(555, 2, picker); !ok || !engineLoadState(555, 2, nil, nil) {
+		t.Fatal("picker join")
+	}
+	engineClientPos(555, 2, join.X, join.Y)
+	p := &gsPlayer{subject: "owner", charID: hero.ID, world: &gsWorld{gameID: 555}, connID: 1}
+	before, changed, ok := p.stageDrop(goldRequest(0x47, 125, 75))
+	if !ok || !changed {
+		t.Fatal("stage")
+	}
+	snap, items, merc, ok := d2Engine.checkpoint(555, 1, false)
+	if !ok || !p.saveWithDrop(snap, items, merc, 0, nil, before) {
+		t.Fatal("save")
+	}
+
+	if !engineCreateGame(556, 2654435761, 0, 0) {
+		t.Fatal("second game")
+	}
+	if _, ok := engineAddClient(556, 1, d2rCharacter{Name: "Fighter", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}); !ok {
+		t.Fatal("second join")
+	}
+	engineTickAll(0)
+	engineClientWarp(556, 1, 2)
+	started, unblock, done := make(chan struct{}), make(chan struct{}), make(chan bool, 1)
+	go func() {
+		done <- d2Engine.releaseDrop(555, 1, hero.ID, func() error {
+			close(started)
+			<-unblock
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("never reached directory sync")
+	}
+	// Bound a lock regression without abandoning a blocked engine call.
+	watchdog := time.AfterFunc(3*time.Second, func() { close(unblock) })
+	defer func() {
+		if watchdog.Stop() {
+			close(unblock)
+		} else {
+			t.Error("directory sync stopped simulation")
+		}
+		if !<-done {
+			t.Error("release failed")
+		}
+	}()
+	if charMu.TryLock() {
+		charMu.Unlock()
+		t.Fatal("pickup could be persisted before sync")
+	}
+	var placed, walk, attack bool
+	var pile uint32
+	for range 100 {
+		pkts, _, _ := engineTickAll(0)
+		for _, msg := range pkts {
+			for _, b := range splitGamePackets(t, []engineS2C{msg}) {
+				if msg.GameID == 555 {
+					if msg.ConnID == 2 && b[0] == 0x9c && b[1] == 0 {
+						pile = binary.LittleEndian.Uint32(b[4:])
+					}
+					continue
+				}
+				switch b[0] {
+				case 0xac:
+					if !placed {
+						engineClientPos(556, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+						placed = true
+					}
+				case 0x67:
+					checkBloodMoorWalk(t, b)
+					walk = true
+				case 0x6c:
+					attack = true
+				}
+			}
+		}
+		if pile != 0 && walk && attack {
+			// The pile can already be claimed. Neither another pickup
+			// nor a retry of the original journal may duplicate it.
+			for range 2 {
+				engineClientCmd(555, 2, goldRequest(0x16, 4, pile, 0))
+			}
+			got, ok := engineSnapshot(555, 2, engOpQuerySnap)
+			if !ok || got.Gold != 75 {
+				t.Fatalf("pickup during sync: %+v", got)
+			}
+			if _, err := os.Stat(inventoryFile(hero.ID)); !os.IsNotExist(err) {
+				t.Fatal("undo record still present")
+			}
+			return
+		}
+	}
+	t.Fatalf("while sync blocked pile=%d walk=%t attack=%t", pile, walk, attack)
 }

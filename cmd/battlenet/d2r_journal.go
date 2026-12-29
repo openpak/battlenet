@@ -239,6 +239,29 @@ func (e *d2EngineProc) publishSavedDrop(game, conn uint32, hero uint64) bool {
 		return false
 	}
 	defer dir.Close()
+	return e.releaseDrop(game, conn, hero, dir.Sync)
+}
+
+func (e *d2EngineProc) releaseDrop(game, conn uint32, hero uint64, syncDir func() error) bool {
+	// Keep a recipient's durable pickup behind the journal deletion,
+	// without holding the simulation lock over the directory flush.
+	charMu.Lock()
+	defer charMu.Unlock()
+	if !e.appendAndUnlinkDrop(game, conn, hero) {
+		return false
+	}
+	// Unlink is the release point. A peer can already own this pile,
+	// so a sync failure must never re-credit the original owner.
+	if err := syncDir(); err != nil {
+		log.Printf("D2GS: retrying drop directory sync character=%d: %v", hero, err)
+		if err := syncDir(); err != nil {
+			log.Printf("D2GS: released drop directory sync failed character=%d: %v", hero, err)
+		}
+	}
+	return true
+}
+
+func (e *d2EngineProc) appendAndUnlinkDrop(game, conn uint32, hero uint64) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	status, received := e.dropStatusLocked(engOpPublishDrop, game, conn, nil)
@@ -246,9 +269,7 @@ func (e *d2EngineProc) publishSavedDrop(game, conn uint32, hero uint64) bool {
 		return false
 	}
 	if received && status == 1 {
-		if err = os.Remove(inventoryFile(hero)); err == nil {
-			err = dir.Sync()
-		}
+		err := os.Remove(inventoryFile(hero))
 		if err == nil {
 			return true
 		}
