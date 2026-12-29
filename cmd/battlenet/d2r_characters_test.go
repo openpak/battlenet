@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -688,5 +689,89 @@ func TestStartingEquipmentTrial(t *testing.T) {
 	}
 	if old, ok := findCharacter("trial", anchor.ID); !ok || old.StarterReceived || len(old.Items) != 0 {
 		t.Fatal("trial modified existing inventory")
+	}
+}
+
+func TestRosterPreference(t *testing.T) { checkRosterPreference(t) }
+
+func checkRosterPreference(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	resetCharacters()
+	t.Cleanup(resetCharacters)
+	a, b := &gatewaySession{subject: "one"}, &gatewaySession{subject: "two"}
+	create := func(s *gatewaySession) uint64 {
+		body, _ := handleCharacterRPC(s, d2rHeader{method: charCreate, body: append(pbBytes(1, []byte("Kord")), pbVarint(2, 4)...)})
+		fields, _ := decodeTestFields(t, body)
+		return fields[1]
+	}
+	first, second, other := create(a), create(a), create(b)
+	check := func(want ...uint64) {
+		t.Helper()
+		body, _ := handleCharacterRPC(a, d2rHeader{method: charReadList})
+		if got := rosterIDs(t, body); !slices.Equal(got, want) {
+			t.Fatalf("IDs %v want %v", got, want)
+		}
+	}
+	use := func(s *gatewaySession, id uint64) {
+		handleCharacterRPC(s, d2rHeader{method: charUse, body: pbVarint(1, id)})
+	}
+	check(second, first)
+	use(b, first)
+	use(a, other)
+	check(second, first)
+	if accountCharacters(a.subject)[0].ID != first {
+		t.Fatal("listing reordered storage")
+	}
+	use(a, first)
+	resetCharacters()
+	if !loadCharacters() {
+		t.Fatal("reload")
+	}
+	check(first, second)
+	if !preferCharacter(a.subject, second, false) || !updateCharacterProgress(a.subject, second, &charSnapshot{Level: 2, HP: 40}, 0) {
+		t.Fatal("game checkpoint")
+	}
+	resetCharacters()
+	if !loadCharacters() {
+		t.Fatal("reload game selection")
+	}
+	check(second, first)
+	dead, _ := addCharacter(a.subject, d2rCharacter{Name: "Fallen", Flags: 12})
+	use(a, dead.ID)
+	check(second, first, dead.ID)
+	removeCharacter(a.subject, second)
+	check(first, dead.ID)
+}
+
+func TestRosterPreferencePostgres(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	st, err := openRewardsStore(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = st.pool.Exec(ctx, charSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.pool.Exec(ctx, "TRUNCATE d2r_characters, d2r_char_state, d2r_shared_stash"); err != nil {
+		t.Fatal(err)
+	}
+	rewardsDB = st
+	defer func() { rewardsDB = nil; resetCharacters() }()
+	checkRosterPreference(t)
+	roster := characterList("one")
+	if len(roster) != 2 {
+		t.Fatal("missing characters")
+	}
+	third, _ := addCharacter("one", d2rCharacter{Name: "Newest"})
+	if _, err = st.pool.Exec(ctx, "DELETE FROM d2r_characters WHERE id=$1", int64(roster[0].ID)); err != nil {
+		t.Fatal(err)
+	}
+	if preferCharacter("one", roster[0].ID, true) || characterList("one")[0].ID != third.ID {
+		t.Fatal("failed selection changed preference")
 	}
 }

@@ -440,6 +440,25 @@ incorrectly. An empty `appearance` is filled with the client's `0xff`
 defaults, after which the class-specific appearance builder runs. This needs
 a live render check before adding optional act/equipment/progression data.
 
+### Character list order in v0.18.224
+
+ReadCharacterList returns playable characters first, most recently
+created or used first. Fallen Hardcore characters remain visible at
+the end. Only the response copy is sorted. Characters with no saved
+`roster_rank` retain their relative order within each group.
+
+Creation stores the next account-local rank with the new character.
+UseCharacter looks up field 1 by account and ID and persists the
+preference immediately. A failed write restores the previous order.
+The Switch client can skip this call. After a successful world join,
+the command worker updates the in-memory rank before taking any
+commands. The next checkpoint saves it with the character. The join
+still requires an explicit owned ID, even for identical display names.
+
+TestRosterPreference and TestRosterPreferencePostgres exercise
+same-name characters, account isolation, reload, death flags and
+deletion. The database test also checks a failed preference write.
+
 ### Character usability and progression fields (2026-09-22)
 
 The select UI's usability predicate is `FUN_006a8e70` at `0x6a8e70`. It
@@ -1288,8 +1307,7 @@ weapon. Fire Bolt (36) on the Sorceress short staff and Raise Skeleton
 (70) on the Necromancer wand use rank one in the existing StaffMods
 format. TestStartingWeaponSkills checks selection and removal, then
 queries the backpack item. The default portal tome and existing saves
-are unchanged. Keep class kits isolated pending a fresh Switch client
-join with the corrected belt actions and starter items together.
+are unchanged. See the v0.18.223 trial results below for client coverage.
 
 ### Repeated cursor cancellations in v0.18.194
 
@@ -5177,6 +5195,14 @@ the account's shared storage permissions are unaffected.
 rosters do not support individual grants. TestStartingEquipmentTrial
 checks expiry, isolation, mode, rollback, one-time use and reload.
 See the historical compatibility issue below before enabling a test.
+
+On v0.18.223 a standard expansion Barbarian joined a private game
+in Harbor with the axe, buckler, four belt potions and two scrolls.
+A portal scroll from shared storage replaced a belt potion. Closing
+the menu returned the potion to the backpack. Both positions survived
+rejoining without shared access. After reversing the swap, dying,
+returning to town and rejoining, all eight items were present. Other
+classes and modes still need client coverage.
 
 ### Starter compatibility in v0.18.72
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,7 @@ const (
 // classic class starting stats via withDefaults() so existing rows remain
 // backwards-compatible.
 type d2rCharacter struct {
+	RosterRank uint64      `json:"roster_rank,omitempty"`
 	CreatedMS  uint64      `json:"created_ms,omitempty"`
 	WeaponSets *weaponSets `json:"weapon_sets,omitempty"`
 	Season     uint64      `json:"season,omitempty"`
@@ -441,12 +444,64 @@ func accountCharacters(subject string) []d2rCharacter {
 	return append([]d2rCharacter(nil), charRosters[subject]...)
 }
 
+// Keep storage order stable for imports and checkpoints. Only order the
+// detached response. Legacy saves tie at zero until selected.
+func characterList(subject string) []d2rCharacter {
+	roster := accountCharacters(subject)
+	slices.SortStableFunc(roster, func(a, b d2rCharacter) int {
+		if a.fallen() != b.fallen() {
+			if a.fallen() {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(b.RosterRank, a.RosterRank)
+	})
+	return roster
+}
+
+// Sequence numbers are local to the account, even for simultaneous creates.
+func highestRosterRank(roster []d2rCharacter) uint64 {
+	var rank uint64
+	for _, c := range roster {
+		rank = max(rank, c.RosterRank)
+	}
+	return rank
+}
+
+// Game admission records the preference in memory for the next checkpoint.
+// Explicit UseCharacter requests may have no game to checkpoint it.
+func preferCharacter(subject string, id uint64, persist bool) bool {
+	if subject == "" || id == 0 {
+		return false
+	}
+	charMu.Lock()
+	defer charMu.Unlock()
+	roster := charRosters[subject]
+	for i, c := range roster {
+		if c.ID != id || c.fallen() {
+			continue
+		}
+		rank := highestRosterRank(roster)
+		if c.RosterRank == 0 || c.RosterRank != rank {
+			c.RosterRank = rank + 1
+		}
+		if persist {
+			return commitRosterLocked(subject, i, c, nil)
+		}
+		roster[i].RosterRank = c.RosterRank
+		return true
+	}
+	return false
+}
+
 // addCharacter stores a new character on its owner's roster, handing out the
 // box-wide ID. It returns the stored character and that roster's size.
 func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 	charMu.Lock()
 	defer charMu.Unlock()
 	c.ID = charNext
+	c.RosterRank = highestRosterRank(charRosters[subject]) + 1
 	c.CreatedMS = uint64(now().UnixMilli())
 	if c.Flags&0x40 != 0 {
 		c.Season = currentLadderSeason()
@@ -1174,7 +1229,7 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 	case charReadList:
 		var roster []d2rCharacter
 		if s.subject != "" {
-			roster = accountCharacters(s.subject)
+			roster = characterList(s.subject)
 		}
 		body := readCharacterListBody(roster)
 		log.Printf("D2RSVC %s: ReadCharacterList -> %d character(s), %d-byte body", s.remote, len(roster), len(body))
@@ -1204,7 +1259,8 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		return []byte{}, true
 	case charUse:
 		id := parseDeleteCharacter(h.body)
-		log.Printf("D2RSVC %s: UseCharacter id=%d", s.remote, id)
+		selected := preferCharacter(s.subject, id, true)
+		log.Printf("D2RSVC %s: UseCharacter id=%d selected=%v", s.remote, id, selected)
 		return []byte{}, true
 	}
 	return nil, false

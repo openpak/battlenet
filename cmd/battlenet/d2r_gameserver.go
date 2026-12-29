@@ -178,6 +178,8 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// The Switch client can enter a game without calling UseCharacter.
+		preferCharacter(join.subject, join.charID, false)
 		if !player.runCommands(commands, engJoin != nil, remote) {
 			_ = conn.Close()
 		}
