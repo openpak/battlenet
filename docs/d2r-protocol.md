@@ -2960,6 +2960,35 @@ slow connection open during outbound queue overflow. These tests cover
 specific server stalls. They cannot establish why the earlier Harbor
 session disconnected.
 
+### Harbor encounter check on 2026-12-29
+
+On v0.18.231, a level 1 regular Sorceress entered a private Normal
+game with Switch 1.0.35.0 on a local Linux Harbor build with the
+graphics fix. Two trips from the Rogue Encampment into the Blood Moor
+ended with the death prompt and automatic return to the town waypoint
+at 40/40 life. On the second trip, successive frames showed Fallen
+approaching, surrounding the player and swinging. Sampled life values
+included 40, 37, 36, 34, 24, 16, 10, 6 and 0.
+
+Away from the waypoint, tapping Y on a belt Minor Healing Potion and
+then separately on a backpack Scroll of Identify produced ground labels
+after closing inventory. A recovered each item. After both deaths, Save
+and Exit and a new private game, the staff, four belt potions and both
+backpack scrolls were present. In the new game, pressing A on the
+Identify scroll, moving the cursor one cell left and tapping Y also
+dropped it. A picked it up again. Remastered graphics remained usable
+through both game exits.
+
+For this check Harbor used SDL3 on an isolated output. The null engine
+discards audio. With Sound Effects, Monsters and Items at 100 and
+music, voices, UI, skills, combat and ambient volume at zero, no idle
+town window exceeded −85 dBFS RMS in seven seconds. Each direct drop
+produced 11 active 100 ms windows and each pickup produced one.
+The second crossing and encounter produced 81 active windows out of
+110. These samples cannot identify individual cues, rule out brief
+movement corrections or establish exact hit timing. No shaman raising
+a Fallen was observed.
+
 ### Harbor encounter check on 2026-12-27
 
 Tested v0.18.98 with Harbor 507422b057 on Linux, firmware 23.0.1 and
