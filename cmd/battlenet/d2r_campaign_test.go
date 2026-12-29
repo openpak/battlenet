@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -141,12 +142,22 @@ func TestRecoverGear(t *testing.T) {
 	check()
 	engineClientWarp(555, 1, 2)
 	var corpse uint32
-	linked := false
+	linked, prone := false, false
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0x59 && binary.LittleEndian.Uint32(b[1:]) != join.PlayerGUID {
 			corpse = binary.LittleEndian.Uint32(b[1:])
 		}
+		if b[0] == 0x0d && b[1] == 0 && (b[6] == 8 || b[6] == 9) {
+			wire := translateS2C114dToUPD(b, join.PlayerGUID, false)
+			if corpse == 0 || prone || linked || !bytes.Equal(wire, playerStopMode(corpse, px, py, 9, 0)) {
+				t.Fatalf("unexpected death action on return %x", wire)
+			}
+			prone = true
+		}
 		if b[0] == 0x74 {
+			if !prone {
+				t.Fatal("body linked before entering dead mode")
+			}
 			wire := translateS2C114dToUPD(b, join.PlayerGUID, false)
 			if len(wire) != 10 || wire[1] != 0 || binary.LittleEndian.Uint32(wire[2:]) != join.PlayerGUID || corpse == 0 || binary.LittleEndian.Uint32(wire[6:]) != corpse || linked {
 				t.Fatalf("invalid post-respawn corpse link %x", wire)

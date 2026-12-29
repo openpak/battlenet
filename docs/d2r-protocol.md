@@ -2979,6 +2979,25 @@ slow connection open during outbound queue overflow. These tests cover
 specific server stalls. They cannot establish why the earlier Harbor
 session disconnected.
 
+### Monster audio comparison on v0.18.232
+
+In a private Normal game on Switch 1.0.35.0 in Harbor, send the same
+6.4-second stick input from the Rogue Encampment bridge into the Blood
+Moor three times. Keep Sound and Sound Effects at 100. Set music,
+voices, UI, items, skills, ambient and combat to zero. Set Monsters
+to 100, then 0, then 100. Use an isolated SDL3 output and count
+50 ms stereo windows above −85 dBFS RMS. Between samples 40 and 65
+at approximately ten screenshots per second, the counts were 39/50,
+0/50 and 50/50 respectively. The character was alive during each
+interval. The first two seconds on the bridge were quiet in all runs.
+
+In the first pass, consecutive samples showed several Fallen closing
+the gap after the player stopped, then a zombie lifting its arms and
+swinging. Sound rose above −50 dBFS during that exchange. Multiple
+enemies were present. The comparison isolates the Monsters setting
+without identifying a specific cue or proving frame-perfect playback.
+The Blood Moor sample did not include a shaman.
+
 ### Harbor encounter check on 2026-12-29
 
 On v0.18.231, a level 1 regular Sorceress entered a private Normal
@@ -4866,6 +4885,20 @@ In a Harbor reconnect across a service update, AuthSession and GameJoin
 succeeded without an intervening ReadCharacterList. The socket closed
 after the initial load. A fresh launch requested the roster and stayed
 connected. The missing request and the disconnect remain under investigation.
+
+### Recovery body presentation in v0.18.233
+
+On v0.18.232, Harbor showed a standing Sorceress at the previous
+death site while the living Sorceress moved past her. Between 0x59
+and 0x74 send a player 0x0D action 9 at the body's coordinates. Use
+the body's ID and zero life. The living owner's ID belongs only in
+the link. The body already exists, so skip the initial death action.
+
+When a body leaves view, send 0x0A once and keep its location, gear
+and experience refund. On re-entry repeat the assignment, pose and
+link. TestRecoverGear checks the translated action, owner link and
+single recovery. The engine visibility test checks two entries and
+one exit without consuming the refund.
 
 ### Existing bodies in v0.18.88
 

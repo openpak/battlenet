@@ -3034,12 +3034,29 @@ pub const GameInstance = struct {
             }
         }
         for (&c.bodies) |*site| {
-            if (site.id == 0 or site.level != c.level_id or site.visible or !inRange(px, py, site.x, site.y)) continue;
+            if (site.id == 0) continue;
+            if (site.level != c.level_id or !inRange(px, py, site.x, site.y)) {
+                if (site.visible) {
+                    pw.add(sc.RemoveObject{ .unit_type = 0, .guid = site.id });
+                    site.visible = false;
+                }
+                continue;
+            }
+            if (site.visible) continue;
             if (ls.units.getPtr(c.player_guid)) |p| {
                 if (p.isAlive()) {
                     var body = sc.CreatePlayer{ .guid = site.id, .class_id = @intCast(std.math.clamp(p.class_id, 0, 6)), .x = clampU16(site.x), .y = clampU16(site.y) };
                     body.setName(c.charname());
                     pw.add(body);
+                    // Assignment starts in neutral. Put only the separate body
+                    // in the final dead pose before linking it to the live hero.
+                    var pose: [13]u8 = @splat(0);
+                    pose[0] = 0x0d;
+                    std.mem.writeInt(u32, pose[2..6], site.id, .little);
+                    pose[6] = 9;
+                    std.mem.writeInt(u16, pose[7..9], clampU16(site.x), .little);
+                    std.mem.writeInt(u16, pose[9..11], clampU16(site.y), .little);
+                    pw.appendBytes(&pose);
                     var link: [10]u8 = @splat(0);
                     link[0] = 0x74;
                     // This is an existing body seen after respawn. A nonzero
@@ -20492,6 +20509,41 @@ test "a player routes through the free gap when a monster is standing in the nea
         if (gi.moveUnitToward(&ls, up, pguid, 35, 10, MOVE_STEP, true)) break;
     }
     try std.testing.expectEqual(@as(i32, 10), max_y);
+}
+
+test "recovery body leaves view and returns prone without consuming the refund" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try ls.units.put(gpa, 1, testPlayer(1, 20, 20, 40));
+    const c = try gpa.create(Client);
+    c.* = .{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = try gpa.alloc(u8, OUT_BUF) };
+    try gi.clients.append(gpa, c);
+    const player = ls.units.getPtr(1).?;
+    c.last_hp = player.life();
+    c.last_mana = player.get(.mana);
+    c.last_stamina = player.get(.stamina);
+    try c.known.put(gpa, 1, .{ 20, 20 });
+    c.bodies[0] = .{ .id = 2, .x = 30, .y = 20, .refund = 75 };
+    for ([_]i32{ 20, 20, 200, 200, 20 }, 0..) |x, i| {
+        ls.units.getPtr(1).?.x = x;
+        var pw = sc.PacketWriter.init(c.outbuf);
+        gi.diffClient(c, &ls, &pw);
+        const b = pw.bytes();
+        switch (i) {
+            0, 4 => {
+                try std.testing.expectEqual(49, b.len);
+                try std.testing.expectEqualSlices(u8, &.{ 0x59, 2, 0, 0, 0 }, b[0..5]);
+                try std.testing.expectEqualSlices(u8, &.{ 0x0d, 0, 2, 0, 0, 0, 9, 30, 0, 20, 0, 0, 0 }, b[26..39]);
+                try std.testing.expectEqualSlices(u8, &.{ 0x74, 0, 1, 0, 0, 0, 2, 0, 0, 0 }, b[39..]);
+            },
+            2 => try std.testing.expectEqualSlices(u8, &.{ 0x0a, 0, 2, 0, 0, 0 }, b),
+            else => try std.testing.expectEqual(0, b.len),
+        }
+        try std.testing.expectEqual(75, c.bodies[0].refund);
+    }
 }
 
 test "a corpse claims no ground" {
