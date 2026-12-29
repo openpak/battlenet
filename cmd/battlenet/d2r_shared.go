@@ -370,7 +370,10 @@ func saveStashesDB(subject string, c d2rCharacter, writes []stashWrite) error {
 // Both private and shared tabs use page 4. Let the engine validate
 // the registered owner while the gateway holds back placement packets.
 func isStashBeltMove(raw []byte) bool {
-	return (len(raw) == 21 && raw[0] == 0x53 && binary.LittleEndian.Uint32(raw[9:]) == 4) ||
+	// Manual belt placement and swaps carry only the held item ID,
+	// expected occupant and slot. The cursor may belong to a shared tab.
+	return (len(raw) == 13 && raw[0] == 0x26) ||
+		(len(raw) == 21 && raw[0] == 0x53 && binary.LittleEndian.Uint32(raw[9:]) == 4) ||
 		(len(raw) == 33 && raw[0] == 0x5e && raw[13] == 4)
 }
 

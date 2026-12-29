@@ -16430,7 +16430,12 @@ pub const GameInstance = struct {
     fn placeBelt(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, old: u32, slot: u32) void {
         self.ensureItemTables() catch return;
         if (slot >= self.beltCapacity(c)) return;
-        const source = c.gridSource(ls, guid) orelse return;
+        const source = (if (c.cursor == guid) cursorSource(c, ls, guid) else c.gridSource(ls, guid)) orelse return;
+        const shared = source.page >= 6;
+        if (shared) {
+            const player = ls.units.getPtr(c.player_guid) orelse return;
+            if (!player.isAlive() or !nearStash(ls, player) or c.shared_ids[source.page - 6] == 0) return;
+        }
         const si = source.grid.items[source.index];
         if (!self.beltEligible(si)) return;
         var incoming = si;
@@ -16440,8 +16445,16 @@ pub const GameInstance = struct {
             if (other.x == slot) break other;
         } else null;
         if (old != if (displaced) |other| other.guid else @as(u32, 0)) return;
+        // Both items occupy one cell. A swap returns the displaced item
+        // to the reserved cell, which is forbidden on withdrawal-only tabs.
+        if (shared) {
+            if (displaced) |other| {
+                if (source.page >= 9 or !self.shareable(other)) return;
+            }
+            c.pending.ensureUnusedCapacity(self.gpa, 3 * 255) catch return;
+        }
         if (displaced == null) c.belt.ensureUnusedCapacity(self.gpa, 1) catch return;
-        const remote = displaced != null and !c.canAccessGrid(ls, source.page);
+        const remote = !shared and displaced != null and !c.canAccessGrid(ls, source.page);
         var pos = [2]u8{ si.x, si.y };
         if (remote) {
             pos = c.invFindSlot(1, 1) orelse return;
@@ -16449,14 +16462,18 @@ pub const GameInstance = struct {
         }
         if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 0x05, &si, 0, si.x, si.y, source.page + 1);
         if (displaced) |other| {
-            self.emitOwnedItemPage(c, 0x0f, other, 2, other.x, 0, 0);
+            if (shared) {
+                self.retireOwnedItem(c, other.guid);
+            } else self.emitOwnedItemPage(c, 0x0f, other, 2, other.x, 0, 0);
             other.x = pos[0];
             other.y = pos[1];
             if (remote) {
                 _ = source.grid.orderedRemove(source.index);
                 c.inventory.appendAssumeCapacity(other.*);
             } else source.grid.items[source.index] = other.*;
-            self.emitOwnedItemPage(c, 0x04, other, 0, other.x, other.y, if (remote) 1 else source.page + 1);
+            if (shared) {
+                self.emitForGuid(c, c.shared_ids[source.page - 6], false, 4, other, 0, other.x, other.y, 5);
+            } else self.emitOwnedItemPage(c, 0x04, other, 0, other.x, other.y, if (remote) 1 else source.page + 1);
             other.* = incoming;
         } else {
             _ = source.grid.orderedRemove(source.index);

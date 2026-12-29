@@ -5111,6 +5111,24 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Held shared potions in v0.18.204
+
+After 0x46 selects a shared item, allow 0x23 to place it into an empty
+belt slot and 0x25 to exchange it with the specified occupant. The gateway
+normalizes both to 13-byte 0x26. This form omits the owner, so with shared
+tabs attached it follows the same save and packet barrier as 0x53 and
+0x5E. Only a matching held item can come from a shared grid. Recheck
+stash range and the active belt capacity before clearing the cursor.
+
+A swap removes the old belt item locally, inserts it into the reserved
+tab cell under the shared owner and places the held item on the belt.
+Past tabs permit empty-slot withdrawals only. Failed placement leaves
+the item selected in its original cell. TestSharedBeltTransfer exercises
+both withdrawal paths, stale slots, distance, replay, owner packets and
+restored contents after swapping in both directions. The Switch command
+sequence for a held shared potion still needs live confirmation. Shared
+tabs remain experimental.
+
 ### Shared belt transfers in v0.18.199
 
 With experimental shared tabs attached, page 4 on 0x53 and 0x5E uses

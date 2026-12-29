@@ -834,6 +834,11 @@ func TestSharedCursorFull(t *testing.T) {
 }
 
 func TestSharedBeltTransfer(t *testing.T) {
+	t.Run("quick", func(t *testing.T) { sharedBeltTransfer(t, false) })
+	t.Run("held", func(t *testing.T) { sharedBeltTransfer(t, true) })
+}
+
+func sharedBeltTransfer(t *testing.T, manual bool) {
 	c := seedPast(t)
 	c.Level, c.Strength = 50, 80
 	sharedTabs["owner"]["0:7"].Items[0].Code = "hp2"
@@ -915,6 +920,26 @@ func TestSharedBeltTransfer(t *testing.T) {
 		return append(b, 5, 1, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0)
 	}
 	engineClientPos(555, 1, x+1, y)
+	hold := func(id, tab, pos uint32) {
+		t.Helper()
+		if !p.transferInventory(translateC2SUPDTo114d(goldRequest(0x46, id, tab, pos))) {
+			t.Fatal("select shared potion")
+		}
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9c && b[1] == 1 && binary.LittleEndian.Uint32(b[4:]) == id {
+				return
+			}
+		}
+		t.Fatal("missing cursor")
+	}
+	if manual {
+		hold(past, s.past.ids[0], 0)
+		// A swap would deposit into a withdrawal-only tab. Keep the cursor.
+		send(goldRequest(0x25, past, potion, 1))
+		send(goldRequest(0x23, past, 3))
+		check(2, 1, 0, 5)
+	}
+	// The shortcut also tests replay after a manual withdrawal.
 	send(goldRequest(0x53, past, s.past.ids[0], 4, 0, 3))
 	send(deposit(s.past.ids[0], cell))
 	check(2, 1, 0, 5)
@@ -949,6 +974,41 @@ func TestSharedBeltTransfer(t *testing.T) {
 	send(goldRequest(0x53, potion, owner, 4, cell, 1))
 	send(goldRequest(0x53, potion, s.ids[0], 4, cell, 2))
 	send(goldRequest(0x53, potion, owner, 4, cell+1, 2))
+	check(7, 3, 4, 1)
+	hold(potion, owner, cell)
+	engineClientPos(555, 1, x+65, y)
+	send(goldRequest(0x25, potion, next, 1))
+	check(7, 3, 4, 1)
+	engineClientPos(555, 1, x+1, y)
+	send(goldRequest(0x25, potion, past, 1))
+	send(goldRequest(0x23, potion, 1))
+	check(7, 3, 4, 1)
+	send(goldRequest(0x25, potion, next, 1))
+	send(goldRequest(0x25, potion, next, 1))
+	verify(14, player)
+	hero, ok := findCharacter("owner", c.ID)
+	if !ok {
+		t.Fatal("missing hero")
+	}
+	saved, ok := s.restore(hero)
+	if !ok || len(saved) != 5 {
+		t.Fatal("swap lost items")
+	}
+	var onBelt, inTab bool
+	for _, it := range saved {
+		if it.Code == "hp1" && it.Container == 2 && it.X == 1 {
+			onBelt = true
+		}
+		if it.Code == "mp1" && it.Container == 7 && it.X == 3 && it.Y == 4 {
+			inTab = true
+		}
+	}
+	if !onBelt || !inTab {
+		t.Fatal("swap did not persist both owners")
+	}
+	hold(next, owner, cell)
+	send(goldRequest(0x25, next, potion, 1))
+	verify(4, owner)
 	check(7, 3, 4, 1)
 	send(goldRequest(0x53, potion, owner, 4, cell, 2))
 	send(goldRequest(0x53, potion, owner, 4, cell, 2))
