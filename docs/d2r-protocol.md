@@ -2497,6 +2497,28 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Following a pursuit route outside detection range in v0.18.220
+
+In Blood Moor seed 2014468692, a Quill Rat starting at (4638,5754)
+pursued a stationary player at (4712,5772). At (4649,5722) the distance
+squared reached 6469, above the 6400 detection limit. The AI dropped
+the pursuit with 177 steps left on a 227-point route. A second monster
+briefly occupied the next part of the passage beyond the 90-subtile
+visibility radius.
+
+Ordinary pursuit and melee scripts can now continue an existing detour
+outside detection range for the same target at the original destination.
+Each step still checks the current position and the live collision grid.
+A blocked step can wait up to 25 ticks. No new path search or target
+acquisition is allowed through this exception. Pet follow rules and
+client visibility are unchanged.
+
+`TestQuillRatDetour` follows the same unit through removal (0x0a),
+reassignment (0xac), walking (0x67) and a ranged attack (0x6c).
+Simulation tests cover a zombie walking around a barrier, a changed
+target or destination, a blocked step and a missing route. These are
+server regressions. They do not establish client animation or audio parity.
+
 ### Releasing a silent game after disconnect in v0.18.219
 
 The services WebSocket that requested the seat and the game TCP

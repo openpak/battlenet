@@ -109,12 +109,15 @@ pub const LevelState = struct {
     pub const Detour = struct {
         alloc: std.mem.Allocator,
         target: pf.Point,
+        pursuit: ?u32 = null,
+        wait_until: u64 = 0,
         route: []pf.Point = &.{},
         index: usize = 0,
         retry: u64,
 
         pub fn clear(self: *Detour) void {
             self.alloc.free(self.route);
+            self.pursuit = null;
             self.route = &.{};
             self.index = 0;
         }

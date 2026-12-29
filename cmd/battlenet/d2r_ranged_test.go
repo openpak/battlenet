@@ -734,3 +734,44 @@ func TestPeerTeleport(t *testing.T) {
 		t.Fatalf("teleport counts %v landings %v", seen, landing)
 	}
 }
+
+func TestQuillRatDetour(t *testing.T) {
+	// This route leaves both detection range and the client's view.
+	// A second monster briefly blocks the narrow passage off screen.
+	startProgressGameSeed(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}, 2014468692)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	var rat uint32
+	var placed, left, returned bool
+	for tick := 0; tick < 1800; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				if !placed {
+					engineClientPos(555, 1, 4712, 5772)
+					placed = true
+				}
+				id := binary.LittleEndian.Uint32(b[1:])
+				if binary.LittleEndian.Uint16(b[5:]) == 63 && binary.LittleEndian.Uint16(b[7:]) == 4638 && binary.LittleEndian.Uint16(b[9:]) == 5754 {
+					rat = id
+				}
+				if left && id == rat {
+					returned = true
+				}
+			case 0x0a:
+				if rat != 0 && b[1] == 1 && binary.LittleEndian.Uint32(b[2:]) == rat {
+					left = true
+				}
+			case 0x67:
+				if rat != 0 && binary.LittleEndian.Uint32(b[1:]) == rat {
+					checkBloodMoorWalk(t, b)
+				}
+			case 0x6c:
+				if returned && binary.LittleEndian.Uint32(b[1:]) == rat && b[5] == 16 {
+					return
+				}
+			}
+		}
+	}
+	t.Fatalf("no shot after detour: rat=%d left=%t returned=%t", rat, left, returned)
+}

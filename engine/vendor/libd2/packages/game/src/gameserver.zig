@@ -11097,6 +11097,7 @@ pub const GameInstance = struct {
     }
 
     const StepSpeed = struct {
+        cached_only: bool = false,
         run_velocity: i32 = 0,
         percent: i32 = 100,
     };
@@ -12475,9 +12476,35 @@ pub const GameInstance = struct {
         return true;
     }
 
+    fn pursue(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, speed: StepSpeed) void {
+        _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, speed);
+        if (ls.detours.getPtr(m.unit_id)) |d| {
+            if (d.index < d.route.len) d.pursuit = t.unit_id;
+        }
+    }
+
+    // A winding route can carry an engaged monster outside detection
+    // range. Spend only the remaining checked steps toward the same
+    // enemy. Never acquire a new target or start a search from there.
+    fn continueDetour(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script) bool {
+        if (m.isPet() or st.state != .approach) return false;
+        const d = ls.detours.getPtr(m.unit_id) orelse return false;
+        if (d.pursuit != t.unit_id) return false;
+        var speed = StepSpeed{ .cached_only = true };
+        if (st.run_pursuit) {
+            const cls: i32 = @intCast(m.class_id);
+            const row = self.mon_combat.?.combat(cls) orelse return false;
+            speed.run_velocity = row.run_velocity;
+            if (script == .corrupt_rogue) speed.percent = @max(1, self.aip(cls, 4));
+        }
+        _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, 1, false, 1, speed);
+        return true;
+    }
+
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+            if (self.continueDetour(ls, m, t, st, script)) return;
             st.state = .idle;
             st.approach_until = 0;
             return;
@@ -12601,12 +12628,10 @@ pub const GameInstance = struct {
                 }
             }
             st.state = .approach;
-            if (st.run_pursuit) {
-                const percent = if (script == .corrupt_rogue) @max(1, p[3][diff]) else 100;
-                _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, .{ .run_velocity = row.run_velocity, .percent = percent });
-            } else {
-                _ = self.advanceUnit(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1);
-            }
+            self.pursue(ls, m, t, if (st.run_pursuit) .{
+                .run_velocity = row.run_velocity,
+                .percent = if (script == .corrupt_rogue) @max(1, p[3][diff]) else 100,
+            } else .{});
             return;
         }
         st.approach_until = 0;
@@ -13215,10 +13240,14 @@ pub const GameInstance = struct {
             ls.hasLineOfSight(m.x, m.y, t.x, t.y) and
             (mage or (hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(ls, m, t) != null or
                 (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) else false;
+        if (tgt) |t| {
+            if (sim.select.dist2(m.x, m.y, t.x, t.y) > pace.aggro_radius * pace.aggro_radius and
+                self.continueDetour(ls, m, t, st, script)) return;
+        }
         const previous_attack_tick = st.next_attack_tick;
         switch (sim.ai.decideInRange(m, tgt, pace, self.tick_count, st, in_melee or ranged)) {
             .idle => {},
-            .approach => |a| _ = self.advanceUnit(ls, m, guid, a.tx, a.ty, AI_CONFIG.monster_step, false, 1),
+            .approach => self.pursue(ls, m, tgt.?, .{}),
             .attack => if (tgt) |t| {
                 st.close_after_retreat = false;
                 if (hire) |c| {
@@ -14131,6 +14160,10 @@ pub const GameInstance = struct {
     /// checked, the straight line between two of them was not, and a unit that cuts the corner ends
     /// up inside the wall the search just went around.
     fn pathStep(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, is_player: bool, step: i32) ?pf.Point {
+        return self.pathStepMode(ls, u, guid, tx, ty, is_player, step, false);
+    }
+
+    fn pathStepMode(self: *GameInstance, ls: *LevelState, u: *sim.Unit, guid: u32, tx: i32, ty: i32, is_player: bool, step: i32, cached_only: bool) ?pf.Point {
         const lv = ls.level orelse return null;
         const nv = ls.navigator(self.gpa) orelse return null;
 
@@ -14143,7 +14176,7 @@ pub const GameInstance = struct {
         var gy = ty;
         const dx = tx - u.x;
         const dy = ty - u.y;
-        if (@abs(dx) >= PATH_GATE or @abs(dy) >= PATH_GATE) {
+        if (!cached_only and (@abs(dx) >= PATH_GATE or @abs(dy) >= PATH_GATE)) {
             if (!is_player) return null;
             const denom: i32 = @intCast(@max(@abs(dx), @abs(dy)));
             gx = u.x + @divTrunc(dx * (PATH_GATE - 1), denom);
@@ -14173,18 +14206,27 @@ pub const GameInstance = struct {
                     // Bound drift from the original goal, not the last update.
                     // Replan the final approach to a moving target.
                     const drift = @max(@abs(d.target.x - to.x), @abs(d.target.y - to.y));
-                    const close_goal = drift == 0 or (drift <= goal_snap_radius and d.route.len - d.index > goal_snap_radius);
-                    if (close_goal and std.meta.eql(previous, from) and pm.passable(next.x, next.y) and
-                        !openApproach(pm, from, to))
-                    {
-                        d.index += 1;
-                        if (d.index == d.route.len) d.clear();
-                        return lv.toWorld(next);
+                    const close_goal = drift == 0 or (!cached_only and drift <= goal_snap_radius and d.route.len - d.index > goal_snap_radius);
+                    if (close_goal and std.meta.eql(previous, from)) {
+                        if (pm.passable(next.x, next.y)) {
+                            if (cached_only or !openApproach(pm, from, to)) {
+                                d.wait_until = 0;
+                                d.index += 1;
+                                if (d.index == d.route.len) d.clear();
+                                return lv.toWorld(next);
+                            }
+                        } else if (cached_only) {
+                            // Let a pack file through a narrow gap without
+                            // replanning outside detection range.
+                            if (d.wait_until == 0) d.wait_until = self.tick_count + 25;
+                            if (self.tick_count < d.wait_until) return null;
+                        }
                     }
                     d.clear();
                 }
             }
         }
+        if (cached_only) return null;
         self.path_buf.clearRetainingCapacity();
         var opts = pf.astar.Options{
             .snap_radius = 1,
@@ -14277,7 +14319,7 @@ pub const GameInstance = struct {
             // A failed search is a blocked move. Monsters retry on their
             // next decision. Never extend the checked path into a wall,
             // occupied destination or second step in the same frame.
-            const dest = self.pathStep(ls, u, guid, goal_x, goal_y, is_player, step) orelse return true;
+            const dest = self.pathStepMode(ls, u, guid, goal_x, goal_y, is_player, step, speed.cached_only) orelse return true;
             if (dest.x == u.x and dest.y == u.y) return true;
             u.x = dest.x;
             u.y = dest.y;
@@ -28860,6 +28902,78 @@ test "solo pursuit detours keep zombie walk timing through a moving obstruction"
         if (state.state == .attack) break;
     } else return error.NoAttack;
     try std.testing.expect(gi.monsterContact(&ls, m, player));
+}
+
+test "pursuit can leave detection range only on a checked detour to the same enemy" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 192, 192);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    try ls.units.put(gpa, 2, testMonster(2, 94, 96, 100));
+    try ls.ai.put(gpa, 2, .{});
+    try ls.units.put(gpa, 1, testPlayer(1, 110, 96, 1000));
+    try lv.units.place(3, .{ .x = 96, .y = 96 }, .{ .box = .{ .w = 1, .h = 165 } }, pf.Colbit.nopath);
+    const mob = ls.units.getPtr(2).?;
+    mob.class_id = 5;
+    const player = ls.units.getPtr(1).?;
+    const radius = AI_CONFIG.aggro_radius;
+    var outside = false;
+    for (0..16000) |_| {
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, 2);
+        if (sim.select.dist2(mob.x, mob.y, player.x, player.y) > radius * radius) outside = true;
+        if (gi.monsterContact(&ls, mob, player)) break;
+    } else return error.ZombieNeverReachedPlayer;
+    try std.testing.expect(outside);
+}
+
+test "outside detection range only the same pursuit can consume a cached step" {
+    const gpa = std.testing.allocator;
+    for ([_]enum { stationary, moved, replaced, blocked, no_route }{ .stationary, .moved, .replaced, .blocked, .no_route }) |scenario| {
+        var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+        defer gi.deinit();
+        var lv = try bareLevel(gpa, 192, 192);
+        defer lv.deinit();
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level = &lv;
+        const x = 110 - AI_CONFIG.aggro_radius - 1;
+        try ls.units.put(gpa, 2, testMonster(2, x, 96, 100));
+        try ls.ai.put(gpa, 2, .{ .state = .approach });
+        const id: u32 = if (scenario == .replaced) 4 else 1;
+        try ls.units.put(gpa, id, testPlayer(id, if (scenario == .moved) 115 else 110, 96, 1000));
+        const next = pf.Point{ .x = x + 1, .y = 96 };
+        if (scenario != .no_route) {
+            try ls.detours.put(gpa, 2, .{
+                .alloc = gpa,
+                .target = .{ .x = 110, .y = 96 },
+                .pursuit = 1,
+                .route = try gpa.dupe(pf.Point, &.{ .{ .x = x, .y = 96 }, next }),
+                .index = 1,
+                .retry = 0,
+            });
+        }
+        if (scenario == .blocked) try lv.units.place(5, next, .{ .width = .point }, pf.Colbit.nopath);
+        gi.tick_count = 1;
+        gi.aiThinkMonster(&ls, 2);
+        const mob = ls.units.getPtr(2).?;
+        try std.testing.expectEqual(if (scenario == .stationary) next.x else x, mob.x);
+        try std.testing.expectEqual(96, mob.y);
+        if (scenario == .blocked) {
+            try std.testing.expectEqual(1, ls.detours.get(2).?.index);
+            gi.tick_count += 25;
+            gi.aiThinkMonster(&ls, 2);
+            try std.testing.expectEqual(0, ls.detours.get(2).?.route.len);
+            try std.testing.expectEqual(x, mob.x);
+        }
+        try std.testing.expect(gi.extended_search_frame == null);
+    }
 }
 
 test "pursuit detours survive small target movements and end when the lane opens" {
