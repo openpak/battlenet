@@ -350,6 +350,11 @@ func TestCombatAndDeath(t *testing.T) {
 }
 
 func TestDeathReturn(t *testing.T) {
+	t.Run("manual", func(t *testing.T) { checkDeathReturn(t, true) })
+	t.Run("automatic", func(t *testing.T) { checkDeathReturn(t, false) })
+}
+
+func checkDeathReturn(t *testing.T, manual bool) {
 	hero := d2rCharacter{Name: "Return", Class: 1, Level: 1, HP: 1, MaxHP: 40}
 	startProgressGame(t, hero)
 	w := &gsWorld{gameID: 555, engineBacked: true}
@@ -432,8 +437,12 @@ func TestDeathReturn(t *testing.T) {
 		t.Fatal("hardcore respawn")
 	}
 	p.char.Flags &^= 4
-	advanceDeaths(p.diedAt.Add(11 * time.Second))
-	p.returnAfterDeath()
+	if manual {
+		p.returnAfterDeath()
+	} else {
+		advanceDeaths(p.diedAt.Add(11 * time.Second))
+	}
+	p.returnAfterDeath() // duplicate requests must not produce another warp
 	if !p.returning {
 		t.Fatal("no return")
 	}
@@ -459,25 +468,31 @@ func TestDeathReturn(t *testing.T) {
 	default:
 		t.Fatal("missing recovery warp")
 	}
+	// Match the ticker: all engine messages precede the next retry.
+	for _, msg := range pkts {
+		dispatchEngineS2C(msg)
+	}
+	for len(p.out) > 0 {
+		<-p.out
+	}
 	if !p.awaitingSpawn || p.spawnRetry.IsZero() {
 		t.Fatal("missing spawn confirmation")
 	}
-	advanceDeaths(p.spawnRetry)
-	if len(p.out) != 1 || !bytes.Equal(<-p.out, playerReassign(p.id, rooms[0].X, rooms[0].Y)) {
-		t.Fatal("expected one delayed snap")
+	if !manual {
+		advanceDeaths(p.spawnRetry)
+		if len(p.out) != 1 || !bytes.Equal(<-p.out, playerReassign(p.id, rooms[0].X, rooms[0].Y)) {
+			t.Fatal("expected one delayed snap")
+		}
+		if p.acceptMove(p.x+100, p.y, p.x+100, p.y) || p.x != rooms[0].X || p.spawnRetry.IsZero() {
+			t.Fatal("accepted old location")
+		}
 	}
-	if p.acceptMove(p.x+100, p.y, p.x+100, p.y) || p.x != rooms[0].X || p.spawnRetry.IsZero() {
-		t.Fatal("accepted old location")
-	}
-	if !p.acceptMove(p.x, p.y, p.x+1, p.y) || p.awaitingSpawn || !p.spawnRetry.IsZero() {
+	if !p.acceptMove(p.x, p.y, p.x+1, p.y) || p.awaitingSpawn || !p.spawnRetry.IsZero() || !p.spawnFallback.IsZero() {
 		t.Fatal("town movement did not cancel retry")
 	}
 	advanceDeaths(time.Now().Add(time.Second))
 	if len(p.out) != 0 {
 		t.Fatal("snap after movement")
-	}
-	for _, msg := range pkts {
-		dispatchEngineS2C(msg)
 	}
 	if p.dead || p.returning || p.levelID != 1 || p.char.HP == 0 {
 		t.Fatal("still dead")

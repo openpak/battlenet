@@ -91,6 +91,7 @@ type gsPlayer struct {
 	returning     bool
 	awaitingSpawn bool
 	spawnRetry    time.Time
+	spawnFallback time.Time
 	waypointOpen  bool
 	partyID       uint16
 	invitedBy     map[uint32]bool     // sender unit ids that invited this player
@@ -914,19 +915,27 @@ func (p *gsPlayer) canMoveLocked(cx, cy uint16) bool {
 	}
 	if p.awaitingSpawn {
 		dx, dy := int(cx)-int(p.x), int(cy)-int(p.y)
-		if dx < -32 || dx > 32 || dy < -32 || dy > 32 {
-			if p.spawnRetry.IsZero() {
-				p.spawnRetry = time.Now().Add(250 * time.Millisecond)
+		// Outdoor transitions can include both sides of the town boundary.
+		// Nearby coordinates alone do not confirm the client left combat.
+		if dx >= -32 && dx <= 32 && dy >= -32 && dy <= 32 {
+			for room := range p.knownRooms {
+				if uint16(room.Area) == p.levelID && roomContainsTile(room, int(cx)/5, int(cy)/5) {
+					return true
+				}
 			}
-			return false
 		}
+
+		if p.spawnRetry.IsZero() {
+			p.spawnRetry = time.Now().Add(250 * time.Millisecond)
+		}
+		return false
 	}
 	return true
 }
 
 func (p *gsPlayer) commitMoveLocked(x, y uint16) {
 	p.awaitingSpawn = false
-	p.spawnRetry = time.Time{}
+	p.spawnRetry, p.spawnFallback = time.Time{}, time.Time{}
 	p.x, p.y = x, y
 }
 
@@ -1193,9 +1202,12 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	seamless := !returned && lr.Act == prevAct && dx <= 32 && dy <= 32 && isOutdoorLevel(prevLevelID) && isOutdoorLevel(lr.LevelID)
 	fullReload := lr.Act != prevAct
 	p.awaitingSpawn = returned && !fullReload
-	p.spawnRetry = time.Time{}
+	p.spawnRetry, p.spawnFallback = time.Time{}, time.Time{}
 	if p.awaitingSpawn {
-		p.spawnRetry = time.Now().Add(500 * time.Millisecond)
+		// Allow two client simulation frames for action 7 to clear dead mode.
+		now := time.Now()
+		p.spawnRetry = now.Add(80 * time.Millisecond)
+		p.spawnFallback = now.Add(500 * time.Millisecond)
 	}
 	sameActWarp := lr.Act == prevAct && !seamless
 
@@ -1366,6 +1378,10 @@ func advanceDeaths(now time.Time) {
 		for _, p := range w.players {
 			if p.awaitingSpawn && !p.dead && !p.spawnRetry.IsZero() && !now.Before(p.spawnRetry) {
 				p.spawnRetry = time.Time{}
+				if p.spawnFallback.After(now) {
+					p.spawnRetry = p.spawnFallback
+				}
+				p.spawnFallback = time.Time{}
 				p.send(playerReassign(p.id, p.x, p.y))
 			}
 			if !p.dead || p.returning || p.diedAt.IsZero() {
@@ -1485,7 +1501,7 @@ func dispatchEngineS2C(msg engineS2C) {
 				p.x = ux
 				p.y = uy
 				p.awaitingSpawn = false
-				p.spawnRetry = time.Time{}
+				p.spawnRetry, p.spawnFallback = time.Time{}, time.Time{}
 			}
 		}
 		off += n

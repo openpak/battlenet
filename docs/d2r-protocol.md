@@ -3206,6 +3206,22 @@ already confirmed arrival. While waiting it discards movement originating
 more than 32 subtiles away on either axis and schedules one more assignment
 after 250 ms if needed. A new area or engine teleport cancels the retry.
 
+In v0.18.235 a nearby field report can no longer confirm arrival.
+TestTownSpawnConfirmation places the old position six subtiles from the
+town spawn across the boundary. The first movement report must originate
+within 32 subtiles per axis in a room marked with the destination town's
+area. Until then, retry the same assignment at 80 ms (two simulation
+frames) and retain the original 500 ms fallback. If both deadlines have
+passed, issue one assignment. Subsequent stale reports still schedule
+a retry after 250 ms. A confirmed move cancels both deadlines.
+
+TestDeathReturn runs manual and automatic recovery separately. Deliver
+the engine messages immediately after the room update, as the live
+ticker does. Check movement before the first retry and between retries,
+duplicate requests, Hardcore exclusion and the restored inventory.
+The client can still display restored life while loading town. These
+checks do not measure screen timing.
+
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages
 on v0.18.0. The Switch sender at 0x3b9e1c writes the GUID at 1, an

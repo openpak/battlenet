@@ -760,3 +760,43 @@ func TestInventoryBeforeSkillSpend(t *testing.T) {
 		t.Fatalf("items=%d points=%d fire bolt=%d", len(saved.Items), saved.SkillPts, saved.Skills[36])
 	}
 }
+
+func TestTownSpawnConfirmation(t *testing.T) {
+	town := engineRoom{TileX: 100, TileY: 100, TileW: 10, TileH: 10, Area: 1}
+	field := engineRoom{TileX: 110, TileY: 100, TileW: 10, TileH: 10, Area: 2}
+	w := &gsWorld{gameID: 9907, engineBacked: true}
+	p := &gsPlayer{world: w, connID: 1, id: 43, ready: true, dead: true, returning: true, levelID: 2, x: 551, y: 525, out: make(chan []byte, 8), knownRooms: map[engineRoom]bool{field: true}, activeRooms: map[engineRoom]bool{field: true}, char: d2rCharacter{MaxHP: 40}}
+	w.players = map[uint32]*gsPlayer{43: p}
+	w.byConn = map[uint32]*gsPlayer{1: p}
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	dispatchEngineLevelRooms(engineLevelRooms{GameID: w.gameID, ConnID: 1, LevelID: 1, X: 545, Y: 525, Rooms: []engineRoom{town, field}})
+	<-p.out
+	if p.acceptMove(551, 525, 552, 525) {
+		t.Fatal("old field report six cells from town cancelled recovery")
+	}
+	if p.spawnRetry.IsZero() || time.Until(p.spawnRetry) > 100*time.Millisecond {
+		t.Fatal("missing early town correction")
+	}
+	first := p.spawnRetry
+	advanceDeaths(first.Add(-time.Nanosecond))
+	if len(p.out) != 0 {
+		t.Fatal("early correction sent before deadline")
+	}
+	advanceDeaths(first)
+	if len(p.out) != 1 || !bytes.Equal(<-p.out, playerReassign(p.id, 545, 525)) {
+		t.Fatal("missing early assignment")
+	}
+	if p.spawnRetry.Sub(first) != 420*time.Millisecond {
+		t.Fatal("lost half-second fallback")
+	}
+	advanceDeaths(p.spawnRetry)
+	if len(p.out) != 1 || !bytes.Equal(<-p.out, playerReassign(p.id, 545, 525)) || !p.spawnRetry.IsZero() {
+		t.Fatal("missing or unbounded fallback")
+	}
+	if !p.acceptMove(546, 525, 547, 525) || p.awaitingSpawn {
+		t.Fatal("town report rejected")
+	}
+}
