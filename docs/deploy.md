@@ -8,10 +8,10 @@
   the static musl `/d2engine` binary from `engine/` (clean-room MIT `libd2` core
   with zero proprietary assets); runtime `gcr.io/distroless/static`,
   `USER nonroot:nonroot`, `ENTRYPOINT ["/battlenet"]`.
-- Deploy the gateway and engine together. Since v0.18.201 the gateway
-  requires a four-byte little-endian version 4 in the engine's PONG
+- Deploy the gateway and engine together. Since v0.18.230 the gateway
+  requires a four-byte little-endian version 5 in the engine's PONG
   response at startup. A custom `BATTLENET_D2_ENGINE_BIN` with a different
-  version fails the handshake. See [unpublished drop recovery](d2r-protocol.md#unpublished-drop-recovery-in-v018201).
+  version fails the handshake. See [death recovery](d2r-protocol.md#death-recovery-in-v018230).
 - `EXPOSE 21500 21501 21503`.
 - Plain HTTP inside the pod network. Traefik terminates the guest's TLS for
   the three hostnames, the same arrangement as the among-us front.

@@ -165,7 +165,7 @@ func TestDeathCosts(t *testing.T) {
 					t.Fatal("rejoin")
 				}
 			} else {
-				engineClientWarp(555, 1, 1)
+				engineReturnTown(555, 1)
 			}
 			engineTickAll(555)
 			if returned, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || returned.HP != returned.MaxHP || returned.XP != tc.after {
@@ -189,6 +189,72 @@ func TestDeathCosts(t *testing.T) {
 			snap, ok = engineSnapshot(555, 1, engOpQuerySnap)
 			if !ok || snap.XP != tc.recovered {
 				t.Fatalf("recovered %d want %d", snap.XP, tc.recovered)
+			}
+		})
+	}
+}
+
+func TestDeathTravelRace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint64
+	}{{"regular", 0}, {"hardcore", 4}} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Travel", Class: 1, Level: 1, HP: 1, MaxHP: 40, Flags: tc.flags, StatPts: 1, SkillPts: 1})
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			placed, dead := false, false
+			for i := 0; i < 500 && !dead; i++ {
+				for _, b := range collectGamePackets(t) {
+					if !placed && b[0] == 0xac {
+						engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+						placed = true
+					}
+					if b[0] == 0x0d && b[1] == 0 && b[6] == 8 {
+						dead = true
+					}
+				}
+			}
+			if !dead {
+				t.Fatal("missing death")
+			}
+			checkDead := func(action string) {
+				t.Helper()
+				_, rooms, _ := engineTickAll(555)
+				s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+				if !ok || s.HP != 0 || len(rooms) != 0 {
+					t.Fatalf("%s after death: hp=%d rooms=%d", action, s.HP, len(rooms))
+				}
+			}
+			engineClientWarp(555, 1, 3)
+			checkDead("field travel")
+			engineClientWarp(555, 1, 1)
+			checkDead("town waypoint")
+			engineClientHeal(555, 1)
+			checkDead("healing")
+			for _, stat := range []uint16{3, 0x8000 | 36} {
+				if _, ok := engineClientStat(555, 1, stat, 1); ok {
+					t.Fatalf("accepted allocation %d after death", stat)
+				}
+			}
+			checkDead("allocation")
+			s, ok := engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || s.StatPts != 1 || s.SkillPts != 1 {
+				t.Fatal("points changed after death")
+			}
+			engineReturnTown(555, 1)
+			if tc.flags != 0 {
+				checkDead("hardcore recovery")
+				return
+			}
+			_, rooms, _ := engineTickAll(555)
+			s, ok = engineSnapshot(555, 1, engOpQuerySnap)
+			if !ok || s.HP != s.MaxHP || s.HP == 0 || len(rooms) != 1 || rooms[0].LevelID != 1 {
+				t.Fatal("regular hero failed to return to town")
+			}
+			engineReturnTown(555, 1)
+			if _, rooms, _ := engineTickAll(555); len(rooms) != 0 {
+				t.Fatal("replayed recovery")
 			}
 		})
 	}

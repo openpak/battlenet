@@ -3851,6 +3851,8 @@ pub const GameInstance = struct {
         if (dest_level >= 100 and dest_level <= 102 and !c.quests.isDone(18) and !c.quests.isDone(22)) return;
         if (dest_level >= 128 and dest_level <= 132 and !c.canEnterKeep()) return;
         const src = self.levels.get(c.level_id) orelse return;
+        const actor = src.units.getPtr(c.player_guid) orelse return;
+        if (!actor.isAlive() and (c.hardcore or dest_level != townLevelForAct(actForLevelId(c.level_id)))) return;
         if (dest_level == 132) {
             const throne = self.levels.get(THRONE_LEVEL) orelse return;
             if (!throne.baal_spawned) return;
@@ -19180,7 +19182,7 @@ fn closestOnSegment(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) [2]i32
 }
 
 /// The town level id for an act (0-based act) — Town Portal's destination.
-fn townLevelForAct(act: u8) u16 {
+pub fn townLevelForAct(act: u8) u16 {
     return switch (act) {
         0 => 1, // Rogue Encampment
         1 => 40, // Lut Gholein

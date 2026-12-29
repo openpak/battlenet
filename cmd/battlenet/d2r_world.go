@@ -1411,11 +1411,10 @@ func (p *gsPlayer) returnAfterDeathLocked() {
 		return
 	}
 	p.returning = true
-	town := townLevelForAct(p.act)
 	worldsMu.Unlock()
 	// The host heals on arrival and emits the destination rooms before
 	// the next life update. Do not revive the player in the combat zone.
-	engineClientWarp(w.gameID, p.connID, town)
+	engineReturnTown(w.gameID, p.connID)
 }
 
 func dispatchEngineS2C(msg engineS2C) {

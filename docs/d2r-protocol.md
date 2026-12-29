@@ -1130,7 +1130,7 @@ corpse expiry, object timers, occupancy and teardown while suspended.
 
 ### Controller position confirmation in v0.18.117
 
-The gateway requires engine PONG version 4. C2S 0x42 sends CLIENT_POS
+The gateway now requires engine PONG version 5. C2S 0x42 sends CLIENT_POS
 (0x06) with game and connection IDs (u32), X, Y, expected level
 and packed stick input (u16 each). The 14-byte OK reply contains the two IDs followed by the
 actual level, X and Y. Level zero indicates no live matching player
@@ -4921,9 +4921,30 @@ and attacks in a second game and checks that two pickup attempts credit
 75 gold once. TestMultiplayerDropRestart covers repeated sync errors
 without refunding the owner on process restart.
 
+### Death recovery in v0.18.230
+
+The gateway requires a little-endian u32 value of 5 in the engine PONG.
+Deploy the gateway and engine together. Ordinary CLIENT_WARP (0x08)
+still takes game ID, connection ID and destination. The engine rejects
+travel, healing and point allocation for a dead unit even if the command
+was queued before the gateway received the death update. Rejected
+allocations return REP_OK with the game ID instead of a character snapshot.
+
+RETURN_TOWN (0x14) carries only the two little-endian u32 IDs. The engine
+accepts it once for a dead non-Hardcore hero, chooses the town from the
+current level, then reports rooms and restores life and mana. The gateway
+uses this for the death prompt and ten-second fallback. A living hero
+cannot use a replay to travel or heal.
+
+TestDeathTravelRace uses a lethal Blood Moor encounter for both modes.
+It checks delayed travel to another field and to town, healing, vitality
+and skill requests, explicit recovery and replay. TestDeathReturn checks
+the gateway timing, standing animation and town position.
+
 ### Unpublished drop recovery in v0.18.201
 
-Deploy both binaries together. The gateway requires engine PONG version 4.
+Deploy both binaries together. Drop recovery introduced PONG version 4.
+The current gateway requires version 5 for death recovery.
 Keep the character store parent writable even with PostgreSQL. An item,
 belt or gold drop requires a synced recovery file before the roster debit.
 The file holds the earlier inventory and matches the expected post-debit

@@ -91,8 +91,7 @@ func TestRecoverGear(t *testing.T) {
 	if !dead {
 		t.Fatal("no death")
 	}
-	engineClientHeal(555, 1)
-	engineClientWarp(555, 1, 1)
+	engineReturnTown(555, 1)
 	for _, b := range collectGamePackets(t) {
 		if b[0] == 0x9d && b[1] == 14 && binary.LittleEndian.Uint32(b[4:]) == upper {
 			t.Error("upper potion visible without belt")

@@ -49,6 +49,7 @@ const (
 	engOpPublishDrop  = 0x11
 	engOpDeathGold    = 0x12
 	engOpRetractDrop  = 0x13
+	engOpReturnTown   = 0x14
 
 	engRepGameCreated  = 0x81
 	engRepOK           = 0x82
@@ -250,10 +251,10 @@ func (p *d2EngineProc) spawnLocked() error {
 		p.killLocked()
 		return errors.New("d2engine failed ping handshake")
 	}
-	// Older engines cannot retract a drop if journal cleanup fails.
-	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 4 {
+	// Older engines can revive a dead hero on ordinary waypoint travel.
+	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 5 {
 		p.killLocked()
-		return errors.New("d2engine protocol mismatch: drop recovery requires version 4")
+		return errors.New("d2engine protocol mismatch: death recovery requires version 5")
 	}
 	return nil
 }
@@ -818,6 +819,14 @@ func engineClientWarp(gameID, connID uint32, destLevel uint16) {
 }
 
 func engineClientHeal(gameID, connID uint32) {
+	engineClientAction(engOpClientHeal, gameID, connID)
+}
+
+func engineReturnTown(gameID, connID uint32) {
+	engineClientAction(engOpReturnTown, gameID, connID)
+}
+
+func engineClientAction(op byte, gameID, connID uint32) {
 	if d2Engine == nil {
 		return
 	}
@@ -829,7 +838,7 @@ func engineClientHeal(gameID, connID uint32) {
 	var body [8]byte
 	binary.LittleEndian.PutUint32(body[0:4], gameID)
 	binary.LittleEndian.PutUint32(body[4:8], connID)
-	_ = d2Engine.writeFrameLocked(engOpClientHeal, body[:])
+	_ = d2Engine.writeFrameLocked(op, body[:])
 }
 
 const engineFillerSize = 32

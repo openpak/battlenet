@@ -29,6 +29,7 @@
 //!
 //!   0x10 STAGE_DROP    : game and client, validated drop command (0x17, 0x47, 0x5E)
 //!   0x11 PUBLISH_DROP  : game and client. Both return OK with both IDs and a status byte.
+//!   0x14 RETURN_TOWN  : game, client. Only for a dead regular hero in the current act.
 //!   0x13 RETRACT_DROP : game, client. Valid only immediately after PUBLISH_DROP.
 //!   0x12 DEATH_GOLD   : game, client and u32 pending death pile ID. Same reply as PUBLISH_DROP.
 //! Responses / Events (d2engine -> Go):
@@ -96,6 +97,7 @@ const OP_STAGE_DROP: u8 = 0x10;
 const OP_PUBLISH_DROP: u8 = 0x11;
 const OP_DEATH_GOLD: u8 = 0x12;
 const OP_RETRACT_DROP: u8 = 0x13;
+const OP_RETURN_TOWN: u8 = 0x14;
 
 const REP_GAME_CREATED: u8 = 0x81;
 const REP_OK: u8 = 0x82;
@@ -756,7 +758,7 @@ pub fn main() !void {
         switch (op) {
             OP_PING => {
                 var p: [4]u8 = undefined;
-                std.mem.writeInt(u32, &p, 4, .little);
+                std.mem.writeInt(u32, &p, 5, .little);
                 writeFrame(REP_PONG, &p);
             },
             OP_CREATE_GAME => {
@@ -1090,6 +1092,13 @@ pub fn main() !void {
                 var replied = false;
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
+                        // An allocation may already be queued when combat takes the last HP.
+                        const area = hg.gi.levels.get(hc.client.level_id);
+                        const actor = if (area) |zone| zone.units.getPtr(hc.client.player_guid) else null;
+                        if (actor == null or !actor.?.isAlive()) {
+                            writeFrame(REP_OK, body[0..4]);
+                            continue;
+                        }
                         if (stat_id >= 0x8000 and hc.client.skill_pts > 0) {
                             const id = stat_id & 0x7fff;
                             if (hc.client.learned) |*book| {
@@ -1148,13 +1157,20 @@ pub fn main() !void {
                 }
                 if (!replied) writeFrame(REP_OK, body[0..4]);
             },
-            OP_CLIENT_WARP => {
-                if (body.len < 10) continue;
+            OP_CLIENT_WARP, OP_RETURN_TOWN => {
+                const returning = op == OP_RETURN_TOWN;
+                if (body.len != @as(usize, if (returning) 8 else 10)) continue;
                 const game_id = std.mem.readInt(u32, body[0..4], .little);
                 const conn_id = std.mem.readInt(u32, body[4..8], .little);
-                const dest_level = std.mem.readInt(u16, body[8..10], .little);
                 if (games.get(game_id)) |hg| {
                     if (hg.clients.getPtr(conn_id)) |hc| {
+                        const src = hg.gi.levels.get(hc.client.level_id) orelse continue;
+                        const actor = src.units.getPtr(hc.client.player_guid) orelse continue;
+                        if (returning == actor.isAlive() or (returning and hc.client.hardcore)) continue;
+                        const dest_level = if (returning)
+                            gs.townLevelForAct(levelToAct(hc.client.level_id))
+                        else
+                            std.mem.readInt(u16, body[8..10], .little);
                         hg.gi.warpClient(hc.client, dest_level);
                         if (hc.client.level_id != dest_level) continue;
                         if (isTownLevel(dest_level)) {
@@ -1181,6 +1197,7 @@ pub fn main() !void {
                     if (hg.clients.getPtr(conn_id)) |hc| {
                         if (hg.gi.levels.get(hc.client.level_id)) |ls| {
                             if (ls.units.getPtr(hc.client.player_guid)) |u| {
+                                if (!u.isAlive()) continue;
                                 u.setLife(u.get(.maxhp));
                                 u.set(.mana, u.get(.maxmana));
                                 hc.stamina = hc.maxstamina;
