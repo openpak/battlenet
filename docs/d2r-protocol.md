@@ -2497,6 +2497,28 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Repeated turns in a moving pack in v0.18.221
+
+On Blood Moor seeds 4055616904, 3689921436, 3894350619 and 2014468692,
+other monsters changed the shortest path to a stationary player between
+walk decisions. A zombie, two Fallen and a Quill Rat each crossed the
+same edge at least four times in succession.
+
+After a continuous walk reverses, retain at most one more cell from
+the short search. Inside the eight-cell goal search radius, allow a
+newly available attack position to win on the first reversal. Existing
+long routes and their extended-search cooldown take precedence. Check
+the destination, current cell, live collision and any newly opened
+direct approach before following the extra step. Walk timing and the
+0x67 packet layout are unchanged.
+
+`TestBloodMoorCrowdPursuit` tracks each monster by spawn position and
+unit ID, checks for three consecutive reversals and requires a subsequent
+attack. For the Fallen blocked behind a full pack, the player steps
+aside at tick 400. A 192-seed sample of the first 300 ticks per map
+had 100,934 walks, no three-reversal sequences and no discontinuities.
+Individual turns still occur as other units move.
+
 ### Following a pursuit route outside detection range in v0.18.220
 
 In Blood Moor seed 2014468692, a Quill Rat starting at (4638,5754)

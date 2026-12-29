@@ -14257,6 +14257,29 @@ pub const GameInstance = struct {
         if (self.path_buf.items.len == 0) return null;
         const start = self.path_buf.items[0];
         const overlap = start.x != from.x or start.y != from.y;
+        // A moving pack can alternate the cheapest route every frame.
+        // Retain one step after a reversal with the same collision,
+        // goal and open-lane checks as a longer detour. Inside the
+        // goal search radius a newly free attack position takes
+        // priority unless the unit is already retracing its steps.
+        const path = self.path_buf.items;
+        if (!is_player and !overlap and step == 1 and path.len >= 3) {
+            if (ls.ai.getPtr(guid)) |st| {
+                const near_goal = @max(@abs(from.x - to.x), @abs(from.y - to.y)) <= goal_snap_radius;
+                if (st.state == .approach and (!near_goal or st.reversed_step) and st.walk_until == self.tick_count and
+                    path[1].x == from.x - st.walk_delta[0] and path[1].y == from.y - st.walk_delta[1])
+                {
+                    const entry = ls.detours.getOrPut(self.gpa, guid) catch return lv.toWorld(path[1]);
+                    const d = entry.value_ptr;
+                    if (!entry.found_existing) d.* = .{ .alloc = self.gpa, .target = to, .retry = 0 };
+                    if (d.route.len == 0) {
+                        d.target = to;
+                        d.route = self.gpa.dupe(pf.Point, path[0..3]) catch return lv.toWorld(path[1]);
+                        d.index = 2;
+                    }
+                }
+            }
+        }
         const ahead: usize = @intCast(@max(1, step) - @as(i32, @intFromBool(overlap)));
         return lv.toWorld(self.path_buf.items[@min(ahead, self.path_buf.items.len - 1)]);
     }
@@ -14376,6 +14399,8 @@ pub const GameInstance = struct {
                 state.step_percent = percent;
                 const rate = velocity * self.scaledMoveRate(ls, u, percent);
                 state.last_run_step = null;
+                state.reversed_step = state.walk_until == self.tick_count and
+                    state.walk_delta[0] == old_x - u.x and state.walk_delta[1] == old_y - u.y;
                 state.walk_delta = .{ u.x - old_x, u.y - old_y };
                 state.scheduleStep(self.tick_count, dist, rate);
             }

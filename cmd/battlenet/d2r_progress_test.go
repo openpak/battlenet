@@ -150,6 +150,79 @@ func TestBloodMoorMovement(t *testing.T) {
 	}
 }
 
+func TestBloodMoorCrowdPursuit(t *testing.T) {
+	if testing.Short() || os.Getenv("BATTLENET_D2_DATA_DIR") == "" {
+		t.Skip("requires engine tables and full run")
+	}
+	// Moving packs briefly open and close different paths to a stationary
+	// player. Look for repeated crossings of the same edge between attacks.
+	for _, tc := range []struct {
+		seed uint32
+		x, y uint16
+	}{
+		{4055616904, 4904, 5512},
+		{3689921436, 6166, 5385},
+		{3894350619, 6126, 5188},
+		{2014468692, 4638, 5754},
+	} {
+		seed := tc.seed
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			startProgressGameSeed(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}, seed)
+			engineTickAll(555)
+			engineClientWarp(555, 1, 2)
+			type step struct {
+				from, to  uint32
+				reversals int
+			}
+			var last step
+			var placed bool
+			var monster uint32
+			var walks, attacks int
+			for tick := 0; tick < 1800 && attacks == 0; tick++ {
+				if tick == 400 && seed == 3894350619 {
+					// Move clear of the pack to give this Fallen an opening.
+					engineClientPos(555, 1, 6207, 5217)
+				}
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xac:
+						if binary.LittleEndian.Uint16(b[7:]) == tc.x && binary.LittleEndian.Uint16(b[9:]) == tc.y {
+							monster = binary.LittleEndian.Uint32(b[1:])
+						}
+						if !placed {
+							engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+							placed = true
+						}
+					case 0x67:
+						checkBloodMoorWalk(t, b)
+						if monster == 0 || binary.LittleEndian.Uint32(b[1:]) != monster {
+							continue
+						}
+						walks++
+
+						move := step{from: binary.LittleEndian.Uint32(b[10:]), to: binary.LittleEndian.Uint32(b[6:])}
+						if last.from == move.to && last.to == move.from {
+							move.reversals = last.reversals + 1
+							if move.reversals >= 3 {
+								t.Fatalf("monster %d reversed %d times in succession at tick %d", monster, move.reversals, tick)
+							}
+						}
+						last = move
+					case 0x6c:
+						if monster != 0 && binary.LittleEndian.Uint32(b[1:]) == monster {
+							attacks++
+							last = step{}
+						}
+					}
+				}
+			}
+			if walks < 5 || attacks == 0 {
+				t.Fatalf("walks=%d attacks=%d", walks, attacks)
+			}
+		})
+	}
+}
+
 func TestArrivalCombat(t *testing.T) {
 	for _, hp := range []uint32{1, 40} {
 		t.Run(fmt.Sprint(hp), func(t *testing.T) {
