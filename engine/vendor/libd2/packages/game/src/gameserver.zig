@@ -3063,7 +3063,7 @@ pub const GameInstance = struct {
         defer deaths.deinit(self.gpa);
         // A newly visible raiser needs its assignment before the action,
         // and the viewer must still have the body when the action arrives.
-        var spent_bodies: std.ArrayListUnmanaged(u32) = .empty;
+        var spent_bodies: std.ArrayListUnmanaged(*const ArrivalAction) = .empty;
         defer spent_bodies.deinit(self.gpa);
         // Exits: known units gone/dead/out of range.
         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
@@ -3123,11 +3123,11 @@ pub const GameInstance = struct {
             const gone = u == null or raised or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
             if (gone) {
                 if (u == null and !actionUnit(c, guid)) {
-                    const referenced = for (self.arrival_actions.items) |event| {
-                        if (event.known_corpse and event.viewer == c.player_guid and event.level == ls.level_id and event.target == guid) break true;
-                    } else false;
-                    if (referenced) {
-                        spent_bodies.append(self.gpa, guid) catch continue;
+                    const referenced = for (self.arrival_actions.items) |*event| {
+                        if (event.known_corpse and event.viewer == c.player_guid and event.level == ls.level_id and event.target == guid) break event;
+                    } else null;
+                    if (referenced) |event| {
+                        spent_bodies.append(self.gpa, event) catch continue;
                         continue;
                     }
                 }
@@ -3137,6 +3137,24 @@ pub const GameInstance = struct {
             }
         }
         for (to_remove.items) |guid| {
+            _ = c.known.remove(guid);
+            _ = c.known_states.remove(guid);
+        }
+
+        // A newly raised monster has its own GUID. Finish the cast and
+        // retire its old body before the unordered unit pass can assign it.
+        for (spent_bodies.items) |event| {
+            const guid = event.target.?;
+            if (ls.units.getPtr(event.actor)) |actor| {
+                if (actor.isAlive() and c.visibleInTown(actor) and inRange(px, py, actor.x, actor.y)) {
+                    if (!c.known.contains(event.actor)) {
+                        self.emitCreate(pw, event.actor, actor);
+                        c.known.put(self.gpa, event.actor, .{ clampU16(actor.x), clampU16(actor.y) }) catch {};
+                    }
+                    if (actionUnit(c, event.actor)) pw.appendBytes(&event.packet.swing);
+                }
+            }
+            pw.add(sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.monster), .guid = guid });
             _ = c.known.remove(guid);
             _ = c.known_states.remove(guid);
         }
@@ -3212,12 +3230,6 @@ pub const GameInstance = struct {
                 .swing => |packet| pw.appendBytes(&packet),
                 .cast => |packet| pw.appendBytes(&packet),
             }
-        }
-
-        for (spent_bodies.items) |guid| {
-            pw.add(sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.monster), .guid = guid });
-            _ = c.known.remove(guid);
-            _ = c.known_states.remove(guid);
         }
 
         for (deaths.items) |unit| {
@@ -25044,6 +25056,41 @@ test "homing projectiles track elapsed flight independently of global frames" {
         if (i >= 2) try std.testing.expectEqual(i >= 6, ls.missiles.items[1].vy > 0);
         gi.tick_count += 1;
     }
+}
+
+test "hostile resurrection on first sight shows the cast before the replacement Fallen" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    gi.next_guid = 10;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 3;
+    var caster = testMonster(2, 20, 20, 100);
+    caster.class_id = 58;
+    try ls.units.put(gpa, 2, caster);
+    var body = testMonster(3, 23, 20, 0);
+    body.class_id = 19;
+    try ls.units.put(gpa, 3, body);
+    try ls.corpses.put(gpa, 3, 500);
+    const c = try gpa.create(Client);
+    c.* = .{ .player_guid = 1, .conn = 1, .level_id = 3, .outbuf = try gpa.alloc(u8, OUT_BUF), .x = 20, .y = 20 };
+    try gi.clients.append(gpa, c);
+    try c.known.put(gpa, 3, .{ 0xffff, 20 });
+    try std.testing.expect(gi.raiseMonster(&ls, 2, 3, 3, .fallen));
+    var pw = sc.PacketWriter.init(c.outbuf);
+    gi.diffClient(c, &ls, &pw);
+    const b = pw.bytes();
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 2, 0, 0, 0 }, b[0..5]);
+    const after = b[b[12]..];
+    try std.testing.expectEqualSlices(u8, &.{ 0x6c, 2, 0, 0, 0 }, after[0..5]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 3, 0, 0, 0 }, after[6..11]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x0a, 1, 3, 0, 0, 0, 0xac, 10, 0, 0, 0 }, after[16..27]);
+    try std.testing.expectEqual(22 + @as(usize, after[34]), after.len);
 }
 
 test "arrival action keeps a known corpse target until the new caster is assigned" {

@@ -2632,6 +2632,25 @@ destination or 0xAC assignment, rejects empty walks and monster
 0x15 relocations in these encounters, and requires that specific
 Fallen to attack. This checks engine output before client rendering.
 
+### First sight of a resurrection in v0.18.232
+
+A raised Fallen gets a new unit ID. The ordinary visibility pass could
+assign that ID while the viewer still saw the old body and before a
+newly visible shaman cast. When a pending cast consumes a body the
+viewer already knows, process the caster before ordinary assignments.
+Check that the caster is alive and visible, assign it once, send the
+targeted action and retire the old body. A viewer who loses sight of
+the caster still gets the removal.
+
+The table-backed test calls raiseMonster with a Fallen Shaman and a
+Fallen corpse. It checks 0xAC for the caster, 0x6C targeting the old
+body, 0x0A for that body and 0xAC for the replacement, in order.
+The test for a consumed body alone did not spawn a replacement.
+TestBloodMoorMovement also checks that each 0x6C source matches that
+viewer's last assignment or walk destination over 64 seeds. These
+checks cover packet order and coordinates. Client interpolation,
+casting animation and the timing of individual cues need observation.
+
 ### Corpse targets on first sight in v0.18.231
 
 An arriving caster can use a body the viewer already sees. The engine

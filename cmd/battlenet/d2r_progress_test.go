@@ -134,6 +134,10 @@ func TestBloodMoorMovement(t *testing.T) {
 						positions[id] = dst
 					case 0x6c:
 						attacks++
+						id := binary.LittleEndian.Uint32(b[1:])
+						if last, known := positions[id]; !known || last != readPoint(b[12:]) {
+							t.Fatalf("tick %d monster %d last %v known %t attack from %v", tick, id, last, known, readPoint(b[12:]))
+						}
 						if pursuer != 0 && binary.LittleEndian.Uint32(b[1:]) == pursuer {
 							reached = true
 						}
