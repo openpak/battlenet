@@ -92,21 +92,56 @@ func TestBloodMoorMovement(t *testing.T) {
 			engineTickAll(555)
 			engineClientWarp(555, 1, 2)
 			walks, attacks, spawns := 0, 0, 0
-			for tick := 0; tick < 100; tick++ {
+			type point [2]uint16
+			positions := make(map[uint32]point)
+			// This Fallen used to alternate between (4726,4817) and
+			// (4725,4818) instead of getting around the other monsters.
+			var pursuer uint32
+			reached := false
+			readPoint := func(b []byte) point {
+				return point{binary.LittleEndian.Uint16(b), binary.LittleEndian.Uint16(b[2:])}
+			}
+			for tick := 0; tick < 300; tick++ {
 				for _, b := range collectGamePackets(t) {
 					switch b[0] {
 					case 0xac:
 						spawns++
+						id := binary.LittleEndian.Uint32(b[1:])
+						positions[id] = readPoint(b[7:])
+						if seed == 2802362286 && positions[id] == (point{4700, 4800}) && binary.LittleEndian.Uint16(b[5:]) == 19 {
+							pursuer = id
+						}
 						if spawns == 1 {
 							engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+						}
+					case 0x0a:
+						if b[1] == 1 {
+							delete(positions, binary.LittleEndian.Uint32(b[2:]))
+						}
+					case 0x15:
+						if b[1] == 1 {
+							t.Fatalf("monster repositioned at tick %d: %x", tick, b)
 						}
 					case 0x67:
 						walks++
 						checkBloodMoorWalk(t, b)
+						id := binary.LittleEndian.Uint32(b[1:])
+						src, dst := readPoint(b[10:]), readPoint(b[6:])
+						last, known := positions[id]
+						if !known || src != last || src == dst {
+							t.Fatalf("tick %d monster %d last %v known %t walk %v -> %v", tick, id, last, known, src, dst)
+						}
+						positions[id] = dst
 					case 0x6c:
 						attacks++
+						if pursuer != 0 && binary.LittleEndian.Uint32(b[1:]) == pursuer {
+							reached = true
+						}
 					}
 				}
+			}
+			if seed == 2802362286 && !reached {
+				t.Fatalf("Fallen %d failed to close and attack", pursuer)
 			}
 			if walks == 0 || attacks == 0 {
 				t.Fatalf("spawns=%d walks=%d attacks=%d", spawns, walks, attacks)

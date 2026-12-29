@@ -2497,6 +2497,25 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Close pursuit through groups in v0.18.217
+
+On Blood Moor seed 2802362286 the Fallen starting at (4700, 4800)
+repeatedly walked between (4726, 4817) and (4725, 4818). The player
+stood at (4732, 4818). A one-cell standoff rounded to zero off-axis
+and one on-axis. The two search goals selected opposite routes
+around nearby monsters, reversing the next walk every five frames.
+
+For one-cell steps on a mapped level with one-cell reach, keep the
+search goal on the target. Recheck reach and collision on each step.
+Longer steps and larger standoff distances retain the projected goal.
+The Fallen now gets around the group and swings at the player.
+
+TestBloodMoorMovement follows each assigned monster for up to 300
+ticks on 64 seeds. It checks each 0x67 source against the previous
+destination or 0xAC assignment, rejects empty walks and monster
+0x15 relocations in these encounters, and requires that specific
+Fallen to attack. This checks engine output before client rendering.
+
 ### First-frame combat after travel in v0.18.216
 
 AI can act before a viewer receives the first unit assignments. The

@@ -14217,6 +14217,10 @@ pub const GameInstance = struct {
             const rate = std.math.clamp(100 + u.get(.velocitypercent) + self.chillEffect(ls, u), 25, 300);
             step = @max(1, sim.combat.applyPercent(step_in, rate, 100));
         }
+        // A walking monster advances one cell, then waits for that move to
+        // finish before choosing another action. Never bank time while idle.
+        const velocity = if (is_player) 0 else if (run_velocity > 0) run_velocity else self.walkVelocity(u);
+        if (velocity > 0) step = 1;
         // Keep chasing monsters at their attack distance instead of snapping onto the
         // target's exact subtile, which traps the client inside the monster's COLLIDE_MONSTER box.
         var goal_x = tx;
@@ -14229,17 +14233,17 @@ pub const GameInstance = struct {
             // Round up outside the reach circle. Rounding down makes
             // offsets such as (4,1) select the current cell indefinitely.
             const dist: i32 = 1 + @as(i32, @intCast(std.math.sqrt(@as(u32, @intCast(d2 - 1)))));
-            if (dist >= standoff) {
+            // With a one-cell reach, truncating the projected offset
+            // alternates between the target and its neighbor as the
+            // mover crosses an axis. A single mapped step can aim at
+            // the target itself and recheck reach before the next step.
+            if (standoff != 1 or ls.level == null or step != 1) {
                 goal_x = tx - @divTrunc(ddx * standoff, dist);
                 goal_y = ty - @divTrunc(ddy * standoff, dist);
             }
         }
-        // A walking monster advances one cell, then waits for that move to
-        // finish before choosing another action. Never bank time while idle.
-        const velocity = if (is_player) 0 else if (run_velocity > 0) run_velocity else self.walkVelocity(u);
         const old_x = u.x;
         const old_y = u.y;
-        if (velocity > 0) step = 1;
         const reached = if (ls.level != null) checked: {
             // A failed search is a blocked move. Monsters retry on their
             // next decision. Never extend the checked path into a wall,
