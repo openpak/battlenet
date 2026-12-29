@@ -316,6 +316,10 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				out = append(out, add...)
 			}
 			out = append(out, pkt...)
+			if op == 0x67 && needsMonsterStepPath(pkt) {
+				out[len(out)-2] = 1 // one point, no continuation
+				out = append(out, pkt[6:10]...)
+			}
 		case 0x15:
 			// The generic object handler only accepts type 2.
 			// A server missile GUID has no matching client room or unit.
@@ -1106,4 +1110,16 @@ func buildPlayerAlignmentA8(playerID uint32) []byte {
 	b[10] = 0xFC
 	b[11] = 0x0F
 	return b
+}
+
+// A single adjacent step has an unambiguous path. Leave longer moves to
+// client pathfinding and preserve any path already supplied by the engine.
+func needsMonsterStepPath(pkt []byte) bool {
+	if len(pkt) != 22 || pkt[21] != 0 || (pkt[5] != 1 && pkt[5] != 23) {
+		return false
+	}
+	u16 := binary.LittleEndian.Uint16
+	dx := int(u16(pkt[6:])) - int(u16(pkt[10:]))
+	dy := int(u16(pkt[8:])) - int(u16(pkt[12:]))
+	return (dx != 0 || dy != 0) && dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1
 }

@@ -2632,6 +2632,30 @@ destination or 0xAC assignment, rejects empty walks and monster
 0x15 relocations in these encounters, and requires that specific
 Fallen to attack. This checks engine output before client rendering.
 
+### Adjacent monster paths in v0.18.234
+
+On Switch 1.0.35.0 the 0x67 handler reads the count at +20
+(0x2e9e88, 28504039) and continuation at +21 (0x2e9e90, 29544039).
+It advances to +22 and scales the count by four (0x2e9e94,
+21580091 02f57ed3). On a fresh path the client clears the old count
+(0x4a48d8, 9f020e39). Zero points skip the copy at 0x4a4910
+(cc455b94) and return before the path flag at 0x4a4a1c (88060e39).
+The movement code checks that flag at 0x59fb20 (68064e39).
+
+After room admission, the gateway appends one little-endian x,y pair
+copied from +6 for adjacent walk and run actions (1 and 23) with
+no supplied path or continuation. The engine still emits 22 bytes.
+The client receives 26. Never infer intermediate cells for larger
+moves. TestMonsterStepPath checks room ordering, rejection and the
+following 0x6c attack. TestMovementBatch covers an existing path.
+
+TestBloodMoorCrossings uses seed 0x1d996eb8 and five recorded town
+boundary positions with approximate movement after entry. The baseline
+had 833 Fallen steps with empty paths and no 0x15 corrections. Check
+each source against the previous position, each translated point against
+the destination and each encounter for attacks and death. This replay
+cannot identify which monster appeared to jump in a client recording.
+
 ### First sight of a resurrection in v0.18.232
 
 A raised Fallen gets a new unit ID. The ordinary visibility pass could

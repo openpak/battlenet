@@ -64,8 +64,30 @@ func startProgressMode(t *testing.T, c d2rCharacter, seed uint32, difficulty, ac
 	return join
 }
 
+func checkMonsterAction(t *testing.T, b []byte) {
+	t.Helper()
+	want := bytes.Clone(b)
+	if b[0] == 0x67 && (b[5] == 1 || b[5] == 23) {
+		u16 := binary.LittleEndian.Uint16
+		dx := int64(u16(b[6:])) - int64(u16(b[10:]))
+		dy := int64(u16(b[8:])) - int64(u16(b[12:]))
+		switch dx*dx + dy*dy {
+		case 1, 2:
+			want[20] = 1
+			want = append(want, b[6:10]...)
+		}
+	}
+	if got := translateS2C114dToUPD(b, 1, false); !bytes.Equal(got, want) {
+		t.Fatalf("action %x translated to %x, want %x", b, got, want)
+	}
+}
+
 func checkBloodMoorWalk(t *testing.T, b []byte) {
 	t.Helper()
+	wire := translateS2C114dToUPD(b[:s2cPacketLen114d(b)], 1, false)
+	if len(wire) != 26 || wire[20] != 1 || wire[21] != 0 || !bytes.Equal(wire[22:], b[6:10]) {
+		t.Fatalf("missing step path %x", wire)
+	}
 
 	if b[5] != 1 {
 		t.Fatalf("expected walk mode, got %d", b[5])
@@ -720,9 +742,9 @@ func TestSkillPrerequisites(t *testing.T) {
 
 func TestMovementBatch(t *testing.T) {
 	b := make([]byte, 26)
-	b[0], b[20] = 0x67, 1
+	b[0], b[5], b[6], b[10], b[20], b[22] = 0x67, 1, 5, 6, 1, 4
 	b = append(b, 0x2c, 1, 2, 0, 0, 0, 3, 0)
-	if got := translateS2C114dToUPD(b, 1, false); len(got) != len(b) || got[26] != 0x2c {
+	if got := translateS2C114dToUPD(b, 1, false); !bytes.Equal(got, b) {
 		t.Fatalf("lost trailing sound: %x", got)
 	}
 	if got := translateS2C114dToUPD(b[:25], 1, false); len(got) != 0 {
@@ -3319,9 +3341,7 @@ func TestLancerPursuit(t *testing.T) {
 			if (b[0] != 0x67 && b[0] != 0x6c) || binary.LittleEndian.Uint32(b[1:]) != id {
 				continue
 			}
-			if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
-				t.Fatalf("changed Lancer packet %x", b)
-			}
+			checkMonsterAction(t, b)
 			if b[0] == 0x6c {
 				if b[5] != 10 || b[6] != 0 {
 					t.Fatalf("unexpected melee packet %x", b)
@@ -3589,9 +3609,7 @@ func TestZealotOrb(t *testing.T) {
 						}
 						continue
 					}
-					if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
-						t.Fatalf("changed movement %x", b)
-					}
+					checkMonsterAction(t, b)
 					before, after := distance(b[10:]), distance(b[6:])
 					if done && (b[5] != 23 || after <= before) {
 						t.Fatalf("bad retreat %x distances %d -> %d", b, before, after)
@@ -3651,7 +3669,8 @@ func checkBloodHawk(t *testing.T, seed uint32, base uint16) {
 				attack = true
 				continue
 			}
-			if b[5] != 1 || !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
+			checkMonsterAction(t, b)
+			if b[5] != 1 {
 				t.Fatalf("flight %x", b)
 			}
 			for _, axis := range []int{6, 8} {
@@ -3681,9 +3700,7 @@ func TestVultureLanding(t *testing.T) {
 			if (b[0] != 0x6c && b[0] != 0x67) || binary.LittleEndian.Uint32(b[1:]) != id {
 				continue
 			}
-			if !bytes.Equal(translateS2C114dToUPD(b, 1, false), b) {
-				t.Fatalf("changed action %x", b)
-			}
+			checkMonsterAction(t, b)
 			if b[0] == 0x67 {
 				if up >= 0 && down < 0 {
 					steps++
@@ -4805,4 +4822,116 @@ func TestAnalogRunFlag(t *testing.T) {
 		engineTickAll(555)
 	}
 	check(127)
+}
+
+func TestMonsterStepPath(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		action, continuation byte
+		x, y, fromX, fromY   uint16
+		expand               bool
+	}{
+		{"walk", 1, 0, 5853, 4531, 5854, 4532, true},
+		{"run", 23, 0, 5855, 4532, 5854, 4532, true},
+		{"stationary", 1, 0, 5, 5, 5, 5, false},
+		{"long", 1, 0, 5, 5, 5, 7, false},
+		{"wrapped", 1, 0, 65535, 5, 0, 5, false},
+		{"continuation", 1, 1, 6, 5, 5, 5, false},
+		{"other", 2, 0, 6, 5, 5, 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := make([]byte, 22+16)
+			b[0], b[1], b[5], b[21], b[22], b[27] = 0x67, 170, tc.action, tc.continuation, 0x6c, 10
+			for i, v := range []uint16{tc.x, tc.y, tc.fromX, tc.fromY} {
+				binary.LittleEndian.PutUint16(b[6+2*i:], v)
+			}
+			copy(b[34:], b[6:10])
+			before := bytes.Clone(b)
+			room := []byte{7, 1, 2, 3, 4, 5}
+			calls := 0
+			got := translateS2C114dToUPDGuarded(b, 1, false, func(x, y uint16) ([]byte, bool) {
+				if x != tc.x || y != tc.y {
+					t.Fatalf("guard at %d,%d", x, y)
+				}
+				calls++
+				if calls == 1 {
+					return room, true
+				}
+				return nil, true
+			})
+			want := append(bytes.Clone(room), before[:22]...)
+			if tc.expand {
+				want[len(room)+20] = 1
+				want = append(want, before[6:10]...)
+			}
+			want = append(want, before[22:]...)
+			if calls != 2 || !bytes.Equal(got, want) || !bytes.Equal(before, b) {
+				t.Fatalf("got %x want %x, calls %d", got, want, calls)
+			}
+			if out := translateS2C114dToUPDGuarded(b, 1, false, func(uint16, uint16) ([]byte, bool) { return nil, false }); len(out) != 0 {
+				t.Fatalf("outside room %x", out)
+			}
+		})
+	}
+}
+
+// Replay five recorded entry points. Movement after each crossing is approximate.
+func TestBloodMoorCrossings(t *testing.T) {
+	if testing.Short() || os.Getenv("BATTLENET_D2_DATA_DIR") == "" {
+		t.Skip("requires engine tables and full run")
+	}
+	startProgressMode(t, d2rCharacter{Name: "Trace", Class: 1, Level: 1, HP: 40, MaxHP: 40}, 0x1d996eb8, 0, 0)
+	engineTickAll(555)
+	for pass, route := range []struct {
+		x     uint16
+		ticks int
+	}{{5828, 70}, {5826, 75}, {5832, 105}, {5831, 125}, {5830, 65}} {
+		engineClientPos(555, 1, route.x, 4520)
+		fallen := map[uint32]uint32{}
+		steps, swings, deaths := 0, 0, 0
+		for tick := 0; tick < 450; tick++ {
+			if tick < route.ticks {
+				engineClientPos(555, 1, route.x, 4520+uint16(tick*7/25))
+			}
+			packets, _, _ := engineTickAll(555)
+			for _, b := range splitGamePackets(t, packets) {
+				u32 := binary.LittleEndian.Uint32
+				switch b[0] {
+				case 0xac:
+					if binary.LittleEndian.Uint16(b[5:]) == 19 {
+						fallen[u32(b[1:])] = u32(b[7:])
+					}
+				case 0x67:
+					id := u32(b[1:])
+					if pos, ok := fallen[id]; ok {
+						if pos != u32(b[10:]) {
+							t.Fatalf("pass %d tick %d discontinuous walk %x", pass, tick, b)
+						}
+						checkBloodMoorWalk(t, b)
+						fallen[id] = u32(b[6:])
+						steps++
+					}
+				case 0x6c:
+					if _, ok := fallen[u32(b[1:])]; ok {
+						swings++
+					}
+				case 0x15:
+					if _, ok := fallen[u32(b[2:])]; b[1] == 1 && ok {
+						t.Fatalf("pass %d tick %d snap %x", pass, tick, b)
+					}
+				case 0x0d:
+					if b[6] == 8 {
+						deaths++
+					}
+				}
+			}
+		}
+		if steps == 0 || swings == 0 || deaths != 1 {
+			t.Fatalf("pass %d steps %d swings %d deaths %d", pass, steps, swings, deaths)
+		}
+		engineReturnTown(555, 1)
+		for range 100 {
+			engineTickAll(555)
+		}
+	}
 }
