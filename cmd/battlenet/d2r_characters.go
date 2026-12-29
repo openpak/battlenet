@@ -457,7 +457,7 @@ func addCharacter(subject string, c d2rCharacter) (d2rCharacter, int) {
 	}
 	c = c.withDefaults()
 	if rewardsDB != nil {
-		if err := insertCharacterDB(subject, c); err != nil {
+		if err := insertCharacterDB(subject, &c); err != nil {
 			log.Printf("CHARACTERS: create id=%d failed: %v", c.ID, err)
 			return d2rCharacter{}, len(charRosters[subject])
 		}

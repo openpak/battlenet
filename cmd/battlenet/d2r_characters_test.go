@@ -624,3 +624,69 @@ func TestResourceRejoin(t *testing.T) {
 		t.Fatalf("joined with mana %d/%d stamina %d/%d", got.Mana, got.MaxMana, got.Stamina, got.MaxStamina)
 	}
 }
+
+func TestStartingEquipmentTrial(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("requires PostgreSQL")
+	}
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	seedJoinRoster(t)
+	defer resetCharacters()
+	ctx := context.Background()
+	st, err := openRewardsStore(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = st.pool.Exec(ctx, charSchema+"TRUNCATE d2r_shared_stash,d2r_characters,d2r_char_state"); err != nil {
+		t.Fatal(err)
+	}
+	rewardsDB = st
+	defer func() { rewardsDB = nil }()
+	loadCharacters()
+	base := d2rCharacter{Name: "Trial", Class: 4, Field4: 2}
+	create := func(owner string, c d2rCharacter, kit bool) d2rCharacter {
+		t.Helper()
+		got, _ := addCharacter(owner, c)
+		if got.ID == 0 || got.StarterReceived != kit || (kit && len(got.Items) != 8) || (!kit && len(got.Items) != 0) {
+			t.Fatalf("id=%d starter=%t items=%d", got.ID, got.StarterReceived, len(got.Items))
+		}
+		return got
+	}
+	anchor := create("trial", base, false)
+	grant := func(seconds int) {
+		t.Helper()
+		tag, err := st.pool.Exec(ctx, `UPDATE d2r_characters SET next_starter_until=now()+make_interval(secs=>$1) WHERE id=$2 AND subject='trial'`, seconds, int64(anchor.ID))
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("grant: %v", err)
+		}
+	}
+	grant(-1)
+	create("trial", base, false)
+	grant(600)
+	create("other", base, false)
+	for _, c := range []d2rCharacter{{Class: 1, Field4: 2}, {Class: 4, Field4: 1}, {Class: 4, Field4: 2, Flags: 4}, {Class: 4, Field4: 2, Flags: 64}} {
+		create("trial", c, false)
+	}
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "0")
+	create("trial", base, false)
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	next := charNext
+	charNext = anchor.ID
+	if failed, _ := addCharacter("trial", base); failed.ID != 0 {
+		t.Fatal("expected conflicting ID")
+	}
+	charNext = next
+	hero := create("trial", base, true)
+	create("trial", base, false)
+	resetCharacters()
+	loadCharacters()
+	got, ok := findCharacter("trial", hero.ID)
+	if !ok || !got.StarterReceived || len(got.Items) != 8 || got.Items[0].Code != "hax" {
+		t.Fatal("starter kit was not persisted")
+	}
+	if old, ok := findCharacter("trial", anchor.ID); !ok || old.StarterReceived || len(old.Items) != 0 {
+		t.Fatal("trial modified existing inventory")
+	}
+}

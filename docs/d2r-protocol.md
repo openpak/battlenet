@@ -5151,6 +5151,33 @@ truncated records. The engine's internal 0x9D events remain unchanged.
 No database conversion is needed. The same translation covers initial
 inventory restore, belt refills and belt removal.
 
+### One-use starter equipment trials in v0.18.223
+
+To check a class kit without changing all new inventories, leave
+`BATTLENET_D2_STARTING_EQUIPMENT` unset. Startup adds the nullable
+`next_starter_until` timestamp to `d2r_characters`. Use a disposable
+test account and bind its verified subject and the ID of an existing
+character of the desired class. Check that exactly one row changed.
+
+```sql
+UPDATE d2r_characters SET next_starter_until = now() + interval '10 minutes'
+WHERE subject = $1 AND id = $2 AND subject <> ''
+RETURNING next_starter_until;
+```
+
+Only the next Standard non-Ladder expansion creation (flags 0,
+field 4 equal to 2) for that account and class receives a kit.
+Creation clears all matching active grants in the transaction that
+inserts the hero and advances the ID counter. Failure rolls back
+the grant consumption. Expiry uses database time. To cancel, set
+the timestamp to NULL on the same row. The original hero's save and
+the account's shared storage permissions are unaffected.
+
+`0` disables grants. Reserve `1` for isolated test servers. File-backed
+rosters do not support individual grants. TestStartingEquipmentTrial
+checks expiry, isolation, mode, rollback, one-time use and reload.
+See the historical compatibility issue below before enabling a test.
+
 ### Starter compatibility in v0.18.72
 
 New online heroes again use the engine's one-time portal tome grant.

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS d2r_characters (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE d2r_characters ADD COLUMN IF NOT EXISTS shared_stash_until timestamptz;
+ALTER TABLE d2r_characters ADD COLUMN IF NOT EXISTS next_starter_until timestamptz;
 CREATE INDEX IF NOT EXISTS d2r_characters_subject ON d2r_characters (subject);
 CREATE TABLE IF NOT EXISTS d2r_shared_stash (
  subject text NOT NULL CHECK(subject <> ''),
@@ -203,18 +204,33 @@ func importCharactersDB(ctx context.Context) error {
 }
 
 // Character creation and the durable ID counter must advance together.
-func insertCharacterDB(subject string, c d2rCharacter) error {
+func insertCharacterDB(subject string, c *d2rCharacter) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
 	tx, err := rewardsDB.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// Consume the operator's one-use trial in the same transaction as
+	// the new hero. A failed insert must leave the trial available.
+	if subject != "" && c.Flags == 0 && c.Field4 == 2 && !c.StarterReceived && len(c.Items) == 0 &&
+		c.Class < uint64(len(classStartingTable)) && os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT") == "" {
+		tag, err := tx.Exec(ctx, `UPDATE d2r_characters SET next_starter_until=NULL
+ WHERE subject=$1 AND data->>'Class'=$2 AND next_starter_until > now()`,
+			subject, strconv.FormatUint(c.Class, 10))
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			c.Items = classStartingItems(c.Class)
+			c.StarterReceived = true
+		}
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO d2r_characters (id, subject, data) VALUES ($1,$2,$3)`, int64(c.ID), subject, string(raw)); err != nil {
 		return err
 	}
