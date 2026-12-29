@@ -509,3 +509,89 @@ func TestJoinLoadDeadline(t *testing.T) {
 		})
 	}
 }
+
+// A title can return to character selection without closing the game
+// socket. The services session may close before or after the last ping.
+func TestAbandonedGame(t *testing.T) {
+	for _, mode := range []string{"silent", "partial", "active", "late-close", "gateway-live"} {
+		t.Run(mode, func(t *testing.T) {
+			testGameEnv(t)
+			seedJoinRoster(t, "100")
+			synctest.Test(t, func(t *testing.T) {
+				defer resetGameRegistry()
+				rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "playing", MaxPlayers: 2})
+				owner := newGatewaySession("proxy")
+				owner.subject = "100"
+				if !reserveGameJoin(owner, 1, rec) {
+					t.Fatal("join refused")
+				}
+				server, client := net.Pipe()
+				done := make(chan struct{})
+				go func() { defer close(done); serveGame(server) }()
+				defer func() { client.Close(); <-done }()
+				readN(t, client, 35)
+				ping := append([]byte{0x6d}, make([]byte, 12)...)
+				send := func(b []byte) {
+					t.Helper()
+					if _, err := client.Write(b); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+				}
+				client.SetReadDeadline(time.Time{})
+				go io.Copy(io.Discard, client)
+				send(ping)
+				send(ping)
+				key := characterKey{"100", 1}
+				check := func(busy bool) {
+					t.Helper()
+					synctest.Wait()
+					if _, held := playingCharacters.Load(key); held != busy {
+						t.Fatalf("character busy=%t, want %t", held, busy)
+					}
+				}
+				if mode == "late-close" {
+					time.Sleep(49 * time.Second)
+					check(true)
+					close(owner.done)
+				} else {
+					limit := 30 * time.Second
+					if mode == "gateway-live" {
+						limit = 2 * time.Minute
+					} else {
+						time.Sleep(5 * time.Second)
+						close(owner.done)
+						synctest.Wait()
+						limit -= 5 * time.Second
+					}
+					if mode == "active" {
+						for range 9 {
+							time.Sleep(15 * time.Second)
+							send(ping)
+							check(true)
+						}
+						limit = 30 * time.Second
+					}
+					time.Sleep(limit - time.Second)
+					if mode == "partial" {
+						send(ping[:5])
+					}
+					check(true)
+					time.Sleep(time.Second)
+				}
+				check(false)
+				select {
+				case <-done:
+				default:
+					t.Fatal("abandoned connection still open")
+				}
+				retry := mustCreateGame(t, "proxy", gameCreateRequest{Key: "retry", MaxPlayers: 2})
+				next := newGatewaySession("proxy")
+				next.subject = "100"
+				if !reserveGameJoin(next, 1, retry) {
+					t.Fatal("character could not rejoin")
+				}
+			})
+		})
+	}
+}

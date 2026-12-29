@@ -2497,6 +2497,27 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Releasing a silent game after disconnect in v0.18.219
+
+The services WebSocket that requested the seat and the game TCP
+connection can close independently. If the title returns to the roster
+without sending 0x69 or closing TCP, the character can stay busy until
+the idle read expires.
+
+Keep the two-minute game read window while the original services
+connection is open. When it closes, limit the current and subsequent
+reads to 30 seconds of inactivity (six normal heartbeat intervals).
+Apply the new deadline to a blocked read using the original start time.
+A complete game packet renews the window. A partial packet does not.
+The load barrier and write deadlines are unchanged. Normal disconnect
+cleanup drains accepted commands and checkpoints the character before
+releasing it or handing off a pending save for retry.
+
+TestAbandonedGame covers early and late services loss, a partial ping,
+continued heartbeats after services loss and the original timeout with
+services connected. Each case checks that a new session can reserve
+the same character after cleanup.
+
 ### Ranged retreat near cover in v0.18.218
 
 A Quill Rat with a clear shot could retreat behind cover, lose line
@@ -5579,7 +5600,7 @@ The loading hold lasts at most 30 seconds from the claim. If either side
 is still incomplete then, the server closes that connection so normal
 disconnect cleanup can save and release the character and seat. Partial
 packets and unrelated activity cannot reset this deadline. Once both
-conditions are met, only the normal gameplay idle timeout applies.
+conditions are met, the gameplay idle window applies (see v0.18.219).
 
 An interrupted load or failed seat recheck preserves the unused portion of the original
 30-second dial window. A queued RPC still waits at most eight seconds.

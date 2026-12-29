@@ -187,10 +187,11 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 		<-done // finish accepted commands before the final checkpoint
 	}()
 	waitingForActivity := true
+	beginPacket := gameReadWindow(conn, join.owner, done)
 
 	for {
 		// Inbound traffic must not extend a stuck outbound write.
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		beginPacket()
 		id, err := r.ReadByte()
 		if err != nil {
 			log.Printf("D2GS %s closed: %s last_ping_ms=%d reader_wait_ms=%d commands=%d updates=%d", remote, redact.Err(err), time.Since(heartbeatAt).Milliseconds(), readerWait.Milliseconds(), len(commands), len(player.out))
@@ -258,6 +259,37 @@ func serveGameAt(conn net.Conn, accepted time.Time) {
 				return
 			}
 		}
+	}
+}
+
+// A client that returns to the roster may leave its game socket open.
+// Once its services session is gone, allow six missed five-second pings.
+// Keep the full idle window while services are connected. Only a complete
+// packet starts another window, including after the services socket closes.
+func gameReadWindow(conn net.Conn, owner, done <-chan struct{}) func() {
+	var mu sync.Mutex
+	start := time.Now()
+	idle := 2 * time.Minute
+	if owner != nil {
+		go func() {
+			select {
+			case <-done:
+				return
+			case <-owner:
+			}
+			// Tighten an already blocked read without restarting its clock
+			// or racing a new packet that just renewed the deadline.
+			mu.Lock()
+			defer mu.Unlock()
+			idle = 30 * time.Second
+			_ = conn.SetReadDeadline(start.Add(idle))
+		}()
+	}
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		start = time.Now()
+		_ = conn.SetReadDeadline(start.Add(idle))
 	}
 }
 
