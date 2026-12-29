@@ -2656,6 +2656,29 @@ each source against the previous position, each translated point against
 the destination and each encounter for attacks and death. This replay
 cannot identify which monster appeared to jump in a client recording.
 
+On 2026-12-29 in Harbor, a regular level 1 Sorceress crossed the bridge
+twice on the deployed v0.18.234, first in legacy graphics and then in
+remastered graphics. Both captures show pursuit, swings, loss of life
+from 40 to zero and the death prompt. Both automatic returns ended at
+the town waypoint at 40/40. During the second return the life orb filled
+before the area changed. Isolated game output exceeded −85 dBFS RMS in
+236 and 167 of 360 successive 50 ms windows respectively. This measures
+audio activity only. Neither run showed a shaman raising a Fallen.
+
+For a coarse check of the earlier discontinuity, sample at 640×380 every
+75 ms. In columns 80–559 and rows 60–305, count red pixels (R > 35,
+R > 2G and R > 2B) with no red pixel within 30 columns in the adjacent
+frame. Check both directions from sample 60 onward. The smaller of the
+two counts peaked at 50 on the previous legacy recording (71 to 72),
+zero on the new legacy recording and one in remastered. This check can
+miss movement in a crowd or along the vertical axis. The encounters
+differ and this does not establish that all jumps are gone.
+
+After Save and Exit a second private game showed the equipped staff,
+four belt potions and two scrolls. Tapping Y separately on a Minor
+Healing Potion and a backpack Scroll of Identify produced ground
+labels. A picked each up and inventory showed both items again.
+
 ### First sight of a resurrection in v0.18.232
 
 A raised Fallen gets a new unit ID. The ordinary visibility pass could
