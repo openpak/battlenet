@@ -4608,6 +4608,26 @@ drops. TestFinalInventoryPostgres forces the stash write to fail after
 the character update, checks transaction rollback and verifies a single
 commit after recovery. TestFinalInventoryErasure covers account deletion.
 
+### Belt rows during corpse recovery in v0.18.203
+
+On death, send 0x0A type 4 for each upper-row item before removing
+the equipped belt. Preserve the items and their original slots in
+snapshots. While the gear is on the corpse, compute column shifts
+within slots 0 through 3. Reject moves and drops from higher slots.
+Reannounce those items once after re-equipping the recovered gear.
+
+On load, validate belt eligibility and capacity against the entire
+batch before installing items. Invalid belt contents reject the load
+without rewriting the roster. A snapshot can list potions before the
+waist slot. Send belt placements after the equipment on restore and
+level changes, skipping any rows that are still on the corpse.
+
+TestRecoverGear covers a two-row belt, death, return to town, moving
+a bottom potion, stale upper-row move and drop commands and recovery.
+TestInventoryRestore checks that a ring in a belt slot or an extra
+row without a belt rejects the whole batch. These are engine and
+packet checks. Client display during recovery still needs confirmation.
+
 ### Drop publication and simulation in v0.18.202
 
 The gateway takes charMu before the engine lock. It releases the engine

@@ -1291,6 +1291,7 @@ pub fn main() !void {
                             hg.gi.loadPersistedMerc(hc.client, kind, profile, hire_id, name_id, mseed, mlvl, mxp, malive);
                         }
                         off += 2;
+                        const belt_start = hc.client.belt.items.len;
                         for (slots[0..expected]) |slot| {
                             const rec = body[off .. off + item_record_size];
                             off += item_record_size;
@@ -1323,6 +1324,7 @@ pub fn main() !void {
                         if (hg.gi.levels.get(hc.client.level_id)) |zone| {
                             if (zone.units.getPtr(hc.client.player_guid)) |player| hg.gi.refreshEquipmentSkills(hc.client, player);
                         }
+                        hg.gi.announceBelt(hc.client, belt_start, 0);
                         hg.gi.restoreIron(hc.client);
                         if (!hc.client.starter_received) hg.gi.ensureStarterPortalTome(hc.client);
                         if (shared) {

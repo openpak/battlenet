@@ -35,12 +35,41 @@ func TestCastCostsAndLight(t *testing.T) {
 
 func TestRecoverGear(t *testing.T) {
 	join := startProgressMode(t, d2rCharacter{Name: "Recover", Class: 1, Level: 1, HP: 1, MaxHP: 40, StarterReceived: true}, 0x01403123, 0, 0)
-	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "qui", Container: 1, BodyLoc: 3, Quality: 2, ItemLevel: 1}}, nil) {
+	if !engineLoadState(555, 1, []d2rSavedItem{
+		{Code: "hp1", Container: 2, Quality: 2},
+		{Code: "mp1", Container: 2, X: 4, Quality: 2},
+		{Code: "lbl", Container: 1, BodyLoc: 8, Quality: 2},
+		{Code: "qui", Container: 1, BodyLoc: 3, Quality: 2, ItemLevel: 1},
+	}, nil) {
 		t.Fatal("load")
 	}
-	engineTickAll(555)
+	var bottom, upper uint32
+	equipped := 0
+	for _, b := range collectGamePackets(t) {
+		if b[0] != 0x9d {
+			continue
+		}
+		if b[1] == 6 {
+			equipped++
+		}
+		if b[1] == 14 {
+			id := binary.LittleEndian.Uint32(b[4:])
+			if readBitsLE(b[13:], 49, 4) == 4 {
+				if equipped != 2 {
+					t.Error("upper potion arrived before belt")
+				}
+				upper = id
+			} else {
+				bottom = id
+			}
+		}
+	}
+	if bottom == 0 || upper == 0 {
+		t.Fatal("missing belt contents")
+	}
 	engineClientWarp(555, 1, 2)
 	var px, py uint16
+	retired := 0
 	dead := false
 	for i := 0; i < 300 && !dead; i++ {
 		for _, b := range collectGamePackets(t) {
@@ -48,6 +77,9 @@ func TestRecoverGear(t *testing.T) {
 				px = binary.LittleEndian.Uint16(b[7:]) + 1
 				py = binary.LittleEndian.Uint16(b[9:])
 				engineClientPos(555, 1, px, py)
+			}
+			if b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == upper {
+				retired++
 			}
 			if b[0] == 0x0d && b[1] == 0 && b[6] == 8 {
 				dead = true
@@ -62,14 +94,52 @@ func TestRecoverGear(t *testing.T) {
 	engineClientHeal(555, 1)
 	engineClientWarp(555, 1, 1)
 	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 14 && binary.LittleEndian.Uint32(b[4:]) == upper {
+			t.Error("upper potion visible without belt")
+		}
 		if b[0] == 0x9d && b[1] == 6 {
 			t.Fatal("premature equip")
 		}
 	}
-	items, _, ok := engineQueryState(555, 1)
-	if !ok || len(items) != 1 || items[0].Container != 1 {
-		t.Fatal("gear lost on save")
+	if retired != 1 {
+		t.Errorf("upper potion removed %d times", retired)
 	}
+	take := func(id uint32, slot byte) {
+		cmd := append(goldRequest(0x24, id), slot)
+		for range 3 {
+			cmd = append(cmd, 255, 255, 255, 255, 0, 0)
+		}
+		engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
+	}
+	check := func() {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != 4 {
+			t.Fatal("gear lost on save")
+		}
+		for _, it := range items {
+			if it.Code == "hp1" && it.Container != 0 {
+				t.Error("active row blocked by hidden potion")
+			}
+			if it.Code == "mp1" && (it.Container != 2 || it.X != 4) {
+				t.Error("hidden potion moved")
+			}
+			if (it.Code == "lbl" || it.Code == "qui") && it.Container != 1 {
+				t.Error("gear lost")
+			}
+		}
+	}
+	take(bottom, 0)
+	check()
+	take(upper, 4)
+	check()
+	// A delayed drop for the old belt must not reach the ground in town.
+	drop := append(goldRequest(0x5e, upper, 0xffffffff, 0), 255, 4)
+	for range 3 {
+		drop = append(drop, 255, 255, 255, 255, 0, 0)
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(drop))
+	check()
 	engineClientWarp(555, 1, 2)
 	var corpse uint32
 	linked := false
@@ -89,7 +159,7 @@ func TestRecoverGear(t *testing.T) {
 		t.Fatal("no corpse on return")
 	}
 	engineClientPos(555, 1, px, py)
-	restored, removed := 0, 0
+	restored, removed, returned := 0, 0, 0
 	for i := 0; i < 3; i++ {
 		for _, b := range collectGamePackets(t) {
 			if b[0] == 0x0a && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == corpse {
@@ -101,9 +171,19 @@ func TestRecoverGear(t *testing.T) {
 			if b[0] == 0x9d && b[1] == 6 {
 				restored++
 			}
+			if b[0] == 0x9d && b[1] == 14 && binary.LittleEndian.Uint32(b[4:]) == upper {
+				if restored != 2 {
+					t.Fatal("potion returned before gear")
+				}
+				returned++
+			}
 		}
 	}
-	if restored != 1 || removed != 1 {
+	check()
+	if returned != 1 {
+		t.Fatalf("upper potion restored %d times", returned)
+	}
+	if restored != 2 || removed != 1 {
 		t.Fatalf("restored gear %d times, removed body %d times", restored, removed)
 	}
 }

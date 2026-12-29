@@ -40,6 +40,9 @@ func TestInventoryRestore(t *testing.T) {
 	reject("existing belt slot", []d2rSavedItem{ring, potion})
 	potion.X = 2
 	reject("repeated belt slot", []d2rSavedItem{potion, potion})
+	reject("ring on belt", []d2rSavedItem{ring, {Code: "rin", Container: 2}})
+	potion.X = 4
+	reject("no extra row", []d2rSavedItem{ring, potion})
 	potion.X = 16
 	reject("out-of-range belt", []d2rSavedItem{ring, potion})
 	cap.BodyLoc = 11

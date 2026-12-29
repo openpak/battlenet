@@ -2234,6 +2234,11 @@ pub const GameInstance = struct {
             body.* = .{ .id = self.allocGuid(), .level = c.level_id, .x = player.x, .y = player.y, .refund = refund };
             if (!gear) return;
             c.corpse_id = body.id;
+            // Keep the extra rows in the save, but remove their icons before
+            // the client loses the belt that provides those slots.
+            for (c.belt.items) |it| {
+                if (it.x >= 4) self.retireOwnedItem(c, it.guid);
+            }
             var equipped = c.equipped.iterator();
             while (equipped.next()) |eq| {
                 if (eq.key_ptr.* <= 10) self.applyItemMods(player, eq.value_ptr, false);
@@ -2265,6 +2270,7 @@ pub const GameInstance = struct {
             self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
         }
         c.corpse_id = 0;
+        self.announceBelt(c, 0, 4);
         self.refreshEquipmentSkills(c, player);
     }
 
@@ -2979,7 +2985,6 @@ pub const GameInstance = struct {
                 self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 5);
             }
             for (c.cube.items) |*si| self.emitOwnedItemPage(c, 0x04, si, 0, si.x, si.y, 4);
-            for (c.belt.items) |*si| self.emitOwnedItemPage(c, 0x0e, si, 2, si.x, 0, 0);
             c.light_phase = 255;
             for (&c.bodies) |*body| body.visible = false;
             var eq_it = c.equipped.iterator();
@@ -2987,6 +2992,7 @@ pub const GameInstance = struct {
                 if (c.corpse_id != 0) break;
                 self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
             }
+            self.announceBelt(c, 0, 0);
         }
 
         const px = if (ls.units.getPtr(c.player_guid)) |pu| pu.x else c.x;
@@ -15489,6 +15495,7 @@ pub const GameInstance = struct {
         if (found == null) {
             for (c.belt.items, 0..) |it, i| {
                 if (it.guid == guid) {
+                    if (it.x >= self.beltCapacity(c)) return false;
                     found = c.belt.orderedRemove(i);
                     src_kind = 2;
                     break;
@@ -15601,6 +15608,7 @@ pub const GameInstance = struct {
         try self.ensureItemTables();
         const bag = c.inventory.items.len;
         const belt = c.belt.items.len;
+        var capacity = self.beltCapacity(c);
         const cube = c.cube.items.len;
         const stash = c.stash.items.len;
         if (shared and c.shared_ids[0] != 0) return error.InvalidContainer;
@@ -15635,11 +15643,12 @@ pub const GameInstance = struct {
                 },
                 1 => {
                     if (loc == 0 or loc >= equipped.len or equipped[loc] or c.equipped.contains(loc)) return error.InvalidEquipment;
+                    if (loc == 8) capacity = self.beltSize(si);
                     equipped[loc] = true;
                     worn += 1;
                 },
                 2 => {
-                    if (si.x >= 16) return error.InvalidBelt;
+                    if (si.x >= 16 or !self.beltEligible(si)) return error.InvalidBelt;
                     for (c.belt.items) |item| if (item.x == si.x) return error.InvalidBelt;
                     try c.belt.append(self.gpa, si);
                 },
@@ -15668,6 +15677,10 @@ pub const GameInstance = struct {
             }
             slot.x = si.x;
             slot.y = si.y;
+        }
+        // The serialized belt contents can precede the waist slot.
+        for (c.belt.items[belt..]) |it| {
+            if (it.x >= capacity) return error.InvalidBelt;
         }
         try c.equipped.ensureUnusedCapacity(self.gpa, worn);
         if (shared) {
@@ -15771,7 +15784,6 @@ pub const GameInstance = struct {
             self.emitOwnedItem(c, 0x06, &si, 1, body_loc, 0);
         } else if (container == 2) {
             c.belt.appendAssumeCapacity(si);
-            self.emitOwnedItemPage(c, 0x0e, &si, 2, si.x, 0, 0);
         } else {
             const grid = switch (container) {
                 0 => &c.inventory,
@@ -16347,6 +16359,14 @@ pub const GameInstance = struct {
         };
     }
 
+    // A client needs the equipped belt before receiving its extra rows.
+    pub fn announceBelt(self: *GameInstance, c: *Client, start: usize, first_slot: u8) void {
+        const capacity = self.beltCapacity(c);
+        for (c.belt.items[start..]) |*it| {
+            if (it.x >= first_slot and it.x < capacity) self.emitOwnedItemPage(c, 0x0e, it, 2, it.x, 0, 0);
+        }
+    }
+
     fn beltCapacity(self: *GameInstance, c: *Client) u32 {
         if (c.corpse_id != 0) return 4;
         return self.beltSize(c.equipped.get(8) orelse return 4);
@@ -16453,7 +16473,8 @@ pub const GameInstance = struct {
         var dest = slot % 4;
         var src = dest;
         var offset: usize = 0;
-        while (src < 16) : (src += 4) {
+        const limit: u8 = if (c.corpse_id != 0) 4 else 16;
+        while (src < limit) : (src += 4) {
             if (src == slot) continue;
             for (c.belt.items) |item| {
                 if (item.x != src) continue;
@@ -16520,7 +16541,7 @@ pub const GameInstance = struct {
         if (cmd.len != @as(usize, if (quick) 33 else 24)) return;
         const id = std.mem.readInt(u32, cmd[1..5], .little);
         const slot = cmd[cmd.len - 19];
-        if (slot >= 16) return;
+        if (slot >= self.beltCapacity(c)) return;
         const index = for (c.belt.items, 0..) |item, i| {
             if (item.guid == id and item.x == slot) break i;
         } else return;
