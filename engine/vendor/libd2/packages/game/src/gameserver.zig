@@ -10877,13 +10877,23 @@ pub const GameInstance = struct {
         var units = ls.units.valueIterator();
         var best: ?*sim.Unit = null;
         var range: i64 = std.math.maxInt(i64);
+        const radius2 = AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius;
+        var nearby: usize = 0;
         while (units.next()) |target| {
             if (!sim.select.isEnemyOfCaster(m, target)) continue;
             const d = sim.select.dist2(m.x, m.y, target.x, target.y);
-            if (d < range) {
+            if (d <= radius2) nearby += 1;
+            if (d < range or (d == range and best != null and target.unit_id < best.?.unit_id)) {
                 range = d;
                 best = target;
             }
+        }
+        // Keep pursuing around corners when there is no visible alternative.
+        // A nearer enemy behind a wall must not pin the whole pack in place.
+        if (nearby > 1) {
+            const nearest = best.?;
+            if (!ls.hasLineOfSight(m.x, m.y, nearest.x, nearest.y))
+                return visibleEnemy(ls, m, nearest, radius2) orelse nearest;
         }
         return best;
     }
@@ -25802,6 +25812,56 @@ test "Greater Mummy raises a lesser undead instead of a closer demon or mummy" {
     try std.testing.expect(ls.units.getPtr(10).?.raised_by_monster);
     try std.testing.expectEqual(1, ls.units.getPtr(10).?.class_id);
     try std.testing.expectEqual(gi.tick_count + 15, ls.ai.getPtr(2).?.next_attack_tick);
+}
+
+test "mobile pursuit resumes after sleep with a nearer enemy behind a wall" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    for (0..48) |y| lv.cells[23 + 48 * y] = pf.Colbit.wall | pf.Colbit.nopath;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 2;
+    var mob = testMonster(2, 20, 20, 100);
+    mob.class_id = 5;
+    try ls.units.put(gpa, 2, mob);
+    try ls.ai.put(gpa, 2, .{});
+    gi.pauseDistantMonsters(&ls);
+    try std.testing.expect(ls.sleeping.contains(2));
+    var viewer = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{} };
+    defer viewer.pending.deinit(gpa);
+    defer viewer.known.deinit(gpa);
+    try gi.clients.append(gpa, &viewer);
+    defer gi.clients.clearRetainingCapacity();
+    try ls.units.put(gpa, 1, testPlayer(1, 20, 30, 1000));
+    try ls.units.put(gpa, 3, testPlayer(3, 26, 20, 1000));
+    try viewer.known.put(gpa, 1, .{ 20, 30 });
+    try viewer.known.put(gpa, 2, .{ 20, 20 });
+    try viewer.known.put(gpa, 3, .{ 26, 20 });
+    gi.initNewRooms(&ls);
+    try std.testing.expect(!ls.sleeping.contains(2));
+    const m = ls.units.getPtr(2).?;
+    const visible = ls.units.getPtr(1).?;
+    try std.testing.expect(!ls.hasLineOfSight(20, 20, 26, 20));
+    for (0..300) |_| {
+        gi.tick_count += 1;
+        const y = m.y;
+        gi.dispatchAllTimers(&ls);
+        try std.testing.expect(m.x < 23 and @abs(m.y - y) <= 1);
+        if (viewer.pending.items.len != 0) break;
+    } else return error.IdleAfterWake;
+    try std.testing.expect(viewer.pending.items.len >= 16);
+    try std.testing.expectEqual(0x6c, viewer.pending.items[0]);
+    try std.testing.expectEqual(1, std.mem.readInt(u32, viewer.pending.items[7..11], .little));
+    try std.testing.expect(m.y > 20 and gi.monsterContact(&ls, m, visible));
+    try std.testing.expectEqual(1000, ls.units.getPtr(3).?.life());
+    visible.setLife(0);
+    try std.testing.expectEqual(3, GameInstance.monsterTarget(&ls, m).?.unit_id);
 }
 
 test "stationary attackers fire past a blocked target at a visible enemy" {

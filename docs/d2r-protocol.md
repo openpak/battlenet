@@ -2497,6 +2497,22 @@ Energy Shield interactions, continuous running costs, scripted special
 shrines and exact animation timing remain outside this coverage.
 No new database or configuration changes are required.
 
+### Mobile target selection near walls in v0.18.214
+
+When multiple enemies are within the mobile AI’s aggression radius,
+check sight to the nearest. If blocked, prefer the nearest visible
+enemy within that radius. Equal distances favor the lower unit ID.
+Keep the original pursuit target when no alternative is visible so
+monsters can still route around obstacles. Single-target encounters
+skip the extra trace. Fixed attackers and forced Taunt targets use
+their own selection paths.
+
+The mobile pursuit regression wakes a sleeping zombie on a divided
+map, dispatches AI timers, and checks movement and the 0x6C target.
+The nearer player is on the other side of a solid wall. The test
+also checks the fallback after the visible player dies. This is a
+synthetic multiplayer case, without client rendering or audio.
+
 ### Delayed stash commands in v0.18.213
 
 Personal and Shared both use page 4. A gear transfer can preserve the
@@ -3766,7 +3782,9 @@ TestHirelingAuraCredit uses seed 0x01403123 in area 3 with a level 60
 profile 11 guard. With v0.18.161 pursuit the player and guard have
 31 and 1 XP of credit before the first pulse. The pulse kills one
 enemy at frame 50 and two more at frame 100. The checkpoint must
-contain 124 XP for the player and 4 XP gained by the guard.
+contain 124 XP for the player and 4 XP gained by the guard in that version.
+With v0.18.214 pursuit, class 43 unit 218 also reaches the second pulse.
+The five kills now give 155 XP to the player and 5 XP to the guard.
 The engine tests also check reflected damage,
 triggered Frost Nova and Meteor, and Charged Bolt ownership. These tests
 exercise the hosted reward formula. Exact retail XP rounding and item

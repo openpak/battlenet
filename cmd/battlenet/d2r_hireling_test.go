@@ -457,7 +457,9 @@ func TestHirelingAuraCredit(t *testing.T) {
 		}
 	}
 	after, _, saved, ok := d2Engine.checkpoint(555, 1, true)
-	if !ok || len(dead) != 3 || saved == nil || after.XP != 124 || saved.XP != merc.XP+3 || saved.XP != guard.XP+4 {
+	// The Corrupt Rogue at (5293, 5718) now pursues the visible target and
+	// reaches the second pulse. Each kill grants 31 hero XP and 1 guard XP.
+	if !ok || len(dead) != 4 || !dead[218] || saved == nil || after.XP != 155 || saved.XP != merc.XP+4 || saved.XP != guard.XP+5 {
 		t.Fatalf("Holy Freeze victims=%v before %+v after %+v, hero %+v", dead, merc, saved, after)
 	}
 }
