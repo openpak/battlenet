@@ -3222,6 +3222,20 @@ duplicate requests, Hardcore exclusion and the restored inventory.
 The client can still display restored life while loading town. These
 checks do not measure screen timing.
 
+Harbor on 2026-12-29, deployed v0.18.235, Switch 1.0.35.0, remastered
+graphics, private Normal game. A level 1 regular Sorceress returned from
+the Blood Moor to the Rogue Encampment three times. The server recorded
+three area 2 to 1 transitions. With no input, 40/40 first appeared
+9.96 seconds after the first death prompt sample. With Plus pressed
+1.00 second after the prompt, 40/40 appeared 0.34 seconds after input.
+Both captures still showed the death site for two samples at full life.
+Loading appeared about 0.18 seconds after the refill and the waypoint
+about 0.47 seconds after it. These are capture intervals, not exact
+client frame timings. Holding the stick from 0.3 seconds after Plus
+through loading moved the character away from the waypoint in town.
+No return to combat occurred. This does not isolate which assignment
+the client accepted or establish retail timing.
+
 The controller Y action sends 17-byte C2S 0x5C. Two presses over a
 Tome of Town Portal in Harbor produced two unhandled 0x5C messages
 on v0.18.0. The Switch sender at 0x3b9e1c writes the GUID at 1, an
