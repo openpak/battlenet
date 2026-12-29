@@ -428,7 +428,52 @@ func TestCharactersPostgresRestart(t *testing.T) {
 
 func TestDefaultStarterGrant(t *testing.T) {
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	resetCharacters()
+	defer resetCharacters()
+	s := &gatewaySession{subject: "starter"}
+	var optedOut uint64
+	for _, tc := range []struct {
+		mode        string
+		flags, kind uint64
+		kit         bool
+	}{
+		{"", 0, 2, true}, {"", 0, 0, false}, {"", 0, 1, false}, {"", 4, 2, false}, {"", 64, 2, false}, {"", 68, 2, false}, {"", 32, 2, false},
+		{"0", 0, 2, false}, {"trial", 0, 2, false}, {"invalid", 0, 2, false}, {"1", 4, 0, true},
+	} {
+		t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", tc.mode)
+		body := append(pbBytes(1, []byte("Hero")), pbVarint(2, 4)...)
+		body = append(body, pbVarint(3, tc.flags)...)
+		if tc.kind != 0 {
+			body = append(body, pbVarint(4, tc.kind)...)
+		}
+		resp, _ := handleCharacterRPC(s, d2rHeader{method: charCreate, body: body})
+		fields, _ := decodeTestFields(t, resp)
+		if tc.mode == "0" {
+			optedOut = fields[1]
+		}
+		resetCharacters()
+		if !loadCharacters() {
+			t.Fatal("reload")
+		}
+		hero, ok := findCharacter(s.subject, fields[1])
+		if !ok || hero.StarterReceived != tc.kit || tc.kit && len(hero.Items) != 8 || !tc.kit && len(hero.Items) != 0 {
+			t.Fatalf("unexpected grant for %+v", tc)
+		}
+	}
+	// Turning the default back on cannot refill the opted-out inventory.
 	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	resetCharacters()
+	if !loadCharacters() {
+		t.Fatal("reload existing")
+	}
+	if hero, ok := findCharacter(s.subject, optedOut); !ok || hero.StarterReceived || len(hero.Items) != 0 {
+		t.Fatal("existing opted-out character changed")
+	}
+}
+
+func TestDisabledStarterGrant(t *testing.T) {
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "0")
 	resetCharacters()
 	defer resetCharacters()
 	s := &gatewaySession{subject: "starter"}
@@ -436,7 +481,7 @@ func TestDefaultStarterGrant(t *testing.T) {
 	handleCharacterRPC(s, d2rHeader{service: characterHash, method: charCreate, body: append(body, pbVarint(4, 2)...)})
 	roster := accountCharacters(s.subject)
 	if len(roster) != 1 || roster[0].StarterReceived || len(roster[0].Items) != 0 {
-		t.Fatal("experimental kit enabled by default")
+		t.Fatal("disabled kit granted")
 	}
 	startProgressGame(t, roster[0])
 	if !engineLoadState(555, 1, nil, nil) {
@@ -450,7 +495,7 @@ func TestDefaultStarterGrant(t *testing.T) {
 }
 
 func TestStartingItems(t *testing.T) {
-	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "1")
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
 	defer resetCharacters()
@@ -631,7 +676,7 @@ func TestStartingEquipmentTrial(t *testing.T) {
 	if url == "" {
 		t.Skip("requires PostgreSQL")
 	}
-	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "trial")
 	seedJoinRoster(t)
 	defer resetCharacters()
 	ctx := context.Background()
@@ -672,7 +717,7 @@ func TestStartingEquipmentTrial(t *testing.T) {
 	}
 	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "0")
 	create("trial", base, false)
-	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "trial")
 	next := charNext
 	charNext = anchor.ID
 	if failed, _ := addCharacter("trial", base); failed.ID != 0 {

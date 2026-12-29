@@ -5186,10 +5186,31 @@ truncated records. The engine's internal 0x9D events remain unchanged.
 No database conversion is needed. The same translation covers initial
 inventory restore, belt refills and belt removal.
 
+### Standard expansion starting equipment in v0.18.226
+
+With `BATTLENET_D2_STARTING_EQUIPMENT` unset, CreateCharacter grants
+the kit only for flags 0 and field 4 equal to 2. Store the items and
+StarterReceived with the new character in the same write. Loading,
+conversion and season rollover never grant a kit. Other modes keep
+the one-time portal tome fallback. Set `0` to keep that fallback for
+all new heroes, or `trial` to retain the v0.18.223 PostgreSQL workflow.
+Reserve `1` for testing all modes. Existing inventories are unchanged.
+
+Switch 1.0.35.0 client tests in Harbor on v0.18.223 and v0.18.225
+covered private joins and saves for the seven original classes. All
+had four belt potions and two scrolls. The Sorceress and Necromancer
+kept their weapon bonuses of one rank in Fire Bolt and Raise Skeleton.
+The other five classes had a buckler. Dropping, recovering and
+re-equipping the Amazon's javelins preserved one stack of 60.
+
+TestStartingItems exercises the default for all seven classes through
+file reload and engine restore. TestDefaultStarterGrant covers the
+mode boundaries. TestDisabledStarterGrant checks the tome fallback.
+
 ### One-use starter equipment trials in v0.18.223
 
-To check a class kit without changing all new inventories, leave
-`BATTLENET_D2_STARTING_EQUIPMENT` unset. Startup adds the nullable
+To check a class kit without enabling kits for all standard expansion heroes,
+set `BATTLENET_D2_STARTING_EQUIPMENT=trial` as of v0.18.226. Startup adds the nullable
 `next_starter_until` timestamp to `d2r_characters`. Use a disposable
 test account and bind its verified subject and the ID of an existing
 character of the desired class. Check that exactly one row changed.
@@ -5218,13 +5239,12 @@ in Harbor with the axe, buckler, four belt potions and two scrolls.
 A portal scroll from shared storage replaced a belt potion. Closing
 the menu returned the potion to the backpack. Both positions survived
 rejoining without shared access. After reversing the swap, dying,
-returning to town and rejoining, all eight items were present. Other
-classes and modes still need client coverage.
+returning to town and rejoining, all eight items were present.
 
 ### Starter compatibility in v0.18.72
 
-New online heroes again use the engine's one-time portal tome grant.
-Keep `BATTLENET_D2_STARTING_EQUIPMENT` unset. The v0.18.70 class kit is
+In v0.18.72 new online heroes reverted to a one-time portal tome grant.
+At that time the v0.18.70 class kit was
 available only with an explicit value of `1` on an isolated test server.
 Repeated Switch 1.0.35.0 private joins with the eight-item Barbarian kit
 exited just after the join burst. Moving the weapon and buckler into

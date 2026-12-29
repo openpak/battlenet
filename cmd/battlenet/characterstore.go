@@ -214,8 +214,8 @@ func insertCharacterDB(subject string, c *d2rCharacter) error {
 	defer tx.Rollback(ctx)
 	// Consume the operator's one-use trial in the same transaction as
 	// the new hero. A failed insert must leave the trial available.
-	if subject != "" && c.Flags == 0 && c.Field4 == 2 && !c.StarterReceived && len(c.Items) == 0 &&
-		c.Class < uint64(len(classStartingTable)) && os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT") == "" {
+	if subject != "" && c.standardExpansionStart() && !c.StarterReceived && len(c.Items) == 0 &&
+		c.Class < uint64(len(classStartingTable)) && os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT") == "trial" {
 		tag, err := tx.Exec(ctx, `UPDATE d2r_characters SET next_starter_until=NULL
  WHERE subject=$1 AND data->>'Class'=$2 AND next_starter_until > now()`,
 			subject, strconv.FormatUint(c.Class, 10))

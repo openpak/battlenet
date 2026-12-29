@@ -168,6 +168,12 @@ var classStartingTable = [7][7]uint16{
 	{20, 20, 20, 25, 50, 25, 95},
 }
 
+// Match the creation request, before converting flags for play or rollover.
+// Only standard, non-Ladder expansion heroes have client coverage.
+func (c d2rCharacter) standardExpansionStart() bool {
+	return c.Flags == 0 && c.Field4 == 2
+}
+
 // Use CharStats item rows in class order, skipping the Expansion separator.
 // Create the full kit in the same write as the hero. An empty inventory on a
 // returning hero must never trigger another grant.
@@ -1255,7 +1261,8 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		if c.Class >= uint64(len(classStartingTable)) {
 			return []byte{}, true
 		}
-		if os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT") == "1" {
+		mode := os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT")
+		if mode == "1" || (mode == "" && c.standardExpansionStart()) {
 			c.Items = classStartingItems(c.Class)
 			c.StarterReceived = true
 		}
