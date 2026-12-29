@@ -1123,6 +1123,39 @@ func TestSharedGear(t *testing.T) {
 			if seen != 1 {
 				t.Fatalf("equipped %d times", seen)
 			}
+			deposit := func(owner, slot, pos uint32) { send(0x58, arrows, owner, 4, slot, pos) }
+			engineClientPos(555, 1, x+65, y)
+			deposit(s.ids[0], 5, cell)
+			engineClientPos(555, 1, x+1, y)
+			deposit(s.ids[0], 4, cell)
+			deposit(s.ids[0], 5, 10)
+			deposit(s.ids[1], 5, 0)
+			deposit(s.past.ids[0], 5, cell)
+			deposit(0xfffffffe, 5, cell)
+			check("aqv", 1, 5)
+			deposit(s.ids[0], 5, cell)
+			deposit(s.ids[0], 5, cell)
+			check("aqv", 6, 0)
+			removed, inserted := 0, 0
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x0a && b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == arrows {
+					removed++
+				}
+				if b[0] == 0x9d && b[1] == 4 && binary.LittleEndian.Uint32(b[4:]) == arrows && binary.LittleEndian.Uint32(b[9:]) == s.ids[0] {
+					if removed != 1 {
+						t.Fatal("deposit before removal")
+					}
+					inserted++
+				}
+			}
+			if removed != 1 || inserted != 1 {
+				t.Fatal("missing or repeated handoff")
+			}
+			if manual {
+				send(0x46, arrows, s.ids[0], cell)
+			}
+			equip()
+			check("aqv", 1, 5)
 			if manual {
 				send(0x46, capID, s.past.ids[0], 0)
 				send(0x1d, capID, arrows, 1)
@@ -1139,6 +1172,68 @@ func TestSharedGear(t *testing.T) {
 				send(0x57, current, capID, s.ids[1], 4, 0, 1, 0)
 				check("hlm", 1, 1)
 				check("cap", 7, 0)
+			}
+		})
+	}
+}
+
+func TestSharedGearBeltOverflow(t *testing.T) {
+	for _, mode := range []string{"space", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			seedJoinRoster(t)
+			defer resetCharacters()
+			t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+			c, _ := addCharacter("owner", d2rCharacter{Name: "Supplies", Field4: 2, Level: 50, Strength: 80, StarterReceived: true})
+			s := acquireStash("owner", c)
+			defer s.release()
+			startProgressMode(t, c, 0x01403123, 0, 0)
+			p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+			items := []d2rSavedItem{{Code: "hbl", Quality: 2, Container: 1, BodyLoc: 8}, {Code: "hp1", Quality: 2, Container: 2, X: 2}, {Code: "mp1", Quality: 2, Container: 2, X: 14}}
+			if mode == "full" {
+				for i := range 40 {
+					items = append(items, d2rSavedItem{Code: "rin", Quality: 2, X: uint8(i % 10), Y: uint8(i / 10)})
+				}
+			}
+			if !engineLoadTabs(555, 1, items, nil, s) {
+				t.Fatal("load")
+			}
+			var x, y uint16
+			var belt uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+				if b[0] == 0x9d && b[1] == 6 {
+					belt = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if belt == 0 || x == 0 {
+				t.Fatal("missing belt or stash")
+			}
+			engineClientPos(555, 1, x+1, y)
+			raw := translateC2SUPDTo114d(goldRequest(0x58, belt, s.ids[2], 4, 8, 1))
+			if !p.transferInventory(raw) {
+				t.Fatal("deposit")
+			}
+			hero, _ := findCharacter("owner", c.ID)
+			got, ok := s.restore(hero)
+			if !ok || len(got) != len(items) {
+				t.Fatal("lost items")
+			}
+			want := map[string]byte{"hbl": 8, "mp1": 0, "hp1": 2}
+			if mode == "full" {
+				want["hbl"], want["mp1"] = 1, 2
+			}
+			for _, it := range got {
+				if page, ok := want[it.Code]; ok {
+					if it.Container != page || it.Container == 2 && it.X%4 != 2 {
+						t.Fatalf("unexpected %s on page %d at %d", it.Code, it.Container, it.X)
+					}
+					delete(want, it.Code)
+				}
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing %v", want)
 			}
 		})
 	}

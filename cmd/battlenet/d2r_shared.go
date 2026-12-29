@@ -385,7 +385,7 @@ func isStashEquip(raw []byte) bool {
 	switch raw[0] {
 	case 0x1a, 0x1b, 0x1d:
 		return true
-	case 0x56:
+	case 0x56, 0x58:
 		return len(raw) == 21 && binary.LittleEndian.Uint32(raw[9:]) == 4
 	case 0x57:
 		return len(raw) == 29 && binary.LittleEndian.Uint32(raw[13:]) == 4

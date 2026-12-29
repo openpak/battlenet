@@ -16320,6 +16320,37 @@ pub const GameInstance = struct {
 
     /// Controller packets carry both ends of a move. Do not resolve a
     /// delayed request using only the item's current GUID.
+    fn stashWornItem(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8, owner: u32) void {
+        if (c.cursor != null or !nearStash(ls, player)) return;
+        const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
+        if (tab >= 3) return;
+        const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[13..17], .little)) orelse return;
+        var item = c.equipped.get(slot) orelse return;
+        if (item.guid != std.mem.readInt(u32, cmd[1..5], .little)) return;
+        self.ensureItemTables() catch return;
+        if (!self.shareable(&item)) return;
+        const x = std.math.cast(u8, std.mem.readInt(u16, cmd[17..19], .little)) orelse return;
+        const y = std.math.cast(u8, std.mem.readInt(u16, cmd[19..21], .little)) orelse return;
+        const cell = c.storageSlot(@intCast(6 + tab), item, x, y) orelse return;
+        if (cell[0] != x or cell[1] != y) return;
+
+        const grid = &c.shared[tab];
+        grid.ensureUnusedCapacity(self.gpa, 1) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, (8 + 2 * c.belt.items.len) * 255) catch return;
+        if (slot == 8) {
+            if (!self.reserveOverflow(c, 4, null)) return;
+            self.unloadOverflow(c, 4);
+        }
+        _ = c.equipped.remove(slot);
+        if (slot <= 10) self.applyItemMods(player, &item, false);
+        self.refreshEquipmentSkills(c, player);
+        self.retireOwnedItem(c, item.guid);
+        item.x = x;
+        item.y = y;
+        grid.appendAssumeCapacity(item);
+        self.emitForGuid(c, owner, false, 4, &item, 0, x, y, 5);
+    }
+
     pub fn controllerGear(self: *GameInstance, c: *Client, cmd: []const u8) void {
         if (cmd.len == 0 or cmd.len != @as(usize, if (cmd[0] == 0x57) 29 else 21)) return;
         const ls = self.levels.get(c.level_id) orelse return;
@@ -16329,6 +16360,11 @@ pub const GameInstance = struct {
         if (guid == 0 or guid == 0xffffffff) return;
         if (cmd[0] == 0x58) {
             if (c.corpse_id != 0) return;
+            const owner = std.mem.readInt(u32, cmd[5..9], .little);
+            if (owner != 0 and !personalGridOwner(c, 4, owner)) {
+                if (std.mem.readInt(u32, cmd[9..13], .little) != 4) return;
+                return self.stashWornItem(c, ls, player, cmd, owner);
+            }
             var worn = c.equipped.valueIterator();
             while (worn.next()) |item| {
                 if (item.guid == guid) break;

@@ -5111,6 +5111,28 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Depositing equipped items in v0.18.206
+
+On v0.18.205 a Switch 1.0.35.0 client equipped 136 arrows from Shared
+page 1 in a private game both by holding A and by selecting the stack
+and pressing A over the empty hand. Each left the tab empty and saved
+one equipped stack. Holding Y on the equipped stack left it in place.
+Tapping A returned all 136 arrows to the backpack.
+
+The 0x58 sender stores the item at +1 (0x3bc614, 681100b8), then four
+words at +5 through +17 (0x3bc628–34, 735100b8 749100b8 7bd100b8
+691101b8). Interpret these as owner, destination page, worn slot and
+packed cell. The slot inference follows the indexed load at 0x3bb3ec
+(19597bf8). The owner uses the same register as 0x56 at 0x3bbc6c
+(b35200b8).
+
+Use the shared save barrier for page 4. Require the exact slot and
+item, a registered current tab, stash access and an empty destination.
+Reserve space for belt overflow before removing any gear. Remove the
+local instance before the tab insert. TestSharedGear checks the handoff,
+replay and rejected destinations. TestSharedGearBeltOverflow covers a
+full backpack and a successful deposit with a potion above the first row.
+
 ### Equipping shared items in v0.18.205
 
 On v0.18.204, a Switch 1.0.35.0 client in a private game offered Equip
