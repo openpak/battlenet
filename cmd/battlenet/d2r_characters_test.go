@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"testing"
@@ -65,8 +66,8 @@ func TestCreateCharacterRoundTrip(t *testing.T) {
 	req := append(pbBytes(1, []byte("Hansolo")), pbVarint(2, 4)...)
 	req = append(req, pbVarint(3, 0)...)
 
-	got := parseCreateCharacter(req)
-	if got.Name != "Hansolo" || got.Class != 4 || got.Flags != 0 || got.Field4 != 0 {
+	got, valid := parseCreateCharacter(req)
+	if !valid || got.Name != "Hansolo" || got.Class != 4 || got.Flags != 0 || got.Field4 != 0 {
 		t.Fatalf("parse: %+v", got)
 	}
 
@@ -137,8 +138,8 @@ func TestCharacterSummaryEncoding(t *testing.T) {
 // 0a07 "Hansolo" 10 04 18 00 20 02 — field 4 = 2.
 func TestExpansionCreatePreservesField4(t *testing.T) {
 	req := append(append(append(pbBytes(1, []byte("Hansolo")), pbVarint(2, 4)...), pbVarint(3, 0)...), pbVarint(4, 2)...)
-	got := parseCreateCharacter(req)
-	if got.Name != "Hansolo" || got.Class != 4 || got.Flags != 0 || got.Field4 != 2 {
+	got, valid := parseCreateCharacter(req)
+	if !valid || got.Name != "Hansolo" || got.Class != 4 || got.Flags != 0 || got.Field4 != 2 {
 		t.Fatalf("expansion parse: %+v", got)
 	}
 
@@ -437,7 +438,7 @@ func TestDefaultStarterGrant(t *testing.T) {
 		flags, kind uint64
 		kit         bool
 	}{
-		{"", 0, 2, true}, {"", 0, 0, false}, {"", 0, 1, false}, {"", 4, 2, false}, {"", 64, 2, false}, {"", 68, 2, false}, {"", 32, 2, false},
+		{"", 0, 2, true}, {"", 0, 0, true}, {"", 0, 1, false}, {"", 4, 2, true}, {"", 64, 2, true}, {"", 68, 2, true}, {"", 32, 2, false},
 		{"0", 0, 2, false}, {"trial", 0, 2, false}, {"invalid", 0, 2, false}, {"1", 4, 0, true},
 	} {
 		t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", tc.mode)
@@ -494,77 +495,114 @@ func TestDisabledStarterGrant(t *testing.T) {
 	}
 }
 
-func TestStartingItems(t *testing.T) {
+func TestInvalidStarterRequest(t *testing.T) {
 	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
 	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
 	resetCharacters()
 	defer resetCharacters()
-	s := &gatewaySession{subject: "starter"}
-	create := func(class uint64) []byte {
-		body := append(pbBytes(1, []byte("Hero")), pbVarint(2, class)...)
-		resp, _ := handleCharacterRPC(s, d2rHeader{service: characterHash, method: charCreate, body: append(body, pbVarint(4, 2)...)})
-		return resp
-	}
-	for _, class := range []uint64{7, ^uint64(0)} {
-		if len(create(class)) != 0 || len(accountCharacters(s.subject)) != 0 {
-			t.Fatal("unexpected class stored")
+	session := &gatewaySession{subject: "starter"}
+	prefix := pbBytes(1, []byte("Hero"))
+	for _, body := range [][]byte{
+		nil, pbBytes(1, []byte{0xff}), pbVarint(2, 1),
+		append(slices.Clone(prefix), 0x20, 0x80), // truncated kind
+		append(slices.Clone(prefix), 0x22, 0),    // wrong wire type
+		append(slices.Clone(prefix), 0x80),       // truncated tag
+		append(slices.Clone(prefix), pbVarint(2, 7)...),
+		append(slices.Clone(prefix), pbVarint(2, ^uint64(0))...),
+	} {
+		resp, _ := handleCharacterRPC(session, d2rHeader{method: charCreate, body: body})
+		if len(resp) != 0 || len(accountCharacters(session.subject)) != 0 || charNext != 1 {
+			t.Fatal("invalid request created a hero")
 		}
 	}
-	for class, weapon := range []string{"jav", "sst", "wnd", "ssd", "hax", "clb", "ktr"} {
-		t.Run(weapon, func(t *testing.T) {
-			if len(create(uint64(class))) == 0 {
-				t.Fatal("create")
-			}
-			resetCharacters()
-			loadCharacters()
-			roster := accountCharacters(s.subject)
-			if len(roster) != class+1 {
-				t.Fatal("reload")
-			}
-			hero := roster[class]
-			if !hero.StarterReceived || hero.Class != uint64(class) {
-				t.Fatal("starter flag")
-			}
-			startProgressGame(t, hero)
-			if !engineLoadState(555, 1, hero.Items, nil) {
-				t.Fatal("load kit")
-			}
-			puts := 0
-			for _, b := range collectGamePackets(t) {
-				if b[0] == 0x9d && b[1] == 14 {
-					owner := binary.LittleEndian.Uint32(b[9:])
-					got := translateS2C114dToUPD(b, owner, false)
-					if len(got) != len(b)-5 || got[0] != 0x9c || got[1] != 13 || int(got[2]) != len(got) || !bytes.Equal(got[8:], b[13:]) {
-						t.Fatal("bad belt put")
+	for _, class := range []uint64{5, 6} {
+		if (d2rCharacter{Class: class}).supportsStartingKit() {
+			t.Fatal("expansion-only class got a Classic kit")
+		}
+	}
+}
+
+func TestStartingItems(t *testing.T) {
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	t.Setenv("BATTLENET_D2_SEASON", "9")
+	t.Setenv("BATTLENET_CHARACTER_STORE", t.TempDir()+"/characters.json")
+	resetCharacters()
+	defer resetCharacters()
+	for _, kind := range []uint64{0, 2} {
+		for _, flags := range []uint64{0, 4, 64, 68} {
+			for class, weapon := range []string{"jav", "sst", "wnd", "ssd", "hax", "clb", "ktr"} {
+				if kind == 0 && class >= 5 {
+					continue
+				}
+				t.Run(fmt.Sprintf("kind%d/flags%d/%s", kind, flags, weapon), func(t *testing.T) {
+					body := append(pbBytes(1, []byte("Hero")), pbVarint(2, uint64(class))...)
+					body = append(body, pbVarint(3, flags)...)
+					wantFlags := flags
+					if kind != 0 {
+						body = append(body, pbVarint(4, kind)...)
+						wantFlags |= 0x20
 					}
-					puts++
-				}
+					s := &gatewaySession{subject: "starter"}
+					resp, _ := handleCharacterRPC(s, d2rHeader{method: charCreate, body: body})
+					fields, _ := decodeTestFields(t, resp)
+					resetCharacters()
+					if !loadCharacters() {
+						t.Fatal("reload")
+					}
+					hero, ok := findCharacter(s.subject, fields[1])
+					if !ok || !hero.StarterReceived || hero.Class != uint64(class) || hero.runtimeFlags() != wantFlags || flags&64 != 0 && hero.Season != 9 {
+						t.Fatal("starter or mode mismatch")
+					}
+					checkStartingItems(t, hero, class, weapon)
+				})
 			}
-			if puts != 4 {
-				t.Fatalf("belt puts: %d", puts)
+		}
+	}
+}
+
+func checkStartingItems(t *testing.T, hero d2rCharacter, class int, weapon string) {
+	t.Helper()
+	startProgressGame(t, hero)
+	if !engineLoadState(555, 1, hero.Items, nil) {
+		t.Fatal("load kit")
+	}
+	puts := 0
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 14 {
+			owner := binary.LittleEndian.Uint32(b[9:])
+			got := translateS2C114dToUPD(b, owner, false)
+			if len(got) != len(b)-5 || got[0] != 0x9c || got[1] != 13 || int(got[2]) != len(got) || !bytes.Equal(got[8:], b[13:]) {
+				t.Fatal("bad belt put")
 			}
-			got, _, ok := engineQueryState(555, 1)
-			if !ok || len(got) != len(hero.Items) {
-				t.Fatalf("saved %d items, created %d", len(got), len(hero.Items))
-			}
-			want := map[[4]uint8]string{{1, 4, 0, 0}: weapon, {0, 0, 9, 3}: "tsc", {0, 0, 9, 2}: "isc"}
-			if class != 1 && class != 2 {
-				want[[4]uint8{1, 5, 0, 0}] = "buc"
-			}
-			for i := range uint8(4) {
-				want[[4]uint8{2, 0, i, 0}] = "hp1"
-			}
-			for _, it := range got {
-				key := [4]uint8{it.Container, it.BodyLoc, it.X, it.Y}
-				if want[key] != it.Code || (it.Code == "jav" && it.Quantity != 60) {
-					t.Errorf("unexpected %s at %v qty %d", it.Code, key, it.Quantity)
-				}
-				delete(want, key)
-			}
-			if len(want) != 0 {
-				t.Errorf("missing %v", want)
-			}
-		})
+			puts++
+		}
+	}
+	if puts != 4 {
+		t.Fatalf("belt puts: %d", puts)
+	}
+	got, _, ok := engineQueryState(555, 1)
+	if !ok || len(got) != len(hero.Items) {
+		t.Fatalf("saved %d items, created %d", len(got), len(hero.Items))
+	}
+	want := map[[4]uint8]string{{1, 4, 0, 0}: weapon, {0, 0, 9, 3}: "tsc", {0, 0, 9, 2}: "isc"}
+	if class != 1 && class != 2 {
+		want[[4]uint8{1, 5, 0, 0}] = "buc"
+	}
+	for i := range uint8(4) {
+		want[[4]uint8{2, 0, i, 0}] = "hp1"
+	}
+	for _, it := range got {
+		key := [4]uint8{it.Container, it.BodyLoc, it.X, it.Y}
+		if want[key] != it.Code || (it.Code == "jav" && it.Quantity != 60) {
+			t.Errorf("unexpected %s at %v qty %d", it.Code, key, it.Quantity)
+		}
+		if (it.Code == "sst" && it.StaffMods[0] != 1<<9|36) || (it.Code == "wnd" && it.StaffMods[0] != 1<<9|70) {
+			t.Errorf("wrong skill bonus for %s: %v", it.Code, it.StaffMods)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing %v", want)
 	}
 }
 
@@ -859,5 +897,47 @@ func TestDuplicateHeroLabels(t *testing.T) {
 	}
 	if characterList("two")[0].Name != "Kord" {
 		t.Fatal("cross-account label")
+	}
+}
+
+func TestStarterSeasonAndConversion(t *testing.T) {
+	seedJoinRoster(t)
+	defer resetCharacters()
+	t.Setenv("BATTLENET_D2_STARTING_EQUIPMENT", "")
+	t.Setenv("BATTLENET_D2_SEASON", "11")
+	session := &gatewaySession{subject: "season"}
+	body := append(pbBytes(1, []byte("Hero")), pbVarint(2, 4)...)
+	body = append(body, pbVarint(3, 0x44)...)
+	resp, _ := handleCharacterRPC(session, d2rHeader{method: charCreate, body: body})
+	fields, _ := decodeTestFields(t, resp)
+	id := fields[1]
+	j := newPendingJoin(session.subject, id, 555, 0)
+	if j.edition != 1 || j.ladder != 1 || j.char.runtimeFlags() != 0x44 || len(j.char.Items) != 8 || len(rankedLadderEntries("d2r~seasonid-11")) != 1 {
+		t.Fatal("missing Classic Hardcore Ladder inventory or season")
+	}
+	// A player can empty the inventory before leaving the season.
+	empty := []d2rSavedItem{}
+	if !saveCharacterSnapshot(session.subject, id, nil, 0, &empty, nil, 0) {
+		t.Fatal("save empty inventory")
+	}
+	t.Setenv("BATTLENET_D2_SEASON", "12")
+	if !convertCharacterToExpansion(session.subject, id) {
+		t.Fatal("convert")
+	}
+	resetCharacters()
+	if !loadCharacters() {
+		t.Fatal("reload")
+	}
+	j = newPendingJoin(session.subject, id, 555, 0)
+	if j.edition != 2 || j.ladder != 0 || j.char.runtimeFlags() != 0x24 || !j.char.StarterReceived || len(j.char.Items) != 0 || len(rankedLadderEntries("d2r~seasonid-12")) != 0 {
+		t.Fatal("conversion or season rollover changed the grant or active mode")
+	}
+	startProgressGame(t, j.char)
+	if !engineLoadState(555, 1, j.char.Items, nil) {
+		t.Fatal("load converted inventory")
+	}
+	engineTickAll(555)
+	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 0 {
+		t.Fatal("starter kit or tome was granted twice")
 	}
 }

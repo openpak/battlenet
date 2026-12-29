@@ -168,10 +168,25 @@ var classStartingTable = [7][7]uint16{
 	{20, 20, 20, 25, 50, 25, 95},
 }
 
-// Match the creation request, before converting flags for play or rollover.
-// Only standard, non-Ladder expansion heroes have client coverage.
+// Keep the one-use PostgreSQL trial restricted to its original mode.
 func (c d2rCharacter) standardExpansionStart() bool {
 	return c.Flags == 0 && c.Field4 == 2
+}
+
+// Use creation flags, before any season rollover or Classic conversion.
+// Hardcore and Ladder change game rules but use the same starting gear.
+func (c d2rCharacter) supportsStartingKit() bool {
+	if c.Flags&^0x44 != 0 {
+		return false
+	}
+	switch c.Field4 {
+	case 0:
+		return c.Class < 5 // Classic excludes Druid and Assassin.
+	case 2:
+		return c.Class < uint64(len(classStartingTable))
+	default:
+		return false
+	}
 }
 
 // Use CharStats item rows in class order, skipping the Expansion separator.
@@ -1011,52 +1026,45 @@ func findCharacter(subject string, id uint64) (d2rCharacter, bool) {
 }
 
 // parseCreateCharacter reads the request the client actually sends.
-func parseCreateCharacter(body []byte) d2rCharacter {
+func parseCreateCharacter(body []byte) (d2rCharacter, bool) {
 	var c d2rCharacter
 	for len(body) > 0 {
 		num, typ, n := protowire.ConsumeTag(body)
 		if n < 0 {
-			break
+			return d2rCharacter{}, false
 		}
 		body = body[n:]
-		switch {
-		case num == 1 && typ == protowire.BytesType:
+		switch num {
+		case 1:
 			v, m := protowire.ConsumeBytes(body)
-			if m < 0 {
-				return c
+			if typ != protowire.BytesType || m < 0 || !utf8.Valid(v) {
+				return d2rCharacter{}, false
 			}
 			c.Name = string(v)
 			body = body[m:]
-		case num == 2 && typ == protowire.VarintType:
+		case 2, 3, 4:
 			v, m := protowire.ConsumeVarint(body)
-			if m < 0 {
-				return c
+			if typ != protowire.VarintType || m < 0 {
+				return d2rCharacter{}, false
 			}
-			c.Class = v
-			body = body[m:]
-		case num == 3 && typ == protowire.VarintType:
-			v, m := protowire.ConsumeVarint(body)
-			if m < 0 {
-				return c
+			switch num {
+			case 2:
+				c.Class = v
+			case 3:
+				c.Flags = v
+			case 4:
+				c.Field4 = v
 			}
-			c.Flags = v
-			body = body[m:]
-		case num == 4 && typ == protowire.VarintType:
-			v, m := protowire.ConsumeVarint(body)
-			if m < 0 {
-				return c
-			}
-			c.Field4 = v
 			body = body[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, body)
 			if m < 0 {
-				return c
+				return d2rCharacter{}, false
 			}
 			body = body[m:]
 		}
 	}
-	return c
+	return c, c.Name != ""
 }
 
 // characterSummary encodes classic.protocol.external.v1.character.CharacterSummary.
@@ -1253,7 +1261,10 @@ func parseDeleteCharacter(body []byte) uint64 {
 func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 	switch h.method {
 	case charCreate:
-		c := parseCreateCharacter(h.body)
+		c, valid := parseCreateCharacter(h.body)
+		if !valid {
+			return []byte{}, true
+		}
 		if s.subject == "" {
 			log.Printf("D2RSVC %s: CreateCharacter refused: session has no account", s.remote)
 			return []byte{}, true
@@ -1262,7 +1273,7 @@ func handleCharacterRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 			return []byte{}, true
 		}
 		mode := os.Getenv("BATTLENET_D2_STARTING_EQUIPMENT")
-		if mode == "1" || (mode == "" && c.standardExpansionStart()) {
+		if mode == "1" || (mode == "" && c.supportsStartingKit()) {
 			c.Items = classStartingItems(c.Class)
 			c.StarterReceived = true
 		}

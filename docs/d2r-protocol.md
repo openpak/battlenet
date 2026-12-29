@@ -5186,6 +5186,25 @@ truncated records. The engine's internal 0x9D events remain unchanged.
 No database conversion is needed. The same translation covers initial
 inventory restore, belt refills and belt removal.
 
+### Classic, Hardcore and Ladder starting equipment in v0.18.227
+
+With `BATTLENET_D2_STARTING_EQUIPMENT` unset, CreateCharacter accepts
+the kit for Classic classes 0 through 4 (field 4 absent or zero) and
+Expansion classes 0 through 6 (field 4 equal to 2). The allowed flags
+are 0, Hardcore (0x04), Ladder (0x40) and both (0x44). Other mode
+values retain the tome fallback. No migration is required. The
+`trial` setting remains limited to Standard non-Ladder Expansion.
+
+Reject incomplete values, incorrect wire types for known fields and
+missing or invalid UTF-8 names before allocating an ID. A truncated
+Expansion request must never receive a Classic kit.
+
+TestStartingItems covers 48 combinations through creation, reload,
+engine restore and belt packet translation. TestStarterSeasonAndConversion
+checks a Classic Hardcore Ladder hero with an emptied inventory after
+season rollover and conversion to Expansion. The hero keeps Hardcore
+status and receives neither a replacement kit nor a portal tome.
+
 ### Standard expansion starting equipment in v0.18.226
 
 With `BATTLENET_D2_STARTING_EQUIPMENT` unset, CreateCharacter grants
