@@ -1269,3 +1269,189 @@ func TestSharedGearLayout(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedGearHands(t *testing.T) {
+	for _, mode := range []string{"quick", "held", "past", "full", "opposite"} {
+		t.Run(mode, func(t *testing.T) {
+			c := seedPast(t)
+			c.Class, c.Level, c.Strength, c.Dexterity = 3, 75, 90, 90
+			past, held := mode == "past", mode == "held" || mode == "full"
+			page := byte(7)
+			if past {
+				page = 9
+				sharedTabs["owner"]["0:7"].Items[0].Code = "gix"
+			}
+			s := acquireStash("owner", c)
+			if s == nil || s.past == nil {
+				t.Fatal("tabs")
+			}
+			defer s.release()
+			player := startProgressMode(t, c, 0x01403123, 0, 0).PlayerGUID
+			p := &gsPlayer{subject: "owner", charID: c.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+			items := []d2rSavedItem{
+				{Code: "hax", Container: 1, BodyLoc: 4, Quality: 2},
+				{Code: "buc", Container: 1, BodyLoc: 5, Quality: 2},
+				{Code: "gix", Container: page, Quality: 2, Quantity: 1},
+			}
+			if !past {
+				items = append(items, d2rSavedItem{Code: "r01", Container: 9, Quality: 2, Quantity: 1})
+			}
+			if mode == "full" {
+				// Only the shield fits. Failure on the axe must roll the entire move back.
+				for i := range 40 {
+					if i%10 >= 2 || i >= 20 {
+						items = append(items, d2rSavedItem{Code: "hp1", Quality: 2, X: uint8(i % 10), Y: uint8(i / 10)})
+					}
+				}
+			}
+			if !engineLoadTabs(555, 1, items, nil, s) {
+				t.Fatal("load")
+			}
+			owner := s.ids[1]
+			if past {
+				owner = s.past.ids[0]
+			}
+			var x, y uint16
+			var axe, right, left uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+				if b[0] != 0x9d {
+					continue
+				}
+				id := binary.LittleEndian.Uint32(b[4:])
+				if b[1] == 4 && binary.LittleEndian.Uint32(b[9:]) == owner {
+					axe = id
+				}
+				if b[1] == 6 {
+					switch readBitsLE(b[13:], 45, 4) {
+					case 4:
+						right = id
+					case 5:
+						left = id
+					}
+				}
+			}
+			if x == 0 || axe == 0 || right == 0 || left == 0 {
+				t.Fatal("missing gear")
+			}
+			send := func(op byte, args ...uint32) {
+				t.Helper()
+				raw := translateC2SUPDTo114d(goldRequest(op, args...))
+				if len(raw) == 0 || (op != 0x46 && op != 0x18 && !isStashEquip(raw)) || !p.transferInventory(raw) {
+					t.Fatalf("transfer %#x", op)
+				}
+			}
+			check := func(positions map[string][2]byte) []d2rSavedItem {
+				t.Helper()
+				hero, ok := findCharacter("owner", c.ID)
+				if !ok {
+					t.Fatal("missing hero")
+				}
+				got, ok := s.restore(hero)
+				if !ok || len(got) != len(items) {
+					t.Fatal("missing items")
+				}
+				seen := map[string]bool{}
+				for _, it := range got {
+					pos, gear := positions[it.Code]
+					if !gear {
+						continue
+					}
+					coord := it.X
+					if it.Container == 1 {
+						coord = it.BodyLoc
+					}
+					if seen[it.Code] || it.Container != pos[0] || coord != pos[1] || it.Container != 1 && it.Y != 0 {
+						t.Fatalf("unexpected %s in %d at %d,%d", it.Code, it.Container, coord, it.Y)
+					}
+					seen[it.Code] = true
+				}
+				if len(seen) != 3 {
+					t.Fatal("missing gear")
+				}
+				return got
+			}
+			original := map[string][2]byte{"hax": {1, 4}, "buc": {1, 5}, "gix": {page, 0}}
+			engineClientPos(555, 1, x+1, y)
+			send(0x5a, axe, right, left, s.ids[0], 4, 0, 4, 0, 2)
+			send(0x5a, axe, right, left, owner, 4, 1, 4, 0, 2)
+			send(0x5a, axe, right, left, owner, 4, 0, 4, 0, 1)
+			send(0x5a, axe, right, left+77, owner, 4, 0, 4, 0, 2)
+			send(0x1e, axe, right, left, 4, 0)
+			check(original)
+			if held {
+				send(0x46, axe, owner, 0)
+			}
+			move := func() {
+				if held {
+					send(0x1e, axe, right, left, 4, 0)
+				} else {
+					send(0x5a, axe, right, left, owner, 4, 0, 4, 0, 2)
+				}
+			}
+			engineClientPos(555, 1, x+65, y)
+			move()
+			check(original)
+			engineClientPos(555, 1, x+1, y)
+			collectGamePackets(t)
+			move()
+			move()
+			if mode == "full" {
+				check(original)
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9d || b[0] == 0x0a && b[1] == 4 {
+						t.Fatal("partial exchange")
+					}
+				}
+				return
+			}
+			dest, recipient := page, owner
+			if held || past {
+				dest, recipient = 0, player
+			}
+			if held {
+				send(0x18, right, 2, 0, 0)
+			}
+			swapped := map[string][2]byte{"hax": {dest, 2}, "buc": {dest, 0}, "gix": {1, 4}}
+			saved := check(swapped)
+			puts := map[uint32]int{}
+			for _, b := range collectGamePackets(t) {
+				if b[0] != 0x9d {
+					continue
+				}
+				id := binary.LittleEndian.Uint32(b[4:])
+				if b[1] == 4 && (id == left || id == right) {
+					if binary.LittleEndian.Uint32(b[9:]) != recipient {
+						t.Fatal("wrong owner")
+					}
+					puts[id]++
+				}
+				if b[1] == 6 && id == axe {
+					puts[id]++
+				}
+			}
+			wantRight := 1
+			if held {
+				wantRight++ // Placed again after leaving the cursor.
+			}
+			if puts[left] != 1 || puts[right] != wantRight || puts[axe] != 1 {
+				t.Fatalf("bad handoff %v", puts)
+			}
+			if mode == "opposite" {
+				send(0x57, left, axe, owner, 4, 0, 5, 2)
+				check(swapped)
+				send(0x57, left, axe, owner, 4, 0, 5, 4)
+				check(map[string][2]byte{"hax": {7, 2}, "buc": {1, 5}, "gix": {7, 4}})
+				return
+			}
+			engineRemoveClient(555, 1)
+			if _, ok := engineAddClient(555, 1, c); !ok || !engineLoadTabs(555, 1, saved, nil, s) {
+				t.Fatal("reload")
+			}
+			p.checkpointInventory()
+			check(swapped)
+		})
+	}
+}

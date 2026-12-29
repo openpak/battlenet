@@ -5111,6 +5111,22 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Two-handed weapons from Shared in v0.18.209
+
+For a page 4 quick exchange (0x5A), resolve the tab owner at +13 and
+check the source cell at +21. Require both equipped IDs to match.
+Reserve both requested cells on the current tab for shareable items.
+For Past tabs, use the backpack. For a held exchange (0x1E), reserve
+backpack space for both items and leave the target item on the cursor.
+Save the character and tabs together before releasing item updates.
+On failure restore the original grid order and remove any partial
+placement. Opposite-hand quick swaps (0x57) keep the validated source
+tab when replacing a two-handed weapon.
+
+TestSharedGearHands covers replay, rejected moves, packet ownership,
+a full backpack, opposite-hand replacement and reloading saved gear.
+The two-item placement rules still need confirmation in the client.
+
 ### Corrected quick unequip layout in v0.18.208
 
 On v0.18.207, the same equipped 136-arrow stack on Switch 1.0.35.0
@@ -5122,6 +5138,11 @@ Validate the slot and its occupant before removing anything. Select
 the shared save barrier by page at +13. Reject an unknown shared owner
 without falling back to the personal stash. TestSharedGear covers both
 observed combinations and a stale request for the opposite hand.
+
+With v0.18.208 in Harbor, Switch 1.0.35.0 equipped 136 arrows from
+Shared page 1 with held A. Held A on slot 5 returned them to the
+backpack. After equipping again, held Y moved them to Shared page 1.
+After Save and Exit and rejoining, the tab held one stack of 136.
 
 ### Shared controller diagnostics in v0.18.207
 
@@ -5174,8 +5195,8 @@ A held swap reserves backpack room for the previous item on the cursor.
 A quick swap can return shareable gear to a current tab. Fall back to the
 backpack for Past or when the previous item cannot go on that page.
 TestSharedGear checks both ways to equip the quiver, replay, stale IDs,
-position, range and helmet swaps. This does not cover a two-hand exchange
-that displaces two items at once. Shared tabs remain experimental.
+position, range and helmet swaps. See v0.18.209 for two-hand exchanges.
+Shared tabs remain experimental.
 
 ### Held shared potions in v0.18.204
 

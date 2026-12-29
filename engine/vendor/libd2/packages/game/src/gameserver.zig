@@ -15192,14 +15192,17 @@ pub const GameInstance = struct {
         if (displaced) |*prev| {
             const spot = place: {
                 if (destination) |pos| {
-                    if (!c.canAccessGrid(ls, page)) return false;
-                    if (page == 0) {
+                    if (!shared and !c.canAccessGrid(ls, page)) return false;
+                    const dest_page: u8 = if (page >= 9) 0 else page;
+                    if (dest_page >= 6 and !self.shareable(prev)) return false;
+                    if (dest_page == 0) {
+                        c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return false;
                         if (!c.invFitsAt(pos[0], pos[1], prev.w, prev.h)) return false;
                     } else {
-                        const found = c.storageSlot(page, prev.*, pos[0], pos[1]) orelse return false;
+                        const found = c.storageSlot(dest_page, prev.*, pos[0], pos[1]) orelse return false;
                         if (!std.mem.eql(u8, &found, &pos)) return false;
                     }
-                    dest = page;
+                    dest = dest_page;
                     break :place pos;
                 }
                 // A manual swap leaves the previous item on the player's
@@ -16164,14 +16167,35 @@ pub const GameInstance = struct {
         self.queueToClient(c, &pkt);
     }
 
-    // 0x5a returns both worn items to the source grid. 0x1e carries
+    fn sharedGearSource(c: *Client, ls: *LevelState, guid: u32, owner: u32, page: u32) ?Client.GridSource {
+        if (page != 4 or c.cursor != null or !c.canAccessGrid(ls, 4)) return null;
+        if (owner == 0 or owner == 0xffffffff) return null;
+        const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return null;
+        const grid = &c.shared[tab];
+        for (grid.items, 0..) |it, i| {
+            if (it.guid == guid) return .{ .page = @intCast(tab + 6), .grid = grid, .index = i };
+        }
+        return null;
+    }
+
+    // 0x5a returns both worn items to a writable source grid. 0x1e carries
     // only the other hand's cell and leaves the target item on the cursor.
     fn exchangeHands(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8) void {
         const quick = cmd[0] == 0x5a;
         if (cmd.len != @as(usize, if (quick) 37 else 21) or c.corpse_id != 0) return;
         const guid = std.mem.readInt(u32, cmd[1..5], .little);
-        const src = c.gridSource(ls, guid) orelse return;
-        if (!c.canAccessGrid(ls, src.page)) return;
+        const src = if (quick) quick_source: {
+            const owner = std.mem.readInt(u32, cmd[13..17], .little);
+            const page = std.mem.readInt(u32, cmd[17..21], .little);
+            if (owner != c.player_guid and owner != 0xffffffff) {
+                break :quick_source sharedGearSource(c, ls, guid, owner, page) orelse return;
+            }
+            const local = c.gridSource(ls, guid) orelse return;
+            if (local.page != page) return;
+            break :quick_source local;
+        } else cursorSource(c, ls, guid) orelse return;
+        const shared = src.page >= 6;
+        if (!c.canAccessGrid(ls, if (shared) 4 else src.page)) return;
         const incoming = src.grid.items[src.index];
         const tail = if (quick) cmd[25..] else cmd[13..];
         const raw_slot = std.mem.readInt(u32, tail[0..4], .little);
@@ -16180,24 +16204,26 @@ pub const GameInstance = struct {
         var target = c.equipped.get(slot) orelse return;
         var other = c.equipped.get(9 - slot) orelse return;
         if (target.guid != std.mem.readInt(u32, cmd[5..9], .little) or other.guid != std.mem.readInt(u32, cmd[9..13], .little)) return;
-        if (quick) {
-            const owner = std.mem.readInt(u32, cmd[13..17], .little);
-            if (owner != c.player_guid and owner != 0xffffffff) return;
-            if (std.mem.readInt(u32, cmd[17..21], .little) != src.page or std.mem.readInt(u16, cmd[21..23], .little) != incoming.x or std.mem.readInt(u16, cmd[23..25], .little) != incoming.y) return;
-        } else if (c.cursor != guid) return;
+        if (quick and (std.mem.readInt(u16, cmd[21..23], .little) != incoming.x or std.mem.readInt(u16, cmd[23..25], .little) != incoming.y)) return;
         self.ensureItemTables() catch return;
         const tables = &self.item_tables.?;
         const ref = tables.itemRef(std.mem.sliceTo(&incoming.code, 0)) orelse return;
         if (ref.table != .weapons or tables.weapons.int(ref.row, "2handed") == 0 or !self.canWear(c, player, incoming, slot, true)) return;
 
         // Reserve both destinations before updating equipment or queueing packets.
-        src.grid.ensureUnusedCapacity(self.gpa, 1) catch return;
-        c.pending.ensureUnusedCapacity(self.gpa, 6 * 255) catch return;
+        // Past cannot receive deposits. A held swap needs personal cells
+        // for the opposite item and the cursor's saved reservation.
+        const backpack = shared and (!quick or src.page >= 9);
+        const dst = if (backpack) &c.inventory else src.grid;
+        const page: u8 = if (backpack) 0 else src.page;
+        if (page >= 6 and (!self.shareable(&other) or !self.shareable(&target))) return;
+        dst.ensureUnusedCapacity(self.gpa, if (backpack) 2 else 1) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 6 * 255 + 3 * 6 * 255) catch return;
         _ = src.grid.orderedRemove(src.index);
-        const before = src.grid.items.len;
+        const before = dst.items.len;
         var committed = false;
         defer if (!committed) {
-            src.grid.items.len = before;
+            dst.items.len = before;
             src.grid.insertAssumeCapacity(src.index, incoming);
         };
         for ([_]*StoredItem{ &other, &target }, 0..) |item, i| {
@@ -16205,7 +16231,7 @@ pub const GameInstance = struct {
             const x: u8 = if (requested) std.math.cast(u8, std.mem.readInt(u16, tail[4 + 4 * i ..][0..2], .little)) orelse return else incoming.x;
             const y: u8 = if (requested) std.math.cast(u8, std.mem.readInt(u16, tail[6 + 4 * i ..][0..2], .little)) orelse return else incoming.y;
             const pos = place: {
-                if (src.page != 0) break :place c.storageSlot(src.page, item.*, x, y) orelse return;
+                if (page != 0) break :place c.storageSlot(page, item.*, x, y) orelse return;
                 if (c.invFitsAt(x, y, item.w, item.h)) break :place [2]u8{ x, y };
                 if (requested) return;
                 break :place c.invFindSlot(item.w, item.h) orelse return;
@@ -16213,24 +16239,34 @@ pub const GameInstance = struct {
             if (requested and (x != pos[0] or y != pos[1])) return;
             item.x = pos[0];
             item.y = pos[1];
-            src.grid.appendAssumeCapacity(item.*);
+            dst.appendAssumeCapacity(item.*);
         }
         committed = true;
-        if (quick) self.emitOwnedItemPage(c, 5, &incoming, 0, incoming.x, incoming.y, src.page + 1);
+        if (quick) {
+            if (shared) self.retireOwnedItem(c, guid) else self.emitOwnedItemPage(c, 5, &incoming, 0, incoming.x, incoming.y, src.page + 1);
+        }
         self.applyItemMods(player, &other, false);
         self.applyItemMods(player, &target, false);
         _ = c.equipped.remove(9 - slot);
         c.equipped.getPtr(slot).?.* = incoming;
         self.applyItemMods(player, &incoming, true);
         self.refreshEquipmentSkills(c, player);
-        self.emitOwnedItem(c, 8, &other, 1, 9 - slot, 0);
-        self.emitOwnedItem(c, 8, &target, 1, slot, 0);
-        self.emitOwnedItemPage(c, 4, &other, 0, other.x, other.y, src.page + 1);
-        self.emitOwnedItemPage(c, 4, &target, 0, target.x, target.y, src.page + 1);
+        if (page >= 6) {
+            const owner = c.shared_ids[page - 6];
+            self.retireOwnedItem(c, other.guid);
+            self.retireOwnedItem(c, target.guid);
+            self.emitForGuid(c, owner, false, 4, &other, 0, other.x, other.y, 5);
+            self.emitForGuid(c, owner, false, 4, &target, 0, target.x, target.y, 5);
+        } else {
+            self.emitOwnedItem(c, 8, &other, 1, 9 - slot, 0);
+            self.emitOwnedItem(c, 8, &target, 1, slot, 0);
+            self.emitOwnedItemPage(c, 4, &other, 0, other.x, other.y, page + 1);
+            self.emitOwnedItemPage(c, 4, &target, 0, target.x, target.y, page + 1);
+        }
         self.emitOwnedItem(c, 6, &incoming, 1, slot, 0);
         if (!quick) {
             c.cursor = target.guid;
-            self.emitOwnedItemPage(c, 5, &target, 4, 0, 0, src.page + 1);
+            self.emitOwnedItemPage(c, 5, &target, 4, 0, 0, page + 1);
         }
     }
 
@@ -16377,15 +16413,9 @@ pub const GameInstance = struct {
             };
             const page = std.mem.readInt(u32, cmd[offset..][0..4], .little);
             const source = c.gridSource(ls, guid) orelse shared: {
-                if (cmd[0] == 0x54 or page != 4 or c.cursor != null or !nearStash(ls, player)) return;
+                if (cmd[0] == 0x54) return;
                 const owner = std.mem.readInt(u32, cmd[offset - 4 ..][0..4], .little);
-                if (owner == 0 or owner == 0xffffffff) return;
-                const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
-                const grid = &c.shared[tab];
-                for (grid.items, 0..) |it, i| {
-                    if (it.guid == guid) break :shared Client.GridSource{ .page = @intCast(tab + 6), .grid = grid, .index = i };
-                }
-                return;
+                break :shared sharedGearSource(c, ls, guid, owner, page) orelse return;
             };
             const item = source.grid.items[source.index];
             const xy = std.mem.readInt(u32, cmd[offset + 4 ..][0..4], .little);
@@ -16403,7 +16433,7 @@ pub const GameInstance = struct {
                         if (other.guid != displaced or c.cursor != null) return;
                         const x = std.math.cast(u8, std.mem.readInt(u16, cmd[25..27], .little)) orelse return;
                         const y = std.math.cast(u8, std.mem.readInt(u16, cmd[27..29], .little)) orelse return;
-                        _ = self.equipReplacing(c, ls, guid, slot, 9 - slot, .{ x, y });
+                        _ = self.equipFromGrid(c, ls, source, slot, 9 - slot, .{ x, y });
                         return;
                     }
                 }
