@@ -4900,6 +4900,20 @@ link. TestRecoverGear checks the translated action, owner link and
 single recovery. The engine visibility test checks two entries and
 one exit without consuming the refund.
 
+On the deployed v0.18.233, a regular Sorceress returned to the
+Blood Moor in Harbor after dying. In two remastered passes the
+standing duplicate was gone and the staff reappeared in hand and
+in inventory on approach. The life orb stayed above zero during
+recovery. The ground showed blood, but the body model was unclear.
+On a legacy pass a pack stopped the player short of recovery.
+
+In that legacy pass, with the camera still, a Fallen near x=133
+disappeared and one near x=385 appeared in consecutive 640-pixel
+wide samples 72 ms apart. This is a visible discontinuity. The
+samples do not expose unit IDs. Correlate client observations with
+assignment, movement, action and removal IDs before attributing
+this to a single monster or ruling it out using the seeded tests.
+
 ### Existing bodies in v0.18.88
 
 After respawn, announce each visible body with 0x59 then 0x74.
