@@ -986,7 +986,36 @@ func sharedBeltTransfer(t *testing.T, manual bool) {
 	check(7, 3, 4, 1)
 	send(goldRequest(0x25, potion, next, 1))
 	send(goldRequest(0x25, potion, next, 1))
-	verify(14, player)
+	verifySwap := func(incoming, displaced uint32) {
+		t.Helper()
+		var steps []string
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0x0a:
+				if b[1] == 4 && binary.LittleEndian.Uint32(b[2:]) == displaced {
+					steps = append(steps, "remove")
+				}
+			case 0x9c, 0x9d:
+				id := binary.LittleEndian.Uint32(b[4:])
+				if id != incoming && id != displaced {
+					continue
+				}
+				pkt := translateS2C114dToUPD(b, player, false)
+				switch {
+				case id == incoming && len(pkt) >= 18 && pkt[0] == 0x9c && pkt[1] == 13:
+					steps = append(steps, "belt")
+				case id == displaced && len(pkt) >= 18 && pkt[0] == 0x9c && pkt[1] == 1 && readBitsLE(pkt[8:], 42, 3) == 4:
+					steps = append(steps, "cursor")
+				default:
+					t.Fatalf("unexpected swap update %x", pkt)
+				}
+			}
+		}
+		if !reflect.DeepEqual(steps, []string{"remove", "belt", "cursor"}) {
+			t.Fatalf("swap updates %v", steps)
+		}
+	}
+	verifySwap(potion, next)
 	hero, ok := findCharacter("owner", c.ID)
 	if !ok {
 		t.Fatal("missing hero")
@@ -995,20 +1024,25 @@ func sharedBeltTransfer(t *testing.T, manual bool) {
 	if !ok || len(saved) != 5 {
 		t.Fatal("swap lost items")
 	}
-	var onBelt, inTab bool
+	var onBelt, reserved bool
 	for _, it := range saved {
 		if it.Code == "hp1" && it.Container == 2 && it.X == 1 {
 			onBelt = true
 		}
-		if it.Code == "mp1" && it.Container == 7 && it.X == 3 && it.Y == 4 {
-			inTab = true
+		if it.Code == "mp1" && it.Container == 0 && it.X == 9 && it.Y == 3 {
+			reserved = true
 		}
 	}
-	if !onBelt || !inTab {
-		t.Fatal("swap did not persist both owners")
+	if !onBelt || !reserved {
+		t.Fatal("swap did not reserve the held potion in the backpack")
 	}
-	hold(next, owner, cell)
+	// Exchange again directly from the cursor. Only an explicit placement
+	// should return the displaced item to Shared.
 	send(goldRequest(0x25, next, potion, 1))
+	verifySwap(next, potion)
+	if !p.transferInventory(translateC2SUPDTo114d(goldRequest(0x45, potion, owner, cell))) {
+		t.Fatal("place swapped potion")
+	}
 	verify(4, owner)
 	check(7, 3, 4, 1)
 	send(goldRequest(0x53, potion, owner, 4, cell, 2))
@@ -1545,6 +1579,99 @@ func TestSharedGearHands(t *testing.T) {
 			}
 			p.checkpointInventory()
 			check(swapped)
+		})
+	}
+}
+
+func TestHeldBeltScroll(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
+			seedJoinRoster(t)
+			defer resetCharacters()
+			t.Setenv("BATTLENET_D2_SHARED_STASH", "1")
+			hero, _ := addCharacter("owner", d2rCharacter{Name: "Supplies", Field4: 2, StarterReceived: true})
+			s := acquireStash("owner", hero)
+			if s == nil {
+				t.Fatal("stash lease")
+			}
+			defer s.release()
+			startProgressMode(t, hero, 0x01403123, 0, 0)
+			p := &gsPlayer{subject: "owner", charID: hero.ID, world: &gsWorld{gameID: 555}, connID: 1, stash: s}
+			items := []d2rSavedItem{
+				{Code: "tsc", Quality: 2, Container: 6, X: 9, Y: 9},
+				{Code: "hp1", Quality: 2, Container: 2},
+				{Code: "isc", Quality: 2, X: 9, Y: 2},
+			}
+			if full {
+				for i := uint8(0); i < 40; i++ {
+					if i != 29 {
+						items = append(items, d2rSavedItem{Code: "r02", Quality: 2, X: i % 10, Y: i / 10})
+					}
+				}
+			}
+			if !engineLoadTabs(555, 1, items, nil, s) {
+				t.Fatal("load")
+			}
+			var x, y uint16
+			var scroll, potion uint32
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x51 && binary.LittleEndian.Uint16(b[6:]) == 267 {
+					x, y = binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
+				}
+				if b[0] != 0x9d {
+					continue
+				}
+				if b[1] == 14 {
+					potion = binary.LittleEndian.Uint32(b[4:])
+				}
+				if b[1] == 4 && binary.LittleEndian.Uint32(b[9:]) == s.ids[0] {
+					scroll = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if x == 0 || scroll == 0 || potion == 0 {
+				t.Fatal("missing supplies")
+			}
+			engineClientPos(555, 1, x+1, y)
+			send := func(op byte, args ...uint32) {
+				t.Helper()
+				if !p.transferInventory(translateC2SUPDTo114d(goldRequest(op, args...))) {
+					t.Fatal("transfer")
+				}
+			}
+			check := func(container, col, row uint8) {
+				t.Helper()
+				c, ok := findCharacter("owner", hero.ID)
+				if !ok {
+					t.Fatal("missing character")
+				}
+				got, ok := s.restore(c)
+				if !ok || len(got) != len(items) {
+					t.Fatalf("saved %d items", len(got))
+				}
+				var belt, held int
+				for _, it := range got {
+					if it.Code == "tsc" && it.Container == 2 && it.X == 0 {
+						belt++
+					}
+					if it.Code == "hp1" && it.Container == container && it.X == col && it.Y == row {
+						held++
+					}
+				}
+				if belt != 1 || held != 1 {
+					t.Fatalf("scroll on belt=%d, potion at %d/%d/%d=%d", belt, container, col, row, held)
+				}
+			}
+			send(0x46, scroll, s.ids[0], 9|9<<16)
+			send(0x25, scroll, potion, 0)
+			if full {
+				check(6, 9, 9)
+			} else {
+				check(0, 9, 3)
+			}
+			// The displaced item follows the cursor to another tab without
+			// requiring a second pickup from its saved location.
+			send(0x45, potion, s.ids[1], 1|2<<16)
+			check(7, 1, 2)
 		})
 	}
 }

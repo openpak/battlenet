@@ -4093,7 +4093,7 @@ pub const GameInstance = struct {
         return null;
     }
 
-    fn looseScrollSlot(c: *const Client) ?[2]u8 {
+    fn bottomRightSlot(c: *const Client) ?[2]u8 {
         var x = INV_W;
         while (x > 0) {
             x -= 1;
@@ -4190,7 +4190,7 @@ pub const GameInstance = struct {
                     return;
                 }
             }
-            const slot = (if (bookForScroll(code_slice) != null) looseScrollSlot(c) else c.invFindSlot(dims[0], dims[1])) orelse return;
+            const slot = (if (bookForScroll(code_slice) != null) bottomRightSlot(c) else c.invFindSlot(dims[0], dims[1])) orelse return;
             c.inventory.append(self.gpa, .{
                 .guid = gi.guid,
                 .code = gi.code,
@@ -16745,41 +16745,54 @@ pub const GameInstance = struct {
             if (other.x == slot) break other;
         } else null;
         if (old != if (displaced) |other| other.guid else @as(u32, 0)) return;
-        // Both items occupy one cell. A swap returns the displaced item
-        // to the reserved cell, which is forbidden on withdrawal-only tabs.
-        if (shared) {
-            if (displaced) |other| {
-                if (source.page >= 9 or !self.shareable(other)) return;
-            }
-            c.pending.ensureUnusedCapacity(self.gpa, 3 * 255) catch return;
-        }
+        const held = c.cursor == guid;
+        if (shared and source.page >= 9 and displaced != null) return;
         if (displaced == null) c.belt.ensureUnusedCapacity(self.gpa, 1) catch return;
-        const remote = !shared and displaced != null and !c.canAccessGrid(ls, source.page);
-        var pos = [2]u8{ si.x, si.y };
-        if (remote) {
-            pos = c.invFindSlot(1, 1) orelse return;
-            c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return;
-        }
-        if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 0x05, &si, 0, si.x, si.y, source.page + 1);
+        c.pending.ensureUnusedCapacity(self.gpa, 3 * 255) catch return;
+
+        // A manual exchange leaves the former belt item on the cursor.
+        // Reserve a backpack cell for close, death or disconnect. A full
+        // backpack can use the vacated cell if that grid is still writable.
+        var body: [239]u8 = undefined;
+        var n: usize = 0;
+        var backpack: ?[2]u8 = null;
         if (displaced) |other| {
-            if (shared) {
+            if (held) {
+                n = self.serializeItem(&body, other, 4, 0, 0);
+                if (n == 0) return;
+                if (source.page != 0) {
+                    backpack = bottomRightSlot(c);
+                    if (backpack != null) {
+                        c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return;
+                    } else if (if (shared) !self.shareable(other) else !c.canAccessGrid(ls, source.page)) return;
+                }
+            }
+        }
+
+        if (held) c.cursor = null else self.emitOwnedItemPage(c, 0x05, &si, 0, si.x, si.y, source.page + 1);
+        if (displaced) |other| {
+            if (held) {
                 self.retireOwnedItem(c, other.guid);
             } else self.emitOwnedItemPage(c, 0x0f, other, 2, other.x, 0, 0);
+            const pos = backpack orelse [2]u8{ si.x, si.y };
             other.x = pos[0];
             other.y = pos[1];
-            if (remote) {
+            if (backpack != null) {
                 _ = source.grid.orderedRemove(source.index);
                 c.inventory.appendAssumeCapacity(other.*);
             } else source.grid.items[source.index] = other.*;
-            if (shared) {
-                self.emitForGuid(c, c.shared_ids[source.page - 6], false, 4, other, 0, other.x, other.y, 5);
-            } else self.emitOwnedItemPage(c, 0x04, other, 0, other.x, other.y, if (remote) 1 else source.page + 1);
+            if (!held) self.emitOwnedItemPage(c, 0x04, other, 0, other.x, other.y, source.page + 1);
             other.* = incoming;
         } else {
             _ = source.grid.orderedRemove(source.index);
             c.belt.appendAssumeCapacity(incoming);
         }
         self.emitOwnedItemPage(c, 0x0e, &incoming, 2, incoming.x, 0, 0);
+        if (held and displaced != null) {
+            var buf: [255]u8 = undefined;
+            c.cursor = old;
+            self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = old, .body = body[0..n] }).encode(&buf));
+        }
     }
 
     // The client describes up to three survivors above the first gap

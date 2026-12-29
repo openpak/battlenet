@@ -5423,6 +5423,29 @@ TestSharedGear checks both ways to equip the quiver, replay, stale IDs,
 position, range and helmet swaps. See v0.18.209 for two-hand exchanges.
 Shared tabs remain experimental.
 
+### Held belt exchanges in v0.18.222
+
+On the offline 1.0.35.0 client, selecting a Town Portal scroll from
+Shared and placing it over the first healing potion left the scroll
+on the belt and the potion on the cursor. Closing the menu placed the
+potion at (9,3) in the backpack. The v0.18.221 server instead issued
+an immediate shared insert.
+
+For a held 0x25 exchange, remove the old belt item with 0x0A type 4,
+place the incoming item with engine action 14 (Switch 0x9C action 13),
+then give the local cursor the displaced item with 0x9C action 1 and
+destination 4. Reserve the original backpack cell or scan from the
+bottom right when the source is another grid. If the backpack is full,
+reserve the vacated writable cell. Reject an inaccessible fallback or a
+swap from a previous-season tab. A later 0x45 places the held item
+without another pickup. Unheld swaps still replace the source cell.
+
+TestSharedBeltTransfer checks packet order, stale requests, replay,
+saved positions and reversing the swap. TestHeldBeltScroll checks the
+scroll and potion across checkpoints and a second tab with both free
+and full backpacks. The full-bag fallback is a server recovery policy.
+The online controller sequence still needs confirmation.
+
 ### Held shared potions in v0.18.204
 
 After 0x46 selects a shared item, allow 0x23 to place it into an empty
