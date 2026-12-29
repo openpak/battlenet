@@ -775,3 +775,88 @@ func TestQuillRatDetour(t *testing.T) {
 	}
 	t.Fatalf("no shot after detour: rat=%d left=%t returned=%t", rat, left, returned)
 }
+
+// Let the Cold Plains AI choose the corpse and the caster. No forced raise.
+func TestShamanRevivalCombat(t *testing.T) {
+	join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 4, Strength: 250, Level: 60, HP: 900, MaxHP: 900}, 2, 0, 0)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 3)
+	viewer := gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+	u16, u32 := binary.LittleEndian.Uint16, binary.LittleEndian.Uint32
+	shamans := map[uint32]bool{}
+	var target, raised uint32
+	dead, cast, removed := false, false, false
+	revival := -1
+	for frame := 0; frame < 200; frame++ {
+		packets, rooms, _ := engineTickAll(555)
+		for _, level := range rooms {
+			for _, room := range level.Rooms {
+				viewer.knownRooms[room] = true
+			}
+		}
+		for _, b := range splitGamePackets(t, packets) {
+			switch b[0] {
+			case 0xac:
+				id, class, x, y := u32(b[1:]), u16(b[5:]), u16(b[7:]), u16(b[9:])
+				if class != 19 && class != 58 {
+					continue
+				}
+				wire := translateS2C114dToUPDGuarded(b, join.PlayerGUID, false, viewer.ensureRoomForSubtileLocked)
+				if len(wire) >= 6 && wire[0] == 7 {
+					wire = wire[6:]
+				}
+				if len(wire) < 14 || wire[0] != 0xac || u32(wire[1:]) != id || (len(b) == 13 && wire[13] != 1) {
+					t.Fatalf("missing neutral assignment %x -> %x", b, wire)
+				}
+				if class == 58 {
+					shamans[id] = true
+					continue
+				}
+				if target == 0 && x == 5251 && y == 5763 {
+					target = id
+					standNear(t, 555, 1, 3, 5250, 5763, 3)
+				} else if dead && x >= 5250 && x <= 5252 && y >= 5762 && y <= 5764 {
+					if !removed || id == target || raised != 0 {
+						t.Fatalf("unexpected replacement %x", b)
+					}
+					raised, revival = id, frame
+				}
+			case 0x69:
+				if u32(b[1:]) == target && b[5] == 8 {
+					dead = true
+				}
+			case 0x6c:
+				id := u32(b[1:])
+				if b[6] == 1 && u32(b[7:]) == target {
+					if !dead || !shamans[id] || b[5] != 16 || cast {
+						t.Fatalf("unexpected resurrection %x", b)
+					}
+					cast = true
+				} else if id != raised || raised == 0 {
+					continue
+				}
+				wire := translateS2C114dToUPDGuarded(b, join.PlayerGUID, false, viewer.ensureRoomForSubtileLocked)
+				if !bytes.HasSuffix(wire, b) {
+					t.Fatalf("lost action %x", b)
+				}
+				if id == raised {
+					if frame-revival < 15 || b[6] != 0 || u32(b[7:]) != join.PlayerGUID {
+						t.Fatalf("raised Fallen acted after %d frames: %x", frame-revival, b)
+					}
+					return
+				}
+			case 0x0a:
+				if b[1] == 1 && u32(b[2:]) == target {
+					if !cast || removed || !bytes.Equal(translateS2C114dToUPD(b, join.PlayerGUID, false), b) {
+						t.Fatalf("unexpected removal %x", b)
+					}
+					removed = true
+				}
+			}
+		}
+		if target != 0 && !dead {
+			engineClientCmd(555, 1, binary.LittleEndian.AppendUint32([]byte{6, 1, 0, 0, 0}, target))
+		}
+	}
+	t.Fatalf("no attack after revival: target %d dead %t cast %t removed %t raised %d", target, dead, cast, removed, raised)
+}

@@ -9751,7 +9751,18 @@ pub const GameInstance = struct {
         const body = ls.units.getPtr(best) orelse return false;
         const id = self.spawnHostileMonster(ls, level_id, @intCast(body.class_id), body.x, body.y);
         if (id == 0) return false;
-        ls.units.getPtr(id).?.raised_by_monster = true;
+        const raised = ls.units.getPtr(id).?;
+        raised.raised_by_monster = true;
+        // The immediate AI timer can run later in this same tick. Give a
+        // raised Fallen one ordinary melee interval before its first swing.
+        if (family == .fallen) {
+            if (self.mon_combat) |*tables| {
+                if (tables.combat(@intCast(raised.class_id))) |row| {
+                    const delay = row.ai_delay[@backingInt(self.difficulty)];
+                    ls.ai.getPtr(id).?.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, delay)));
+                }
+            }
+        }
         // Spawning may have relocated both units. Announce the cast
         // against the old visible corpse before its removal in the diff.
         if (self.skills) |*skills| {
@@ -25133,7 +25144,9 @@ test "hostile resurrection on first sight shows the cast before the replacement 
     c.* = .{ .player_guid = 1, .conn = 1, .level_id = 3, .outbuf = try gpa.alloc(u8, OUT_BUF), .x = 20, .y = 20 };
     try gi.clients.append(gpa, c);
     try c.known.put(gpa, 3, .{ 0xffff, 20 });
+    gi.tick_count = 100;
     try std.testing.expect(gi.raiseMonster(&ls, 2, 3, 3, .fallen));
+    try std.testing.expectEqual(115, ls.ai.getPtr(10).?.next_attack_tick);
     var pw = sc.PacketWriter.init(c.outbuf);
     gi.diffClient(c, &ls, &pw);
     const b = pw.bytes();

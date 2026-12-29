@@ -2679,6 +2679,25 @@ four belt potions and two scrolls. Tapping Y separately on a Minor
 Healing Potion and a backpack Scroll of Identify produced ground
 labels. A picked each up and inventory showed both items again.
 
+### First attack after a Fallen revival in v0.18.236
+
+The immediate AI timer can run again before the server sends the
+current frame. In TestShamanRevivalCombat (Normal Cold Plains, seed 2),
+a melee hit killed the Fallen at (5251, 5763) on frame 1. On frame 10
+a shaman targeted its body with 0x6C selector 16. The server removed the
+body, assigned a fresh Fallen one cell away and sent that Fallen's first
+melee action in the same frame. The earlier forced-raise test stopped
+before that AI decision.
+
+Start the replacement's melee cooldown at spawn. Use one ordinary
+MonStats aidel interval for its class and difficulty. For fallen1 this
+is 15, 14 and 13 frames on Normal, Nightmare and Hell. This is a timing
+estimate. Movement and regeneration still start normally. In the same
+Normal encounter the first attack now occurs on frame 25, 600 ms after
+assignment. The regression checks the caster, target, removal and
+replacement IDs, room admission for the actions and a subsequent attack
+on the player. It does not verify client animation or individual sounds.
+
 ### First sight of a resurrection in v0.18.232
 
 A raised Fallen gets a new unit ID. The ordinary visibility pass could
