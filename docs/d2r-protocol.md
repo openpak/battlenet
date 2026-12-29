@@ -2632,6 +2632,22 @@ destination or 0xAC assignment, rejects empty walks and monster
 0x15 relocations in these encounters, and requires that specific
 Fallen to attack. This checks engine output before client rendering.
 
+### Corpse targets on first sight in v0.18.231
+
+An arriving caster can use a body the viewer already sees. The engine
+used to retire the body in the exit pass, so the subsequent visibility
+check discarded the 0x6C action. For a known dead monster consumed in
+that frame, keep its ID through the caster's 0xAC assignment and the
+pending action. Send 0x0A and clear both visibility caches afterward.
+The exception applies only to a corpse the viewer knew at action time.
+An area reload cannot carry the reference across maps.
+
+The arrival regression checks the order for three viewers. A nearby
+viewer who saw the body gets assignment, action and removal. A nearby
+viewer who never saw the body gets only the assignment. A viewer who
+left range gets only the removal. These are engine packet checks.
+Client animation and sound playback still need observation.
+
 ### First-frame combat after travel in v0.18.216
 
 AI can act before a viewer receives the first unit assignments. The

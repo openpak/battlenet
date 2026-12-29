@@ -2969,6 +2969,7 @@ pub const GameInstance = struct {
         level: u16,
         actor: u32,
         target: ?u32,
+        known_corpse: bool = false,
         packet: union(enum) { swing: [16]u8, cast: [21]u8 },
     };
 
@@ -3060,6 +3061,10 @@ pub const GameInstance = struct {
         }
         var deaths: std.ArrayListUnmanaged(*const sim.Unit) = .empty;
         defer deaths.deinit(self.gpa);
+        // A newly visible raiser needs its assignment before the action,
+        // and the viewer must still have the body when the action arrives.
+        var spent_bodies: std.ArrayListUnmanaged(u32) = .empty;
+        defer spent_bodies.deinit(self.gpa);
         // Exits: known units gone/dead/out of range.
         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
         defer to_remove.deinit(self.gpa);
@@ -3117,6 +3122,15 @@ pub const GameInstance = struct {
             const raised = u != null and u.?.unit_type == .monster and u.?.isAlive() and c.known.get(guid).?[0] == 0xffff;
             const gone = u == null or raised or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
             if (gone) {
+                if (u == null and !actionUnit(c, guid)) {
+                    const referenced = for (self.arrival_actions.items) |event| {
+                        if (event.known_corpse and event.viewer == c.player_guid and event.level == ls.level_id and event.target == guid) break true;
+                    } else false;
+                    if (referenced) {
+                        spent_bodies.append(self.gpa, guid) catch continue;
+                        continue;
+                    }
+                }
                 const utype: u8 = if (u) |uu| @backingInt(uu.unit_type) else @backingInt(sim.UnitType.monster);
                 pw.add(sc.RemoveObject{ .unit_type = utype, .guid = guid });
                 to_remove.append(self.gpa, guid) catch {};
@@ -3190,12 +3204,20 @@ pub const GameInstance = struct {
             if (event.viewer != c.player_guid or event.level != ls.level_id) continue;
             if (!actionUnit(c, event.actor)) continue;
             if (event.target) |target| {
-                if (!actionUnit(c, target)) continue;
+                if (event.known_corpse) {
+                    if (!c.known.contains(target) or actionUnit(c, target)) continue;
+                } else if (!actionUnit(c, target)) continue;
             }
             switch (event.packet) {
                 .swing => |packet| pw.appendBytes(&packet),
                 .cast => |packet| pw.appendBytes(&packet),
             }
+        }
+
+        for (spent_bodies.items) |guid| {
+            pw.add(sc.RemoveObject{ .unit_type = @backingInt(sim.UnitType.monster), .guid = guid });
+            _ = c.known.remove(guid);
+            _ = c.known_states.remove(guid);
         }
 
         for (deaths.items) |unit| {
@@ -10884,7 +10906,10 @@ pub const GameInstance = struct {
             if (viewer.pending_loadact or !viewer.known.contains(guid) or !viewer.known.contains(t.unit_id)) {
                 self.arrival_actions.append(self.gpa, .{
                     .viewer = viewer.player_guid, .level = ls.level_id, .actor = guid,
-                    .target = t.unit_id, .packet = .{ .swing = swing },
+                    .target = t.unit_id,
+                    .known_corpse = !viewer.pending_loadact and t.unit_type == .monster and !t.isAlive() and
+                        viewer.known.contains(t.unit_id) and !actionUnit(viewer, t.unit_id),
+                    .packet = .{ .swing = swing },
                 }) catch {};
             } else {
                 // Pending actions flush before the regular state diff.
@@ -25018,6 +25043,52 @@ test "homing projectiles track elapsed flight independently of global frames" {
         try std.testing.expectEqual(i >= 4, ls.missiles.items[0].vy > 0);
         if (i >= 2) try std.testing.expectEqual(i >= 6, ls.missiles.items[1].vy > 0);
         gi.tick_count += 1;
+    }
+}
+
+test "arrival action keeps a known corpse target until the new caster is assigned" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    const ls = try gpa.create(LevelState);
+    ls.* = testLevelState();
+    try gi.levels.put(gpa, 0, ls);
+    try ls.units.put(gpa, 2, testMonster(2, 20, 20, 100));
+    try ls.units.put(gpa, 3, testMonster(3, 21, 20, 0));
+    // One observer knows the body, one has never seen it, one is leaving range.
+    for (1..4) |id| {
+        const c = try gpa.create(Client);
+        c.* = .{
+            .player_guid = @intCast(id + 10),
+            .conn = @intCast(id),
+            .level_id = 0,
+            .outbuf = try gpa.alloc(u8, OUT_BUF),
+            .x = if (id == 3) 200 else 20,
+            .y = 20,
+        };
+        try gi.clients.append(gpa, c);
+        if (id != 2) try c.known.put(gpa, 3, .{ 0xffff, 20 });
+    }
+    gi.emitMonsterAction(ls, ls.units.getPtr(2).?, ls.units.getPtr(3).?, 16);
+    GameInstance.removeUnit(ls, 3);
+    for (gi.clients.items, 0..) |c, index| {
+        var pw = sc.PacketWriter.init(c.outbuf);
+        gi.diffClient(c, ls, &pw);
+        const b = pw.bytes();
+        var offset: usize = 0;
+        if (index != 2) {
+            try std.testing.expectEqual(0xac, b[0]);
+            try std.testing.expectEqual(2, std.mem.readInt(u32, b[1..5], .little));
+            offset = b[12];
+        }
+        if (index == 0) {
+            try std.testing.expectEqualSlices(u8, &.{ 0x6c, 2, 0, 0, 0, 16, 1, 3, 0, 0, 0 }, b[offset..][0..11]);
+            offset += 16;
+        }
+        if (index != 1) {
+            try std.testing.expectEqualSlices(u8, &.{ 0x0a, 1, 3, 0, 0, 0 }, b[offset..]);
+        } else try std.testing.expectEqual(offset, b.len);
+        try std.testing.expect(!c.known.contains(3));
     }
 }
 
