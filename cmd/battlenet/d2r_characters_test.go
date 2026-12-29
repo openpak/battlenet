@@ -576,7 +576,7 @@ func TestStartingWeaponSkills(t *testing.T) {
 				}
 			}
 			checkSelection(true)
-			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, source, 0, 0, 4, 0)))
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, source, 0, 4, 0, 0)))
 			collectGamePackets(t)
 			checkSelection(false)
 			items, _, ok := engineQueryState(555, 1)

@@ -895,7 +895,7 @@ func TestWornIdentity(t *testing.T) {
 			t.Fatal("truncated slot")
 		}
 	}
-	send(0x58, ids[0], 0, 0, 0, 7)
+	send(0x58, ids[0], 0, 1, 0, 7)
 	before, _, ok := engineQueryState(555, 1)
 	if !ok || len(before) != 3 || before[0].X != 0 {
 		t.Fatal("stale quick unequip moved backpack item")

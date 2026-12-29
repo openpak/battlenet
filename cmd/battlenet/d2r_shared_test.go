@@ -1123,7 +1123,7 @@ func TestSharedGear(t *testing.T) {
 			if seen != 1 {
 				t.Fatalf("equipped %d times", seen)
 			}
-			deposit := func(owner, slot, pos uint32) { send(0x58, arrows, owner, 4, slot, pos) }
+			deposit := func(owner, slot, pos uint32) { send(0x58, arrows, owner, slot, 4, pos) }
 			engineClientPos(555, 1, x+65, y)
 			deposit(s.ids[0], 5, cell)
 			engineClientPos(555, 1, x+1, y)
@@ -1172,6 +1172,14 @@ func TestSharedGear(t *testing.T) {
 				send(0x57, current, capID, s.ids[1], 4, 0, 1, 0)
 				check("hlm", 1, 1)
 				check("cap", 7, 0)
+				// Same hand and target cell as the live backpack command.
+				// A stale request for the opposite hand must leave it equipped.
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, arrows, 0xffffffff, 4, 0, 9)))
+				p.checkpointInventory()
+				check("aqv", 1, 5)
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, arrows, 0xffffffff, 5, 0, 9)))
+				p.checkpointInventory()
+				check("aqv", 0, 0)
 			}
 		})
 	}
@@ -1211,7 +1219,7 @@ func TestSharedGearBeltOverflow(t *testing.T) {
 				t.Fatal("missing belt or stash")
 			}
 			engineClientPos(555, 1, x+1, y)
-			raw := translateC2SUPDTo114d(goldRequest(0x58, belt, s.ids[2], 4, 8, 1))
+			raw := translateC2SUPDTo114d(goldRequest(0x58, belt, s.ids[2], 8, 4, 1))
 			if !p.transferInventory(raw) {
 				t.Fatal("deposit")
 			}
@@ -1245,7 +1253,7 @@ func TestSharedGearLayout(t *testing.T) {
 		pkt  []byte
 		want string
 	}{
-		{goldRequest(0x58, 999999, 123456, 4, 5, 0x10002), "unequip owner=current page=4 slot=5 cell=2,1"},
+		{goldRequest(0x58, 999999, 123456, 5, 4, 0x10002), "unequip owner=current page=4 slot=5 cell=2,1"},
 		{goldRequest(0x55, 999999, 123459, 255, 5, 4, 0, 0), "transfer owner=past from=255 at=5,0 to=4 cell=0,0 direction=0"},
 		{goldRequest(0x57, 999999, 777777, 555555, 4, 0, 5, 0), "placement op=0x57 owner=other page=4 at=0,0 slot=5"},
 		{goldRequest(0x58, 999999, 0, 999999, 999999, 0xffffffff), "unequip owner=none page=other slot=other cell=auto,auto"},

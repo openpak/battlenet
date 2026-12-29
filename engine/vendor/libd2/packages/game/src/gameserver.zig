@@ -16320,13 +16320,11 @@ pub const GameInstance = struct {
 
     /// Controller packets carry both ends of a move. Do not resolve a
     /// delayed request using only the item's current GUID.
-    fn stashWornItem(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8, owner: u32) void {
+    fn stashWornItem(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, cmd: []const u8, owner: u32, slot: u8, worn: StoredItem) void {
         if (c.cursor != null or !nearStash(ls, player)) return;
         const tab = std.mem.indexOfScalar(u32, &c.shared_ids, owner) orelse return;
         if (tab >= 3) return;
-        const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[13..17], .little)) orelse return;
-        var item = c.equipped.get(slot) orelse return;
-        if (item.guid != std.mem.readInt(u32, cmd[1..5], .little)) return;
+        var item = worn;
         self.ensureItemTables() catch return;
         if (!self.shareable(&item)) return;
         const x = std.math.cast(u8, std.mem.readInt(u16, cmd[17..19], .little)) orelse return;
@@ -16360,15 +16358,16 @@ pub const GameInstance = struct {
         if (guid == 0 or guid == 0xffffffff) return;
         if (cmd[0] == 0x58) {
             if (c.corpse_id != 0) return;
+            // Unequip sends the worn slot before the destination page.
+            // A stale request must not pull the item from another hand.
+            const slot = std.math.cast(u8, std.mem.readInt(u32, cmd[9..13], .little)) orelse return;
+            const worn = c.equipped.get(slot) orelse return;
+            if (worn.guid != guid) return;
             const owner = std.mem.readInt(u32, cmd[5..9], .little);
             if (owner != 0 and !personalGridOwner(c, 4, owner)) {
-                if (std.mem.readInt(u32, cmd[9..13], .little) != 4) return;
-                return self.stashWornItem(c, ls, player, cmd, owner);
+                if (std.mem.readInt(u32, cmd[13..17], .little) != 4) return;
+                return self.stashWornItem(c, ls, player, cmd, owner, slot, worn);
             }
-            var worn = c.equipped.valueIterator();
-            while (worn.next()) |item| {
-                if (item.guid == guid) break;
-            } else return;
         } else {
             const offset: usize = switch (cmd[0]) {
                 0x54 => 5,
@@ -16413,7 +16412,7 @@ pub const GameInstance = struct {
                 return;
             }
         }
-        const dest = if (cmd[0] == 0x58) std.mem.readInt(u32, cmd[9..13], .little) else std.mem.readInt(u32, cmd[13..17], .little);
+        const dest = std.mem.readInt(u32, cmd[13..17], .little);
         const x = bufferCoord(std.mem.readInt(u16, cmd[17..19], .little)) orelse return;
         const y = bufferCoord(std.mem.readInt(u16, cmd[19..21], .little)) orelse return;
         _ = self.moveItemToBuffer(c, ls, guid, x, y, if (dest == 5 and cmd[0] == 0x54) 4 else dest);

@@ -631,7 +631,7 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		switch pkt[0] {
 		case 0x1a, 0x1b, 0x1c:
 			at = 5
-		case 0x1d:
+		case 0x1d, 0x58:
 			at = 9
 		case 0x1e:
 			at = 13

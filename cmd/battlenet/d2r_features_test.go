@@ -379,6 +379,11 @@ func TestEquipUnequipWaypointAndActMapping(t *testing.T) {
 	binary.LittleEndian.PutUint32(c58[1:5], 0x2d1)
 	binary.LittleEndian.PutUint32(c58[9:13], 4) // RightArm
 	c58[17], c58[19] = 7, 2
+	for _, slot := range []uint32{0, 13, 257} {
+		if translateC2SUPDTo114d(goldRequest(0x58, 0x2d1, 0xffffffff, slot, 4, 0)) != nil {
+			t.Fatalf("invalid unequip slot %d", slot)
+		}
+	}
 	got58 := translateC2SUPDTo114d(c58)
 	if !bytes.Equal(got58, c58) {
 		t.Fatalf("0x58 quick-unequip translate got %x", got58)

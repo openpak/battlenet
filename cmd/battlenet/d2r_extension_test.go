@@ -353,7 +353,7 @@ func TestBeltResize(t *testing.T) {
 			case "remove":
 				req = goldRequest(0x1c, worn, 8)
 			case "quick":
-				req = goldRequest(0x58, worn, 0, 0, 8, 2)
+				req = goldRequest(0x58, worn, 0, 8, 0, 2)
 			case "drop", "full":
 				req = goldRequest(0x5c, worn, 0, 255, 8)
 			default:
@@ -647,7 +647,7 @@ func TestQuickGearLocation(t *testing.T) {
 		t.Fatalf("%s not at page %d (%d,%d)", code, page, x, y)
 	}
 	engineClientPos(555, 1, x+65, y)
-	send(0x58, worn, 0, 4, 3, 1)
+	send(0x58, worn, 0, 3, 4, 1)
 	check("qui", 1, 0, 0)
 	send(0x57, bag, worn, 0, 0, 5, 3, 0)
 	send(0x56, bag, 0, 3, 65541, 3)
@@ -657,7 +657,7 @@ func TestQuickGearLocation(t *testing.T) {
 	send(0x54, bag, 0, 65541, 0, 2)
 	check("lea", 3, 1, 0)
 	engineClientPos(555, 1, x+1, y)
-	send(0x58, worn, 0, 4, 3, 65539)
+	send(0x58, worn, 0, 3, 4, 65539)
 	check("qui", 4, 3, 1)
 	send(0x56, bag, 0, 3, 1, 3)
 	check("lea", 1, 0, 0)

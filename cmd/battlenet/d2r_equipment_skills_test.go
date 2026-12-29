@@ -94,7 +94,7 @@ func TestEquipmentSkills(t *testing.T) {
 			if tc.name == "single bonus with foreign grant" {
 				return
 			}
-			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, source, 0, 0, uint32(tc.items[0].BodyLoc), 0)))
+			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, source, 0, uint32(tc.items[0].BodyLoc), 0, 0)))
 			gear, _, ok := engineQueryState(555, 1)
 			if !ok || len(gear) != len(tc.items) {
 				t.Fatal("query")

@@ -3956,15 +3956,15 @@ The gateway checkpoints successful inventory state using these opcodes.
 | 0x54 move | +5, +9 | page +13, cell +17 |
 | 0x56 equip | +9, +13 | body slot +17 |
 | 0x57 swap | +13, +17 | body slot +21 |
-| 0x58 unequip | worn GUID +1 | page +9, cell +17 |
+| 0x58 unequip | worn GUID +1, slot +9 | owner +5, page +13, cell +17 |
 
 The 0x54 sender stores the packed source at 0x3bdf3c (e89301b8)
 and the destination at 0x3bdf50 and 0x3bdf54 (e8d301b8 ea1302b8).
 For 0x56 see 0x3bbc70–78 (a99200b8 aad200b8 b71201b8).
 For 0x57 see 0x3bc3ec–f4 (aad200b8 ab1201b8 b75201b8).
-The 0x58 destination page is inferred from the grid search argument
-at 0x3bc5d4–d8 (e503142a 128c0694) and the store at 0x3bc62c
-(749100b8). TestQuickGearLocation exercises all four paths with
+The 0x58 stores at 0x3bc62c (749100b8) and 0x3bc630 (7bd100b8)
+carry the slot and destination page respectively, confirmed in v0.18.208.
+TestQuickGearLocation exercises all four paths with
 synthetic requests. Shared storage uses a separate owner transaction.
 
 ### Equipment and belt changes in v0.18.21
@@ -5111,6 +5111,18 @@ non-Ladder. Use a single server process and drain games before rollover.
   transfer checkpoint ends the session and leave retries the save. Erasing
   the account removes all modes. Deleting a character preserves its tabs.
 
+### Corrected quick unequip layout in v0.18.208
+
+On v0.18.207, the same equipped 136-arrow stack on Switch 1.0.35.0
+sent 0x58 with words 5,4 at +9,+13 for Shared and 5,0 for the
+backpack. The old diagnostic labels for these two words were reversed.
+Quick equip independently reported body slot 5. Treat +9 as the full
+32-bit slot, +13 as the destination page and +17 as packed x/y.
+Validate the slot and its occupant before removing anything. Select
+the shared save barrier by page at +13. Reject an unknown shared owner
+without falling back to the personal stash. TestSharedGear covers both
+observed combinations and a stale request for the opposite hand.
+
 ### Shared controller diagnostics in v0.18.207
 
 The v0.18.206 synthetic 0x58 test passed but holding Y over equipped
@@ -5134,10 +5146,9 @@ Tapping A returned all 136 arrows to the backpack.
 
 The 0x58 sender stores the item at +1 (0x3bc614, 681100b8), then four
 words at +5 through +17 (0x3bc628–34, 735100b8 749100b8 7bd100b8
-691101b8). Interpret these as owner, destination page, worn slot and
-packed cell. The slot inference follows the indexed load at 0x3bb3ec
-(19597bf8). The owner uses the same register as 0x56 at 0x3bbc6c
-(b35200b8).
+691101b8). The original page and slot inference was reversed. See the corrected
+v0.18.208 layout. The owner uses the same register as 0x56 at
+0x3bbc6c (b35200b8).
 
 Use the shared save barrier for page 4. Require the exact slot and
 item, a registered current tab, stash access and an empty destination.

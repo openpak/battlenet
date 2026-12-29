@@ -412,7 +412,7 @@ func (s *stashLease) transferLayout(pkt []byte) string {
 	case 0x55:
 		return fmt.Sprintf("transfer owner=%s from=%s at=%s to=%s cell=%s direction=%s", owner(word(5)), field(word(9)), cell(word(13)), field(word(17)), cell(word(21)), field(word(25)))
 	case 0x58:
-		return fmt.Sprintf("unequip owner=%s page=%s slot=%s cell=%s", owner(word(5)), field(word(9)), field(word(13)), cell(word(17)))
+		return fmt.Sprintf("unequip owner=%s page=%s slot=%s cell=%s", owner(word(5)), field(word(13)), field(word(9)), cell(word(17)))
 	case 0x5e:
 		return fmt.Sprintf("belt removal owner=%s page=%s slot=%s cell=%s", owner(word(5)), field(uint32(pkt[13])), field(uint32(pkt[14])), cell(word(9)))
 	default:
@@ -442,7 +442,9 @@ func isStashEquip(raw []byte) bool {
 	switch raw[0] {
 	case 0x1a, 0x1b, 0x1d:
 		return true
-	case 0x56, 0x58:
+	case 0x58:
+		return len(raw) == 21 && binary.LittleEndian.Uint32(raw[13:]) == 4
+	case 0x56:
 		return len(raw) == 21 && binary.LittleEndian.Uint32(raw[9:]) == 4
 	case 0x57:
 		return len(raw) == 29 && binary.LittleEndian.Uint32(raw[13:]) == 4

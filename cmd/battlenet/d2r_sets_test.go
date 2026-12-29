@@ -65,7 +65,7 @@ func TestSetEquipment(t *testing.T) {
 		if ids[slot] == 0 {
 			t.Fatal("missing slot", slot)
 		}
-		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, ids[slot], 0, 0, slot, uint32(2*i))))
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x58, ids[slot], 0, slot, 0, uint32(2*i))))
 		if i == 0 {
 			state(0xa9)
 		} else {
