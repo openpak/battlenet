@@ -386,7 +386,7 @@ func gatewaySink(ctx context.Context, addr string) {
 func serveGateway(c net.Conn) {
 	ses := newGatewaySession(c.RemoteAddr().String())
 	defer c.Close()
-	defer cancelSessionJoins(ses.done)
+	defer ses.releaseLobby()
 	defer close(ses.done)
 	remote := ses.remote
 	sinkTrace := env("BATTLENET_SINK_TRACE", "") != ""

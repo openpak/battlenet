@@ -675,6 +675,10 @@ func cancelSessionJoins(done <-chan struct{}) {
 	}
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
+	cancelSessionJoinsLocked(done)
+}
+
+func cancelSessionJoinsLocked(done <-chan struct{}) {
 	for i := len(pendingJoins) - 1; i >= 0; i-- {
 		if pendingJoins[i].owner == done {
 			removePendingLocked(i)

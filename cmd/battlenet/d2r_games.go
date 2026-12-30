@@ -85,7 +85,8 @@ type gameRecord struct {
 	MaxPlayers  uint64
 	Flags       uint64
 	Difficulty  uint64
-	Creator     string // creating session remote, for logs only
+	Creator     string          // creating session remote, for logs only
+	creatorDone <-chan struct{} // distinguishes concurrent connections for one account
 
 	// Owner is the creating account's battlenet subject; Version is the
 	// creator's GameVersion.SetGameVersion string ("" when it never sent one).
@@ -117,6 +118,12 @@ const staleGameAfter = 2 * time.Minute
 func (rec *gameRecord) liveLocked(now time.Time) bool {
 	if rec.EverSeated {
 		return len(rec.Seated) > 0
+	}
+	// A guest can race the gateway reader between close and cleanup.
+	select {
+	case <-rec.creatorDone:
+		return false
+	default:
 	}
 	return now.Sub(rec.CreatedAt) < staleGameAfter
 }
@@ -303,7 +310,8 @@ func allocateGameIDLocked() uint32 {
 // hand its seats and its GameJoins to whoever created second. The same account
 // re-creating its own name replaces the old record. Callers must hold no locks;
 // this takes pendingMu before gameMu, as seat claims do.
-func createGameRecord(remote, owner, version string, req gameCreateRequest) (*gameRecord, bool) {
+func (s *gatewaySession) createGameRecord(req gameCreateRequest) (*gameRecord, bool) {
+	remote, owner, version := s.remote, s.subject, s.gameVersion
 	host, port := gameMasterEndpoint(remote)
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
@@ -330,6 +338,7 @@ func createGameRecord(remote, owner, version string, req gameCreateRequest) (*ga
 		Flags:       req.Flags,
 		Difficulty:  req.Difficulty,
 		Creator:     remote,
+		creatorDone: s.done,
 		Owner:       owner,
 		Version:     version,
 		Seated:      map[string]int{},
@@ -729,7 +738,7 @@ func handleGameRPC(s *gatewaySession, h d2rHeader) ([]byte, bool) {
 		if req.Difficulty > 2 || strings.TrimSpace(req.Key) == "" {
 			return nil, false
 		}
-		rec, ok := createGameRecord(s.remote, s.subject, s.gameVersion, req)
+		rec, ok := s.createGameRecord(req)
 		if !ok {
 			log.Printf("D2RSVC %s: GameCreate %s refused: another account's game has that name", s.remote, redact.Tag(req.Key))
 			return nil, false
@@ -956,6 +965,37 @@ func filterGameList(games []gameRecord, f gameListFilter) []gameRecord {
 		}
 	}
 	return out
+}
+
+// A services connection can create several games before making a dial.
+// Release only its own unoccupied records and reservations. A seat claim
+// takes these same locks in order, so an admitted guest keeps the world.
+func (s *gatewaySession) releaseLobby() {
+	s.createdGame = nil
+	if s.done == nil {
+		return
+	}
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	cancelSessionJoinsLocked(s.done)
+	gameMu.Lock()
+	defer gameMu.Unlock()
+	for key, rec := range gamesByKey {
+		if rec.creatorDone == s.done && !rec.EverSeated {
+			delete(gamesByKey, key)
+			removeGameReservationsLocked(rec)
+		}
+	}
+}
+
+func (s *gatewaySession) setSubject(subject string) {
+	if subject == s.subject {
+		return
+	}
+	if s.subject != "" {
+		s.releaseLobby()
+	}
+	s.subject = subject
 }
 
 // A delayed cancel must never delete a replacement or a game already in play.

@@ -25,6 +25,12 @@ func seedJoinRoster(t *testing.T, subjects ...string) {
 	}
 }
 
+// Standalone registry fixtures have no gateway lifetime.
+func createGameRecord(remote, owner, version string, req gameCreateRequest) (*gameRecord, bool) {
+	s := gatewaySession{remote: remote, subject: owner, gameVersion: version}
+	return s.createGameRecord(req)
+}
+
 // mustCreateGame records a game for a fixed test account.
 func mustCreateGame(t *testing.T, remote string, req gameCreateRequest) *gameRecord {
 	t.Helper()

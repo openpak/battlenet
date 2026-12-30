@@ -250,11 +250,7 @@ func handleD2RServices(s *gatewaySession, payload []byte) bool {
 		}
 		sessionID := hex.EncodeToString(id)
 		subject := authSessionSubject(h.body)
-		if subject != s.subject {
-			cancelSessionJoins(s.done)
-			s.createdGame = nil
-		}
-		s.subject = subject
+		s.setSubject(subject)
 		if s.subject == "" {
 			// No account: the session stays up (the title tolerates it) but
 			// owns no characters and cannot create or join games.

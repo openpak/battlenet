@@ -471,7 +471,7 @@ func handleNativeRPC(s *gatewaySession, payload []byte) bool {
 				log.Printf("GATEWAY %s: identity rejected (%d JWT candidate(s): %s): %s", s.remote, len(tokens), describeJWTCandidates(tokens), redact.Err(lastErr))
 				return false
 			}
-			s.subject = subject
+			s.setSubject(subject)
 			recordSubjectNSAID(subject, idToken)
 			go recordLoginVersion(s.remote, subject, idToken)
 			// The captured burst, in captured order: the method-12

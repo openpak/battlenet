@@ -14,10 +14,10 @@ import (
 // Exercise the actual WebSocket reader. A synchronous reservation wait
 // prevents it from observing a close, cancel or replacement request.
 func TestJoinSocketLifecycle(t *testing.T) {
-	for _, mode := range []string{"queued-close", "cancel", "retry", "reauth", "published-close", "promote", "delete", "convert", "expire"} {
+	for _, mode := range []string{"creator-close", "creator-switch", "creator-refresh", "queued-close", "cancel", "retry", "reauth", "published-close", "promote", "delete", "convert", "expire"} {
 		t.Run(mode, func(t *testing.T) {
 			testGameEnv(t)
-			seedJoinRoster(t, "100", "200")
+			seedJoinRoster(t, "100", "200", "300")
 			rec := mustCreateGame(t, "proxy", gameCreateRequest{Key: "room", MaxPlayers: 3})
 			a := newGatewaySession("proxy")
 			a.subject = "100"
@@ -83,6 +83,69 @@ func TestJoinSocketLifecycle(t *testing.T) {
 			}
 			for range 5 {
 				read()
+			}
+			if mode == "creator-close" || mode == "creator-switch" || mode == "creator-refresh" {
+				create := func(name string) *gameRecord {
+					t.Helper()
+					send(encodeWSFrame(2, d2rRequest(gameManagementHash, gameCreate, 11, encodeGameCreate(name, ""))))
+					if h := read(); h.token != 11 || len(h.body) == 0 {
+						t.Fatal("create", name)
+					}
+					g, ok := lookupGame(name)
+					if !ok {
+						t.Fatal("not listed", name)
+					}
+					return g
+				}
+				occupied := create("occupied")
+				seatGame(occupied.ID, "100")
+				create("replacement")
+				other := newGatewaySession("proxy")
+				other.subject = "200"
+				current := createGameAs(t, other, "replacement", "", 8)
+				create("first")
+				last := create("last")
+				guest := newGatewaySession("guest")
+				guest.subject = "300"
+				ok, admission := enqueueGameJoin(guest, 3, last)
+				if !ok || admission.wait == nil {
+					t.Fatal("guest did not queue")
+				}
+				switch mode {
+				case "creator-close":
+					shutdown()
+				case "creator-switch":
+					send(auth("100"))
+					for range 5 {
+						read()
+					}
+				case "creator-refresh":
+					send(auth("200"))
+					for range 5 {
+						read()
+					}
+					if g, _ := lookupGame("last"); g != last {
+						t.Fatal("same-account refresh lost lobby")
+					}
+					waitForReservations(t, 2)
+					shutdown()
+				}
+				for _, key := range []string{"first", "last"} {
+					if _, ok := lookupGame(key); ok {
+						t.Errorf("%s still listed after creator left", key)
+					}
+				}
+				if g, _ := lookupGame("occupied"); g != occupied {
+					t.Error("lost occupied game")
+				}
+				if g, ok := lookupGame("replacement"); !ok || g.ID != current {
+					t.Error("lost replacement")
+				}
+				waitForReservations(t, 1)
+				if admission.wait() {
+					t.Fatal("guest admitted into abandoned game")
+				}
+				return
 			}
 			join := func(token uint32) {
 				send(encodeWSFrame(2, d2rRequest(gameManagementHash, gameJoin, token, append(pbVarint(1, 2), pbBytes(2, []byte("room"))...))))
@@ -585,13 +648,37 @@ func TestAbandonedGame(t *testing.T) {
 				default:
 					t.Fatal("abandoned connection still open")
 				}
-				retry := mustCreateGame(t, "proxy", gameCreateRequest{Key: "retry", MaxPlayers: 2})
+				// The title can reconnect and go directly to GameJoin without
+				// refreshing the roster or sending UseCharacter.
 				next := newGatewaySession("proxy")
-				next.subject = "100"
-				if !reserveGameJoin(next, 1, retry) {
+				d2rCall(t, next, d2rServicesHash, d2rAuthSession, pbBytes(1, []byte(d2rSessionToken("100"))))
+				retry := createGameAs(t, next, "playing", "", 2)
+				if _, ok := handleGameRPC(next, d2rHeader{method: gameJoin, body: encodeGameJoin("playing", "")}); !ok {
 					t.Fatal("character could not rejoin")
+				}
+				if j := takePendingJoin(); j.subject != "100" || j.char.ID != 1 || j.gameID != retry {
+					t.Fatal("rejoin lost the selected character")
 				}
 			})
 		})
 	}
+}
+
+func TestCreatorGoneBeforeSeat(t *testing.T) {
+	testGameEnv(t)
+	seedJoinRoster(t, "100", "200")
+	defer resetGameRegistry()
+	owner, guest := newGatewaySession("proxy"), newGatewaySession("proxy")
+	owner.subject, guest.subject = "100", "200"
+	createGameAs(t, owner, "abandoned", "", 2)
+	if !reserveGameJoin(guest, 2, owner.createdGame) {
+		t.Fatal("guest")
+	}
+	// The reader has marked the connection closed but its deferred
+	// cleanup has not acquired pendingMu yet.
+	close(owner.done)
+	if j := takePendingJoin(); j.record != nil {
+		t.Fatal("admitted into an abandoned game")
+	}
+	owner.releaseLobby()
 }

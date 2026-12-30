@@ -5033,6 +5033,30 @@ once. GameCreateCancel removes only the creating session's latest game
 if still current and never seated. Replacing or cancelling it releases
 its queued joins.
 
+### Abandoned lobbies and reconnects in v0.18.245
+
+Before the first seat, tie a GameCreate record to the creating gateway
+connection. Closing that connection or changing its account removes
+all its unoccupied games and cancels outstanding joins, including
+guests waiting on those games. Previously they could stay visible
+for the two-minute fallback lifetime with a displayed player count
+of one. Check the creator's close signal during lookup and seat claim,
+including the interval before the reader finishes deferred cleanup.
+
+Keep an occupied game until its last seat leaves. A fresh connection
+for the same account has a distinct lifetime, so a delayed close cannot
+remove its replacement record. Refreshing the same account on the same
+connection preserves pending games. Explicit GameCreateCancel continues
+to target only the latest creation.
+
+TestJoinSocketLifecycle covers disconnect, account change and refresh
+through the WebSocket reader. TestCreatorGoneBeforeSeat checks a guest
+dial during teardown. TestAbandonedGame reconnects through AuthSession,
+GameCreate and GameJoin using the previous character ID without an
+intervening ReadCharacterList or UseCharacter. This checks server
+admission. It does not explain the empty character screen observed
+after a connection loss in Harbor.
+
 The optional 0x68 sender at 0x2cdb50 starts the name buffer at offset 24
 and limits the copy to 60 bytes. The end pointer at 0x2cdcdc and length
 increment at 0x2cdcfc both use 0x55 (85 bytes). The old 45-byte estimate
