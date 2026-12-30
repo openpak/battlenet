@@ -1637,6 +1637,28 @@ both attack resolvers. The analog position test covers blocked terrain
 and outdoor transitions. TestAnalogRunFlag covers the gateway inputs
 and stamina accounting.
 
+### Combat and death across room boundaries in v0.18.264
+
+Check the monster action coordinates at 0x69 offsets 6 and 8 and
+player pose coordinates at 0x0D offsets 7 and 9 before delivery.
+Prepend 0x07 when the room exists but is inactive. Skip an action
+outside known rooms and keep parsing the batch, including any 0x2C
+sound that follows. A rejected body assignment cannot supply a pose
+or an existing-body link (0x74 with flag zero).
+
+The owner's admitted action 8 records the lethal position. Previously
+the delayed action 9 could use the previous movement report instead.
+Queue the final pose for the owner even during loading. Observers
+need a visible assignment, a position within the 90-subtile radius
+and a room covering the death site. The 0x18 life update still starts
+the timer. The manual and automatic return rules are unchanged.
+
+TestCombatRoomDelivery checks room ordering, removal of walk history,
+sound framing, observer visibility and body links. TestDeathReturn
+uses a generated Blood Moor encounter with a stale movement report
+and checks that both return paths preserve the initial death position
+through action 9. These are server delivery checks.
+
 ### Peer visibility in v0.18.263
 
 The game-wide roster is independent of the visible player units. For

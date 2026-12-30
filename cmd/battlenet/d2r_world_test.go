@@ -1290,3 +1290,89 @@ func TestPeerVisibilityWindow(t *testing.T) {
 		t.Fatal("warp announced to an unrelated viewer")
 	}
 }
+
+func TestCombatRoomDelivery(t *testing.T) {
+	w := &gsWorld{gameID: 9904, engineBacked: true, players: map[uint32]*gsPlayer{}}
+	w.byConn = w.players
+	room := engineRoom{TileX: 100, TileY: 100, Area: 2, TileW: 8, TileH: 8}
+	add := func(id uint32) *gsPlayer {
+		p := &gsPlayer{world: w, id: id, connID: id, ready: true, levelID: 2, x: 501, y: 501, out: make(chan []byte, 10), knownRooms: map[engineRoom]bool{room: true}, activeRooms: map[engineRoom]bool{}, visiblePeers: map[uint32]bool{}}
+		w.players[id] = p
+		return p
+	}
+	hero, near, hidden, far := add(1), add(2), add(3), add(4)
+	near.visiblePeers[hero.id] = true
+	far.visiblePeers[hero.id] = true
+	far.x = 700
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	send := func(v *gsPlayer, raw []byte) {
+		dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: v.connID, Raw114d: raw})
+	}
+	expect := func(v *gsPlayer, want []byte) {
+		t.Helper()
+		var got []byte
+		for len(v.out) > 0 {
+			got = append(got, (<-v.out)...)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("viewer %d got %x want %x", v.id, got, want)
+		}
+	}
+	sound := []byte{0x2c, 1, 73, 0, 0, 0, 3, 0}
+	withSound := func(b []byte) []byte { return append(bytes.Clone(b), sound...) }
+	withRoom := func(b []byte) []byte { return append(buildAddRoom07(100, 100, 2), b...) }
+	monster := []byte{0x69, 73, 0, 0, 0, 8, 1, 2, 2, 2, 0, 0}
+	near.monsterPaths = monsterPaths{73: {count: 1}}
+	send(near, withSound(monster))
+	expect(near, withRoom(withSound(monster)))
+	if len(near.monsterPaths) != 0 {
+		t.Fatal("walk continued after death")
+	}
+	monster[7] = 3
+	send(near, withSound(monster))
+	expect(near, sound)
+	hit := playerStopMode(hero.id, 513, 514, 6, 40)
+	send(hidden, withSound(hit))
+	expect(hidden, sound)
+	clear(near.activeRooms)
+	send(near, withSound(hit))
+	expect(near, withRoom(withSound(hit)))
+	death := playerStopMode(hero.id, 513, 514, 8, 0)
+	life := make([]byte, 15)
+	life[0] = 0x18
+	send(hero, append(bytes.Clone(death), life...))
+	expect(hero, withRoom(append(append(bytes.Clone(death), life...), 0, 0, 0, 0)))
+	if !hero.dead {
+		t.Fatal("missing death")
+	}
+	clear(near.activeRooms)
+	advanceDeaths(hero.diedAt.Add(time.Second))
+	advanceDeaths(hero.diedAt.Add(2 * time.Second))
+	final := playerStopMode(hero.id, 513, 514, 9, 0)
+	expect(hero, final)
+	expect(near, withRoom(final))
+	expect(hidden, nil)
+	expect(far, nil)
+
+	// A recovered player's separate body is an assigned unit, even though
+	// it isn't another connected player. Only link an admitted body.
+	body := make([]byte, 26)
+	body[0], body[1] = 0x59, 91
+	copy(body[6:], "Hero")
+	link := []byte{0x74, 0, 3, 0, 0, 0, 91, 0, 0, 0}
+	for _, x := range []uint16{800, 513} {
+		binary.LittleEndian.PutUint16(body[22:], x)
+		binary.LittleEndian.PutUint16(body[24:], 514)
+		pose := playerStopMode(91, x, 514, 9, 0)
+		send(hidden, withSound(append(append(bytes.Clone(body), pose...), link...)))
+		if x == 800 {
+			expect(hidden, sound)
+			continue
+		}
+		want := append(assignPlayer(91, 0, "Hero", x, 514), buildPlayerAlignmentA8(91)...)
+		expect(hidden, withRoom(withSound(append(append(want, pose...), link...))))
+	}
+}

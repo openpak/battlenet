@@ -465,8 +465,13 @@ func checkDeathReturn(t *testing.T, manual bool) {
 	}
 	engineClientWarp(555, 1, 2)
 	placed, selected, restored := false, false, false
+	var lethal []byte
 	for i := 0; i < 500 && !p.dead; i++ {
-		for _, b := range collectGamePackets(t) {
+		packets, rooms, _ := engineTickAll(555)
+		for _, r := range rooms {
+			p.selectInitialRooms(r.Rooms, r.X, r.Y)
+		}
+		for _, b := range splitGamePackets(t, packets) {
 			if b[0] == 0xac && !placed {
 				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, tome, 0, 0, 0)))
 				p.x = binary.LittleEndian.Uint16(b[7:]) + 1
@@ -482,6 +487,10 @@ func checkDeathReturn(t *testing.T, manual bool) {
 			}
 			if b[0] == 0x0d && b[6] == 8 {
 				p.id = binary.LittleEndian.Uint32(b[2:])
+				lethal = bytes.Clone(b)
+				// The last client report may precede the lethal engine position.
+				p.x--
+				dispatchEngineS2C(engineS2C{GameID: 555, ConnID: 1, Raw114d: b})
 			}
 			if b[0] == 0x18 {
 				dispatchEngineS2C(engineS2C{GameID: 555, ConnID: 1, Raw114d: b})
@@ -497,15 +506,21 @@ func checkDeathReturn(t *testing.T, manual bool) {
 	if !p.dead || p.id == 0 || p.diedAt.IsZero() {
 		t.Fatal("death missing")
 	}
+	seenDeath := false
 	for len(p.out) > 0 {
-		<-p.out
+		if bytes.HasSuffix(<-p.out, lethal) {
+			seenDeath = true
+		}
+	}
+	if !seenDeath {
+		t.Fatal("missing initial death action")
 	}
 	advanceDeaths(p.diedAt.Add(2 * time.Second))
 	advanceDeaths(p.diedAt.Add(3 * time.Second))
 	if len(p.out) != 1 {
 		t.Fatal("expected one final death mode")
 	}
-	if b := <-p.out; b[0] != 13 || b[6] != 9 {
+	if b := <-p.out; b[0] != 13 || b[6] != 9 || !bytes.Equal(b[7:11], lethal[7:11]) {
 		t.Fatalf("mode %x", b)
 	}
 	p.char.Flags |= 4

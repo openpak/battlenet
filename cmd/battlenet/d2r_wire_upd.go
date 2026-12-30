@@ -171,7 +171,7 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 
 // translateS2C114dToUPDGuarded is translateS2C114dToUPD with an optional
 // room-coverage guard. When ensureRoom is non-nil, every coordinate-bearing
-// unit packet (0x09, 0x15, 0x4C, 0x4D, 0x51, 0x67, 0x6C, 0xAC) checks that its target tile lies in an
+// unit packet checks that its target tile lies in an
 // active room on the client, prepending any needed 0x07 AddRoom packet or
 // dropping out-of-world coordinates so S2C 0x15 never asserts on pRoom1 == nil.
 func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalReassign bool, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
@@ -447,6 +447,40 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 				out[len(out)-1] = continuation
 				out = append(out, pkt[6:10]...)
 			}
+		case 0x69, 0x0D:
+			// Death and hit recovery can be the first event in a room.
+			// A player pose can also belong to a separately assigned body.
+			off := 6
+			localDeath := false
+			if op == 0x0D {
+				off = 7
+				if viewer != nil && pkt[1] == 0 {
+					id := binary.LittleEndian.Uint32(pkt[2:])
+					if id != localUnitID && !viewer.visiblePeers[id] {
+						continue
+					}
+					localDeath = id == localUnitID && pkt[6] == 8
+				}
+			}
+			x, y := binary.LittleEndian.Uint16(pkt[off:]), binary.LittleEndian.Uint16(pkt[off+2:])
+			if ensureRoom != nil {
+				add, ok := ensureRoom(x, y)
+				if !ok {
+					continue
+				}
+				out = append(out, add...)
+			}
+			if localDeath {
+				// Finalize at the lethal hit even if no walk echo preceded it.
+				viewer.commitMoveLocked(x, y)
+			}
+			out = append(out, pkt...)
+		case 0x74:
+			// A rejected body assignment cannot be linked to the living hero.
+			if viewer != nil && pkt[1] == 0 && !viewer.visiblePeers[binary.LittleEndian.Uint32(pkt[6:])] {
+				continue
+			}
+			out = append(out, pkt...)
 		case 0x0F:
 			if pkt[1] == 0 {
 				id := binary.LittleEndian.Uint32(pkt[2:])

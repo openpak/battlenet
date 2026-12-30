@@ -1439,9 +1439,14 @@ func advanceDeaths(now time.Time) {
 			if !p.deathFinal && elapsed >= time.Second {
 				p.deathFinal = true
 				final := playerStopMode(p.id, p.x, p.y, 9, 0)
+				// The owner must finish the death transition even during load.
+				p.sendOrQueueEngineLocked(final)
 				for _, o := range w.players {
-					if o.ready && o.levelID == p.levelID {
-						o.send(final)
+					if o == p || !o.ready || o.levelID != p.levelID || !o.visiblePeers[p.id] || !o.inPeerRange(p.x, p.y) {
+						continue
+					}
+					if add, ok := o.ensureRoomForSubtileLocked(p.x, p.y); ok {
+						o.sendOrQueueEngineLocked(append(add, final...))
 					}
 				}
 			}
