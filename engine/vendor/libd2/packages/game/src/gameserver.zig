@@ -9717,10 +9717,50 @@ pub const GameInstance = struct {
     /// its AI + regen timers. Shared by the raise/spawn AIs. Returns the new guid (0 on alloc failure).
     /// NOTE: mutates ls.units — callers MUST re-fetch any held `*Unit` afterward.
     fn spawnHostileMonster(self: *GameInstance, ls: *LevelState, level_id: u16, class_id: i32, x: i32, y: i32) u32 {
+        return self.spawnHostileAt(ls, level_id, class_id, x, y, .ordinary);
+    }
+
+    // A corpse is already on the map. A correction intended for a
+    // generated roster can put its replacement in another room.
+    fn placeFromBody(ls: *LevelState, u: *sim.Unit) bool {
+        const lv = ls.level orelse return true;
+        const Search = struct {
+            level: *const drlg.Level,
+            origin: drlg.Point,
+            size: sim.collision.Size,
+            mask: u16,
+
+            fn fits(ctx: @This(), x: i32, y: i32) bool {
+                const at = drlg.Point{ .x = x, .y = y };
+                if (ctx.level.blockedAt(at, ctx.size, ctx.mask) != 0) return false;
+                // Occupants may cover the body, but the replacement
+                // cannot emerge through a wall, object or closed door.
+                return ctx.level.hasLineOfSight(ctx.origin, at, pf.Colbit.wall | pf.Colbit.object | pf.Colbit.door);
+            }
+        };
+        const origin = lv.fromWorld(.{ .x = u.x, .y = u.y });
+        const search = Search{
+            .level = lv,
+            .origin = origin,
+            .size = unitFootprint(u.collision) orelse return false,
+            .mask = u.collision.path_mask | pf.Colbit.door,
+        };
+        const grid = @import("d2-world");
+        const at = grid.ringSearch(search, origin.x, origin.y, grid.SUBTILES_PER_TILE, Search.fits) orelse return false;
+        const pos = lv.toWorld(at);
+        u.x = pos.x;
+        u.y = pos.y;
+        return true;
+    }
+
+    fn spawnHostileAt(self: *GameInstance, ls: *LevelState, level_id: u16, class_id: i32, x: i32, y: i32, source: enum { ordinary, corpse }) u32 {
         if (spotter(class_id) or class_id == 545) return 0;
         const guid = self.allocGuid();
         var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
-        if (!placeMonster(ls, &u)) return 0;
+        switch (source) {
+            .ordinary => if (!placeMonster(ls, &u)) return 0,
+            .corpse => if (!placeFromBody(ls, &u)) return 0,
+        }
         if (class_id >= 340 and class_id <= 343 and (u.x != x or u.y != y)) return 0;
         // A visible spawn needs both a brain and its update timers.
         // Reserve before inserting so a failed allocation leaves no inert unit.
@@ -9786,7 +9826,7 @@ pub const GameInstance = struct {
 
     fn raiseMonster(self: *GameInstance, ls: *LevelState, caster_guid: u32, level_id: u16, best: u32, family: Revival) bool {
         const body = ls.units.getPtr(best) orelse return false;
-        const id = self.spawnHostileMonster(ls, level_id, @intCast(body.class_id), body.x, body.y);
+        const id = self.spawnHostileAt(ls, level_id, @intCast(body.class_id), body.x, body.y, .corpse);
         if (id == 0) return false;
         const raised = ls.units.getPtr(id).?;
         raised.raised_by_monster = true;
@@ -14632,7 +14672,7 @@ pub const GameInstance = struct {
         const body = ls.units.getPtr(guid) orelse return;
         if (body.corpse_denied or body.isAlive() or !ls.corpses.contains(guid)) return;
         const count = body.reanimations;
-        const id = self.spawnHostileMonster(ls, ls.level_id, @intCast(body.class_id), body.x, body.y);
+        const id = self.spawnHostileAt(ls, ls.level_id, @intCast(body.class_id), body.x, body.y, .corpse);
         if (id == 0) {
             // Retry blocked placements while the original body still exists.
             if (ls.corpses.getPtr(guid)) |ttl| {
@@ -14807,7 +14847,7 @@ pub const GameInstance = struct {
                 var current = body;
                 if (body.pain_worm) |worm| {
                     if (e.value_ptr.* == CORPSE_TTL or body.corpse_denied or self.tick_count % 25 == 0) {
-                        if (self.spawnHostileMonster(ls, ls.level_id, worm, body.x, body.y) != 0) {
+                        if (self.spawnHostileAt(ls, ls.level_id, worm, body.x, body.y, .corpse) != 0) {
                             current = ls.units.getPtr(e.key_ptr.*).?;
                             current.pain_worm = null;
                         }
@@ -30268,6 +30308,60 @@ test "scarab Jab follows the same target six frames later only in reach" {
     try std.testing.expect(attempts > 10 and landed > 0);
 }
 
+test "hostile revivals stay beside the body and never cross a closed door" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 10;
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 3;
+    var caster = testMonster(2, 15, 20, 100);
+    caster.class_id = 58;
+    try ls.units.put(gpa, 2, caster);
+    var body = testMonster(3, 20, 20, 0);
+    body.class_id = 19;
+    try ls.units.put(gpa, 3, body);
+    try ls.corpses.put(gpa, 3, 500);
+    // The nearest free floor is beyond a solid divider. A distant free
+    // cell is also available on the body's side of the divider.
+    for (0..48) |y| {
+        @memset(lv.cells[y * 48 + 10 .. y * 48 + 22], pf.Colbit.nopath);
+        lv.cells[y * 48 + 22] = pf.Colbit.door;
+    }
+    try std.testing.expect(!gi.raiseMonster(&ls, 2, 3, 3, .fallen));
+    try std.testing.expect(ls.corpses.contains(3) and ls.ai.count() == 0);
+    // A slightly farther legal spot on this side must still be found.
+    for (18..23) |y| @memset(lv.cells[y * 48 + 14 .. y * 48 + 18], 0);
+    const id = gi.next_guid;
+    try std.testing.expect(gi.raiseMonster(&ls, 2, 3, 3, .fallen));
+    const raised = ls.units.getPtr(id).?;
+    try std.testing.expect(raised.x >= 15 and raised.x < 18);
+    try std.testing.expect(!ls.corpses.contains(3));
+
+    var horde = testMonster(4, 20, 20, 0);
+    horde.class_id = 440;
+    try ls.units.put(gpa, 4, horde);
+    try ls.corpses.put(gpa, 4, 500);
+    @memset(lv.cells, pf.Colbit.nopath);
+    for (0..48) |y| @memset(lv.cells[y * 48 + 27 .. y * 48 + 48], 0);
+    gi.riseFromCorpse(&ls, 4);
+    try std.testing.expect(ls.corpses.contains(4));
+    try std.testing.expectEqual(25, ls.units.getPtr(4).?.rise_frames);
+    @memset(lv.cells, 0);
+    const next = gi.next_guid;
+    gi.riseFromCorpse(&ls, 4);
+    try std.testing.expectEqual(20, ls.units.getPtr(next).?.x);
+    try std.testing.expect(!ls.corpses.contains(4));
+}
+
 test "hostile Horde sends S1 after live assignment and delays the first charge" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -32415,7 +32509,11 @@ test "hostile infection respects walls and blocked hatches retry without duplica
     gi.tick_count = 15;
     try std.testing.expect(gi.infectAlly(&ls, ls.units.getPtr(caster).?, ls.ai.getPtr(caster).?, 15));
     ls.units.getPtr(host).?.setLife(0);
-    @memset(lv.cells, pf.Colbit.wall);
+    // The worm must wait even when there is free floor just across a wall.
+    for (0..48) |y| {
+        @memset(lv.cells[y * 48 .. y * 48 + 28], pf.Colbit.nopath);
+        lv.cells[y * 48 + 28] = pf.Colbit.wall;
+    }
     gi.sweepDeaths(&ls);
     try std.testing.expectEqual(2, ls.units.count());
     try std.testing.expectEqual(551, ls.units.getPtr(host).?.pain_worm.?);

@@ -2372,6 +2372,27 @@ The AI decision interval, fixed line, impact timing and knockback are
 estimates. The server uses accelerated walk packets. Client animation
 and audio still need verification.
 
+### Placement around a corpse in v0.18.243
+
+Previously shaman and mummy revivals, Horde self-resurrection and
+Pain Worm hatches used the ordinary 32-subtile placement search.
+When the corpse was covered, that search could skip across a solid
+divider or place a replacement far from its body.
+
+Try the body first and then search rings up to one map tile (five
+subtiles) from it. Check the full destination footprint, including
+closed doors even for monsters that normally open them. Trace from
+the body to the candidate against walls, objects and doors. Occupants
+can block the destination without blocking that trace. The radius
+is a server estimate. Ordinary roster placement remains unchanged.
+
+With no valid spot, keep the body. The caster can try again on a
+later decision. The Horde and Pain Worm retain their existing retry
+timers. Engine tests cover a closed door with a more distant legal
+alternative, distant floor beyond the search limit, a hatch blocked
+by a wall and successful retries. These fixtures demonstrate a server
+placement error. They do not establish the cause of jumps in a recording.
+
 ### Reanimated Horde action delivery in v0.18.242
 
 Previously a viewer who knew the body received 0x6C selector 13 on
