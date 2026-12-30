@@ -190,24 +190,36 @@ type monsterPath struct {
 // A fresh 0x67 discards unfinished cells on Switch. Append only consecutive
 // forward steps. Bound each chain so a stalled client cannot accumulate a
 // long trail, and start afresh after a pause or change of movement mode.
-func (paths monsterPaths) step(pkt []byte, now time.Time) byte {
+func (paths monsterPaths) step(pkt []byte, now time.Time) (continuation byte, syncSource bool) {
 	if paths == nil {
-		return 0
+		return 0, false
 	}
 	u16, u32 := binary.LittleEndian.Uint16, binary.LittleEndian.Uint32
 	id := u32(pkt[1:])
 	next := monsterPath{at: now, end: u32(pkt[6:]), mode: pkt[5], count: 1,
 		dx: int(u16(pkt[6:])) - int(u16(pkt[10:])), dy: int(u16(pkt[8:])) - int(u16(pkt[12:]))}
 	prev, ok := paths[id]
-	if ok && prev.mode == next.mode && prev.end == u32(pkt[10:]) && prev.count < 8 &&
-		now.Sub(prev.at) <= 400*time.Millisecond && prev.dx*next.dx+prev.dy*next.dy > 0 {
-		next.count = prev.count + 1
+	if ok && prev.end == u32(pkt[10:]) && now.Sub(prev.at) <= 400*time.Millisecond {
+		// Cap drift across turns too. Restart from the last delivered cell,
+		// never the next destination, so the new step still animates.
+		if prev.count >= 3 {
+			syncSource = true
+		} else {
+			next.count = prev.count + 1
+			if prev.mode == next.mode && prev.dx*next.dx+prev.dy*next.dy > 0 {
+				continuation = 1
+			}
+		}
 	}
 	paths[id] = next
-	if next.count > 1 {
-		return 1
-	}
-	return 0
+	return continuation, syncSource
+}
+
+func appendMonsterPosition(out, id, pos []byte) []byte {
+	out = append(out, 0x15, 1)
+	out = append(out, id...)
+	out = append(out, pos...)
+	return append(out, 0) // ordinary move, no teleport flag
 }
 
 func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLocalReassign bool, now time.Time, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
@@ -394,15 +406,29 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 				}
 			}
 			if syncAttack {
-				out = append(out, 0x15, 1)
-				out = append(out, pkt[1:5]...)
-				out = append(out, pkt[12:16]...)
-				out = append(out, 0) // ordinary move, no teleport flag
+				out = appendMonsterPosition(out, pkt[1:5], pkt[12:16])
+			}
+			var continuation byte
+			if step {
+				var syncSource bool
+				continuation, syncSource = paths.step(pkt, now)
+				if syncSource {
+					source := pkt[10:14]
+					ok := true
+					if ensureRoom != nil {
+						var add []byte
+						add, ok = ensureRoom(binary.LittleEndian.Uint16(source), binary.LittleEndian.Uint16(source[2:]))
+						out = append(out, add...)
+					}
+					if ok {
+						out = appendMonsterPosition(out, pkt[1:5], source)
+					}
+				}
 			}
 			out = append(out, pkt...)
 			if step {
 				out[len(out)-2] = 1
-				out[len(out)-1] = paths.step(pkt, now)
+				out[len(out)-1] = continuation
 				out = append(out, pkt[6:10]...)
 			}
 		case 0x15:

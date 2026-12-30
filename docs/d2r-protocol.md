@@ -943,6 +943,28 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Position checks during pursuit in v0.18.251
+
+In Harbor on v0.18.250, Normal Blood Moor seed 0x61170b60, four
+Fallen appeared at close range during repeated attacks. Earlier in
+the recording, one stayed near the left edge while the others ran.
+It disappeared there as a fourth appeared beside the player. The
+camera was stationary. The recording does not expose unit IDs.
+
+Limit continuous adjacent movement to three steps between position
+checks. Before the fourth step, admit its source room and send a
+flag-zero 0x15 at the previous endpoint, then a fresh 0x67 to the
+next cell. A rejected source suppresses only that correction. Turns
+and mode changes still clear continuation but count toward the limit.
+A gap over 400 ms starts a new sequence. The interval is an estimate,
+costing 11 extra bytes per three steps on a long route. The client
+can skip a redundant update if the coordinates already agree.
+
+TestMonsterPathDelivery checks cadence and a rejected source.
+TestBloodMoorApproachPath now includes the second seed at an
+approximate (5800,4834). Over 200 ticks it produced 20 checks on
+68 steps, with four attackers. This measures sent positions only.
+
 ### First attack after movement in v0.18.250
 
 On v0.18.249 in Harbor, Normal Blood Moor seed 0x0b87c065, a pack

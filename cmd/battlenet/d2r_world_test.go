@@ -891,29 +891,43 @@ func TestMonsterPathDelivery(t *testing.T) {
 
 	paths := make(monsterPaths)
 	now := time.Unix(100, 0)
-	verify := func(b []byte, flag byte) {
+	verify := func(b []byte, flag byte, sync bool) {
 		t.Helper()
 		got := paths.translate(b, 1, false, now, nil)
+		if sync {
+			if len(got) != 37 || !bytes.Equal(got[:6], []byte{0x15, 1, 73, 0, 0, 0}) || !bytes.Equal(got[6:10], b[10:14]) || got[10] != 0 {
+				t.Fatalf("missing source update %x", got)
+			}
+			got = got[11:]
+		}
 		if len(got) != 26 || got[21] != flag {
 			t.Fatalf("path %x flag want %d", got, flag)
 		}
 	}
 	for i := uint16(0); i < 10; i++ {
 		flag := byte(1)
-		if i%8 == 0 {
+		if i%3 == 0 {
 			flag = 0
 		}
-		verify(step(502+i, 510, 503+i, 510), flag)
+		verify(step(502+i, 510, 503+i, 510), flag, i > 0 && flag == 0)
 		now = now.Add(200 * time.Millisecond)
 	}
+	// A blocked source must not produce an out-of-room reassignment.
+	for i := uint16(0); i < 3; i++ {
+		b := step(512+i, 510, 513+i, 510)
+		got := paths.translate(b, 1, false, now, func(x, y uint16) ([]byte, bool) { return nil, x >= 513+i })
+		if len(got) != 26 || got[0] != 0x67 || (i == 2 && got[21] != 0) {
+			t.Fatalf("unavailable source %x", got)
+		}
+	}
 	now = now.Add(time.Second)
-	verify(step(512, 510, 513, 510), 0)
-	run := step(513, 510, 514, 510)
+	verify(step(515, 510, 516, 510), 0, false)
+	run := step(516, 510, 517, 510)
 	run[5] = 23
-	verify(run, 0)
-	run = step(514, 510, 515, 510)
+	verify(run, 0, false)
+	run = step(517, 510, 518, 510)
 	run[5] = 23
-	verify(run, 1)
+	verify(run, 1, false)
 	paths.translate([]byte{0x0a, 1, 73, 0, 0, 0}, 1, false, now, nil)
 	if len(paths) != 0 {
 		t.Fatal("path retained after removal")
@@ -924,7 +938,12 @@ func TestMonsterPathDelivery(t *testing.T) {
 // Positions after the gate are approximate. Follow the actual room-guarded
 // paths through the first attack instead of assuming a client frame rate.
 func TestBloodMoorApproachPath(t *testing.T) {
-	join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Level: 1, HP: 900, MaxHP: 900}, 0x2781157c, 0, 0)
+	t.Run("turn", func(t *testing.T) { checkApproachPath(t, 0x2781157c, 5731, 5737) })
+	t.Run("pack", func(t *testing.T) { checkApproachPath(t, 0x61170b60, 5800, 4834) })
+}
+
+func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
+	join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Level: 1, HP: 900, MaxHP: 900}, seed, 0, 0)
 	engineTickAll(555)
 	engineClientWarp(555, 1, 2)
 	viewer := gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
@@ -933,10 +952,10 @@ func TestBloodMoorApproachPath(t *testing.T) {
 	last := map[uint32]uint32{}
 	joined := map[uint32]bool{}
 	struck := map[uint32]bool{}
-	var extended, fresh int
+	var extended, fresh, synced int
 	for tick := 0; tick < 200; tick++ {
 		if tick == 1 {
-			standNear(t, 555, 1, 2, 5731, 5737, 3)
+			standNear(t, 555, 1, 2, x, y, 3)
 		}
 		pkts, rooms, _ := engineTickAll(555)
 		for _, level := range rooms {
@@ -967,6 +986,13 @@ func TestBloodMoorApproachPath(t *testing.T) {
 				from, ok := last[id]
 				if !ok {
 					continue
+				}
+				if len(wire) == 37 {
+					if wire[0] != 0x15 || wire[1] != 1 || u32(wire[2:]) != id || u32(wire[6:]) != from || wire[10] != 0 || wire[32] != 0 {
+						t.Fatalf("bad step source %x", wire)
+					}
+					synced++
+					wire = wire[11:]
 				}
 				if len(wire) != 26 || wire[20] != 1 || u32(wire[10:]) != from || u32(wire[22:]) != u32(b[6:]) {
 					t.Fatalf("tick %d broken path %x", tick, wire)
@@ -1002,7 +1028,8 @@ func TestBloodMoorApproachPath(t *testing.T) {
 		}
 	}
 	t.Logf("%d fresh paths, %d continuations, %d attackers", fresh, extended, len(struck))
-	if fresh == 0 || extended == 0 || len(struck) < 2 {
+	t.Logf("%d source updates", synced)
+	if synced == 0 || fresh == 0 || extended == 0 || len(struck) < 2 {
 		t.Fatal("missing approach or attack")
 	}
 }
