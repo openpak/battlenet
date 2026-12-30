@@ -2186,6 +2186,12 @@ pub const GameInstance = struct {
         lit = self.levels.valueIterator();
         while (lit.next()) |lp| self.processUnitUpdateFlags(lp.*); // ProcessUnitUpdateFlags @0x53b000
         self.drainTriggers();
+        // Keep the final run step through missiles and all other attacks.
+        for (self.clients.items) |c| {
+            const zone = self.levels.get(c.level_id) orelse continue;
+            const player = zone.units.getPtr(c.player_guid) orelse continue;
+            player.running_step = false;
+        }
         // Level ownership is released in freeDungeons after iteration finishes.
 
         if (self.tick_count % 20 == 0) self.processQuestTimers(); // QUEST_ProcessQuestTimers  (0x14)
@@ -2715,7 +2721,8 @@ pub const GameInstance = struct {
                 const y = u.y;
                 const reached = self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true);
                 // The final step removes the path before stamina is updated.
-                if (tgt.running and (x != u.x or y != u.y)) {
+                u.running_step = tgt.running and (x != u.x or y != u.y);
+                if (u.running_step) {
                     if (owner) |c| c.run_frame = self.tick_count;
                 }
                 if (!reached) return true;
@@ -3859,7 +3866,9 @@ pub const GameInstance = struct {
                     if (dst.level == null or !map.passable(local.x, local.y, PLAYER_MASK)) continue;
                     self.warpClientTo(c, dest, x, y);
                     if (c.level_id != dest) return false;
-                    dst.units.getPtr(c.player_guid).?.analog_move_frame = self.tick_count + 1;
+                    const moved = dst.units.getPtr(c.player_guid).?;
+                    moved.analog_move_frame = self.tick_count + 1;
+                    moved.running_step = running;
                     if (running) c.run_frame = self.tick_count + 1;
                     return true;
                 }
@@ -3869,7 +3878,11 @@ pub const GameInstance = struct {
         }
         if (u.x != x or u.y != y) {
             u.analog_move_frame = self.tick_count + 1;
+            u.running_step = running;
             if (running) c.run_frame = self.tick_count + 1;
+        } else if (!running) {
+            // A stop can arrive in the same frame as the last paid step.
+            u.running_step = false;
         }
         u.x = x;
         u.y = y;
@@ -3979,6 +3992,7 @@ pub const GameInstance = struct {
         src.unsettle(c.player_guid);
 
         var u = removed.value;
+        u.running_step = false;
         if (src.aura_debuffs.fetchRemove(c.player_guid)) |entry| {
             var effects = entry.value;
             effects.clearAll(&u);
@@ -7749,6 +7763,7 @@ pub const GameInstance = struct {
 
         // Instant reposition — ignore intervening walls/monsters, snap straight to the landing.
         _ = ls.targets.remove(guid);
+        caster.running_step = false;
         caster.x = landing.x;
         caster.y = landing.y;
         ls.settle(guid, caster);
@@ -10509,7 +10524,7 @@ pub const GameInstance = struct {
             return chance > 0 and sim.combat.rollHit(&self.combat_seed, chance);
         }
         if (victim.unit_type != .player) return false;
-        const moving = ls.targets.contains(victim.unit_id) or if (victim.analog_move_frame) |frame| frame >= self.tick_count else false;
+        const moving = victim.running_step or ls.targets.contains(victim.unit_id) or if (victim.analog_move_frame) |frame| frame >= self.tick_count else false;
         const claw_block = victim.get(.passive_weaponblock);
         if (!moving and claw_block > 0 and self.dualClaws(victim) and sim.combat.rollHit(&self.combat_seed, claw_block)) return true;
         const chance = victim.get(if (moving) .passive_evade else if (missile) .passive_avoid else .passive_dodge);
@@ -23125,6 +23140,49 @@ test "weapon combat piercing cannot hit an earlier victim again in a crowd" {
     try std.testing.expectEqual(@as(u32, 12), ctx.target(&shot).?.unit_id);
 }
 
+test "hostile attacks skip accuracy and reduce shield block only on a running step" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 123, 0, .normal);
+    defer gi.deinit();
+    const ls = try gpa.create(LevelState);
+    ls.* = testLevelState();
+    ls.level_id = 2;
+    try gi.levels.put(gpa, 2, ls);
+    const c = try gpa.create(Client);
+    c.* = .{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = try gpa.alloc(u8, OUT_BUF) };
+    try gi.clients.append(gpa, c);
+    try ls.units.put(gpa, 1, testPlayer(1, 20, 20, 100));
+    const u = ls.units.getPtr(1).?;
+    u.set(.level, 10);
+    u.set(.dexterity, 55);
+    u.set(.armorclass, 10000);
+    const strike = sim.combat.MonsterAttack{ .min_damage = 2, .max_damage = 4, .attack_rating = 1, .monster_level = 1 };
+    const foe = testPlayer(2, 20, 21, 100);
+    try std.testing.expect(gi.analogPosition(c, 21, 20, 0x7fff));
+    try std.testing.expectEqual(75, sim.combat.blockChanceForUnit(u, 60));
+    try std.testing.expect(gi.analogPosition(c, 22, 20, 0xffff));
+    try std.testing.expectEqual(25, sim.combat.blockChanceForUnit(u, 60));
+    try std.testing.expectEqual(14, sim.combat.blockChanceForUnit(u, 22));
+    const hit = sim.combat.resolveMonsterAttack(strike, u, &gi.combat_seed, null);
+    try std.testing.expect(hit.hit and hit.chance == 100);
+    try std.testing.expectEqual(100, sim.combat.resolveAttack(&foe, u, &gi.combat_seed, .{}).chance);
+    gi.tick(struct {
+        fn write(_: i32, b: []const u8) isize {
+            return @intCast(b.len);
+        }
+    }.write);
+    const idle = ls.units.getPtr(1).?;
+    try std.testing.expectEqual(75, sim.combat.blockChanceForUnit(idle, 60));
+    try std.testing.expect(sim.combat.resolveMonsterAttack(strike, idle, &gi.combat_seed, null).chance < 100);
+    try std.testing.expect(gi.analogPosition(c, 22, 20, 0xffff));
+    try std.testing.expectEqual(75, sim.combat.blockChanceForUnit(idle, 60));
+    try gi.setMovementPath(ls, 1, 23, 20, true);
+    try std.testing.expect(!gi.playerPathStep(ls, 1));
+    try std.testing.expectEqual(25, sim.combat.blockChanceForUnit(idle, 60));
+    try std.testing.expect(gi.analogPosition(c, 23, 20, 0x83ff));
+    try std.testing.expectEqual(75, sim.combat.blockChanceForUnit(idle, 60));
+}
+
 test "running carries fractional drain across steps and respects gear and stamina effects" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -27688,7 +27746,8 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     try src.targets.put(gpa, c.player_guid, .{ .x = sx + 3, .y = sy });
     for ([_]u16{ pf.Colbit.wall, pf.Colbit.door, 0xffff }) |block| {
         lv.cells[index] = block;
-        try std.testing.expect(!gi.analogPosition(c, sx + 1, sy, 0));
+        try std.testing.expect(!gi.analogPosition(c, sx + 1, sy, 0xffff));
+        try std.testing.expect(!src.units.getPtr(c.player_guid).?.running_step);
         try std.testing.expectEqual(sx, src.units.getPtr(c.player_guid).?.x);
         try std.testing.expectEqual(sx, c.x);
         try std.testing.expectEqual(77, c.pickup_target);
@@ -27707,10 +27766,11 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     gi.tick_count += GameInstance.LEVEL_IDLE_FRAMES;
     gi.freeDungeons();
     try std.testing.expect(!gi.levels.contains(2));
-    try std.testing.expect(gi.analogPosition(c, landing.x, landing.y, 0));
+    try std.testing.expect(gi.analogPosition(c, landing.x, landing.y, 0xffff));
     try std.testing.expectEqual(2, c.level_id);
     try std.testing.expect(!src.units.contains(c.player_guid));
     const moved = gi.levels.get(2).?.units.getPtr(c.player_guid).?;
+    try std.testing.expect(moved.running_step);
     try std.testing.expectEqual(landing.x, moved.x);
     try std.testing.expectEqual(landing.y, moved.y);
     try std.testing.expectEqual(gi.tick_count + 1, moved.analog_move_frame);

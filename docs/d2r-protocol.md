@@ -1288,6 +1288,32 @@ with angle bits set, minimum and maximum running deflection, multiple
 steps per tick and the peer packet. The server does not extrapolate
 running between reports or change client speed at exhaustion.
 
+### Running defense and shield blocking in v0.18.240
+
+A player who moves on a running path or reports an accepted running
+stick step is a running defender for that simulation tick. Ordinary
+melee attacks within reach and missiles that collide skip the accuracy
+roll. The projectile still has to reach the player. Apply one third
+of the final shield block chance after the 75% cap, rounding down.
+A 44% chance becomes 14% and 75% becomes 25%. Retain evasion,
+damage reduction and resistance checks. Monster blocking is unchanged.
+See the Arreat Summit guides to [running](https://classic.battle.net/Diablo2exp/basics/controls.shtml)
+and [blocking](https://classic.battle.net/diablo2exp/basics/characters.shtml).
+
+The final path step counts even after the path is removed. An explicit
+stop cancels the running defense penalty without refunding the step's
+stamina. A stationary stick report alone, a blocked move and a teleport
+do not initiate a run. Crossing an outdoor seam carries the step onto
+the new level. The flag expires after combat. The server does not
+extrapolate movement between position reports. Exact timing relative
+to the client's intermediate animation frames remains unverified.
+
+The hostile running step test covers stick and path inputs, a
+stationary report, stopping, shield caps, a high-defense target and
+both attack resolvers. The analog position test covers blocked terrain
+and outdoor transitions. TestAnalogRunFlag covers the gateway inputs
+and stamina accounting.
+
 ### Running and stick movement in v0.18.196
 
 The point and entity paths retain the walk or run choice from 0x01–04.

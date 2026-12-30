@@ -351,7 +351,12 @@ pub fn blockChanceForUnit(u: *const Unit, block_factor: i32) i32 {
         if (b > BLOCK_CAP) b = BLOCK_CAP;
         return b;
     }
-    return blockChance(u.get(.toblock), block_factor, u.get(.dexterity), u.level());
+    const capped = blockChance(u.get(.toblock), block_factor, u.get(.dexterity), u.level());
+    return if (runningDefender(u)) @divTrunc(capped, 3) else capped;
+}
+
+fn runningDefender(u: *const Unit) bool {
+    return u.unit_type == .player and u.running_step;
 }
 
 /// Roll a block: rand = seed % 100 (D2_SEED_NEXT then low%100); blocked if rand < chance.
@@ -478,8 +483,9 @@ pub fn resolveAttack(attacker: *const Unit, defender: *const Unit, seed: *Seed, 
     const rating = getAttackRating(attacker);
     const ar = rating + applyPercent(rating, params.bonus_ar, 100);
     const def = getDefense(defender);
-    const chance = if (params.always_hit) @as(i32, 100) else chanceToHit(ar, def, attacker.level(), defender.level());
-    const hit = rollHit(seed, chance);
+    const running = runningDefender(defender);
+    const chance = if (running or params.always_hit) @as(i32, 100) else chanceToHit(ar, def, attacker.level(), defender.level());
+    const hit = running or rollHit(seed, chance);
     if (!hit) {
         return .{ .hit = false, .chance = chance, .ar = ar, .def = def, .raw_damage = 0, .damage = 0 };
     }
@@ -673,8 +679,9 @@ pub fn adjustMonsterAttack(u: *const Unit, attack: MonsterAttack) MonsterAttack 
 /// str/dex/ED — monster damage is already fully MonLvl-scaled). Pure: caller applies `.damage`.
 pub fn resolveMonsterAttack(atk: MonsterAttack, defender: *const Unit, seed: *Seed, player_block_factor: ?i32) AttackResult {
     const def = getDefense(defender);
-    const chance = chanceToHit(atk.attack_rating, def, atk.monster_level, defender.level());
-    const hit = rollHit(seed, chance);
+    const running = runningDefender(defender);
+    const chance = if (running) @as(i32, 100) else chanceToHit(atk.attack_rating, def, atk.monster_level, defender.level());
+    const hit = running or rollHit(seed, chance);
     if (!hit) {
         return .{ .hit = false, .chance = chance, .ar = atk.attack_rating, .def = def, .raw_damage = 0, .damage = 0 };
     }
