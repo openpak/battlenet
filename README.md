@@ -31,6 +31,10 @@ blocks the usual approach.
 can return held gear to a free backpack slot. Gear already in the
 backpack can reuse part of its original space.
 
+[Pack movement](docs/d2r-protocol.md#pack-movement-in-v018271)
+staggered across frames lets each viewer see the front of a line
+start moving before the followers enter its space.
+
 ## Networks
 
 | Network | Reached through |

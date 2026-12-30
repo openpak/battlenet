@@ -2343,6 +2343,21 @@ Shout radius, lateral offsets, Whirlwind targeting and the meaning of
 the individual leap events are estimates. Client rendering and exact
 retail timing remain unverified.
 
+### Pack movement in v0.18.271
+
+When three monsters in line move together, a single frame of delay
+can still release both followers at once. Check outstanding departures
+against each viewer’s last known positions even after the simulation
+clears its movement list. Retry only the same destination with the
+original step direction. Preserve the 0x67 run selector 23 across
+delayed frames and release by the last frame before the next action.
+A changed path still uses the original turn and knockback handling.
+
+The three-monster regression checks that two viewers with different
+starting positions each get one 22-byte movement per frame until they
+catch up. It also checks the unchanged simulation deadline and the
+release limit. Client rendering during network stalls remains unverified.
+
 ### Mounted movement in v0.18.268
 
 A mounted Imp keeps its own GUID, attached state 143, attack events and

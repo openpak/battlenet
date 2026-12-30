@@ -3106,11 +3106,13 @@ pub const GameInstance = struct {
 
     // Two walks in the same frame can put the follower's next footprint
     // over a cell the leader has only just started leaving on this client.
-    // Leave the viewer's last position untouched for one diff. The next
-    // diff still compares all monsters even after the frame moves clear.
-    fn waitForDeparture(self: *GameInstance, ls: *LevelState, departures: []const Departure, u: *const sim.Unit, last: [2]u16) bool {
-        const move = ls.moved.get(u.unit_id) orelse return false;
-        if (move.count != 1 or !std.meta.eql(move.origin, last)) return false;
+    // Recheck the viewer's outstanding steps after the frame path clears.
+    // In a line of three, the rear must wait for the middle to start too.
+    fn waitForDeparture(self: *GameInstance, ls: *LevelState, departures: []const Departure, u: *const sim.Unit, last: [2]u16, retry: bool) bool {
+        if (departures.len == 0) return false;
+        if (ls.moved.get(u.unit_id)) |move| {
+            if (move.count != 1 or !std.meta.eql(move.origin, last)) return false;
+        } else if (!retry) return false;
         const state = ls.ai.getPtr(u.unit_id) orelse return false;
         // Never delay an attack, teleport, knockback or a one-frame step.
         if (state.walk_until <= self.tick_count + 1 or state.walk_delta[0] != u.x - last[0] or
@@ -3308,7 +3310,7 @@ pub const GameInstance = struct {
             const raised = u != null and u.?.unit_type == .monster and u.?.isAlive() and c.known.get(guid).?[0] == 0xffff;
             const gone = u == null or raised or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
             const origin = entry.value_ptr.*;
-            if (!gone and u.?.unit_type == .monster and ls.moved.count() != 0 and
+            if (!gone and u.?.unit_type == .monster and
                 (u.?.x != origin[0] or u.?.y != origin[1]))
             {
                 const moved = if (ls.moved.get(guid)) |move| move.count == 1 else false;
@@ -3392,7 +3394,8 @@ pub const GameInstance = struct {
                     const teleported = attached or if (motion) |ai| ai.last_teleport == self.tick_count else false;
                     if (!teleported and x == last[0] and y == last[1]) continue;
                     const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
-                    if (walking and self.waitForDeparture(ls, departures.items, mover, last.*)) {
+                    const retry = held != null and std.meta.eql(held.?, [2]u16{ x, y });
+                    if (walking and self.waitForDeparture(ls, departures.items, mover, last.*, retry)) {
                         if (c.known_states.getOrPut(self.gpa, guid) catch null) |entry| {
                             if (!entry.found_existing) entry.value_ptr.* = .{};
                             entry.value_ptr.deferred_step = .{ x, y };
@@ -3406,7 +3409,9 @@ pub const GameInstance = struct {
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
                         // Coordinate actions for RN (15) and WL (2).
-                        const ran = if (motion) |ai| ai.last_run_step == self.tick_count or (ai.last_run_step == self.tick_count -| 1 and ai.walk_until > self.tick_count) else false;
+                        const ran = if (motion) |ai| ai.last_run_step == self.tick_count or
+                            (ai.walk_until > self.tick_count and (ai.last_run_step == self.tick_count -| 1 or
+                                (retry and ai.last_run_step != null))) else false;
                         move[5] = if (ran) 23 else 1;
                         std.mem.writeInt(u16, move[6..8], x, .little);
                         std.mem.writeInt(u16, move[8..10], y, .little);
@@ -30062,6 +30067,74 @@ test "monster walks carry effective velocity even without a stat change" {
         try std.testing.expectEqual(0x67, walk[0]);
         try std.testing.expectEqual(rate, std.mem.readInt(u16, walk[17..19], .little));
         previous = rate;
+    }
+}
+
+test "pack departure orders a chain per viewer after frame movement clears" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    const player = testPlayer(1, 20, 10, 100);
+    try ls.units.put(gpa, 1, player);
+    gi.tick_count = 5;
+    var clients: [2]Client = undefined;
+    for (&clients, 0..) |*c, index| {
+        c.* = .{ .player_guid = 1, .conn = @intCast(index + 1), .level_id = 0, .outbuf = &.{} };
+        c.last_hp = player.life();
+        c.last_mana = player.get(.mana);
+        c.last_stamina = player.get(.stamina);
+        try c.known.put(gpa, 1, .{ 20, 10 });
+    }
+    defer for (&clients) |*c| {
+        c.known.deinit(gpa);
+        c.known_states.deinit(gpa);
+    };
+    for ([_]u32{ 2, 3, 4 }) |id| {
+        const y: u16 = @intCast(15 + 2 * id);
+        var fallen = testMonster(id, 20, y, 100);
+        fallen.class_id = 19;
+        try ls.units.put(gpa, id, fallen);
+        try ls.ai.put(gpa, id, .{});
+        gi.recordStep(&ls, &fallen, id, 20, y + 1, 5, 100);
+        ls.ai.getPtr(id).?.last_run_step = gi.tick_count;
+        try clients[0].known.put(gpa, id, .{ 20, y + 1 });
+        // The second viewer has already received the leader's new position.
+        try clients[1].known.put(gpa, id, .{ 20, if (id == 2) y else y + 1 });
+    }
+    const deadline = ls.ai.get(4).?.walk_until;
+    for (0..4) |frame| {
+        for (&clients, 0..) |*c, viewer| {
+            var buf: [256]u8 = undefined;
+            var pw = sc.PacketWriter.init(&buf);
+            gi.diffClient(c, &ls, &pw);
+            const id = 2 + frame + viewer;
+            if (id > 4) {
+                try std.testing.expectEqual(0, pw.bytes().len);
+                continue;
+            }
+            try std.testing.expectEqual(22, pw.bytes().len);
+            try std.testing.expectEqual(0x67, buf[0]);
+            try std.testing.expectEqual(id, buf[1]);
+            try std.testing.expectEqual(23, buf[5]);
+            try std.testing.expectEqual(15 + 2 * id, buf[8]);
+            try std.testing.expectEqual(buf[8] + 1, buf[12]);
+        }
+        ls.moved.clearRetainingCapacity();
+        try std.testing.expectEqual(deadline, ls.ai.get(4).?.walk_until);
+        if (frame == 0) {
+            // Even a still-blocked follower leaves the queue before its next action.
+            const rear = ls.units.getPtr(4).?;
+            const old = clients[0].known.get(4).?;
+            const ahead = [_]GameInstance.Departure{.{ .id = 3, .origin = clients[0].known.get(3).? }};
+            try std.testing.expect(gi.waitForDeparture(&ls, &ahead, rear, old, true));
+            const now = gi.tick_count;
+            gi.tick_count = deadline - 1;
+            try std.testing.expect(!gi.waitForDeparture(&ls, &ahead, rear, old, true));
+            gi.tick_count = now;
+        }
+        gi.tick_count += 1;
     }
 }
 
