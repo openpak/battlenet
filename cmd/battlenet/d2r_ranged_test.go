@@ -787,6 +787,8 @@ func TestShamanRevivalCombat(t *testing.T) {
 	var target, raised uint32
 	dead, cast, removed := false, false, false
 	revival := -1
+	var stood bool
+	var spawn uint32
 	for frame := 0; frame < 200; frame++ {
 		packets, rooms, _ := engineTickAll(555)
 		for _, level := range rooms {
@@ -819,7 +821,11 @@ func TestShamanRevivalCombat(t *testing.T) {
 					if !removed || id == target || raised != 0 {
 						t.Fatalf("unexpected replacement %x", b)
 					}
-					raised, revival = id, frame
+					raised, revival, spawn = id, frame, u32(b[7:])
+				}
+			case 0x67:
+				if raised != 0 && u32(b[1:]) == raised && frame-revival < 15 {
+					t.Fatalf("walk interrupted rise at frame %d", frame)
 				}
 			case 0x69:
 				if u32(b[1:]) == target && b[5] == 8 {
@@ -840,6 +846,16 @@ func TestShamanRevivalCombat(t *testing.T) {
 					t.Fatalf("lost action %x", b)
 				}
 				if id == raised {
+					if b[5] == 13 {
+						if stood || frame != revival || b[6] != 1 || u32(b[7:]) != raised || u32(b[12:]) != spawn {
+							t.Fatalf("unexpected rise action %x", b)
+						}
+						stood = true
+						continue
+					}
+					if !stood {
+						t.Fatal("raised Fallen attacked without its S1 rise")
+					}
 					if frame-revival < 15 || b[6] != 0 || u32(b[7:]) != join.PlayerGUID {
 						t.Fatalf("raised Fallen acted after %d frames: %x", frame-revival, b)
 					}

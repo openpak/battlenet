@@ -9753,14 +9753,16 @@ pub const GameInstance = struct {
         if (id == 0) return false;
         const raised = ls.units.getPtr(id).?;
         raised.raised_by_monster = true;
-        // The immediate AI timer can run later in this same tick. Give a
-        // raised Fallen one ordinary melee interval before its first swing.
-        if (family == .fallen) {
-            if (self.mon_combat) |*tables| {
-                if (tables.combat(@intCast(raised.class_id))) |row| {
-                    const delay = row.ai_delay[@backingInt(self.difficulty)];
-                    ls.ai.getPtr(id).?.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, delay)));
-                }
+        // A newly spawned unit can think again in this tick. Reserve one
+        // normal decision interval for its rise before movement or combat.
+        const row = if (self.mon_combat) |*tables| tables.combat(@intCast(raised.class_id)) else null;
+        const rise = if (row) |r| r.resurrect_s1 else false;
+        if (row) |r| {
+            if (family == .fallen or rise) {
+                const delay = r.ai_delay[@backingInt(self.difficulty)];
+                const ai = ls.ai.getPtr(id).?;
+                ai.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, delay)));
+                if (rise) ai.walk_until = ai.next_attack_tick;
             }
         }
         // Spawning may have relocated both units. Announce the cast
@@ -9776,6 +9778,8 @@ pub const GameInstance = struct {
                 }
             }
         }
+        // The new GUID queues this for the arrival pass after assignment.
+        if (rise) self.emitMonsterAction(ls, raised, raised, 13);
         removeUnit(ls, best);
         return true;
     }
@@ -25155,7 +25159,10 @@ test "hostile resurrection on first sight shows the cast before the replacement 
     try std.testing.expectEqualSlices(u8, &.{ 0x6c, 2, 0, 0, 0 }, after[0..5]);
     try std.testing.expectEqualSlices(u8, &.{ 1, 3, 0, 0, 0 }, after[6..11]);
     try std.testing.expectEqualSlices(u8, &.{ 0x0a, 1, 3, 0, 0, 0, 0xac, 10, 0, 0, 0 }, after[16..27]);
-    try std.testing.expectEqual(22 + @as(usize, after[34]), after.len);
+    const action = after[22 + @as(usize, after[34])..];
+    try std.testing.expectEqual(16, action.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x6c, 10, 0, 0, 0, 13, 1, 10, 0, 0, 0 }, action[0..11]);
+    try std.testing.expectEqual(115, ls.ai.getPtr(10).?.walk_until);
 }
 
 test "arrival action keeps a known corpse target until the new caster is assigned" {

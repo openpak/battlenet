@@ -2679,6 +2679,25 @@ four belt potions and two scrolls. Tapping Y separately on a Minor
 Healing Potion and a backpack Scroll of Identify produced ground
 labels. A picked each up and inventory showed both items again.
 
+### Resurrection animation in v0.18.237
+
+MonStatsEx links a monster to its MonStats2 row. When ResurrectMode
+is S1 and mS1 is enabled, queue a self-targeted 0x6C selector 13
+on the new monster. The supplied tables mark fallen1–5 and mummy1–5
+this way. Do not apply S1 to rows that name a separate ResurrectSkill
+instead. The shaman's own selector 16 still targets the old body.
+The arrival pass sends the new action only after the viewer has a live
+assignment for its actor. Reserve one difficulty-specific aidel interval
+before the raised monster can walk or attack. This is an estimate of
+the animation duration.
+
+The first-sight engine test checks assignment before S1 when both the
+caster and replacement are new. TestShamanRevivalCombat checks one
+self-targeted rise at the assigned coordinates and rejects an early
+walk or swing. These tests establish action delivery. The Harbor
+Blood Moor run on v0.18.236 ended before the Cold Plains and did
+not show the shaman sequence. Client playback remains unverified.
+
 ### First attack after a Fallen revival in v0.18.236
 
 The immediate AI timer can run again before the server sends the
