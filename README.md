@@ -27,6 +27,10 @@ their own attacks.
 checks for a short path to a reachable melee position when a pack
 blocks the usual approach.
 
+[Quest rewards](docs/d2r-protocol.md#quest-item-services-in-v01812)
+can return held gear to a free backpack slot. Gear already in the
+backpack can reuse part of its original space.
+
 ## Networks
 
 | Network | Reached through |

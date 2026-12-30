@@ -275,7 +275,7 @@ func talkToRewardNPC(t *testing.T, join *engineJoinResult, id uint16) uint32 {
 				continue
 			}
 			guid := binary.LittleEndian.Uint32(b[1:])
-			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+			standNear(t, 555, 1, join.LevelID, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]), 8)
 			for range 2 {
 				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2f, guid)))
 			}
@@ -1088,7 +1088,7 @@ func TestFrozenRiverRescue(t *testing.T) {
 		if len(rooms) != 1 {
 			t.Fatal("town")
 		}
-		talkToRewardNPC(t, &engineJoinResult{Rooms: rooms[0].Rooms}, 513)
+		talkToRewardNPC(t, &engineJoinResult{LevelID: rooms[0].LevelID, Rooms: rooms[0].Rooms}, 513)
 		engineTickAll(555)
 	}
 	town()
@@ -1270,5 +1270,107 @@ func TestStaffModsImbueAndRejoin(t *testing.T) {
 	again, _, ok := engineQueryState(555, 1)
 	if !ok || len(again) != 1 || again[0] != got {
 		t.Fatal("changed on rejoin", again)
+	}
+}
+
+// The service returns a two-column sword at x=1. It can reuse its own
+// second column, but it cannot overwrite the cap starting at x=3.
+func TestQuestServicePlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		npc       uint16
+		service   uint32
+		slot, act byte
+		held      bool
+	}{
+		{"overlap", 154, 1, 3, 0, false},
+		{"heldImbue", 154, 1, 3, 0, true},
+		{"heldSockets", 511, 2, 35, 4, true},
+		{"heldName", 512, 3, 38, 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Raven", Level: 32, Flags: 32, StarterReceived: true}
+			hero.Quests[tc.slot*2] = 1
+			if tc.service == 3 {
+				hero.Quests[74] = 1
+				hero.QuestStages[0][37] = 128
+			}
+			join := startProgressMode(t, hero, 0x01403123, 0, tc.act)
+			npc := talkToRewardNPC(t, join, tc.npc)
+			gear := []d2rSavedItem{{Code: "crs", Quality: 2, ItemLevel: 25, ItemSeed: 473}, {Code: "cap", X: 3, Quality: 2, ItemLevel: 10, ItemSeed: 395}}
+			if tc.held {
+				gear[0].Container = handContainer
+			}
+			if !engineLoadState(555, 1, gear, nil) {
+				t.Fatal("load")
+			}
+			var guid uint32
+			for _, b := range collectGamePackets(t) {
+				held := b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4
+				bag := b[0] == 0x9d && b[1] == 4 && readBitsLE(b[13:], 49, 4) == 0
+				if tc.held && held || !tc.held && bag {
+					guid = binary.LittleEndian.Uint32(b[4:])
+				}
+			}
+			if guid == 0 {
+				t.Fatal("missing sword")
+			}
+			submit := func(place, cell uint32) {
+				engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x2e, tc.service, npc, guid, place, cell)))
+			}
+			if tc.held {
+				submit(0, 0)
+				submit(1, 2)
+				submit(1, 9)
+				snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+				if !ok || len(items) != 2 || snap.Stages[tc.slot]&128 != 0 || items[1].Container != handContainer || items[1].ItemSeed != 473 {
+					t.Fatal("unplaceable reward changed ownership or spent reward")
+				}
+			}
+			submit(1, 1)
+			submit(1, 6)
+			snap, items, _, ok := d2Engine.checkpoint(555, 1, false)
+			if !ok || len(items) != 2 || snap.Stages[tc.slot]&128 == 0 {
+				t.Fatal("missing reward")
+			}
+			var sword d2rSavedItem
+			for _, it := range items {
+				if it.Container != 0 || it.Y != 0 {
+					t.Fatal("wrong destination")
+				}
+				switch it.Code {
+				case "cap":
+					if it.X != 3 || it.ItemSeed != 395 {
+						t.Fatal("cap moved")
+					}
+				case "crs":
+					sword = it
+				}
+			}
+			if sword.X != 1 || tc.service == 1 && sword.Quality != 6 || tc.service == 2 && sword.Sockets != 3 || tc.service == 3 && sword.Personalized != "Raven" {
+				t.Fatalf("invalid result x=%d quality=%d sockets=%d name=%q", sword.X, sword.Quality, sword.Sockets, sword.Personalized)
+			}
+			puts := 0
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9d && b[1] == 4 && binary.LittleEndian.Uint32(b[4:]) == guid {
+					puts++
+					if readBitsLE(b[13:], 49, 4) != 1 {
+						t.Fatal("wrong return cell")
+					}
+				}
+			}
+			if puts != 1 {
+				t.Fatalf("sword placements %d", puts)
+			}
+			engineRemoveClient(555, 1)
+			hero.QuestStages[0] = snap.Stages
+			if _, ok := engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, items, nil) {
+				t.Fatal("reload")
+			}
+			again, _, ok := engineQueryState(555, 1)
+			if !ok || len(again) != 2 || again[0] != items[0] || again[1] != items[1] {
+				t.Fatal("gear changed on reload")
+			}
+		})
 	}
 }

@@ -5294,6 +5294,15 @@ u32s at 1, 5, 9, 13 and 17. They carry the service, active NPC GUID,
 item GUID, placement flag and packed inventory x/y. The original slot
 stays reserved when no free rectangle is available.
 
+As of v0.18.270, the return rectangle may overlap the submitted
+item’s own backpack cells. Other items still block placement.
+Gear held without a backpack reservation (save container 254)
+requires placement flag 1 and a free rectangle fully inside the bag.
+An invalid destination leaves the gear on the cursor and the reward
+unspent. Success clears the cursor and sends one 0x9d action 4
+with the same item GUID. The next checkpoint stores the modified
+item in the backpack.
+
 Only a living nearby player with the matching active NPC may use an
 earned reward on an owned inventory weapon or armor piece. Charsi
 requires level 8 and rolls a rare at character level plus four, capped

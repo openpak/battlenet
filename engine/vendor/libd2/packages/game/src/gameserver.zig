@@ -18984,9 +18984,11 @@ pub const GameInstance = struct {
             else => return,
         };
         if (!c.quests.isDone(slot) or c.stages[slot] & 128 != 0) return;
-        const it = for (c.inventory.items) |*item| {
-            if (item.guid == guid) break item;
-        } else return;
+        const source = c.gridSource(ls, guid) orelse return;
+        if (source.page != 0) return;
+        const held = source.grid == &c.hand;
+        if (held and place == 0) return; // No original cell to fall back to.
+        const it = &source.grid.items[source.index];
         self.ensureItemTables() catch return;
         const tables = &self.item_tables.?;
         const code = std.mem.sliceTo(&it.code, 0);
@@ -18997,11 +18999,18 @@ pub const GameInstance = struct {
             const x = std.mem.readInt(u16, cmd[17..19], .little);
             const y = std.mem.readInt(u16, cmd[19..21], .little);
             if (x >= INV_W or y >= INV_H) return;
-            if (c.invFitsAt(@intCast(x), @intCast(y), it.w, it.h)) {
+            // The transformed item keeps its footprint. Its reservation
+            // can overlap the requested return cell, but no other gear can.
+            const fits = x + it.w <= INV_W and y + it.h <= INV_H and for (c.inventory.items) |*other| {
+                if (other != it and coversCellRange(other, it, @intCast(x), @intCast(y))) break false;
+            } else true;
+            if (fits) {
                 result.x = @intCast(x);
                 result.y = @intCast(y);
-            }
+            } else if (held) return;
         }
+        if (held) c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 16 * 255) catch return;
         switch (service) {
             1 => {
                 if (it.drop.sockets != 0 or it.drop.personalized[0] != 0 or @backingInt(it.drop.quality) > 3) return;
@@ -19027,10 +19036,12 @@ pub const GameInstance = struct {
             },
             else => return,
         }
-        c.pending.ensureUnusedCapacity(self.gpa, 16 * 255) catch return;
         if (c.cursor == guid) c.cursor = null else self.emitOwnedItemPage(c, 5, it, 0, it.x, it.y, 1);
-        it.* = result;
-        self.emitOwnedItemPage(c, 4, it, 0, it.x, it.y, 1);
+        if (held) {
+            _ = c.hand.orderedRemove(source.index);
+            c.inventory.appendAssumeCapacity(result);
+        } else it.* = result;
+        self.emitOwnedItemPage(c, 4, &result, 0, result.x, result.y, 1);
         c.claimReward(slot);
     }
 
