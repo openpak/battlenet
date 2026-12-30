@@ -35,6 +35,9 @@ backpack can reuse part of its original space.
 staggered across frames lets each viewer see the front of a line
 start moving before the followers enter its space.
 
+[Slow monster walks](docs/d2r-protocol.md#slow-monster-walks-in-v018272)
+keep their position checks even when each step needs a new animation.
+
 ## Networks
 
 | Network | Reached through |

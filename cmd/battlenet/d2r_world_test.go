@@ -946,8 +946,9 @@ func TestMonsterPathDelivery(t *testing.T) {
 			t.Fatalf("unavailable source %x", got)
 		}
 	}
+	// A denied check is still due even after the animation window expires.
 	now = now.Add(time.Second)
-	verify(step(515, 510, 516, 510), 0, false)
+	verify(step(515, 510, 516, 510), 0, true)
 	run := step(516, 510, 517, 510)
 	run[5] = 23
 	verify(run, 0, false)

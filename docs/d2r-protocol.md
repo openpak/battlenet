@@ -1107,6 +1107,28 @@ of six to seven frames at 15 fps. Both graphics modes showed this
 behavior. Passing the packet checks alone cannot establish smooth
 animation.
 
+### Slow monster walks in v0.18.272
+
+The 400 ms limit controls only the continuation byte on 0x67. Count
+consecutive adjacent steps per viewer across longer gaps when the
+source matches the last delivered endpoint. Before the fourth step,
+send a flag-zero 0x15 at that endpoint. If the source room cannot be
+admitted, deliver the permitted walk and retry the check at the next
+matching source. A removed unit or a level change clears the history.
+
+On Normal a Zombie with velocity 1 takes 17–18 frames for an axial
+step and 25 for a diagonal at 25 Hz. The old timer reset the count on
+every step. TestZombieWallApproach uses Blood Moor seed 0x53b9e534
+and a player heading to (4137,5187) at three input cadences. All
+three replays on v0.18.271 omitted the check before step four.
+Verify fresh one-point walks, checks before steps four and seven,
+and the first swing at the last endpoint. TestMonsterPathDelivery
+also covers a denied source and a later retry.
+
+The stop points approximate a Harbor encounter. The tests verify
+outgoing positions. They cannot establish rendered timing or rule
+out a pause while a distant Zombie is deciding whether to approach.
+
 ### Position checks during pursuit in v0.18.251
 
 In Harbor on v0.18.250, Normal Blood Moor seed 0x61170b60, four

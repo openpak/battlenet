@@ -181,6 +181,8 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 
 type monsterPaths map[uint32]monsterPath
 
+const monsterStepsPerCheck = 3
+
 type monsterPath struct {
 	at          time.Time
 	end         uint32
@@ -200,14 +202,16 @@ func (paths monsterPaths) step(pkt []byte, now time.Time) (continuation byte, sy
 	next := monsterPath{at: now, end: u32(pkt[6:]), mode: pkt[5], count: 1,
 		dx: int(u16(pkt[6:])) - int(u16(pkt[10:])), dy: int(u16(pkt[8:])) - int(u16(pkt[12:]))}
 	prev, ok := paths[id]
-	if ok && prev.count != 0 && prev.end == u32(pkt[10:]) && now.Sub(prev.at) <= 400*time.Millisecond {
+	if ok && prev.count != 0 && prev.end == u32(pkt[10:]) {
 		// Cap drift across turns too. Restart from the last delivered cell,
 		// never the next destination, so the new step still animates.
-		if prev.count >= 3 {
+		if prev.count >= monsterStepsPerCheck {
 			syncSource = true
 		} else {
 			next.count = prev.count + 1
-			if prev.mode == next.mode && prev.dx*next.dx+prev.dy*next.dy > 0 {
+			// Slow walks start a fresh animation, but still contribute
+			// to drift until the viewer receives a position check.
+			if now.Sub(prev.at) <= 400*time.Millisecond && prev.mode == next.mode && prev.dx*next.dx+prev.dy*next.dy > 0 {
 				continuation = 1
 			}
 		}
@@ -433,6 +437,13 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 					}
 					if ok {
 						out = appendMonsterPosition(out, pkt[1:5], source)
+					} else {
+						// The walk was admitted, but its source was not.
+						// Retry from the next delivered endpoint.
+						id := binary.LittleEndian.Uint32(pkt[1:])
+						path := paths[id]
+						path.count = monsterStepsPerCheck
+						paths[id] = path
 					}
 				}
 			} else if paths != nil && op == 0x67 && pkt[20] != 0 && (pkt[5] == 1 || pkt[5] == 23) &&
