@@ -12951,8 +12951,79 @@ pub const GameInstance = struct {
         return true;
     }
 
+    // The nearest free cell to a crowded target can be out of reach, or
+    // cut off by a different monster. Only after pursuit actually stalls,
+    // find a short route to a cell from which this attacker can strike.
+    fn contactDetour(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit) bool {
+        const lv = ls.level orelse return false;
+        const radius = goal_snap_radius;
+        const side = 2 * radius + 1;
+        const limit = side * side;
+        if (@max(@abs(m.x - t.x), @abs(m.y - t.y)) > radius or self.monsterContact(ls, m, t)) return false;
+        const nv = ls.navigator(self.gpa) orelse return false;
+        const size = unitFootprint(m.collision) orelse return false;
+        const pm = nv.passMapFor(m.collision.path_mask, size) catch return false;
+        const lifted = lv.units.get(m.unit_id) != null;
+        if (lifted) lv.units.lift(m.unit_id);
+        defer if (lifted) ls.settle(m.unit_id, m);
+        const start = lv.fromWorld(.{ .x = m.x, .y = m.y });
+        const goal = lv.fromWorld(.{ .x = t.x, .y = t.y });
+        if (!pm.passable(start.x, start.y)) return false;
+
+        const Node = struct { at: pf.Point, parent: u16, depth: u8 };
+        var queue: [limit]Node = undefined;
+        var seen: [side][side]bool = @splat(@splat(false));
+        queue[0] = .{ .at = start, .parent = 0, .depth = 0 };
+        seen[@intCast(start.y - goal.y + radius)][@intCast(start.x - goal.x + radius)] = true;
+        var count: u16 = 1;
+        var head: u16 = 0;
+        while (head < count) : (head += 1) {
+            const node = queue[head];
+            if (node.depth >= side - 1) break;
+            for (pf.grid.NEIGHBOURS) |delta| {
+                const at = pf.Point{ .x = node.at.x + delta[0], .y = node.at.y + delta[1] };
+                const dx = at.x - goal.x;
+                const dy = at.y - goal.y;
+                if (@abs(dx) > radius or @abs(dy) > radius) continue;
+                const visited = &seen[@intCast(dy + radius)][@intCast(dx + radius)];
+                if (visited.*) continue;
+                visited.* = true;
+                if (!pm.passable(at.x, at.y)) continue;
+                const world = lv.toWorld(at);
+                if (!self.monsterContactAt(ls, m, world.x, world.y, t)) {
+                    queue[count] = .{ .at = at, .parent = head, .depth = node.depth + 1 };
+                    count += 1;
+                    continue;
+                }
+                const entry = ls.detours.getOrPut(self.gpa, m.unit_id) catch return false;
+                const d = entry.value_ptr;
+                if (entry.found_existing) d.clear();
+                d.* = .{ .alloc = self.gpa, .target = goal, .retry = 0 };
+                d.route = self.gpa.alloc(pf.Point, node.depth + 2) catch return false;
+                d.route[node.depth + 1] = at;
+                var index = head;
+                while (true) {
+                    const prev = queue[index];
+                    d.route[prev.depth] = prev.at;
+                    if (index == 0) break;
+                    index = prev.parent;
+                }
+                d.index = 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn pursue(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, speed: StepSpeed) void {
+        const x = m.x;
+        const y = m.y;
         _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, speed);
+        if (m.x == x and m.y == y and !speed.cached_only and self.contactDetour(ls, m, t)) {
+            var follow = speed;
+            follow.cached_only = true;
+            _ = self.advanceAtSpeed(ls, m, m.unit_id, t.x, t.y, AI_CONFIG.monster_step, false, 1, follow);
+        }
         if (ls.detours.getPtr(m.unit_id)) |d| {
             if (d.index < d.route.len) d.pursuit = t.unit_id;
         }
@@ -30096,6 +30167,39 @@ fn checkPackDeparture(knockback: bool, mounted: bool) !void {
             }
         }
     }
+}
+
+test "contact detour respects a sealed target and rechecks the next step" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    var mob = testMonster(2, 18, 24, 100);
+    mob.class_id = 5;
+    var player = testPlayer(1, 24, 24, 100);
+    try std.testing.expect(!gi.monsterContact(&ls, &mob, &player));
+    ls.settle(2, &mob);
+    try lv.units.place(3, .{ .x = 24, .y = 24 }, .{ .box = .{ .w = 9, .h = 9 } }, pf.Colbit.nopath);
+    try std.testing.expect(!gi.contactDetour(&ls, &mob, &player));
+    try std.testing.expect(lv.units.get(2) != null);
+    try std.testing.expect(!ls.detours.contains(2));
+    lv.units.lift(3);
+    try std.testing.expect(gi.contactDetour(&ls, &mob, &player));
+    const route = ls.detours.getPtr(2).?.route;
+    const end = route[route.len - 1];
+    try std.testing.expect(gi.monsterContactAt(&ls, &mob, end.x, end.y, &player));
+    const first = route[1];
+    try lv.units.place(4, first, .{ .box = .{ .w = 1, .h = 1 } }, pf.Colbit.nopath);
+    gi.pursue(&ls, &mob, &player, .{});
+    try std.testing.expect(mob.x != first.x or mob.y != first.y);
+    try std.testing.expectEqual(1, @max(@abs(mob.x - 18), @abs(mob.y - 24)));
+    try std.testing.expect(lv.units.get(2) != null);
 }
 
 test "solo pursuit detours keep zombie walk timing through a moving obstruction" {

@@ -3408,6 +3408,26 @@ swing and the player has 39 life left. At 1 life, one swing precedes
 one death. The engine test checks cast visibility for two viewers.
 These packet checks do not establish client animation or audio playback.
 
+### Close pursuit in v0.18.269
+
+An occupied goal can leave the nearest open cell outside melee range.
+If pursuit makes no progress within eight subtiles on each axis, check
+for a reachable attack position. Search up to 16 steps in the 17 by 17
+square centered on the target. Each candidate uses the live collision
+map for the mover’s footprint and the normal melee contact check.
+Store a successful route as a detour and take just the first checked
+step. Recheck occupancy before each subsequent step. No client packet
+or configuration changes are required.
+
+TestZombieStop moves a character around Zombies in the Blood Moor on
+Normal seeds 46 and 48, then stops at tick 180. The earlier engine
+sent no Zombie swings after the stop on either map, even though other
+enemies caused damage. Check adjacent steps from each last position,
+attack origins and player life over 650 ticks. The engine fixture also
+checks a sealed target and a blocker entering a planned route. These
+tests exercise server behavior. They cannot establish client rendering
+or identify the cause of an individual recording.
+
 ### Pursuit around moving obstacles in v0.18.215
 
 A small target movement used to discard an extended route. A fresh

@@ -23,6 +23,10 @@ Quick transfers still need space for all displaced items.
 follow the Siege Beast’s path and movement timing while retaining
 their own attacks.
 
+[Close pursuit](docs/d2r-protocol.md#close-pursuit-in-v018269)
+checks for a short path to a reachable melee position when a pack
+blocks the usual approach.
+
 ## Networks
 
 | Network | Reached through |
