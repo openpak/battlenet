@@ -497,7 +497,7 @@ func TestPeerProjectileCast(t *testing.T) {
 					continue
 				}
 				for _, b := range splitGamePackets(t, []engineS2C{p}) {
-					if (encounterTarget{63, 5028, 4718}).matches(b) {
+					if (encounterTarget{63, 5029, 4717}).matches(b) {
 						target = binary.LittleEndian.Uint32(b[1:])
 					}
 				}
@@ -737,6 +737,7 @@ func TestPeerTeleport(t *testing.T) {
 }
 
 func TestQuillRatDetour(t *testing.T) {
+ longRangeEncounter(t)
 	// This route leaves both detection range and the client's view.
 	// A second monster briefly blocks the narrow passage off screen.
 	startProgressGameSeed(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}, 2014468692)

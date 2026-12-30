@@ -418,7 +418,7 @@ func TestMultiplayerDropSlowSync(t *testing.T) {
 				switch b[0] {
 				case 0xac:
 					if !placed {
-						engineClientPos(556, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+						engineClientPos(556, 1, binary.LittleEndian.Uint16(b[7:])+4, binary.LittleEndian.Uint16(b[9:]))
 						placed = true
 					}
 				case 0x67:

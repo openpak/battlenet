@@ -83,6 +83,8 @@ pub const MonCombat = struct {
     /// MonStats.AI — the AI-script name (e.g. "Fallen", "FallenShaman", "Skeleton"). Owned by
     /// Tables; the per-monster behavior dispatch keys on this. Empty string when the row is blank.
     ai_name: []const u8 = &.{},
+    /// MonStats.aidist per difficulty. Zero uses the default detection radius.
+    ai_distance: [3]i32 = .{ 0, 0, 0 },
     /// MonStats.aidel / aidel(N) / aidel(H) — the AI think-delay (frames between AI runs).
     ai_delay: [3]i32 = .{ 0, 0, 0 },
     /// MonStats.aip1..aip8 — the eight per-AI tuning parameters, each a per-difficulty triple.
@@ -263,6 +265,7 @@ pub const Tables = struct {
                     .demon = mt.int(r, "demon") != 0,
                     .lesser_undead = mt.int(r, "lUndead") != 0,
                     .ai_name = try gpa.dupe(u8, mt.str(r, "AI")),
+                    .ai_distance = triple(&mt, r, "aidist"),
                     .ai_delay = triple(&mt, r, "aidel"),
                     .ai_params = ai_params,
                     .party_min = @intCast(mt.int(r, "PartyMin")),

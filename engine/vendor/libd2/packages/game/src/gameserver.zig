@@ -11075,11 +11075,26 @@ pub const GameInstance = struct {
         return best;
     }
 
-    fn monsterTarget(ls: *LevelState, m: *const sim.Unit) ?*sim.Unit {
+    fn detectionRadius(self: *GameInstance, m: *const sim.Unit) i32 {
+        if (self.mon_combat) |*tables| {
+            if (tables.combat(@intCast(m.class_id))) |row| {
+                const radius = row.ai_distance[@backingInt(self.difficulty)];
+                if (radius > 0) return radius;
+            }
+        }
+        return AI_CONFIG.aggro_radius;
+    }
+
+    fn detectionRangeSquared(self: *GameInstance, m: *const sim.Unit) i64 {
+        const radius: i64 = self.detectionRadius(m);
+        return radius * radius;
+    }
+
+    fn monsterTarget(ls: *LevelState, m: *const sim.Unit, radius: i64) ?*sim.Unit {
         var units = ls.units.valueIterator();
         var best: ?*sim.Unit = null;
         var range: i64 = std.math.maxInt(i64);
-        const radius2 = AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius;
+        const radius2 = radius * radius;
         var nearby: usize = 0;
         while (units.next()) |target| {
             if (!sim.select.isEnemyOfCaster(m, target)) continue;
@@ -11464,7 +11479,7 @@ pub const GameInstance = struct {
         const cls: i32 = @intCast(m.class_id);
         const siege = self.aiScript(cls) == .siege_beast;
         const diablo = self.aiScript(cls) == .diablo;
-        const range = if (siege or diablo) AI_CONFIG.aggro_radius else self.aip(cls, if (horde) 3 else 2);
+        const range = if (siege or diablo) self.detectionRadius(m) else self.aip(cls, if (horde) 3 else 2);
         const distance = sim.select.dist2(m.x, m.y, target.x, target.y);
         if (range <= 0 or distance == 0 or distance > @as(i64, range) * range or !ls.hasLineOfSight(m.x, m.y, target.x, target.y)) return false;
         // A failed charge decision must not be rerolled every idle frame.
@@ -11615,7 +11630,7 @@ pub const GameInstance = struct {
 
     fn regurgitatorThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
         if (self.tick_count < st.next_attack_tick) return;
-        if (sim.select.dist2(m.x, m.y, t.x, t.y) > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (sim.select.dist2(m.x, m.y, t.x, t.y) > self.detectionRangeSquared(m)) {
             st.state = .idle;
             st.food_target = null;
             return;
@@ -11886,7 +11901,7 @@ pub const GameInstance = struct {
     fn diabloThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
         if (self.tick_count < st.next_attack_tick) return;
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             st.state = .idle;
             return;
         }
@@ -11967,7 +11982,7 @@ pub const GameInstance = struct {
     fn bossCombat(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         if (self.tick_count < st.next_attack_tick) return;
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             st.state = .idle;
             st.approach_until = 0;
             return;
@@ -12227,7 +12242,7 @@ pub const GameInstance = struct {
     fn breathThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, cold: bool, contact: bool, interval: u64) void {
         if (self.tick_count < st.next_attack_tick) return;
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             st.state = .idle;
             st.approach_until = 0;
             return;
@@ -12267,7 +12282,7 @@ pub const GameInstance = struct {
         if (self.tick_count < st.next_attack_tick) return;
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
         st.wisp_hidden = true;
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             st.state = .idle;
             st.approach_until = 0;
             return;
@@ -12306,7 +12321,7 @@ pub const GameInstance = struct {
 
     fn bigheadThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             st.state = .idle;
             st.approach_until = 0;
             return;
@@ -12362,7 +12377,7 @@ pub const GameInstance = struct {
     // footprint throughout so every flight step is a legal landing.
     fn vultureThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             if (m.airborne) self.landVulture(ls, m, st);
             st.flight_until = 0;
             st.state = .idle;
@@ -12408,7 +12423,7 @@ pub const GameInstance = struct {
     // Blood Hawks have WL and A1 but no RN mode. Keep a swoop decision
     // across collision steps, then break away after a single strike.
     fn hawkThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, contact: bool, interval: u64) void {
-        if (sim.select.dist2(m.x, m.y, t.x, t.y) > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (sim.select.dist2(m.x, m.y, t.x, t.y) > self.detectionRangeSquared(m)) {
             st.approach_until = 0;
             st.retreat_steps = 0;
             st.swooping = false;
@@ -12663,7 +12678,7 @@ pub const GameInstance = struct {
 
     fn meleeThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, script: sim.monai.Script, contact: bool, interval: u64) void {
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius) {
+        if (d2 > self.detectionRangeSquared(m)) {
             if (self.continueDetour(ls, m, t, st, script)) return;
             st.state = .idle;
             st.approach_until = 0;
@@ -12941,6 +12956,7 @@ pub const GameInstance = struct {
         const blind = self.monsterBlinded(ls, m);
         if (st.breath != null) return self.stepBreath(ls, m, st, blind);
         var pace = AI_CONFIG;
+        pace.aggro_radius = self.detectionRadius(m);
         if (!is_pet or (st.summon_rank > 0 and (m.class_id == 357 or m.class_id == 363 or m.class_id == 364))) {
             if (self.mon_combat) |*tables| {
                 if (tables.combat(@intCast(m.class_id))) |row| {
@@ -12977,7 +12993,7 @@ pub const GameInstance = struct {
         else if (fixed)
             visibleEnemy(ls, m, null, MONSTER_CAST_RANGE * MONSTER_CAST_RANGE)
         else
-            monsterTarget(ls, m);
+            monsterTarget(ls, m, pace.aggro_radius);
         const in_melee = if (tgt) |t| self.monsterContact(ls, m, t) else false;
         const redirected = m.conversion != null or m.attacksBothSides() or (if (tgt) |t| t.attacksBothSides() and !is_pet else false);
 
@@ -13002,7 +13018,7 @@ pub const GameInstance = struct {
             const seed = &st.decision_seed.?;
             const cls: i32 = @intCast(m.class_id);
             const d2 = sim.select.dist2(m.x, m.y, enemy.x, enemy.y);
-            const range = if (script == .barbarian) self.aip(cls, 1) else AI_CONFIG.aggro_radius;
+            const range = if (script == .barbarian) self.aip(cls, 1) else pace.aggro_radius;
             if (!in_melee) {
                 if (script == .trapped_soul or d2 > range * range) {
                     st.state = .idle;
@@ -13056,7 +13072,7 @@ pub const GameInstance = struct {
             const engaged = if (tgt) |t| blk: {
                 const dx: i64 = t.x - m.x;
                 const dy: i64 = t.y - m.y;
-                break :blk dx * dx + dy * dy <= AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius;
+                break :blk dx * dx + dy * dy <= self.detectionRangeSquared(m);
             } else false;
             const dx = owner.x - m.x;
             const dy = owner.y - m.y;
@@ -13104,7 +13120,7 @@ pub const GameInstance = struct {
                 return;
             },
             .defiler => if (tgt) |enemy| {
-                if (!in_melee and sim.select.dist2(m.x, m.y, enemy.x, enemy.y) <= AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius and
+                if (!in_melee and sim.select.dist2(m.x, m.y, enemy.x, enemy.y) <= self.detectionRangeSquared(m) and
                     self.infectAlly(ls, m, st, pace.attack_interval)) return;
                 self.meleeThink(ls, m, enemy, st, script, in_melee, pace.attack_interval);
                 return;
@@ -13185,7 +13201,7 @@ pub const GameInstance = struct {
                 if (self.tick_count < st.next_attack_tick) return;
                 const cls: i32 = @intCast(m.class_id);
                 const d2 = if (tgt) |t| sim.select.dist2(m.x, m.y, t.x, t.y) else std.math.maxInt(i64);
-                const nearby = d2 <= pace.aggro_radius * pace.aggro_radius;
+                const nearby = d2 <= @as(i64, pace.aggro_radius) * pace.aggro_radius;
                 const body = self.revivalTarget(ls, guid, m.x, m.y, self.aip(cls, 4), .fallen);
                 if (!nearby and body == null) return;
                 const visible = nearby and ls.hasLineOfSight(m.x, m.y, tgt.?.x, tgt.?.y);
@@ -13407,7 +13423,7 @@ pub const GameInstance = struct {
             (mage or (hire != null and hire.?.merc_kind == 359) or self.basicShotInRange(ls, m, t) != null or
                 (self.skills != null and self.monsterCaster(@intCast(m.class_id)).nextCastSlot(&self.skills.?, 0) != null)) else false;
         if (tgt) |t| {
-            if (sim.select.dist2(m.x, m.y, t.x, t.y) > pace.aggro_radius * pace.aggro_radius and
+            if (sim.select.dist2(m.x, m.y, t.x, t.y) > @as(i64, pace.aggro_radius) * pace.aggro_radius and
                 self.continueDetour(ls, m, t, st, script)) return;
         }
         const previous_attack_tick = st.next_attack_tick;
@@ -13647,7 +13663,7 @@ pub const GameInstance = struct {
     fn succubusThink(self: *GameInstance, ls: *LevelState, m: *sim.Unit, t: *sim.Unit, st: *MonsterAI, melee: bool, fury: bool) void {
         const cls: i32 = @intCast(m.class_id);
         const d2 = sim.select.dist2(m.x, m.y, t.x, t.y);
-        if (d2 > AI_CONFIG.aggro_radius * AI_CONFIG.aggro_radius or self.tick_count < st.next_attack_tick) return;
+        if (d2 > self.detectionRangeSquared(m) or self.tick_count < st.next_attack_tick) return;
         const distance = self.aip(cls, 4);
         const range = if (fury) MONSTER_CAST_RANGE else distance;
         if (d2 <= range * range and ls.hasLineOfSight(m.x, m.y, t.x, t.y)) {
@@ -19815,7 +19831,7 @@ test "behavior: a hostile monster approaches a nearby player (generic AI end-to-
     defer gi.deinit();
     var ls = testLevelState();
     defer ls.deinit(gpa);
-    // 20 subtiles east: beyond melee_range (8) but inside aggro_radius (80) -> it approaches.
+    // 20 subtiles east: beyond melee_range (8) but inside aggro_radius (35) -> it approaches.
     try ls.units.put(gpa, 1, testPlayer(1, 20, 0, 100)); // the target
     try ls.units.put(gpa, 2, testMonster(2, 0, 0, 100)); // a plain hostile monster (class 0 -> generic)
     try ls.ai.put(gpa, 2, .{});
@@ -24142,17 +24158,17 @@ test "curse targeting, resistance to replacement, Terror and Taunt" {
     a.set(.tohit, 100);
     gi.castSkill(&c, &ls, 81, .{ .guid = 2 });
     try std.testing.expect(a.attacksBothSides() and b.attacksBothSides() and !far.attacksBothSides());
-    try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a).?);
-    try std.testing.expectEqual(a, GameInstance.monsterTarget(&ls, b).?);
+    try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a, AI_CONFIG.aggro_radius).?);
+    try std.testing.expectEqual(a, GameInstance.monsterTarget(&ls, b, AI_CONFIG.aggro_radius).?);
     try std.testing.expectEqual(1, a.attackOwner());
     for (0..100) |_| ls.tickCurses();
     gi.influence(&ls, a, 1, 81, 20);
     for (0..150) |_| ls.tickCurses();
     try std.testing.expect(a.influence == null and b.influence == null);
-    try std.testing.expectEqual(p, GameInstance.monsterTarget(&ls, a).?);
+    try std.testing.expectEqual(p, GameInstance.monsterTarget(&ls, a, AI_CONFIG.aggro_radius).?);
     gi.castSkill(&c, &ls, 86, .{ .x = 16, .y = 10 });
     try std.testing.expect(GameInstance.attracted(b) and a.influence == null);
-    try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a).?);
+    try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a, AI_CONFIG.aggro_radius).?);
     gi.castSkill(&c, &ls, 66, .{ .guid = 3 });
     try std.testing.expectEqual(0, b.get(.damageresist));
     try std.testing.expectEqual(-100, a.get(.damageresist));
@@ -24233,8 +24249,8 @@ test "Conversion requires a landed strike and reverses temporary allegiance and 
     try std.testing.expect(a.conversion != null and a.life() < 10000);
     try std.testing.expectEqual(gi.tick_count + 400, a.conversion.?.until);
     try std.testing.expect(!a.isPet() and !sim.select.isHostileMonster(a) and sim.select.isMonsterEnemy(a));
-    try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a).?);
-    try std.testing.expectEqual(a, GameInstance.monsterTarget(&ls, b).?);
+    try std.testing.expectEqual(b, GameInstance.monsterTarget(&ls, a, AI_CONFIG.aggro_radius).?);
+    try std.testing.expectEqual(a, GameInstance.monsterTarget(&ls, b, AI_CONFIG.aggro_radius).?);
     try std.testing.expect(gi.monsterMelee(&ls, a, b, 10 << 8, false));
     try std.testing.expectEqual(1, b.last_attacker);
     var shot = sim.Missile{ .owner_id = 2, .collide_type = 1, .collide_radius = 1, .x = p.x, .y = p.y, .flight = .{ .attack = .{ .attack_rating = 100, .min_damage = 20, .max_damage = 20, .monster_level = 1 }, .check_accuracy = false } };
@@ -26479,7 +26495,7 @@ test "mobile pursuit resumes after sleep with a nearer enemy behind a wall" {
     try std.testing.expect(m.y > 20 and gi.monsterContact(&ls, m, visible));
     try std.testing.expectEqual(1000, ls.units.getPtr(3).?.life());
     visible.setLife(0);
-    try std.testing.expectEqual(3, GameInstance.monsterTarget(&ls, m).?.unit_id);
+    try std.testing.expectEqual(3, GameInstance.monsterTarget(&ls, m, AI_CONFIG.aggro_radius).?.unit_id);
 }
 
 test "stationary attackers fire past a blocked target at a visible enemy" {
@@ -29334,6 +29350,35 @@ test "solo pursuit detours keep zombie walk timing through a moving obstruction"
         if (state.state == .attack) break;
     } else return error.NoAttack;
     try std.testing.expect(gi.monsterContact(&ls, m, player));
+}
+
+test "Fallen acquire at the difficulty detection boundary and stay idle outside it" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    const row = &gi.mon_combat.?.mon[19];
+    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, row.ai_distance);
+    row.ai_distance = .{ 0, 17, 44 };
+    for ([_]i32{ 35, 17, 44 }, 0..) |radius, diff| {
+        gi.difficulty = @enumFromInt(diff);
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        var fallen = testMonster(2, 10, 10, 100);
+        fallen.class_id = 19;
+        try ls.units.put(gpa, 2, fallen);
+        try ls.ai.put(gpa, 2, .{});
+        try ls.units.put(gpa, 1, testPlayer(1, 11 + radius, 10, 1000));
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(.idle, ls.ai.get(2).?.state);
+        try std.testing.expectEqual(10, ls.units.get(2).?.x);
+        ls.units.getPtr(1).?.x -= 1;
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, 2);
+        try std.testing.expectEqual(.approach, ls.ai.get(2).?.state);
+    }
 }
 
 test "pursuit can leave detection range only on a checked detour to the same enemy" {
@@ -33047,11 +33092,11 @@ test "hostile Uber Izual defends, returns a cold bolt after missile damage and t
         }
     }
     try std.testing.expect(reply and t.life() < 10000);
-    t.x = 60;
+    t.x = 55;
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expect(m.x > 45);
     try std.testing.expectEqual(gi.tick_count + GameInstance.BOSS_TELEPORT_CD, ls.boss_teleport_cd.get(2).?);
-    t.x = 12;
+    t.x = m.x - 32;
     gi.tick_count = st.next_attack_tick;
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expect(m.x > 45);
@@ -33355,8 +33400,8 @@ test "hostile monsters and field barbarians fight each other without changing pl
         try std.testing.expect(!sim.select.isHostileMonster(ally));
         try std.testing.expect(!sim.select.isEnemyOfCaster(&pet, ally));
         try std.testing.expect(sim.select.isEnemyOfCaster(enemy, ally));
-        try std.testing.expectEqual(3, GameInstance.monsterTarget(&ls, ally).?.unit_id);
-        try std.testing.expectEqual(2, GameInstance.monsterTarget(&ls, enemy).?.unit_id);
+        try std.testing.expectEqual(3, GameInstance.monsterTarget(&ls, ally, AI_CONFIG.aggro_radius).?.unit_id);
+        try std.testing.expectEqual(2, GameInstance.monsterTarget(&ls, enemy, AI_CONFIG.aggro_radius).?.unit_id);
         ally.set(.tohit, 10000);
         const st = ls.ai.getPtr(2).?;
         gi.tick_count = 1;
@@ -34362,7 +34407,7 @@ test "hostile stationary barriers use target tiles, expire and leave no corpses"
     const decoy = ls.units.getPtr(100).?;
     try std.testing.expectEqual(650, decoy.life());
     try std.testing.expectEqual(12, decoy.get(.fireresist));
-    try std.testing.expectEqual(100, GameInstance.monsterTarget(&ls, ls.units.getPtr(2).?).?.unit_id);
+    try std.testing.expectEqual(100, GameInstance.monsterTarget(&ls, ls.units.getPtr(2).?, AI_CONFIG.aggro_radius).?.unit_id);
     gi.aiThinkMonster(&ls, 100);
     try std.testing.expectEqual(24, decoy.x);
     try std.testing.expectEqual(1000, ls.units.getPtr(2).?.life());

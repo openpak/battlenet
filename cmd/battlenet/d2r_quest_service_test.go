@@ -1049,10 +1049,11 @@ func TestFrozenRiverRescue(t *testing.T) {
 		if len(rooms) != 1 {
 			t.Fatal("river")
 		}
-		for i := -1; i < len(rooms[0].Rooms); i++ {
+		// Approach from several directions in case a stationary pack occupies the center.
+		for i := -1; i < 4*len(rooms[0].Rooms); i++ {
 			if i >= 0 {
-				r := rooms[0].Rooms[i]
-				engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*2, r.TileY*5+uint16(r.TileH)*2)
+				r := rooms[0].Rooms[i/4]
+				engineClientPos(555, 1, r.TileX*5+uint16(r.TileW)*uint16(1+2*(i%2)), r.TileY*5+uint16(r.TileH)*uint16(1+2*(i/2%2)))
 				pkts, _, _ = engineTickAll(555)
 			}
 			for _, b := range splitGamePackets(t, pkts) {
@@ -1078,7 +1079,7 @@ func TestFrozenRiverRescue(t *testing.T) {
 				return
 			}
 		}
-		t.Fatal("missing ice")
+		t.Fatal("missing ice", thaw, len(rooms[0].Rooms))
 	}
 	visit(false)
 	town := func() {

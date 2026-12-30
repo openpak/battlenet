@@ -2372,6 +2372,49 @@ The AI decision interval, fixed line, impact timing and knockback are
 estimates. The server uses accelerated walk packets. Client animation
 and audio still need verification.
 
+### Monster detection distance in v0.18.244
+
+Use MonStats aidist, aidist(N) or aidist(H) for the shared pursuit
+radius, according to difficulty. The [MonStats guide](https://diablo2.org/kb/file-guides/monstats-txt)
+and [data file guide](https://wolfieeiflow.github.io/diabloiidatafileguide/)
+give a default of 35 for blank or zero values. All 735 rows in the
+tested tables use the default. The server previously used 80 subtiles.
+Use the same distance when looking for a visible alternative to a
+blocked target. Preserve independent skill ranges and checked detours
+for an existing pursuit.
+
+TestBloodMoorDetection follows seed 0x0981eddf from camp to (4799,5664)
+and holds there. In the first 100 ticks the earlier build sent 0x67
+for ten monsters, five starting outside 35 subtiles. With the new
+default only three Zombies started walking. All three kept approaching
+after 500 ticks. The replay ended in player death after 45 attack
+packets. The test checks the first movement of each monster, an attack
+and death. It allows variation in attack count and timing.
+
+The crowd, Quill Rat detour, blocked leap and hireling pulse tests
+set aidist to 80 in temporary Normal tables to keep their long-range
+encounters reproducible. The 64 Blood Moor movement seeds, five
+crossings and detection replay use the original tables.
+
+### Switch 1.0.35.0 observations in Harbor on v0.18.243
+
+In remastered mode a level-one Sorceress fell from 1/40 to 0/40
+on consecutive samples and returned to town at 40/40. In another
+session she dropped a Scroll of Identify in town, picked it up
+and reopened inventory with both scrolls present.
+
+With other sound categories muted, three 17-second Blood Moor
+encounters on seed 0x01392e80 used Monsters at 100, 0 and 100.
+Of 340 consecutive 50 ms windows per run, 249, 0 and 229 exceeded
+-85 dBFS on the isolated output. All three showed approaching Fallen
+and lethal attacks. This confirms category audio in those encounters.
+It cannot identify a particular attack sound.
+
+The client also reached the Cold Plains at (4696,5319) on seed
+0x0981eddf. Death interrupted observation of the shaman encounter.
+These samples do not settle intermittent jumps or resurrection
+playback.
+
 ### Placement around a corpse in v0.18.243
 
 Previously shaman and mummy revivals, Horde self-resurrection and

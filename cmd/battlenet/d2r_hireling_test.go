@@ -407,6 +407,7 @@ func TestHirelingWalk(t *testing.T) {
 }
 
 func TestHirelingAuraCredit(t *testing.T) {
+	longRangeEncounter(t)
 	hero := d2rCharacter{Name: "Guard", Level: 70, HP: 9999, MaxHP: 9999, StarterReceived: true, Flags: 0x20}
 	startProgressGame(t, hero)
 	guard := &d2rMerc{Kind: 338, NameID: 1019, HireID: 1019, Seed: 7, Profile: 11, Level: 60, XP: 26352000, Alive: true}

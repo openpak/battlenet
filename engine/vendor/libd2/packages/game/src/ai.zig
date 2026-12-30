@@ -13,7 +13,7 @@ const Unit = unit.Unit;
 /// Tunables the host shares across every monster (were hardcoded in the game host).
 pub const AiConfig = struct {
     /// Aggro radius (world subtiles): a monster only pursues a player inside this range.
-    aggro_radius: i32 = 80,
+    aggro_radius: i32 = 35,
     /// Melee reach (world subtiles).
     melee_range: i32 = 8,
     /// Movement per tick (world subtiles).
@@ -208,7 +208,7 @@ test "no player -> idle" {
 
 test "player beyond aggro radius -> idle" {
     const m = mkMonster(0, 0);
-    const p = mkPlayer(1000, 0); // > aggro 80
+    const p = mkPlayer(36, 0);
     var st = MonsterAI{};
     try testing.expect(decideMonster(&m, &p, .{}, 5, &st) == .idle);
     try testing.expectEqual(State.idle, st.state);
@@ -216,11 +216,11 @@ test "player beyond aggro radius -> idle" {
 
 test "player in aggro but out of melee -> approach toward the player" {
     const m = mkMonster(0, 0);
-    const p = mkPlayer(50, 0); // within aggro 80, outside melee 8
+    const p = mkPlayer(35, 0);
     var st = MonsterAI{};
     const a = decideMonster(&m, &p, .{}, 5, &st);
     try testing.expect(a == .approach);
-    try testing.expectEqual(@as(i32, 50), a.approach.tx);
+    try testing.expectEqual(@as(i32, 35), a.approach.tx);
     try testing.expectEqual(State.approach, st.state);
 }
 
