@@ -4834,7 +4834,8 @@ Empty item references use 0xffffffff.
   (ff1302b8 ea5302b8).
 
 The engine checks ownership, life, slot contents, item requirements
-and backpack space before committing. Replacement hires return the
+and the requested backpack cell for quick transfers. A manual removal
+or swap can leave the old item held. Replacement hires return the
 old gear to the backpack or leave the hire and gold unchanged.
 Saved container 5 uses body slots 1, 3, 4 and 5. On assignment or
 revival, the server sends 0x81 before 0x9d with monster owner type 1.
@@ -4962,7 +4963,7 @@ client's senders. Offsets include the command byte.
   writes the two cells at 0x3bc964 (add201b8) and 0x3bc968 (a81202b8).
   **0x1E** uses the three GUIDs, hand +13 and opposite cell +17
   (0x3bc9c0 b7d200b8, 0x3bc9c4 ab1201b8). It requires a selected
-  incoming item. Reserve space for the displaced cursor item on save.
+  incoming item. Save the displaced item on the cursor if no cell fits.
   Neither outgoing item contributes to the replacement's requirements.
 
 Single-hand requests check the remaining weapon, shield or ammunition
@@ -6362,7 +6363,8 @@ For a page 4 quick exchange (0x5A), resolve the tab owner at +13 and
 check the source cell at +21. Require both equipped IDs to match.
 Reserve both requested cells on the current tab for shareable items.
 For Past tabs, use the backpack. For a held exchange (0x1E), reserve
-backpack space for both items and leave the target item on the cursor.
+the opposite item’s backpack cell and leave the target on the cursor.
+When no second cell fits, save the target in container 254.
 Save the character and tabs together before releasing item updates.
 On failure restore the original grid order and remove any partial
 placement. Opposite-hand quick swaps (0x57) keep the validated source
@@ -6724,6 +6726,20 @@ claimed, rebuilding the world with the same game ID no longer reuses
 connection 1. TestRebuiltWorldRejectsLateEvents checks that an old Act
 clear cannot reach the replacement player. This only identifies sessions
 after admission. The opening heartbeat still lacks a verified account ID.
+
+### Manual equipment exchanges in v0.18.267
+
+Manual hero swaps, two-handed exchanges (0x1E) and hireling moves
+(0x51) can use the existing private held record when no cell fits the
+displaced gear. Reserve it after removing the incoming item and before
+committing the move. Keep the opposite cell mandatory for 0x1E.
+Quick moves still require every requested destination. PONG stays at 7.
+
+TestHeroFullBagSwap covers a larger displaced weapon. TestSharedGearHands
+checks a shield that fits with no room for the axe and rollback when the
+shield cannot fit. TestHirelingFullBagCursor checks removal, replacement,
+stale IDs, replay, reload and dropping the recovered item. Client display
+for these cases remains unverified.
 
 ### Held loot in v0.18.266
 

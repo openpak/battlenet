@@ -1398,11 +1398,11 @@ func TestSharedGearLayout(t *testing.T) {
 }
 
 func TestSharedGearHands(t *testing.T) {
-	for _, mode := range []string{"quick", "held", "past", "full", "opposite"} {
+	for _, mode := range []string{"quick", "held", "past", "full", "cursor", "opposite"} {
 		t.Run(mode, func(t *testing.T) {
 			c := seedPast(t)
 			c.Class, c.Level, c.Strength, c.Dexterity = 3, 75, 90, 90
-			past, held := mode == "past", mode == "held" || mode == "full"
+			past, held := mode == "past", mode == "held" || mode == "full" || mode == "cursor"
 			page := byte(7)
 			if past {
 				page = 9
@@ -1423,10 +1423,10 @@ func TestSharedGearHands(t *testing.T) {
 			if !past {
 				items = append(items, d2rSavedItem{Code: "r01", Container: 9, Quality: 2, Quantity: 1})
 			}
-			if mode == "full" {
-				// Only the shield fits. Failure on the axe must roll the entire move back.
+			if mode == "full" || mode == "cursor" {
+				// Leave a 2x2 opening for the shield only in the cursor case.
 				for i := range 40 {
-					if i%10 >= 2 || i >= 20 {
+					if i%10 >= 2 || i >= 20 || mode == "full" && i == 1 {
 						items = append(items, d2rSavedItem{Code: "hp1", Quality: 2, X: uint8(i % 10), Y: uint8(i / 10)})
 					}
 				}
@@ -1538,13 +1538,19 @@ func TestSharedGearHands(t *testing.T) {
 			if held || past {
 				dest, recipient = 0, player
 			}
-			if held {
+			if held && mode != "cursor" {
 				send(0x18, right, 2, 0, 0)
 			}
 			swapped := map[string][2]byte{"hax": {dest, 2}, "buc": {dest, 0}, "gix": {1, 4}}
+			if mode == "cursor" {
+				swapped["hax"] = [2]byte{handContainer, 0}
+			}
 			saved := check(swapped)
 			puts := map[uint32]int{}
 			for _, b := range collectGamePackets(t) {
+				if mode == "cursor" && b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4 {
+					puts[binary.LittleEndian.Uint32(b[4:])]++
+				}
 				if b[0] != 0x9d {
 					continue
 				}
@@ -1560,7 +1566,7 @@ func TestSharedGearHands(t *testing.T) {
 				}
 			}
 			wantRight := 1
-			if held {
+			if held && mode != "cursor" {
 				wantRight++ // Placed again after leaving the cursor.
 			}
 			if puts[left] != 1 || puts[right] != wantRight || puts[axe] != 1 {

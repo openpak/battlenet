@@ -15,6 +15,10 @@ OpenPak's Battle.net Server.
 | --- | --- | --- | --- |
 | [Diablo II: Resurrected](https://openpak.org/titles#t-109) | Nintendo Switch | `0100726014352000` | [D2R protocol](docs/d2r-protocol.md) |
 
+[Manual equipment exchanges](docs/d2r-protocol.md#manual-equipment-exchanges-in-v018267)
+can save one displaced item on the cursor when the backpack has no room.
+Quick transfers still need space for all displaced items.
+
 ## Networks
 
 | Network | Reached through |

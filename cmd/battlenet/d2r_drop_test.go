@@ -1188,3 +1188,36 @@ func TestHeldLootEquip(t *testing.T) {
 		t.Fatal("equipment exchange with full backpack failed")
 	}
 }
+
+func TestHeroFullBagSwap(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Gather", Class: 3, Level: 75, Strength: 90, Dexterity: 90, StarterReceived: true})
+	items := []d2rSavedItem{{Code: "gix", Container: 1, BodyLoc: 4, Quality: 2}, {Code: "hax", Quality: 2}}
+	for i := range 40 {
+		if i%10 != 0 {
+			items = append(items, d2rSavedItem{Code: "isc", Quality: 2, Quantity: 1, X: uint8(i % 10), Y: uint8(i / 10)})
+		}
+	}
+	if !engineLoadState(555, 1, items, nil) {
+		t.Fatal("load")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 && readBitsLE(b[13:], 49, 4) == 0 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing axe")
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x19, id, 0, 0, 0)))
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x1a, id, 4)))
+	got, _, ok := engineQueryState(555, 1)
+	var held, worn bool
+	for _, it := range got {
+		held = held || it.Code == "gix" && it.Container == handContainer
+		worn = worn || it.Code == "hax" && it.Container == 1 && it.BodyLoc == 4
+	}
+	if !ok || len(got) != len(items) || !held || !worn {
+		t.Fatal("displaced weapon did not reach cursor")
+	}
+}

@@ -518,3 +518,98 @@ func TestAttractHirelingCredit(t *testing.T) {
 		t.Fatalf("death reports=%d owner=%+v guard=%+v caster=%+v", dead, owner, merc, caster)
 	}
 }
+
+func TestHirelingFullBagCursor(t *testing.T) {
+	for _, mode := range []string{"remove", "swap"} {
+		t.Run(mode, func(t *testing.T) {
+			hero := d2rCharacter{Name: "Hire", Class: 3, Level: 60, StarterReceived: true}
+			startProgressGame(t, hero)
+			merc := &d2rMerc{Kind: 271, Level: 60, HireID: 3411, NameID: 3411, Seed: 123, Alive: true}
+			items := []d2rSavedItem{{Code: "cap", Quality: 2, Container: 5, BodyLoc: 1, ItemSeed: 395}}
+			if mode == "swap" {
+				items = append(items, d2rSavedItem{Code: "skp", Quality: 2, Container: handContainer, ItemSeed: 473})
+			}
+			for i := range 40 {
+				items = append(items, d2rSavedItem{Code: "isc", Quality: 2, Quantity: 1, X: uint8(i % 10), Y: uint8(i / 10)})
+			}
+			if !engineLoadState(555, 1, items, merc) {
+				t.Fatal("load")
+			}
+			var hire, worn uint32
+			incoming := uint32(0xffffffff)
+			read := binary.LittleEndian.Uint32
+			for _, b := range collectGamePackets(t) {
+				switch b[0] {
+				case 0x81:
+					hire = read(b[8:])
+				case 0x9d:
+					if b[1] == 6 && b[8] == 1 {
+						worn = read(b[4:])
+					}
+				case 0x9c:
+					if b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4 {
+						incoming = read(b[4:])
+					}
+				}
+			}
+			if hire == 0 || worn == 0 || (incoming != 0xffffffff) != (mode == "swap") {
+				t.Fatal("missing gear")
+			}
+			send := func(op byte, v ...uint32) { engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(op, v...))) }
+			send(0x5b, 0xffffffff, hire, worn, 1, 0, 0)
+			send(0x51, incoming, hire, worn+1, 1)
+			for _, b := range collectGamePackets(t) {
+				if b[0] == 0x9c || b[0] == 0x9d {
+					t.Fatal("invalid transfer")
+				}
+			}
+			send(0x51, incoming, hire, worn, 1)
+			send(0x51, incoming, hire, worn, 1)
+			for pass := range 2 {
+				var held uint32
+				for _, b := range collectGamePackets(t) {
+					if b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4 {
+						if held != 0 {
+							t.Fatal("duplicate cursor")
+						}
+						held = read(b[4:])
+					}
+				}
+				if held == 0 || pass == 0 && held != worn {
+					t.Fatalf("missing displaced cap on pass %d", pass)
+				}
+				got, m, ok := engineQueryState(555, 1)
+				if !ok || m == nil || len(got) != len(items) {
+					t.Fatal("missing state")
+				}
+				var bag, capCount, skull int
+				for _, it := range got {
+					switch {
+					case it.Code == "isc" && it.Container == 0:
+						bag++
+					case it.Code == "cap" && it.Container == handContainer && it.ItemSeed == 395:
+						capCount++
+					case it.Code == "skp" && it.Container == 5 && it.BodyLoc == 1 && it.ItemSeed == 473:
+						skull++
+					default:
+						t.Fatalf("unexpected %s in %d", it.Code, it.Container)
+					}
+				}
+				if bag != 40 || capCount != 1 || skull != len(items)-41 {
+					t.Fatal("wrong ownership")
+				}
+				if pass == 0 {
+					engineRemoveClient(555, 1)
+					if _, ok := engineAddClient(555, 1, hero); !ok || !engineLoadState(555, 1, got, m) {
+						t.Fatal("reload")
+					}
+				} else {
+					engineClientCmd(555, 1, selectItemDrop(held))
+					if after, _, ok := engineQueryState(555, 1); !ok || len(after) != len(items)-1 {
+						t.Fatal("cannot drop recovered item")
+					}
+				}
+			}
+		})
+	}
+}

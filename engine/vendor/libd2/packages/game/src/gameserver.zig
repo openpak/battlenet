@@ -4544,6 +4544,23 @@ pub const GameInstance = struct {
         self.finishPickup(c, ls, idx, notify);
     }
 
+    // Reserve after removing the incoming item, while the move can still roll back.
+    fn reserveHand(self: *GameInstance, c: *Client) bool {
+        if (c.hand.items.len != 0) return false;
+        c.hand.ensureUnusedCapacity(self.gpa, 1) catch return false;
+        return true;
+    }
+
+    fn holdDisplaced(self: *GameInstance, c: *Client, item: StoredItem) void {
+        std.debug.assert(c.hand.items.len == 0);
+        var held = item;
+        held.x = 0;
+        held.y = 0;
+        c.hand.appendAssumeCapacity(held);
+        c.cursor = held.guid;
+        self.replayHand(c);
+    }
+
     fn replayHand(self: *GameInstance, c: *Client) void {
         if (c.hand.items.len == 1) self.emitPickup(c, &c.hand.items[0], true);
     }
@@ -15893,7 +15910,10 @@ pub const GameInstance = struct {
                     }
                 }
                 c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return false;
-                break :place c.invFindSlot(prev.w, prev.h) orelse return false;
+                if (c.invFindSlot(prev.w, prev.h)) |pos| break :place pos;
+                if (!held or !self.reserveHand(c)) return false;
+                dest = hand_container;
+                break :place [2]u8{ 0, 0 };
             };
             prev.x = spot[0];
             prev.y = spot[1];
@@ -15911,11 +15931,10 @@ pub const GameInstance = struct {
             if (slot <= 10) self.applyItemMods(player, &prev, false);
             if (dest >= 6) self.retireOwnedItem(c, prev.guid) else self.emitOwnedItem(c, 8, &prev, 1, old_slot, 0);
             if (opposite) _ = c.equipped.remove(old_slot);
-            if (dest == 0) c.inventory.appendAssumeCapacity(prev) else grid.appendAssumeCapacity(prev);
             if (dest == hand_container) {
-                c.cursor = prev.guid;
-                self.replayHand(c);
+                self.holdDisplaced(c, prev);
             } else {
+                if (dest == 0) c.inventory.appendAssumeCapacity(prev) else grid.appendAssumeCapacity(prev);
                 if (dest >= 6) {
                     self.emitForGuid(c, c.shared_ids[dest - 6], false, 4, &prev, 0, prev.x, prev.y, 5);
                 } else self.emitOwnedItemPage(c, 4, &prev, 0, prev.x, prev.y, dest + 1);
@@ -16910,8 +16929,8 @@ pub const GameInstance = struct {
         if (ref.table != .weapons or tables.weapons.int(ref.row, "2handed") == 0 or !self.canWear(c, player, incoming, slot, true)) return;
 
         // Reserve both destinations before updating equipment or queueing packets.
-        // Past cannot receive deposits. A held swap needs personal cells
-        // for the opposite item and the cursor's saved reservation.
+        // Past cannot receive deposits. Only the opposite item needs
+        // a grid cell on a manual exchange.
         const backpack = src.grid == &c.hand or (shared and (!quick or src.page >= 9));
         const dst = if (backpack) &c.inventory else src.grid;
         const page: u8 = if (backpack) 0 else src.page;
@@ -16925,15 +16944,23 @@ pub const GameInstance = struct {
             dst.items.len = before;
             src.grid.insertAssumeCapacity(src.index, incoming);
         };
+        var use_hand = false;
         for ([_]*StoredItem{ &other, &target }, 0..) |item, i| {
             const requested = quick or i == 0;
             const x: u8 = if (requested) std.math.cast(u8, std.mem.readInt(u16, tail[4 + 4 * i ..][0..2], .little)) orelse return else incoming.x;
             const y: u8 = if (requested) std.math.cast(u8, std.mem.readInt(u16, tail[6 + 4 * i ..][0..2], .little)) orelse return else incoming.y;
-            const pos = place: {
-                if (page != 0) break :place c.storageSlot(page, item.*, x, y) orelse return;
-                if (c.invFitsAt(x, y, item.w, item.h)) break :place [2]u8{ x, y };
-                if (requested) return;
-                break :place c.invFindSlot(item.w, item.h) orelse return;
+            const cell: ?[2]u8 = if (page != 0)
+                c.storageSlot(page, item.*, x, y)
+            else if (c.invFitsAt(x, y, item.w, item.h))
+                .{ x, y }
+            else if (!requested)
+                c.invFindSlot(item.w, item.h)
+            else
+                null;
+            const pos = cell orelse {
+                if (requested or !self.reserveHand(c)) return;
+                use_hand = true;
+                break;
             };
             if (requested and (x != pos[0] or y != pos[1])) return;
             item.x = pos[0];
@@ -16958,12 +16985,14 @@ pub const GameInstance = struct {
             self.emitForGuid(c, owner, false, 4, &target, 0, target.x, target.y, 5);
         } else {
             self.emitOwnedItem(c, 8, &other, 1, 9 - slot, 0);
-            self.emitOwnedItem(c, 8, &target, 1, slot, 0);
+            if (use_hand) self.retireOwnedItem(c, target.guid) else self.emitOwnedItem(c, 8, &target, 1, slot, 0);
             self.emitOwnedItemPage(c, 4, &other, 0, other.x, other.y, page + 1);
-            self.emitOwnedItemPage(c, 4, &target, 0, target.x, target.y, page + 1);
+            if (!use_hand) self.emitOwnedItemPage(c, 4, &target, 0, target.x, target.y, page + 1);
         }
         self.emitOwnedItem(c, 6, &incoming, 1, slot, 0);
-        if (!quick) {
+        if (use_hand) {
+            self.holdDisplaced(c, target);
+        } else if (!quick) {
             c.cursor = target.guid;
             self.emitOwnedItemPage(c, 5, &target, 4, 0, 0, page + 1);
         }
@@ -18213,13 +18242,18 @@ pub const GameInstance = struct {
             if (src) |source| source.grid.insertAssumeCapacity(source.index, incoming.?);
         };
         var outgoing = old;
+        var use_hand = false;
         if (outgoing) |*item| {
             const pos = if (quick) place: {
                 const x = std.math.cast(u8, std.mem.readInt(u16, cmd[21..23], .little)) orelse return;
                 const y = std.math.cast(u8, std.mem.readInt(u16, cmd[23..25], .little)) orelse return;
                 if (!c.invFitsAt(x, y, item.w, item.h)) return;
                 break :place [2]u8{ x, y };
-            } else c.invFindSlot(item.w, item.h) orelse return;
+            } else c.invFindSlot(item.w, item.h) orelse hand: {
+                if (!self.reserveHand(c)) return;
+                use_hand = true;
+                break :hand [2]u8{ 0, 0 };
+            };
             item.x = pos[0];
             item.y = pos[1];
         }
@@ -18231,11 +18265,15 @@ pub const GameInstance = struct {
         if (outgoing) |it| {
             self.hireItemMods(merc, &it, false);
             self.emitForOwner(c, true, 8, &it, 1, slot, 0, 1);
-            c.inventory.appendAssumeCapacity(it);
-            self.emitOwnedItem(c, 4, &it, 0, it.x, it.y);
-            if (!quick) {
-                c.cursor = it.guid;
-                self.emitOwnedItem(c, 5, &it, 4, 0, 0);
+            if (use_hand) {
+                self.holdDisplaced(c, it);
+            } else {
+                c.inventory.appendAssumeCapacity(it);
+                self.emitOwnedItem(c, 4, &it, 0, it.x, it.y);
+                if (!quick) {
+                    c.cursor = it.guid;
+                    self.emitOwnedItem(c, 5, &it, 4, 0, 0);
+                }
             }
         }
         c.merc_gear[slot] = incoming;
