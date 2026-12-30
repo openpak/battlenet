@@ -3280,6 +3280,10 @@ pub const GameInstance = struct {
                         std.mem.writeInt(u16, move[8..10], y, .little);
                         std.mem.writeInt(u16, move[10..12], last[0], .little);
                         std.mem.writeInt(u16, move[12..14], last[1], .little);
+                        // Switch checks stat 67 on each walk. Zero skips the check.
+                        // Reuse the effective rate diffStates resolved for this viewer.
+                        const rate = if (c.known_states.get(guid)) |seen| seen.velocity else 100;
+                        std.mem.writeInt(u16, move[17..19], rate, .little);
                         // A hit can turn the monster before a deferred walk is sent.
                         // Join only at the exact cell this viewer missed.
                         if (ls.moved.getPtr(guid)) |path| {
@@ -19562,6 +19566,27 @@ test "load act encodes the seed byte-exact" {
     try std.testing.expectEqual(@as(u16, 1), rt.area);
 }
 
+// Engine captures use the legacy table except for Switch monster paths.
+// The 16-byte legacy stop record would split a walk inside its velocity.
+fn enginePacketSize(bytes: []const u8) ?usize {
+    if (bytes.len == 0 or bytes[0] != 0x67) return sc.packetSize(bytes);
+    if (bytes.len < 22) return null;
+    const size = 22 + 4 * @as(usize, bytes[20]);
+    return if (bytes.len < size) null else size;
+}
+
+test "capture reader keeps a monster turn separate from the next update" {
+    var stream: [37]u8 = @splat(0);
+    stream[0] = 0x67;
+    stream[17] = 100;
+    stream[20] = 2;
+    stream[30] = 0xab;
+    for (0..30) |n| try std.testing.expect(enginePacketSize(stream[0..n]) == null);
+    const size = enginePacketSize(&stream).?;
+    try std.testing.expectEqual(30, size);
+    try std.testing.expectEqual(7, enginePacketSize(stream[size..]).?);
+}
+
 test "integration: the composed loop over the wire (join->see->damage->0xAB->death->drop->pickup)" {
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x13572468, 0, .normal);
@@ -19588,12 +19613,12 @@ test "integration: the composed loop over the wire (join->see->damage->0xAB->dea
             len = 0;
         }
         /// Walk the captured RAW stream (AF00 = compression off) by the per-opcode size table
-        /// (sc.packetSize), the same way the real client demuxes; return the set of opcodes seen.
+        /// (enginePacketSize), the same way the real client demuxes; return the set of opcodes seen.
         fn seen() [256]bool {
             var s: [256]bool = @splat(false);
             var off: usize = 0;
             while (off < len) {
-                const n = sc.packetSize(buf[off..len]) orelse break;
+                const n = enginePacketSize(buf[off..len]) orelse break;
                 if (n == 0 or off + n > len) break;
                 s[buf[off]] = true;
                 off += n;
@@ -20936,7 +20961,7 @@ test "ground items announce the drop once even if visibility resets" {
         var seen: usize = 0;
         while (off < g_capture_len) {
             const packet = g_capture[off..g_capture_len];
-            const size = sc.packetSize(packet) orelse return error.InvalidPacket;
+            const size = enginePacketSize(packet) orelse return error.InvalidPacket;
             if (size == 0) return error.InvalidPacket;
             if (packet[0] == sc.ItemAction.OPCODE) {
                 const action = try sc.ItemAction.decode(packet);
@@ -21347,7 +21372,7 @@ test "pick up gold and an item from the ground (C->S 0x16)" {
     try std.testing.expectEqual(@as(u8, 0x9C), c.pending.items[2]);
 
     // A tick flushes the pending events ahead of the diff and clears the buffer. The wire is RAW
-    // (AF00 = compression off), so split by the per-opcode size table (sc.packetSize) to read the
+    // (AF00 = compression off), so split by the per-opcode size table (enginePacketSize) to read the
     // leading two packet opcodes.
     const cap = struct {
         var first_ops: [2]u8 = .{ 0, 0 };
@@ -21356,7 +21381,7 @@ test "pick up gold and an item from the ground (C->S 0x16)" {
                 var off: usize = 0;
                 var seen: usize = 0;
                 while (off < bytes.len and seen < 2) {
-                    const n = sc.packetSize(bytes[off..]) orelse break;
+                    const n = enginePacketSize(bytes[off..]) orelse break;
                     if (n == 0 or off + n > bytes.len) break;
                     first_ops[seen] = bytes[off];
                     seen += 1;
@@ -29431,6 +29456,49 @@ test "large and small monster clearance is symmetric and releases on death" {
     try std.testing.expectEqual(0, lv.blockedAt(near, .big, mask & ~pf.Colbit.pet));
     lv.units.lift(4);
     try std.testing.expect(pm.passable(10, 10));
+}
+
+test "monster walks carry effective velocity even without a stat change" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    const player = testPlayer(1, 20, 10, 100);
+    try ls.units.put(gpa, 1, player);
+    try ls.units.put(gpa, 2, testMonster(2, 20, 20, 100));
+    try ls.ai.put(gpa, 2, .{});
+    const mob = ls.units.getPtr(2).?;
+    mob.class_id = 19;
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{} };
+    defer c.known.deinit(gpa);
+    defer c.known_states.deinit(gpa);
+    c.last_hp = player.life();
+    c.last_mana = player.get(.mana);
+    c.last_stamina = player.get(.stamina);
+    try c.known.put(gpa, 1, .{ 20, 10 });
+    try c.known.put(gpa, 2, .{ 20, 20 });
+    var previous: u16 = 100;
+    for ([_]u16{ 100, 50, 50, 300, 300, 100 }) |rate| {
+        gi.tick_count += 10;
+        ls.moved.clearRetainingCapacity();
+        mob.set(.velocitypercent, @as(i32, rate) - 100);
+        mob.y -= 1;
+        gi.recordStep(&ls, mob, 2, mob.x, mob.y + 1, 5, 100);
+        var packet: [128]u8 = undefined;
+        var pw = sc.PacketWriter.init(&packet);
+        gi.diffClient(&c, &ls, &pw);
+        const offset: usize = if (rate == previous) 0 else 8;
+        try std.testing.expectEqual(offset + 22, pw.bytes().len);
+        if (offset > 0) {
+            try std.testing.expectEqualSlices(u8, &.{ 0x9f, 67, 2, 0, 0, 0 }, packet[0..6]);
+            try std.testing.expectEqual(rate, std.mem.readInt(u16, packet[6..8], .little));
+        }
+        const walk = packet[offset..];
+        try std.testing.expectEqual(0x67, walk[0]);
+        try std.testing.expectEqual(rate, std.mem.readInt(u16, walk[17..19], .little));
+        previous = rate;
+    }
 }
 
 test "pack departure separates conflicting walks for each viewer without stalling AI" {

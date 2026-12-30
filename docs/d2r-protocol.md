@@ -943,6 +943,34 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Monster speed on each walk and run
+
+In the Switch 1.0.35.0 client, the 0x67 handler loads a signed little-endian
+halfword at +17 and stores it in the action at +0x20 (0x2e9e70 2810c178,
+0x2e9e74 e82300b9). Selectors 1 and 23 share the 0xbd entry in the
+jump table at 0x1da79b8 (0x49f828 4c796978, 0x49f82c 6b090c8b).
+On the path through 0x4a1a94 (482340b9), zero skips the check
+(0x4a1a98 48060034). The client reads stat 67 (0x4a1a9c 61088052,
+0x4a1aa8 fa5d0494), skips equal values (0x4a1ab4 60050054) and
+otherwise applies the difference (0x4a1b38 0201154b, 0x4a1b48 966a0494).
+
+Send the viewer's effective velocity percentage, including the default
+100, on each 0x67. Keep the 0x9F rate changes and reuse the same value
+for movement. This gives the client a chance to correct a stale rate
+even if the server has no new stat change to send.
+
+TestBloodMoorApproachPath checks the delivered value on four maps.
+The simulation test covers successive values 100, 50, 50, 300, 300,
+100 and verifies that repeated speeds do not generate redundant stat
+updates. A correct wire value alone cannot confirm a client's actual
+speed or establish the cause of the remaining jumps.
+
+Engine test captures use enginePacketSize for the same 22 + 4 × count
+framing as the gateway. The legacy 16-byte MonsterStop table entry
+split 0x67 inside the header. With a nonzero speed, the capture reader
+lost track of later health and ground item records. The reader test
+checks all truncated lengths of a two-cell turn followed by 0xAB.
+
 ### Knockback during a deferred step in v0.18.253
 
 A viewer can still have (20,22) while the simulation has stepped to

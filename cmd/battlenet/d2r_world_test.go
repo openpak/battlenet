@@ -1002,6 +1002,9 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 				if len(wire) != 26 || wire[20] != 1 || u32(wire[10:]) != from || u32(wire[22:]) != u32(b[6:]) {
 					t.Fatalf("tick %d broken path %x", tick, wire)
 				}
+				if rate := u16(wire[17:]); rate != 100 {
+					t.Fatalf("tick %d Fallen %d walk rate %d, want 100", tick, id, rate)
+				}
 				if wire[21] == 1 {
 					joined[id] = true
 					extended++
