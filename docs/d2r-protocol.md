@@ -943,6 +943,32 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### First attack after movement in v0.18.250
+
+On v0.18.249 in Harbor, Normal Blood Moor seed 0x0b87c065, a pack
+approached around a rock and killed a regular Sorceress. On her
+return two Fallen appeared to swing away from her while two were
+close. The captures do not identify which attackers dealt damage.
+
+The Switch 1.0.35.0 handler for 0x15 reads unit type, GUID, x, y
+and flags at 0x2e715c–0x2e7178 (03044039, 022040b8, 160c4079,
+15104079, 19284039). For a remote unit it compares both coordinates
+and exits on equality at 0x2e71cc (c01b0054). With flags zero the
+branch at 0x2e71ec (390e0836) leads to the position update at
+0x2e73c0 (94e10594), before the usual tolerance check.
+
+For the first player-targeted A1 or A2 after a tracked walk or run,
+send 0x15 with monster type 1 and flags zero immediately before 0x6C.
+Require a matching endpoint and an admitted room. Consume the walk
+even if the action is filtered. Stationary repeats, corpse targets
+and unrelated casts get no correction. A1 and A2 can include shots.
+This is a server reconciliation policy. A client far behind can
+still show a correction when the attack begins.
+
+TestMonsterPathDelivery checks the first swing, stationary repeat,
+second viewer, rejected room and other actions. TestBloodMoorApproachPath
+checks the transition against real engine packets, including A2.
+
 ### Continuing a monster approach in v0.18.249
 
 In Harbor on v0.18.248, Normal Blood Moor seed 0x2781157c, a Fallen

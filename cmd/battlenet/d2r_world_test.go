@@ -851,8 +851,32 @@ func TestMonsterPathDelivery(t *testing.T) {
 	attack := make([]byte, 16)
 	attack[0], attack[1], attack[5], attack[7] = 0x6c, 73, 10, 1
 	copy(attack[12:], turn[10:14])
+	want := append([]byte{0x15, 1, 73, 0, 0, 0, 255, 1, 254, 1, 0}, attack...)
+	if got := send(1, attack); !bytes.Equal(got, want) {
+		t.Fatalf("first swing got %x want %x", got, want)
+	}
 	if !bytes.Equal(send(1, attack), attack) {
-		t.Fatal("lost attack")
+		t.Fatal("stationary attack changed")
+	}
+	// Viewer 2 ended at a different cell. A mismatched source, a cast,
+	// a monster target or a rejected room must never trigger a correction.
+	if got := send(2, attack); !bytes.Equal(got, attack) {
+		t.Fatalf("unrelated endpoint %x", got)
+	}
+	for _, tc := range []struct {
+		action, target byte
+		denied         bool
+	}{{13, 0, false}, {16, 1, false}, {10, 0, true}} {
+		check(2, step(510, 510, 511, 510), 0)
+		b := bytes.Clone(attack)
+		b[5], b[6] = tc.action, tc.target
+		got := w.byConn[2].monsterPaths.translate(b, 2, false, time.Now(), func(x, y uint16) ([]byte, bool) { return nil, !tc.denied })
+		if tc.denied {
+			b = nil
+		}
+		if !bytes.Equal(got, b) || len(w.byConn[2].monsterPaths) != 0 {
+			t.Fatalf("unexpected correction %+v: %x", tc, got)
+		}
 	}
 	check(1, step(511, 510, 510, 510), 0)
 	if got := send(1, step(510, 510, 499, 510)); len(got) != 0 {
@@ -921,6 +945,10 @@ func TestBloodMoorApproachPath(t *testing.T) {
 			}
 		}
 		for _, b := range splitGamePackets(t, pkts) {
+			walking := false
+			if b[0] == 0x6c {
+				_, walking = paths[u32(b[1:])]
+			}
 			wire := paths.translate(b, join.PlayerGUID, false, time.Unix(100, 0).Add(time.Duration(tick)*40*time.Millisecond), viewer.ensureRoomForSubtileLocked)
 			for len(wire) >= 6 && wire[0] == 7 {
 				wire = wire[6:]
@@ -954,6 +982,12 @@ func TestBloodMoorApproachPath(t *testing.T) {
 				id := u32(b[1:])
 				if _, ok := last[id]; !ok || b[6] != 0 || u32(b[7:]) != join.PlayerGUID {
 					continue
+				}
+				if walking {
+					if len(wire) != 27 || wire[0] != 0x15 || wire[1] != 1 || u32(wire[2:]) != id || u32(wire[6:]) != last[id] || wire[10] != 0 {
+						t.Fatalf("tick %d missing approach correction %x", tick, wire)
+					}
+					wire = wire[11:]
 				}
 				if !bytes.Equal(wire, b) || u32(b[12:]) != last[id] {
 					t.Fatalf("tick %d attack disagrees with last position %x", tick, b)

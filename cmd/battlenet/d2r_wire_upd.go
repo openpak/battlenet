@@ -222,13 +222,21 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 		pkt := stream[off : off+n]
 		off += n
 		op := pkt[0]
+		syncAttack := false
 		if paths != nil {
 			switch op {
 			case 0x0a, 0x15, 0x4c, 0x4d:
 				if pkt[1] == 1 {
 					delete(paths, binary.LittleEndian.Uint32(pkt[2:]))
 				}
-			case 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0xac:
+			case 0x6c:
+				id := binary.LittleEndian.Uint32(pkt[1:])
+				last, walked := paths[id]
+				delete(paths, id)
+				// Switch tolerates a stale walk position during A1/A2.
+				// Reconcile once at the delivered endpoint, after room admission.
+				syncAttack = walked && pkt[6] == 0 && (pkt[5] == 10 || pkt[5] == 16) && last.end == binary.LittleEndian.Uint32(pkt[12:])
+			case 0x68, 0x69, 0x6a, 0x6b, 0x6d, 0xac:
 				delete(paths, binary.LittleEndian.Uint32(pkt[1:]))
 			}
 		}
@@ -384,6 +392,12 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 						continue
 					}
 				}
+			}
+			if syncAttack {
+				out = append(out, 0x15, 1)
+				out = append(out, pkt[1:5]...)
+				out = append(out, pkt[12:16]...)
+				out = append(out, 0) // ordinary move, no teleport flag
 			}
 			out = append(out, pkt...)
 			if step {
