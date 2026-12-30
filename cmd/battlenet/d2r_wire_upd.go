@@ -255,10 +255,10 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 			// Switch cast handlers synchronize the caster position before
 			// dispatching the animation. Never reposition the local player.
 			skill := binary.LittleEndian.Uint32(pkt[6:])
-			taunt := skill == 284 && binary.LittleEndian.Uint32(pkt[11:]) == binary.LittleEndian.Uint32(pkt[15:])
+			selfCast := (skill == 158 || skill == 284) && binary.LittleEndian.Uint32(pkt[11:]) == binary.LittleEndian.Uint32(pkt[15:])
 			// Spotters announce a falling shell at its fixed landing cell.
 			shell := (skill == 287 || skill == 288 || skill >= 303 && skill <= 305) && binary.LittleEndian.Uint32(pkt[11:]) == binary.LittleEndian.Uint32(pkt[15:])
-			allowed := taunt || shell
+			allowed := selfCast || shell
 			switch skill {
 			case 44, 47, 55, 72, 87, 132, 143, 151, 170, 188, 193, 194, 195, 197, 198, 199, 259, 260, 266, 269, 274, 275, 281, 285, 292, 294, 306, 307, 309, 310, 311, 312, 313, 314, 324, 325, 326, 349:
 				allowed = true
@@ -274,7 +274,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 					continue
 				}
 				out = append(out, add...)
-				if monsterCast && !taunt && !shell {
+				if monsterCast && !selfCast && !shell {
 					landing, valid := ensureRoom(binary.LittleEndian.Uint16(pkt[11:]), binary.LittleEndian.Uint16(pkt[13:]))
 					if !valid {
 						continue

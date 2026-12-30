@@ -876,3 +876,42 @@ func TestShamanRevivalCombat(t *testing.T) {
 	}
 	t.Fatalf("no attack after revival: target %d dead %t cast %t removed %t raised %d", target, dead, cast, removed, raised)
 }
+
+func TestSkeletonRaiseCast(t *testing.T) {
+	cast := []byte{0x4d, 1, 10, 0, 0, 0, 158, 0, 0, 0, 1, 23, 0, 20, 0, 23, 0, 20, 0, 0, 0}
+	remove := []byte{0x0a, 1, 3, 0, 0, 0}
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		{"self", nil},
+		{"other tile", func(p []byte) []byte { p[11] = 24; return p }},
+		{"local player", func(p []byte) []byte { p[1], p[2] = 0, 1; return p }},
+		{"object", func(p []byte) []byte { p[1] = 2; return p }},
+		{"zero rank", func(p []byte) []byte { p[10] = 0; return p }},
+		{"unit target", func(p []byte) []byte { p[0] = 0x4c; return p[:20] }},
+		{"outside", func(p []byte) []byte { p[11], p[15] = 99, 99; return p }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := bytes.Clone(cast)
+			if tc.mutate != nil {
+				p = tc.mutate(p)
+			}
+			calls := 0
+			got := translateS2C114dToUPDGuarded(append(p, remove...), 1, false, func(x, y uint16) ([]byte, bool) {
+				calls++
+				return []byte{0x07}, x == 23 && y == 20
+			})
+			want := remove
+			if tc.mutate == nil {
+				want = bytes.Join([][]byte{{0x07}, cast, remove}, nil)
+				if calls != 1 {
+					t.Errorf("room checks = %d", calls)
+				}
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("got %x, want %x", got, want)
+			}
+		})
+	}
+}

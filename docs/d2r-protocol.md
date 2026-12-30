@@ -2679,6 +2679,27 @@ four belt potions and two scrolls. Tapping Y separately on a Minor
 Healing Potion and a backpack Scroll of Identify produced ground
 labels. A picked each up and inventory showed both items again.
 
+### Skeleton and Fetish resurrection in v0.18.238
+
+The 31 MonStats2 rows with ResurrectSkill SkeletonRaise select a
+sequence through the monster's MonStats skill slot. MonSeq plays DT
+backwards for 11 frames on skeletons and skeletal mages and 18 frames
+on Fetishes and blowgun fighters. Count the rows in the selected
+sequence, including frame zero. No hit event occurs during the rise.
+
+After assigning the replacement monster, send skill 158 at its own
+coordinates with its difficulty-adjusted rank. The Switch gateway
+accepts the monster's 0x4D only with a positive rank, matching source
+and destination, and a valid room. Hold movement and attacks for one
+server tick per sequence row. The original raiser's action still
+targets the old corpse.
+
+The hostile SkeletonRaise test checks assignment order and both
+timers for classes 0, 274, 141 and 396. TestSkeletonRaiseCast checks
+the room guard and packet boundaries. Client playback, sound and the
+mapping from sequence frames to elapsed time still need visual and
+audio confirmation.
+
 ### Resurrection animation in v0.18.237
 
 MonStatsEx links a monster to its MonStats2 row. When ResurrectMode

@@ -9754,15 +9754,23 @@ pub const GameInstance = struct {
         const raised = ls.units.getPtr(id).?;
         raised.raised_by_monster = true;
         // A newly spawned unit can think again in this tick. Reserve one
-        // normal decision interval for its rise before movement or combat.
+        // decision interval for S1 or the full named rise sequence.
         const row = if (self.mon_combat) |*tables| tables.combat(@intCast(raised.class_id)) else null;
         const rise = if (row) |r| r.resurrect_s1 else false;
+        var raise_rank: i32 = 0;
         if (row) |r| {
-            if (family == .fallen or rise) {
-                const delay = r.ai_delay[@backingInt(self.difficulty)];
+            var delay: i32 = r.ai_delay[@backingInt(self.difficulty)];
+            if (r.skeleton_raise and self.skills != null) {
+                const mc = self.monsterCaster(@intCast(raised.class_id));
+                if (mc.raise_frames > 0) {
+                    raise_rank = mc.book.get(158);
+                    delay = mc.raise_frames;
+                }
+            }
+            if (family == .fallen or rise or raise_rank > 0) {
                 const ai = ls.ai.getPtr(id).?;
                 ai.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, delay)));
-                if (rise) ai.walk_until = ai.next_attack_tick;
+                if (rise or raise_rank > 0) ai.walk_until = ai.next_attack_tick;
             }
         }
         // Spawning may have relocated both units. Announce the cast
@@ -9779,7 +9787,9 @@ pub const GameInstance = struct {
             }
         }
         // The new GUID queues this for the arrival pass after assignment.
-        if (rise) self.emitMonsterAction(ls, raised, raised, 13);
+        if (raise_rank > 0) {
+            self.emitMonsterCastAt(ls, raised, 158, raise_rank, raised.x, raised.y);
+        } else if (rise) self.emitMonsterAction(ls, raised, raised, 13);
         removeUnit(ls, best);
         return true;
     }
@@ -25122,6 +25132,50 @@ test "homing projectiles track elapsed flight independently of global frames" {
         try std.testing.expectEqual(i >= 4, ls.missiles.items[0].vy > 0);
         if (i >= 2) try std.testing.expectEqual(i >= 6, ls.missiles.items[1].vy > 0);
         gi.tick_count += 1;
+    }
+}
+
+test "hostile SkeletonRaise follows assignment and reserves the full reverse death sequence" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]struct { class: u16, fetish: bool, frames: u64 }{
+        .{ .class = 0, .fetish = false, .frames = 11 },
+        .{ .class = 274, .fetish = false, .frames = 11 },
+        .{ .class = 141, .fetish = true, .frames = 18 },
+        .{ .class = 396, .fetish = true, .frames = 18 },
+    }) |case| {
+        var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+        defer gi.deinit();
+        try gi.ensureSkillTables();
+        try gi.ensureMonCombat();
+        gi.world = try drlg.World.init(gpa, 1, .normal);
+        gi.next_guid = 10;
+        var ls = testLevelState();
+        defer ls.deinit(gpa);
+        ls.level_id = 3;
+        var caster = testMonster(2, 20, 20, 100);
+        caster.class_id = if (case.fetish) 278 else 101;
+        try ls.units.put(gpa, 2, caster);
+        var body = testMonster(3, 23, 20, 0);
+        body.class_id = case.class;
+        try ls.units.put(gpa, 3, body);
+        try ls.corpses.put(gpa, 3, 500);
+        const c = try gpa.create(Client);
+        c.* = .{ .player_guid = 1, .conn = 1, .level_id = 3, .outbuf = try gpa.alloc(u8, OUT_BUF), .x = 20, .y = 20 };
+        try gi.clients.append(gpa, c);
+        try c.known.put(gpa, 3, .{ 0xffff, 20 });
+        gi.tick_count = 100;
+        try std.testing.expect(gi.raiseMonster(&ls, 2, 3, 3, if (case.fetish) .fetish else .undead));
+        const ai = ls.ai.getPtr(10).?;
+        try std.testing.expectEqual(100 + case.frames, ai.next_attack_tick);
+        try std.testing.expectEqual(100 + case.frames, ai.walk_until);
+        var pw = sc.PacketWriter.init(c.outbuf);
+        gi.diffClient(c, &ls, &pw);
+        const b = pw.bytes();
+        const assign = std.mem.indexOf(u8, b, &.{ 0xac, 10, 0, 0, 0 }) orelse return error.MissingAssignment;
+        const unit = ls.units.getPtr(10).?;
+        const cast = GameInstance.monsterCastAt(10, unit.x, unit.y, 158, 1, unit.x, unit.y);
+        try std.testing.expectEqualSlices(u8, &cast, b[assign + b[assign + 12] ..]);
     }
 }
 

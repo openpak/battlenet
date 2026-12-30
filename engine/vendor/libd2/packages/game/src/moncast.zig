@@ -29,6 +29,7 @@ pub const MonsterCaster = struct {
     dig: MeleeSequence = .{},
     leap: MeleeSequence = .{},
     whirlwind: MeleeSequence = .{},
+    raise_frames: u16 = 0,
 
     book: SkillBook = .{},
     ids: [monskill.MAX_SKILLS]u16 = undefined,
@@ -129,6 +130,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         var dig: MonsterCaster.MeleeSequence = .{};
         var spray = MonsterCaster.Spray{};
         var leap: MonsterCaster.MeleeSequence = .{};
+        var raise_frames: u16 = 0;
         var whirlwind: MonsterCaster.MeleeSequence = .{};
         for (buf[0..n]) |*ms| {
             if (!std.ascii.startsWithIgnoreCase(ms.mode, "seq_")) continue;
@@ -147,6 +149,11 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
             for (0..seq.rowCount()) |row| {
                 if (!std.ascii.eqlIgnoreCase(seq.get(row, "sequence"), ms.mode)) continue;
                 const mode = seq.get(row, "mode");
+                // SkeletonRaise plays the death frames backwards without a hit event.
+                if (id == 158) {
+                    if (std.mem.eql(u8, mode, "DT")) raise_frames += 1;
+                    continue;
+                }
                 const event = seq.getInt(u8, row, "event") orelse 0;
                 const action = actionFor(mode);
                 if (id == 164) {
@@ -183,6 +190,7 @@ pub fn casterForClass(gpa: std.mem.Allocator, skills: *const Skills, class_id: u
         caster.dig = dig;
         caster.leap = leap;
         caster.whirlwind = whirlwind;
+        caster.raise_frames = raise_frames;
         return caster;
     }
     return resolveMonsterCaster(skills, buf[0..n]);
