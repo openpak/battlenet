@@ -2987,6 +2987,42 @@ pub const GameInstance = struct {
         return pos[0] != 0xffff;
     }
 
+    // Two walks in the same frame can put the follower's next footprint
+    // over a cell the leader has only just started leaving on this client.
+    // Leave the viewer's last position untouched for one diff. The next
+    // diff still compares all monsters even after the frame moves clear.
+    fn waitForDeparture(self: *GameInstance, ls: *LevelState, c: *Client, u: *const sim.Unit, last: [2]u16) bool {
+        const move = ls.moved.get(u.unit_id) orelse return false;
+        if (move.count != 1 or !std.meta.eql(move.origin, last)) return false;
+        const state = ls.ai.getPtr(u.unit_id) orelse return false;
+        // Never delay an attack, teleport, knockback or a one-frame step.
+        if (state.walk_until <= self.tick_count + 1 or state.walk_delta[0] != u.x - last[0] or
+            state.walk_delta[1] != u.y - last[1]) return false;
+        const size = unitFootprint(u.collision) orelse return false;
+        var it = ls.moved.iterator();
+        while (it.next()) |entry| {
+            const id = entry.key_ptr.*;
+            if (id == u.unit_id or entry.value_ptr.count != 1) continue;
+            const origin = entry.value_ptr.origin;
+            const dx = u.x - origin[0];
+            const dy = u.y - origin[1];
+            if (@abs(dx) > 2 or @abs(dy) > 2 or !c.known.contains(id)) continue;
+            const leader = ls.units.getPtr(id) orelse continue;
+            if (leader.unit_type != .monster or !leader.isAlive() or leader.mount_guid != null) continue;
+            const claim = switch (leader.collision.stamp) {
+                .shape => |shape| shape.presence() orelse continue,
+                else => continue,
+            };
+            if (u.collision.path_mask & claim.bit == 0) continue;
+            for (sim.collision.cellsOf(size)) |cell| {
+                for (sim.collision.cellsOf(claim.over)) |occupied| {
+                    if (dx + cell[0] == occupied[0] and dy + cell[1] == occupied[1]) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn diffClient(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter) void {
         // A just-warped client leads with a fresh LoadAct, then drops its old-level item/
         // missile/warp visibility (the client resets its world on LoadAct); its old units
@@ -3216,6 +3252,7 @@ pub const GameInstance = struct {
                     const teleported = if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
                     if (!teleported and x == last[0] and y == last[1]) continue;
                     const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
+                    if (walking and self.waitForDeparture(ls, c, u, last.*)) continue;
                     defer last.* = .{ x, y };
                     if (walking) {
                         // Switch 0x67 carries the destination, previous position and an optional path.
@@ -3223,7 +3260,7 @@ pub const GameInstance = struct {
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
                         // Coordinate actions for RN (15) and WL (2).
-                        const ran = if (ls.ai.getPtr(guid)) |ai| ai.last_run_step == self.tick_count else false;
+                        const ran = if (ls.ai.getPtr(guid)) |ai| ai.last_run_step == self.tick_count or (ai.last_run_step == self.tick_count -| 1 and ai.walk_until > self.tick_count) else false;
                         move[5] = if (ran) 23 else 1;
                         std.mem.writeInt(u16, move[6..8], x, .little);
                         std.mem.writeInt(u16, move[8..10], y, .little);
@@ -29377,6 +29414,58 @@ test "large and small monster clearance is symmetric and releases on death" {
     try std.testing.expectEqual(0, lv.blockedAt(near, .big, mask & ~pf.Colbit.pet));
     lv.units.lift(4);
     try std.testing.expect(pm.passable(10, 10));
+}
+
+test "pack departure separates conflicting walks for each viewer without stalling AI" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    const player = testPlayer(1, 20, 10, 100);
+    try ls.units.put(gpa, 1, player);
+    gi.tick_count = 5;
+    for ([_]u32{ 2, 3 }) |id| {
+        var fallen = testMonster(id, 20, if (id == 2) 19 else 21, 100);
+        fallen.class_id = 19;
+        try ls.units.put(gpa, id, fallen);
+        try ls.ai.put(gpa, id, .{});
+        gi.recordStep(&ls, &fallen, id, 20, fallen.y + 1, 5, 100);
+    }
+    ls.ai.getPtr(3).?.last_run_step = gi.tick_count;
+    var clients: [2]Client = undefined;
+    for (&clients, 0..) |*c, index| {
+        c.* = .{ .player_guid = 1, .conn = @intCast(index + 1), .level_id = 0, .outbuf = &.{} };
+        c.last_hp = player.life();
+        c.last_mana = player.get(.mana);
+        c.last_stamina = player.get(.stamina);
+        try c.known.put(gpa, 1, .{ 20, 10 });
+        try c.known.put(gpa, 2, .{ 20, 20 });
+        try c.known.put(gpa, 3, .{ 20, 22 });
+    }
+    defer for (&clients) |*c| {
+        c.known.deinit(gpa);
+        c.known_states.deinit(gpa);
+    };
+    for (&clients) |*c| {
+        var packet: [256]u8 = undefined;
+        var pw = sc.PacketWriter.init(&packet);
+        gi.diffClient(c, &ls, &pw);
+        try std.testing.expectEqual(22, pw.bytes().len);
+        try std.testing.expectEqual(2, pw.bytes()[1]);
+        try std.testing.expectEqual(22, c.known.get(3).?[1]);
+        try std.testing.expectEqual(21, ls.units.getPtr(3).?.y);
+    }
+    ls.moved.clearRetainingCapacity();
+    gi.tick_count += 1;
+    for (&clients) |*c| {
+        var packet: [256]u8 = undefined;
+        var pw = sc.PacketWriter.init(&packet);
+        gi.diffClient(c, &ls, &pw);
+        gi.diffClient(c, &ls, &pw);
+        try std.testing.expectEqual(22, pw.bytes().len);
+        try std.testing.expectEqualSlices(u8, &.{ 0x67, 3, 0, 0, 0, 23, 20, 0, 21, 0, 20, 0, 22, 0 }, pw.bytes()[0..14]);
+    }
 }
 
 test "solo pursuit detours keep zombie walk timing through a moving obstruction" {

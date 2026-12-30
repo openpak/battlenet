@@ -943,6 +943,33 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Pack movement during a step in v0.18.252
+
+On v0.18.251 in Harbor, Normal Blood Moor seed 0xa812b937, a trailing
+Fallen paused between corrections while its packmates walked. The
+recording alone cannot identify its GUID. Replaying a stationary
+target near (5620,5638) exposed a collision in the simulation. On
+ticks 5 and 8, Fallen 199 started a step whose footprint overlapped
+the cell Fallen 198 had just started leaving. The destination grid
+already considered it free.
+
+When two moving monsters are known to the viewer, compare the
+follower's next footprint with the leader's departing presence shape
+using the follower's collision mask. If they overlap, hold the new
+walk for one visibility update (40 ms). Leave its last delivered
+coordinates unchanged. The next update compares every monster again,
+even after frame movement records clear. Preserve the run selector.
+Only an adjacent scheduled step with time remaining qualifies.
+Teleports, multi-point paths and knockbacks keep their existing timing.
+
+An earlier experiment held back the simulation until arrival. That
+altered pursuit, charge and leap outcomes. The visibility change keeps
+AI decisions, combat clocks and collision on the original timeline.
+
+The two-viewer simulation test checks delivery once on the following
+frame. TestBloodMoorApproachPath checks same-frame departures on three
+maps. These checks cover server movement and packet delivery only.
+
 ### Position checks during pursuit in v0.18.251
 
 In Harbor on v0.18.250, Normal Blood Moor seed 0x61170b60, four

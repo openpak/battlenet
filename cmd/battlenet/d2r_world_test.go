@@ -940,6 +940,7 @@ func TestMonsterPathDelivery(t *testing.T) {
 func TestBloodMoorApproachPath(t *testing.T) {
 	t.Run("turn", func(t *testing.T) { checkApproachPath(t, 0x2781157c, 5731, 5737) })
 	t.Run("pack", func(t *testing.T) { checkApproachPath(t, 0x61170b60, 5800, 4834) })
+	t.Run("trail", func(t *testing.T) { checkApproachPath(t, 0xa812b937, 5620, 5638) })
 }
 
 func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
@@ -963,6 +964,9 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 				viewer.knownRooms[room] = true
 			}
 		}
+		// A Fallen still occupies its starting cell when another walk
+		// arrives in the same frame. Check before updating the viewer.
+		origins := make(map[uint32]uint32)
 		for _, b := range splitGamePackets(t, pkts) {
 			walking := false
 			if b[0] == 0x6c {
@@ -1002,6 +1006,14 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 					extended++
 				} else {
 					fresh++
+				}
+				origins[id] = from
+				x, y := int(u16(b[6:])), int(u16(b[8:]))
+				for other, at := range origins {
+					dx, dy := x-int(uint16(at)), y-int(at>>16)
+					if id != other && dx*dx+dy*dy <= 1 {
+						t.Fatalf("tick %d Fallen %d entered %d's departure cell at (%d,%d)", tick, id, other, x, y)
+					}
 				}
 				last[id] = u32(b[6:])
 			case 0x6c:
