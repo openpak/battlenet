@@ -1637,6 +1637,32 @@ both attack resolvers. The analog position test covers blocked terrain
 and outdoor transitions. TestAnalogRunFlag covers the gateway inputs
 and stamina accounting.
 
+### Queued movement seen by other players in v0.18.261
+
+In engine games, the gateway no longer announces a requested point or
+moves its own position tracker to the destination on receipt. The
+engine sends a known peer one 16-byte 0x0F for each committed player
+step, including a final step, an entity approach or an automatic
+pickup walk. A stationary or blocked path emits no step. Forced
+relocations still use 0x15. Direct stick reports still use 0x24.
+
+On Switch 1.0.35.0 the handler at 0x2e6f40 reads halfwords at offsets
+9 and 7 (0x2e6f54 28904078 and 0x2e6f60 29704078). It passes offsets
+12 and 14 (0x2e6f6c 21184079 and 0x2e6f74 821e4079) to the position
+routine at 0x4b63c0 (0x2e6f98 0a3d0794). It then reads the action at
+6 (0x2e6f9c 801a4039) and calls 0x4b6ad0 (0x2e6fb0 c83e0794).
+Selectors 1 and 23 read the first two arguments at 0x4aa90c and
+0x4aa914 (d30240b9 d60a40b9) and 0x4aa648 and 0x4aa64c
+(d30240b9 d60a40b9). We interpret 7/9 as the walk or run destination
+and 12/14 as the starting position. Both cells require room admission.
+
+The owner's 0x15 flag-zero echo updates gateway coordinates and the
+active room window without sending a position correction back to the
+client. TestPeerPlayerSteps checks both movement modes with two clients
+on a generated town map. TestPeerStepRooms and TestLocalWalkRoomWindow
+cover boundaries, unknown cells and the following sound packet.
+These tests measure delivery. Client animation remains unverified.
+
 ### Entity approaches in v0.18.260
 
 The 214-byte Switch walk and run requests (0x02 and 0x04) keep the

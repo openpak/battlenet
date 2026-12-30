@@ -437,6 +437,26 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 				out[len(out)-1] = continuation
 				out = append(out, pkt[6:10]...)
 			}
+		case 0x0F:
+			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:]) == localUnitID {
+				continue
+			}
+			// The client applies the starting position before walking
+			// to the action coordinates. Both rooms must be loaded.
+			admitted := true
+			if ensureRoom != nil {
+				for _, off := range [...]int{12, 7} {
+					add, ok := ensureRoom(binary.LittleEndian.Uint16(pkt[off:]), binary.LittleEndian.Uint16(pkt[off+2:]))
+					if !ok {
+						admitted = false
+						break
+					}
+					out = append(out, add...)
+				}
+			}
+			if admitted {
+				out = append(out, pkt...)
+			}
 		case 0x15:
 			// The generic object handler only accepts type 2.
 			// A server missile GUID has no matching client room or unit.

@@ -833,6 +833,130 @@ func TestSkillPrerequisites(t *testing.T) {
 	}
 }
 
+func TestPeerPlayerSteps(t *testing.T) {
+	hero := d2rCharacter{Name: "Runner", Level: 1, HP: 100, MaxHP: 100, StarterReceived: true}
+	j := startProgressMode(t, hero, 0x01403123, 0, 0)
+	hero.Name = "Watcher"
+	peer, ok := engineAddClient(555, 2, hero)
+	if !ok {
+		t.Fatal("join")
+	}
+	w := &gsWorld{gameID: 555, engineBacked: true, byConn: map[uint32]*gsPlayer{}, players: map[uint32]*gsPlayer{}}
+	for _, join := range []*engineJoinResult{j, peer} {
+		p := &gsPlayer{world: w, connID: join.ConnID, id: join.PlayerGUID, ready: true, levelID: j.LevelID, out: make(chan []byte, 8),
+			knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+		p.selectInitialRooms(j.Rooms, j.X, j.Y)
+		w.byConn[p.connID], w.players[p.id] = p, p
+	}
+	worldsMu.Lock()
+	old := worlds[555]
+	worlds[555] = w
+	worldsMu.Unlock()
+	defer func() {
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		if old == nil {
+			delete(worlds, 555)
+		} else {
+			worlds[555] = old
+		}
+	}()
+	engineTickAll(555)
+	p, other := w.byConn[1], w.byConn[2]
+	u16 := binary.LittleEndian.Uint16
+	for _, tc := range []struct{ op, action byte }{{1, 1}, {3, 23}} {
+		p.x, p.y = j.X-13, j.Y
+		engineClientPos(555, 1, p.x, p.y)
+		cmd := make([]byte, 210)
+		cmd[0] = tc.op
+		for i, v := range []uint16{j.X, j.Y, p.x, p.y} {
+			binary.LittleEndian.PutUint16(cmd[1+2*i:], v)
+		}
+		// An already reached goal must never trigger a peer animation.
+		still := bytes.Clone(cmd)
+		copy(still[1:5], still[5:9])
+		p.walkTo(still)
+		idle, _, _ := engineTickAll(555)
+		for _, b := range splitGamePackets(t, idle) {
+			if (b[0] == 0x0f || b[0] == 0x15) && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == p.id {
+				t.Fatalf("stationary player sent %x", b)
+			}
+		}
+		if len(other.out) != 0 {
+			t.Fatal("sent a speculative move for a stationary player")
+		}
+		p.walkTo(cmd)
+		if len(other.out) != 0 || p.x != j.X-13 {
+			t.Fatalf("published an uncommitted destination, x=%d peer messages=%d", p.x, len(other.out))
+		}
+		packets, _, _ := engineTickAll(555)
+		for _, msg := range packets {
+			for _, b := range splitGamePackets(t, []engineS2C{msg}) {
+				if (b[0] == 0x0f || b[0] == 0x15) && b[1] == 0 && binary.LittleEndian.Uint32(b[2:]) == p.id {
+					dispatchEngineS2C(engineS2C{GameID: 555, ConnID: msg.ConnID, Raw114d: b})
+				}
+			}
+		}
+		if len(p.out) != 0 || p.x != j.X-12 || len(other.out) != 1 {
+			t.Fatalf("owner x=%d echoes=%d peer steps=%d", p.x, len(p.out), len(other.out))
+		}
+		b := <-other.out
+		if len(b) != 16 || b[0] != 0x0f || b[6] != tc.action || u16(b[7:]) != p.x || u16(b[9:]) != p.y || u16(b[12:]) != j.X-13 || u16(b[14:]) != j.Y {
+			t.Fatalf("op %d step %x", tc.op, b)
+		}
+	}
+}
+
+func TestLocalWalkRoomWindow(t *testing.T) {
+	w := &gsWorld{gameID: 7730, engineBacked: true}
+	current := engineRoom{TileX: 100, TileY: 100, TileW: 5, TileH: 5, Area: 2}
+	old := engineRoom{TileX: 60, TileY: 100, TileW: 5, TileH: 5, Area: 2}
+	p := &gsPlayer{world: w, id: 8, connID: 1, levelID: 2, ready: true, x: 499, y: 501, out: make(chan []byte, 3),
+		knownRooms: map[engineRoom]bool{current: true, old: true}, activeRooms: map[engineRoom]bool{old: true}}
+	w.byConn = map[uint32]*gsPlayer{1: p}
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	echo := playerReassign(p.id, 500, 501)
+	echo[10] = 0
+	dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: 1, Raw114d: echo})
+	want := append(buildAddRoom07(100, 100, 2), buildRemoveRoom08(60, 100, 2)...)
+	if p.x != 500 || p.y != 501 || !p.activeRooms[current] || p.activeRooms[old] || len(p.out) != 1 || !bytes.Equal(<-p.out, want) {
+		t.Fatalf("local step at %d,%d rooms %v", p.x, p.y, p.activeRooms)
+	}
+	binary.LittleEndian.PutUint16(echo[6:], 900)
+	dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: 1, Raw114d: echo})
+	if p.x != 500 || len(p.out) != 0 {
+		t.Fatal("out-of-map step changed the room window")
+	}
+}
+
+func TestPeerStepRooms(t *testing.T) {
+	step := []byte{0x0f, 0, 9, 0, 0, 0, 1, 50, 0, 10, 0, 0, 49, 0, 10, 0}
+	sound := []byte{0x2c, 0, 9, 0, 0, 0, 3, 0}
+	for _, blocked := range []uint16{0, 49, 50} {
+		admit := func(x, y uint16) ([]byte, bool) {
+			if x == blocked || y != 10 {
+				return nil, false
+			}
+			return buildAddRoom07(x/5, y/5, 1), true
+		}
+		got := monsterPaths{}.translate(append(bytes.Clone(step), sound...), 1, false, time.Time{}, admit)
+		var want []byte
+		if blocked != 49 {
+			want = append(want, buildAddRoom07(9, 2, 1)...)
+			if blocked != 50 {
+				want = append(want, buildAddRoom07(10, 2, 1)...)
+				want = append(want, step...)
+			}
+		}
+		if !bytes.Equal(got, append(want, sound...)) {
+			t.Fatalf("blocked %d got %x", blocked, got)
+		}
+	}
+}
+
 func TestEntityApproach(t *testing.T) {
 	hero := d2rCharacter{Name: "Walker", Level: 1, HP: 100, MaxHP: 100, StarterReceived: true}
 	j := startProgressMode(t, hero, 0x01403123, 0, 0)

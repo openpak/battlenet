@@ -639,19 +639,25 @@ func (p *gsPlayer) walkTo(pkt []byte) {
 	tx, ty := binary.LittleEndian.Uint16(pkt[1:3]), binary.LittleEndian.Uint16(pkt[3:5])
 	cx, cy := binary.LittleEndian.Uint16(pkt[5:7]), binary.LittleEndian.Uint16(pkt[7:9])
 	worldsMu.Lock()
-	eng := p.world.engineBacked
-	worldsMu.Unlock()
-	if !eng && (!inTown(tx, ty) || !inTown(cx, cy)) {
-		return
-	}
-	if !p.acceptMove(cx, cy, tx, ty) {
-		return
-	}
-	if eng {
+	if p.world.engineBacked {
+		// Confirm the reported spawn, but only engine steps can advance
+		// the player or tell peers which cells the path actually crossed.
+		allowed := p.canMoveLocked(cx, cy)
+		if allowed && p.awaitingSpawn {
+			p.commitMoveLocked(p.x, p.y)
+		}
+		worldsMu.Unlock()
+		if !allowed {
+			return
+		}
 		if raw := translateC2SUPDTo114d(pkt); len(raw) > 0 {
 			engineClientCmd(p.world.gameID, p.connID, raw)
 		}
-		p.syncRoomWindow(cx, cy)
+		return
+	}
+	worldsMu.Unlock()
+	if !inTown(tx, ty) || !inTown(cx, cy) || !p.acceptMove(cx, cy, tx, ty) {
+		return
 	}
 	mode := byte(0x01) // walk
 	if pkt[0] == 0x03 {
@@ -1113,25 +1119,6 @@ func (p *gsPlayer) syncRoomWindowLocked(px, py uint16) []byte {
 	return out
 }
 
-func (p *gsPlayer) syncRoomWindow(px, py uint16) {
-	worldsMu.Lock()
-	diff := p.syncRoomWindowLocked(px, py)
-	p.sendOrQueueEngineLocked(diff)
-	active := len(p.activeRooms)
-	worldsMu.Unlock()
-	if len(diff) > 0 {
-		var adds, rems int
-		for i := 0; i+6 <= len(diff); i += 6 {
-			if diff[i] == 0x07 {
-				adds++
-			} else if diff[i] == 0x08 {
-				rems++
-			}
-		}
-		log.Printf("D2GS: room window player=%d pos=(%d,%d) +%d -%d active=%d", p.id, px, py, adds, rems, active)
-	}
-}
-
 // townLevelForAct returns the canonical D2 town area ID for a 0-based act (0..4).
 // S2C 0x03 LoadAct always expects wTownLevelId here, even when loading into an indoor level.
 func townLevelForAct(act byte) uint16 {
@@ -1445,6 +1432,7 @@ func dispatchEngineS2C(msg engineS2C) {
 	var addedRooms, droppedUnits int
 	var unlock, fallen bool
 	worldsMu.Lock()
+	var window []byte
 	// The engine validates interaction distance. Only a successful activation
 	// can open a travel menu or discover this level's waypoint.
 	for raw := msg.Raw114d; len(raw) > 0; {
@@ -1453,6 +1441,19 @@ func dispatchEngineS2C(msg engineS2C) {
 			break
 		}
 		switch raw[0] {
+		case 0x15:
+			// Local walk echoes do not go back to the owner, but their
+			// coordinates drive room admission and later position checks.
+			if raw[1] == 0 && binary.LittleEndian.Uint32(raw[2:6]) == p.id {
+				x, y := binary.LittleEndian.Uint16(raw[6:]), binary.LittleEndian.Uint16(raw[8:])
+				if add, ok := p.ensureRoomForSubtileLocked(x, y); ok {
+					window = append(window, add...)
+					p.commitMoveLocked(x, y)
+					if raw[10] == 0 {
+						window = append(window, p.syncRoomWindowLocked(x, y)...)
+					}
+				}
+			}
 		case 0x63:
 			p.waypointOpen = true
 			unlock = discoverWaypoint(&p.char.Waypoints, p.levelID) || unlock
@@ -1494,24 +1495,8 @@ func dispatchEngineS2C(msg engineS2C) {
 		}
 		return addPkt, true
 	})
-	// Sync server-tracked player position when a Teleport/Reposition 0x15 passes.
-	for off := 0; off < len(msg.Raw114d); {
-		n := s2cPacketLen114d(msg.Raw114d[off:])
-		if n <= 0 || off+n > len(msg.Raw114d) {
-			break
-		}
-		pkt := msg.Raw114d[off : off+n]
-		if pkt[0] == 0x15 && n >= 11 && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == p.id && pkt[10] != 0 {
-			ux := binary.LittleEndian.Uint16(pkt[6:8])
-			uy := binary.LittleEndian.Uint16(pkt[8:10])
-			if _, ok := p.ensureRoomForSubtileLocked(ux, uy); ok {
-				p.x = ux
-				p.y = uy
-				p.awaitingSpawn = false
-				p.spawnRetry, p.spawnFallback = time.Time{}, time.Time{}
-			}
-		}
-		off += n
+	if len(window) > 0 {
+		upd = append(window, upd...)
 	}
 	p.sendOrQueueEngineLocked(upd)
 	worldsMu.Unlock()

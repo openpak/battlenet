@@ -115,6 +115,7 @@ pub const LevelState = struct {
     // Keep consecutive verified cells through the last viewer's diff.
     // Other movement (e.g. teleportation) only sets the dirty flag.
     pub const FrameMove = struct {
+        player_action: ?u8 = null,
         origin: [2]u16 = .{ 0, 0 },
         points: [8][2]u16 = undefined,
         count: u8 = 0,

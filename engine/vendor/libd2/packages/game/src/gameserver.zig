@@ -2793,6 +2793,9 @@ pub const GameInstance = struct {
                 if (x != u.x or y != u.y) {
                     const exhausted = u.get(.maxstamina) > 0 and u.get(.stamina) == 0 and !isTownLevelId(ls.level_id);
                     const running = tgt.running and !exhausted;
+                    if (ls.moved.getPtr(guid)) |step| {
+                        if (step.count == 1) step.player_action = if (running) 23 else 1;
+                    }
                     const rate = playerMoveRate(u, running, self.chillEffect(ls, u));
                     // Carry excess time only between consecutive steps at the same speed.
                     const credit = if (self.tick_count == u.path_until and rate == u.path_rate) u.path_remainder else 0;
@@ -3393,6 +3396,22 @@ pub const GameInstance = struct {
                             }
                         }
                         pw.appendBytes(move[0 .. 22 + 4 * move[20]]);
+                        continue;
+                    }
+                }
+                // The owner predicts its own walk. Peers need the actual
+                // path segment, including turns and the final paid step.
+                if (u.unit_type == .player and guid != c.player_guid) {
+                    const step = ls.moved.getPtr(guid).?;
+                    if (step.player_action) |action| {
+                        pw.add(sc.PlayerMove{
+                            .guid = guid,
+                            .mode = action,
+                            .skill_id = step.points[0][0],
+                            .item_id = step.points[0][1],
+                            .x = step.origin[0],
+                            .y = step.origin[1],
+                        });
                         continue;
                     }
                 }
@@ -14800,6 +14819,7 @@ pub const GameInstance = struct {
         }
         const entry = ls.moved.getOrPut(self.gpa, guid) catch return;
         if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.player_action = null;
         if (@abs(u.x - old_x) <= 1 and @abs(u.y - old_y) <= 1) {
             entry.value_ptr.step(.{ clampU16(old_x), clampU16(old_y) }, .{ clampU16(u.x), clampU16(u.y) });
         } else entry.value_ptr.count = 0;
