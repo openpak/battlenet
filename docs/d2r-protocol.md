@@ -2372,6 +2372,26 @@ The AI decision interval, fixed line, impact timing and knockback are
 estimates. The server uses accelerated walk packets. Client animation
 and audio still need verification.
 
+### Choosing a body with space to revive in v0.18.246
+
+Fallen Shamans, Fetish Shamans and Greater Mummies previously picked
+the closest eligible body in sight before checking whether a living
+monster would fit. A blocked body could take every revival attempt
+while another ally lay on clear ground.
+
+Check each candidate that would improve the nearest distance using
+its living class collision footprint and the same five-subtile search
+as the spawn. Keep the original corpse GUID as the cast target. Check
+the destination again on spawn, and consume only the body that was
+successfully raised. A blocked body stays eligible for a later attempt.
+
+The shaman regression places two bodies in sight at distances eight
+and eleven. The nearer one has no legal placement. The first decision
+raises the farther Fallen. After clearing the ground, the next decision
+raises the remaining one. This tests server selection and placement.
+The separate Cold Plains replay checks the cast, removal, rise and
+attack packets.
+
 ### Monster detection distance in v0.18.244
 
 Use MonStats aidist, aidist(N) or aidist(H) for the shared pursuit

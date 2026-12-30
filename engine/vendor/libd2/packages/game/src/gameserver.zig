@@ -9722,8 +9722,8 @@ pub const GameInstance = struct {
 
     // A corpse is already on the map. A correction intended for a
     // generated roster can put its replacement in another room.
-    fn placeFromBody(ls: *LevelState, u: *sim.Unit) bool {
-        const lv = ls.level orelse return true;
+    fn bodyPosition(ls: *const LevelState, pos: drlg.Point, collision: pf.UnitCollision) ?drlg.Point {
+        const lv = ls.level orelse return pos;
         const Search = struct {
             level: *const drlg.Level,
             origin: drlg.Point,
@@ -9738,19 +9738,16 @@ pub const GameInstance = struct {
                 return ctx.level.hasLineOfSight(ctx.origin, at, pf.Colbit.wall | pf.Colbit.object | pf.Colbit.door);
             }
         };
-        const origin = lv.fromWorld(.{ .x = u.x, .y = u.y });
+        const origin = lv.fromWorld(pos);
         const search = Search{
             .level = lv,
             .origin = origin,
-            .size = unitFootprint(u.collision) orelse return false,
-            .mask = u.collision.path_mask | pf.Colbit.door,
+            .size = unitFootprint(collision) orelse return null,
+            .mask = collision.path_mask | pf.Colbit.door,
         };
         const grid = @import("d2-world");
-        const at = grid.ringSearch(search, origin.x, origin.y, grid.SUBTILES_PER_TILE, Search.fits) orelse return false;
-        const pos = lv.toWorld(at);
-        u.x = pos.x;
-        u.y = pos.y;
-        return true;
+        const at = grid.ringSearch(search, origin.x, origin.y, grid.SUBTILES_PER_TILE, Search.fits) orelse return null;
+        return lv.toWorld(at);
     }
 
     fn spawnHostileAt(self: *GameInstance, ls: *LevelState, level_id: u16, class_id: i32, x: i32, y: i32, source: enum { ordinary, corpse }) u32 {
@@ -9759,7 +9756,11 @@ pub const GameInstance = struct {
         var u = self.buildMonsterUnit(guid, class_id, x, y, level_id, false);
         switch (source) {
             .ordinary => if (!placeMonster(ls, &u)) return 0,
-            .corpse => if (!placeFromBody(ls, &u)) return 0,
+            .corpse => {
+                const at = bodyPosition(ls, .{ .x = x, .y = y }, u.collision) orelse return 0;
+                u.x = at.x;
+                u.y = at.y;
+            },
         }
         if (class_id >= 340 and class_id <= 343 and (u.x != x or u.y != y)) return 0;
         // A visible spawn needs both a brain and its update timers.
@@ -9806,6 +9807,12 @@ pub const GameInstance = struct {
             const d2 = dx * dx + dy * dy;
             if (d2 > r2 or d2 >= best_d2) continue;
             if (cu.isPet() or cu.quest_unique or !ls.hasLineOfSight(sx, sy, cu.x, cu.y)) continue;
+            // A covered corpse can be visible but have no legal spot for
+            // the living monster. Keep searching instead of spending every
+            // cast on that body. Spawning checks the ground again.
+            const world = if (self.world) |*w| w else return null;
+            const collision = world.monCollision(@intCast(cu.class_id), false);
+            _ = bodyPosition(ls, .{ .x = cu.x, .y = cu.y }, collision) orelse continue;
             best = cg.*;
             best_d2 = d2;
         }
@@ -30351,6 +30358,50 @@ test "scarab Jab follows the same target six frames later only in reach" {
         } else if (player.life() < hp) landed += 1;
     }
     try std.testing.expect(attempts > 10 and landed > 0);
+}
+
+test "hostile shaman skips a blocked body and can raise it when the ground clears" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    try gi.ensureSkillTables();
+    _ = try gi.ensureWorld();
+    gi.next_guid = 10;
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    ls.level_id = 3;
+    var caster = testMonster(2, 12, 20, 100);
+    caster.class_id = 58;
+    try ls.units.put(gpa, 2, caster);
+    try ls.ai.put(gpa, 2, .{});
+    for ([_][3]u32{ .{ 3, 20, 20 }, .{ 4, 12, 31 } }) |pt| {
+        var body = testMonster(pt[0], @intCast(pt[1]), @intCast(pt[2]), 0);
+        body.class_id = 19;
+        try ls.units.put(gpa, pt[0], body);
+        try ls.corpses.put(gpa, pt[0], 500);
+    }
+    const row = &gi.mon_combat.?.mon[58];
+    row.ai_params[0][0] = 100;
+    row.ai_params[3][0] = 20;
+    // Both corpses remain visible. Only the farther one has space for a living Fallen.
+    for (15..26) |y| @memset(lv.cells[y * 48 + 15 .. y * 48 + 26], pf.Colbit.nopath);
+    try std.testing.expect(ls.hasLineOfSight(12, 20, 20, 20));
+    gi.tick_count = 1;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expect(!ls.corpses.contains(4) and ls.corpses.contains(3));
+    try std.testing.expectEqual(31, ls.units.get(10).?.y);
+    try std.testing.expect(gi.revivalTarget(&ls, 2, 12, 20, 20, .fallen) == null);
+    @memset(lv.cells, 0);
+    gi.tick_count = ls.ai.get(2).?.next_attack_tick;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(0, ls.corpses.count());
+    try std.testing.expectEqual(20, ls.units.get(11).?.x);
+    try std.testing.expectEqual(3, ls.ai.count());
 }
 
 test "hostile revivals stay beside the body and never cross a closed door" {
