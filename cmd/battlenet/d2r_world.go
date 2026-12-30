@@ -95,6 +95,7 @@ type gsPlayer struct {
 	waypointOpen  bool
 	partyID       uint16
 	invitedBy     map[uint32]bool     // sender unit ids that invited this player
+	monsterPaths  monsterPaths        // movement actually sent to this viewer, guarded by worldsMu
 	knownRooms    map[engineRoom]bool // rooms received from d2engine for current act
 	activeRooms   map[engineRoom]bool // rooms currently loaded on client via 0x07/0x08
 	ready         bool                // join burst queued: may receive and be seen
@@ -1210,6 +1211,9 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		p.spawnFallback = now.Add(500 * time.Millisecond)
 	}
 	sameActWarp := lr.Act == prevAct && !seamless
+	if fullReload || sameActWarp || prevLevelID != lr.LevelID {
+		clear(p.monsterPaths)
+	}
 
 	p.act = lr.Act
 	p.char.CurrentAct = lr.Act
@@ -1476,7 +1480,10 @@ func dispatchEngineS2C(msg engineS2C) {
 		raw = raw[n:]
 	}
 	wp := p.char.Waypoints
-	upd := translateS2C114dToUPDGuarded(msg.Raw114d, p.id, false, func(x, y uint16) ([]byte, bool) {
+	if p.monsterPaths == nil {
+		p.monsterPaths = make(monsterPaths)
+	}
+	upd := p.monsterPaths.translate(msg.Raw114d, p.id, false, time.Now(), func(x, y uint16) ([]byte, bool) {
 		addPkt, ok := p.ensureRoomForSubtileLocked(x, y)
 		if !ok {
 			droppedUnits++

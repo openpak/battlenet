@@ -943,6 +943,45 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Continuing a monster approach in v0.18.249
+
+In Harbor on v0.18.248, Normal Blood Moor seed 0x2781157c, a Fallen
+near the left edge appeared to swing while the Sorceress lost life.
+Loot labels obscured part of the encounter. The service logged no
+rejected rooms or incomplete batches during the game. This does not
+identify the attacker or prove why its displayed position differed.
+
+On Switch 1.0.35.0 the inferred 0x6C handler reads x and y at +12 and
++14 (0x2ea238, 21184079 and 0x2ea240, 821e4079) and calls 0x4b63c0
+at 0x2ea250 (5c300794). This is a tolerance check. For monsters the
+mode lookup at 0x4b6528–0x4b6540 (8d0e40b9, cdd96db8) uses the table
+at 0x1da81a8 for modes 3 through 11. The first three entries are 5
+and the rest 7. Other modes default to 15 at 0x4b65c8 (ed018052).
+The comparisons at 0x4b65dc and 0x4b65f0 (ff010d6b, 3f020d6b) use
+absolute per-axis differences. A swing alone need not correct a stale
+walk position.
+
+The 0x67 path code reads continuation at 0x4a48bc (28e44039).
+Zero clears the old count at 0x4a48d8 (9f020e39). Nonzero calls
+0x5a75f0 at 0x4a48cc (490b0494), reads the remaining count at
+0x4a48d0 (88024e39) and appends at that offset at 0x4a48fc
+(884a288b). Previously every generated step reset the path, even if a
+delayed viewer still needed the previous cell to round a corner.
+
+Track adjacent walk and run packets independently for each viewer.
+Set continuation only when the previous destination is the new source,
+the mode matches and the directions have positive dot product. Limit
+chains to eight points and gaps to 400 ms as server estimates. A
+reversal, attack, removal, reassignment, area change or rejected step
+breaks the chain. Pass explicit paths through unchanged.
+
+TestMonsterPathDelivery covers two viewers, turns, interruptions and
+bounds. TestBloodMoorApproachPath uses the recorded seed with an
+approximate stationary position near (5731,5737). In 200 frames it
+produced 30 fresh paths and 141 continuations. Four Fallen attacked
+after continuing a path. Attack origins matched the last delivered
+coordinates. These tests check wire delivery, not rendered positions.
+
 ### Fallen scatter and return in v0.18.248
 
 On Normal Blood Moor seed 2654435761 a stationary Barbarian at

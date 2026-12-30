@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"log"
+	"time"
 )
 
 // D2R Switch v1.0.34.0 (update build DB0507F3...) in-game wire adapter.
@@ -174,6 +175,42 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 // active room on the client, prepending any needed 0x07 AddRoom packet or
 // dropping out-of-world coordinates so S2C 0x15 never asserts on pRoom1 == nil.
 func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalReassign bool, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
+	return monsterPaths(nil).translate(stream, localUnitID, allowLocalReassign, time.Time{}, ensureRoom)
+}
+
+type monsterPaths map[uint32]monsterPath
+
+type monsterPath struct {
+	at          time.Time
+	end         uint32
+	dx, dy      int
+	mode, count byte
+}
+
+// A fresh 0x67 discards unfinished cells on Switch. Append only consecutive
+// forward steps. Bound each chain so a stalled client cannot accumulate a
+// long trail, and start afresh after a pause or change of movement mode.
+func (paths monsterPaths) step(pkt []byte, now time.Time) byte {
+	if paths == nil {
+		return 0
+	}
+	u16, u32 := binary.LittleEndian.Uint16, binary.LittleEndian.Uint32
+	id := u32(pkt[1:])
+	next := monsterPath{at: now, end: u32(pkt[6:]), mode: pkt[5], count: 1,
+		dx: int(u16(pkt[6:])) - int(u16(pkt[10:])), dy: int(u16(pkt[8:])) - int(u16(pkt[12:]))}
+	prev, ok := paths[id]
+	if ok && prev.mode == next.mode && prev.end == u32(pkt[10:]) && prev.count < 8 &&
+		now.Sub(prev.at) <= 400*time.Millisecond && prev.dx*next.dx+prev.dy*next.dy > 0 {
+		next.count = prev.count + 1
+	}
+	paths[id] = next
+	if next.count > 1 {
+		return 1
+	}
+	return 0
+}
+
+func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLocalReassign bool, now time.Time, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
 	var out []byte
 	off := 0
 	for off < len(stream) {
@@ -185,6 +222,16 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 		pkt := stream[off : off+n]
 		off += n
 		op := pkt[0]
+		if paths != nil {
+			switch op {
+			case 0x0a, 0x15, 0x4c, 0x4d:
+				if pkt[1] == 1 {
+					delete(paths, binary.LittleEndian.Uint32(pkt[2:]))
+				}
+			case 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0xac:
+				delete(paths, binary.LittleEndian.Uint32(pkt[1:]))
+			}
+		}
 		switch op {
 		case 0x03, 0x12, 0x13, 0x14, 0x24, 0x25, 0x57, 0x70, 0x80, 0x83, 0xAF, 0xB0, 0xB4:
 			// Invalid/incompatible in UPD, or 0x03 LoadAct owned exclusively by
@@ -305,6 +352,10 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 			}
 		case 0x67, 0x6c:
+			step := op == 0x67 && needsMonsterStepPath(pkt)
+			if op == 0x67 && !step {
+				delete(paths, binary.LittleEndian.Uint32(pkt[1:]))
+			}
 			if ensureRoom != nil {
 				off := 6
 				if op == 0x6c {
@@ -312,6 +363,7 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 				add, ok := ensureRoom(binary.LittleEndian.Uint16(pkt[off:]), binary.LittleEndian.Uint16(pkt[off+2:]))
 				if !ok {
+					delete(paths, binary.LittleEndian.Uint32(pkt[1:]))
 					continue
 				}
 				out = append(out, add...)
@@ -334,8 +386,9 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 				}
 			}
 			out = append(out, pkt...)
-			if op == 0x67 && needsMonsterStepPath(pkt) {
-				out[len(out)-2] = 1 // one point, no continuation
+			if step {
+				out[len(out)-2] = 1
+				out[len(out)-1] = paths.step(pkt, now)
 				out = append(out, pkt[6:10]...)
 			}
 		case 0x15:

@@ -800,3 +800,175 @@ func TestTownSpawnConfirmation(t *testing.T) {
 		t.Fatal("town report rejected")
 	}
 }
+
+func TestMonsterPathDelivery(t *testing.T) {
+	w := &gsWorld{gameID: 7729, engineBacked: true, byConn: map[uint32]*gsPlayer{}}
+	room := engineRoom{TileX: 100, TileY: 100, Area: 2, TileW: 8, TileH: 8}
+	for _, id := range []uint32{1, 2} {
+		w.byConn[id] = &gsPlayer{world: w, connID: id, id: id, ready: true, levelID: 2, out: make(chan []byte, 2),
+			knownRooms: map[engineRoom]bool{room: true}, activeRooms: map[engineRoom]bool{room: true}}
+	}
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	step := func(x, y, nx, ny uint16) []byte {
+		b := make([]byte, 22)
+		b[0], b[1], b[5] = 0x67, 73, 1
+		for i, v := range []uint16{nx, ny, x, y} {
+			binary.LittleEndian.PutUint16(b[6+i*2:], v)
+		}
+		return b
+	}
+	send := func(id uint32, raw []byte) []byte {
+		t.Helper()
+		before := bytes.Clone(raw)
+		dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: id, Raw114d: raw})
+		if !bytes.Equal(raw, before) {
+			t.Fatal("modified shared engine packet")
+		}
+		select {
+		case b := <-w.byConn[id].out:
+			return b
+		default:
+			return nil
+		}
+	}
+	check := func(id uint32, b []byte, flag byte) {
+		t.Helper()
+		want := append(bytes.Clone(b), b[6:10]...)
+		want[20], want[21] = 1, flag
+		if got := send(id, b); !bytes.Equal(got, want) {
+			t.Fatalf("viewer %d got %x want %x", id, got, want)
+		}
+	}
+	// A delayed client may still need the first cell to round the corner.
+	check(1, step(510, 510, 511, 510), 0)
+	turn := step(511, 510, 512, 511)
+	check(1, turn, 1)
+	check(2, turn, 0)
+	check(1, step(512, 511, 511, 510), 0)
+	attack := make([]byte, 16)
+	attack[0], attack[1], attack[5], attack[7] = 0x6c, 73, 10, 1
+	copy(attack[12:], turn[10:14])
+	if !bytes.Equal(send(1, attack), attack) {
+		t.Fatal("lost attack")
+	}
+	check(1, step(511, 510, 510, 510), 0)
+	if got := send(1, step(510, 510, 499, 510)); len(got) != 0 {
+		t.Fatal("outside room")
+	}
+	check(1, step(510, 510, 509, 510), 0)
+	// A seamless crossing must not append to an old level's route.
+	dispatchEngineLevelRooms(engineLevelRooms{GameID: w.gameID, ConnID: 1, LevelID: 1, X: 509, Y: 510, Rooms: []engineRoom{room}})
+	if len(w.byConn[1].monsterPaths) != 0 {
+		t.Fatal("retained old level path")
+	}
+
+	paths := make(monsterPaths)
+	now := time.Unix(100, 0)
+	verify := func(b []byte, flag byte) {
+		t.Helper()
+		got := paths.translate(b, 1, false, now, nil)
+		if len(got) != 26 || got[21] != flag {
+			t.Fatalf("path %x flag want %d", got, flag)
+		}
+	}
+	for i := uint16(0); i < 10; i++ {
+		flag := byte(1)
+		if i%8 == 0 {
+			flag = 0
+		}
+		verify(step(502+i, 510, 503+i, 510), flag)
+		now = now.Add(200 * time.Millisecond)
+	}
+	now = now.Add(time.Second)
+	verify(step(512, 510, 513, 510), 0)
+	run := step(513, 510, 514, 510)
+	run[5] = 23
+	verify(run, 0)
+	run = step(514, 510, 515, 510)
+	run[5] = 23
+	verify(run, 1)
+	paths.translate([]byte{0x0a, 1, 73, 0, 0, 0}, 1, false, now, nil)
+	if len(paths) != 0 {
+		t.Fatal("path retained after removal")
+	}
+}
+
+// Recreate a stationary encounter near the pack from the Harbor recording.
+// Positions after the gate are approximate. Follow the actual room-guarded
+// paths through the first attack instead of assuming a client frame rate.
+func TestBloodMoorApproachPath(t *testing.T) {
+	join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Level: 1, HP: 900, MaxHP: 900}, 0x2781157c, 0, 0)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	viewer := gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+	paths := make(monsterPaths)
+	u32, u16 := binary.LittleEndian.Uint32, binary.LittleEndian.Uint16
+	last := map[uint32]uint32{}
+	joined := map[uint32]bool{}
+	struck := map[uint32]bool{}
+	var extended, fresh int
+	for tick := 0; tick < 200; tick++ {
+		if tick == 1 {
+			standNear(t, 555, 1, 2, 5731, 5737, 3)
+		}
+		pkts, rooms, _ := engineTickAll(555)
+		for _, level := range rooms {
+			for _, room := range level.Rooms {
+				viewer.knownRooms[room] = true
+			}
+		}
+		for _, b := range splitGamePackets(t, pkts) {
+			wire := paths.translate(b, join.PlayerGUID, false, time.Unix(100, 0).Add(time.Duration(tick)*40*time.Millisecond), viewer.ensureRoomForSubtileLocked)
+			for len(wire) >= 6 && wire[0] == 7 {
+				wire = wire[6:]
+			}
+			switch b[0] {
+			case 0xac:
+				if u16(b[5:]) == 19 && len(wire) > 0 {
+					last[u32(b[1:])] = u32(b[7:])
+				}
+			case 0x0a:
+				if b[1] == 1 {
+					delete(last, u32(b[2:]))
+				}
+			case 0x67:
+				id := u32(b[1:])
+				from, ok := last[id]
+				if !ok {
+					continue
+				}
+				if len(wire) != 26 || wire[20] != 1 || u32(wire[10:]) != from || u32(wire[22:]) != u32(b[6:]) {
+					t.Fatalf("tick %d broken path %x", tick, wire)
+				}
+				if wire[21] == 1 {
+					joined[id] = true
+					extended++
+				} else {
+					fresh++
+				}
+				last[id] = u32(b[6:])
+			case 0x6c:
+				id := u32(b[1:])
+				if _, ok := last[id]; !ok || b[6] != 0 || u32(b[7:]) != join.PlayerGUID {
+					continue
+				}
+				if !bytes.Equal(wire, b) || u32(b[12:]) != last[id] {
+					t.Fatalf("tick %d attack disagrees with last position %x", tick, b)
+				}
+				if _, ok := paths[id]; ok {
+					t.Fatal("attack retained unfinished route")
+				}
+				if joined[id] {
+					struck[id] = true
+				}
+			}
+		}
+	}
+	t.Logf("%d fresh paths, %d continuations, %d attackers", fresh, extended, len(struck))
+	if fresh == 0 || extended == 0 || len(struck) < 2 {
+		t.Fatal("missing approach or attack")
+	}
+}
