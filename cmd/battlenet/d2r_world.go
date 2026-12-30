@@ -403,17 +403,34 @@ func (p *gsPlayer) send(b []byte) {
 	}
 }
 
+// Match GameInstance.inRange for gateway-originated updates. The engine
+// uses a circular radius in subtiles, independent of room boundaries.
+func (p *gsPlayer) inPeerRange(x, y uint16) bool {
+	const viewRadius = 90
+	dx, dy := int64(p.x)-int64(x), int64(p.y)-int64(y)
+	return dx*dx+dy*dy <= viewRadius*viewRadius
+}
+
 // The first visibility update can arrive on either side of enterTown.
 // Assign a peer once per viewer until it leaves view or changes levels.
 func (p *gsPlayer) assignPeerLocked(id uint32, class byte, name string, x, y uint16) []byte {
 	if p.visiblePeers[id] {
 		return nil
 	}
+	var out []byte
+	if p.world.engineBacked {
+		var ok bool
+		out, ok = p.ensureRoomForSubtileLocked(x, y)
+		if !ok {
+			return nil
+		}
+	}
 	if p.visiblePeers == nil {
 		p.visiblePeers = make(map[uint32]bool)
 	}
 	p.visiblePeers[id] = true
-	return append(assignPlayer(id, class, name, x, y), buildPlayerAlignmentA8(id)...)
+	out = append(out, assignPlayer(id, class, name, x, y)...)
+	return append(out, buildPlayerAlignmentA8(id)...)
 }
 
 // enterTown runs once the player's own join burst is queued: every player
@@ -439,7 +456,7 @@ func (p *gsPlayer) enterTown() {
 		p.send(buildPlayerInGame5B(o.id, o.class, o.name, o.level, o.partyID))
 		o.send(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID))
 		// Physical unit assignment when in the same level.
-		if o.levelID == p.levelID {
+		if o.levelID == p.levelID && (!p.world.engineBacked || p.inPeerRange(o.x, o.y)) {
 			p.send(p.assignPeerLocked(o.id, o.class, o.name, o.x, o.y))
 			o.send(o.assignPeerLocked(p.id, p.class, p.name, p.x, p.y))
 		}
@@ -646,7 +663,26 @@ func (p *gsPlayer) analogMove(pkt []byte) {
 	binary.LittleEndian.PutUint16(out[6:8], stick)
 	binary.LittleEndian.PutUint16(out[9:11], x)
 	binary.LittleEndian.PutUint16(out[11:13], y)
-	p.broadcastLevelLocked(out)
+	if !eng {
+		p.broadcastLevelLocked(out)
+		return
+	}
+	// Stick reports can arrive between a removal and the next visibility
+	// tick. Let the engine introduce the player again before relaying them.
+	for _, o := range p.world.players {
+		if o == p || !o.ready || o.levelID != level || !o.visiblePeers[p.id] || !o.inPeerRange(ax, ay) {
+			continue
+		}
+		room, ok := o.ensureRoomForSubtileLocked(ax, ay)
+		if !ok {
+			continue
+		}
+		update := out
+		if len(room) != 0 {
+			update = append(room, out...)
+		}
+		o.sendOrQueueEngineLocked(update)
+	}
 }
 
 // walkTo handles c2s 01 (walk) / 03 (run): target @1, current position @5.
@@ -1213,9 +1249,10 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		p.spawnFallback = now.Add(500 * time.Millisecond)
 	}
 	sameActWarp := lr.Act == prevAct && !seamless
+	var previousPeers map[uint32]bool
 	if fullReload || sameActWarp || prevLevelID != lr.LevelID {
 		clear(p.monsterPaths)
-		clear(p.visiblePeers)
+		previousPeers, p.visiblePeers = p.visiblePeers, nil
 	}
 
 	p.act = lr.Act
@@ -1328,13 +1365,17 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 			if o == p || !o.ready {
 				continue
 			}
+			wasVisible := o.visiblePeers[p.id]
 			delete(o.visiblePeers, p.id)
-			if o.levelID == lr.LevelID {
+			if o.levelID == lr.LevelID && (!w.engineBacked || p.inPeerRange(o.x, o.y)) {
 				out = append(out, p.assignPeerLocked(o.id, o.class, o.name, o.x, o.y)...)
-				o.send(o.assignPeerLocked(p.id, p.class, p.name, lr.X, lr.Y))
+				o.sendOrQueueEngineLocked(o.assignPeerLocked(p.id, p.class, p.name, lr.X, lr.Y))
 			} else if o.levelID == prevLevelID {
-				o.send(binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, p.id))
-				if !fullReload {
+				// Visibility may already have ended on just one screen.
+				if !w.engineBacked || wasVisible {
+					o.sendOrQueueEngineLocked(binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, p.id))
+				}
+				if !fullReload && (!w.engineBacked || previousPeers[o.id]) {
 					out = append(out, binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, o.id)...)
 				}
 			}

@@ -863,6 +863,7 @@ func TestPeerPlayerSteps(t *testing.T) {
 	}()
 	engineTickAll(555)
 	p, other := w.byConn[1], w.byConn[2]
+	other.visiblePeers = map[uint32]bool{p.id: true}
 	u16 := binary.LittleEndian.Uint16
 	for _, tc := range []struct{ op, action byte }{{1, 1}, {3, 23}} {
 		p.x, p.y = j.X-13, j.Y
@@ -2922,7 +2923,9 @@ func TestAnalogTerrainCorrection(t *testing.T) {
 	}
 	w := &gsWorld{gameID: 555, engineBacked: true, players: map[uint32]*gsPlayer{}}
 	p := &gsPlayer{world: w, id: 44, connID: 1, ready: true, levelID: 43, out: make(chan []byte, 16), knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
-	peer := &gsPlayer{world: w, id: 45, connID: 2, ready: true, levelID: 43, out: make(chan []byte, 16)}
+	peer := &gsPlayer{world: w, id: 45, connID: 2, ready: true, levelID: 43, x: 4788, y: 4717, visiblePeers: map[uint32]bool{p.id: true}, out: make(chan []byte, 16)}
+	peer.knownRooms, peer.activeRooms = map[engineRoom]bool{}, map[engineRoom]bool{}
+	peer.selectInitialRooms(rooms[0].Rooms, peer.x, peer.y)
 	w.players[p.id], w.players[peer.id] = p, peer
 	p.selectInitialRooms(rooms[0].Rooms, 4788, 4717)
 	move := func(x, y uint16) {
@@ -5145,7 +5148,9 @@ func TestAnalogRunFlag(t *testing.T) {
 	}
 	w := &gsWorld{gameID: 555, engineBacked: true, players: map[uint32]*gsPlayer{}}
 	p := &gsPlayer{world: w, id: 44, connID: 1, ready: true, levelID: 43, out: make(chan []byte, 16), knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
-	peer := &gsPlayer{world: w, id: 45, connID: 2, ready: true, levelID: 43, out: make(chan []byte, 16)}
+	peer := &gsPlayer{world: w, id: 45, connID: 2, ready: true, levelID: 43, x: 4788, y: 4717, visiblePeers: map[uint32]bool{p.id: true}, out: make(chan []byte, 16)}
+	peer.knownRooms, peer.activeRooms = map[engineRoom]bool{}, map[engineRoom]bool{}
+	peer.selectInitialRooms(rooms[0].Rooms, peer.x, peer.y)
 	w.players[p.id], w.players[peer.id] = p, peer
 	p.selectInitialRooms(rooms[0].Rooms, 4788, 4717)
 	move := func(stick, x uint16, accepted bool) {

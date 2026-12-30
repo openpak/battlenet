@@ -1637,6 +1637,25 @@ both attack resolvers. The analog position test covers blocked terrain
 and outdoor transitions. TestAnalogRunFlag covers the gateway inputs
 and stamina accounting.
 
+### Peer visibility in v0.18.263
+
+The game-wide roster is independent of the visible player units. For
+engine games the gateway now limits initial 0x59 assignments and
+direct 0x24 stick reports to the same circular 90-subtile radius as
+the engine. At offsets (54,72) a peer is in range. At (55,72) it is
+outside. Engine visibility events can arrive before local position
+echoes, so the engine decides range for its own assignments.
+
+The viewer must have the destination room before a peer assignment
+or stick report. Prefix 0x07 when the room exists but is inactive.
+Discard an unknown destination. After removal, wait for a new assignment
+before delivering 0x24, 0x0F or peer 0x15. On a warp, check which
+screen still has the departing unit before sending its removal.
+
+TestPeerVisibilityWindow uses a generated town and simulated observers
+to exercise the boundary, re-entry, room ordering and same-level warp.
+It checks outgoing packets. Rendering after separation remains unverified.
+
 ### Peer assignment in v0.18.262
 
 The first engine visibility update and the gateway's town roster can

@@ -448,8 +448,11 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 				out = append(out, pkt[6:10]...)
 			}
 		case 0x0F:
-			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:]) == localUnitID {
-				continue
+			if pkt[1] == 0 {
+				id := binary.LittleEndian.Uint32(pkt[2:])
+				if id == localUnitID || (viewer != nil && !viewer.visiblePeers[id]) {
+					continue
+				}
 			}
 			// The client applies the starting position before walking
 			// to the action coordinates. Both rooms must be loaded.
@@ -474,8 +477,15 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 				continue
 			}
 			// ReassignPlayer: suppress local walk echoes (flag==0), pass Teleport/Reposition snaps (flag==1).
-			if !allowLocalReassign && pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID && pkt[10] == 0 {
-				continue
+			if pkt[1] == 0 {
+				id := binary.LittleEndian.Uint32(pkt[2:6])
+				if id == localUnitID {
+					if !allowLocalReassign && pkt[10] == 0 {
+						continue
+					}
+				} else if viewer != nil && !viewer.visiblePeers[id] {
+					continue
+				}
 			}
 			if ensureRoom != nil {
 				ux := binary.LittleEndian.Uint16(pkt[6:8])

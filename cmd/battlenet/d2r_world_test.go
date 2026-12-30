@@ -678,7 +678,9 @@ func TestSlowInventoryKeepsMovement(t *testing.T) {
 	engineTickAll(555)
 	w := &gsWorld{gameID: 555, engineBacked: true}
 	p := &gsPlayer{world: w, connID: 1, id: j.PlayerGUID, subject: "runner", charID: hero.ID, char: hero, levelID: j.LevelID, ready: true, out: make(chan []byte, 16)}
-	peer := &gsPlayer{world: w, id: p.id + 1, levelID: j.LevelID, ready: true, out: make(chan []byte, 16)}
+	peer := &gsPlayer{world: w, id: p.id + 1, levelID: j.LevelID, x: j.X, y: j.Y, visiblePeers: map[uint32]bool{p.id: true}, ready: true, out: make(chan []byte, 16)}
+	peer.knownRooms, peer.activeRooms = map[engineRoom]bool{}, map[engineRoom]bool{}
+	peer.selectInitialRooms(j.Rooms, peer.x, peer.y)
 	w.players = map[uint32]*gsPlayer{p.id: p, peer.id: peer}
 	commands := make(chan []byte, 6)
 	commands <- binary.LittleEndian.AppendUint32([]byte{0x43, 4, 0, 0, 0}, id)
@@ -1112,6 +1114,7 @@ func TestPeerAssignmentOrder(t *testing.T) {
 		w := &gsWorld{gameID: 9903, engineBacked: true, players: map[uint32]*gsPlayer{}, byConn: map[uint32]*gsPlayer{}}
 		add := func(id uint32, name string) *gsPlayer {
 			p := &gsPlayer{world: w, id: id, connID: id, name: name, levelID: 1, x: 3988, y: 4951, out: make(chan []byte, 16)}
+			p.activeRooms = map[engineRoom]bool{{TileX: 792, TileY: 984, Area: 1}: true}
 			w.players[id], w.byConn[id] = p, p
 			return p
 		}
@@ -1160,5 +1163,130 @@ func TestPeerAssignmentOrder(t *testing.T) {
 		dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: host.connID, Raw114d: []byte{0x0a, 0, 2, 0, 0, 0}})
 		emit(host, guest)
 		check(host, guest)
+	}
+}
+
+func TestPeerVisibilityWindow(t *testing.T) {
+	hero := d2rCharacter{Name: "Mover", Level: 1, HP: 40, MaxHP: 40, StarterReceived: true}
+	j := startProgressMode(t, hero, 0xf376e714, 0, 0)
+	w := &gsWorld{gameID: 555, engineBacked: true, players: map[uint32]*gsPlayer{}}
+	add := func(id uint32, dx, dy uint16) *gsPlayer {
+		p := &gsPlayer{world: w, id: id, connID: id, name: "Peer", levelID: j.LevelID, x: j.X + dx, y: j.Y + dy, out: make(chan []byte, 24), knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
+		p.selectInitialRooms(j.Rooms, p.x, p.y)
+		w.players[id] = p
+		p.enterTown()
+		return p
+	}
+	p := add(j.PlayerGUID, 0, 0)
+	p.connID = j.ConnID
+	edge := add(800, 54, 72) // exactly 90 subtiles
+	far := add(801, 55, 72)
+	for _, v := range []*gsPlayer{p, edge, far} {
+		roster, assigned := 0, 0
+		for len(v.out) > 0 {
+			b := <-v.out
+			switch b[0] {
+			case 0x5b:
+				roster++
+			case 0x59:
+				assigned++
+			}
+		}
+		want := 1
+		if v == edge {
+			want = 2
+		}
+		if roster != 3 || assigned != want {
+			t.Errorf("viewer %d roster=%d assignments=%d want %d", v.id, roster, assigned, want)
+		}
+	}
+	stick := func() {
+		b := binary.LittleEndian.AppendUint16([]byte{0x42, 1, 0}, j.X)
+		p.analogMove(binary.LittleEndian.AppendUint16(b, j.Y))
+	}
+	stick()
+	if len(far.out) != 0 {
+		t.Error("stick reached distant viewer")
+		<-far.out
+	}
+	if len(edge.out) != 1 || (<-edge.out)[0] != 0x24 {
+		t.Fatal("missing boundary stick")
+	}
+	// Visibility removal and later re-entry at the same distance.
+	w.byConn = map[uint32]*gsPlayer{edge.connID: edge}
+	worldsMu.Lock()
+	old := worlds[w.gameID]
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() {
+		worldsMu.Lock()
+		defer worldsMu.Unlock()
+		if old == nil {
+			delete(worlds, w.gameID)
+		} else {
+			worlds[w.gameID] = old
+		}
+	}()
+	emit := func(raw []byte) { dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: edge.connID, Raw114d: raw}) }
+	emit(binary.LittleEndian.AppendUint32([]byte{10, 0}, p.id))
+	if len(edge.out) != 1 || (<-edge.out)[0] != 10 {
+		t.Fatal("missing removal")
+	}
+	stick()
+	if len(edge.out) != 0 {
+		t.Error("stick reached removed player")
+		<-edge.out
+	}
+	step := make([]byte, 16)
+	step[0], step[6] = 0x0f, 1
+	binary.LittleEndian.PutUint32(step[2:], p.id)
+	for _, off := range []int{7, 12} {
+		binary.LittleEndian.PutUint16(step[off:], j.X)
+		binary.LittleEndian.PutUint16(step[off+2:], j.Y)
+	}
+	emit(append(step, playerReassign(p.id, j.X, j.Y)...))
+	if len(edge.out) != 0 {
+		t.Fatal("movement reached viewer after removal")
+	}
+	clear(edge.activeRooms)
+	b := make([]byte, 26)
+	b[0] = 0x59
+	binary.LittleEndian.PutUint32(b[1:], p.id)
+	binary.LittleEndian.PutUint16(b[22:], j.X)
+	binary.LittleEndian.PutUint16(b[24:], j.Y)
+	emit(b)
+	if len(edge.out) != 1 {
+		t.Fatal("missing return")
+	}
+	if got := <-edge.out; len(got) != 89 || got[0] != 7 || got[6] != 0x59 || got[77] != 0xa8 {
+		t.Errorf("expected room before returning peer, got %x", got)
+	}
+	stick()
+	if len(edge.out) != 1 || (<-edge.out)[0] != 0x24 {
+		t.Fatal("missing stick after return")
+	}
+
+	clear(edge.activeRooms)
+	stick()
+	if len(edge.out) != 1 {
+		t.Fatal("missing room and stick")
+	}
+	if b := <-edge.out; len(b) != 19 || b[0] != 7 || b[6] != 0x24 {
+		t.Fatalf("expected room before stick, got %x", b)
+	}
+	clear(edge.activeRooms)
+	clear(edge.knownRooms)
+	stick()
+	if len(edge.out) != 0 {
+		t.Fatal("stick reached unknown room")
+	}
+	// Warping to the far end of the same area must remove both views.
+	w.byConn[p.connID] = p
+	dispatchEngineLevelRooms(engineLevelRooms{GameID: w.gameID, ConnID: p.connID, LevelID: j.LevelID, X: j.X - 100, Y: j.Y, Rooms: j.Rooms})
+	if len(edge.out) != 1 || (<-edge.out)[0] != 10 || edge.visiblePeers[p.id] || p.visiblePeers[edge.id] {
+		t.Fatal("peer survived distant warp")
+	}
+	if len(far.out) != 0 {
+		t.Fatal("warp announced to an unrelated viewer")
 	}
 }
