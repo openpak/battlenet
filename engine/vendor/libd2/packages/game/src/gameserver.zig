@@ -3001,11 +3001,13 @@ pub const GameInstance = struct {
         return pos[0] != 0xffff;
     }
 
+    const Departure = struct { id: u32, origin: [2]u16 };
+
     // Two walks in the same frame can put the follower's next footprint
     // over a cell the leader has only just started leaving on this client.
     // Leave the viewer's last position untouched for one diff. The next
     // diff still compares all monsters even after the frame moves clear.
-    fn waitForDeparture(self: *GameInstance, ls: *LevelState, c: *Client, u: *const sim.Unit, last: [2]u16) bool {
+    fn waitForDeparture(self: *GameInstance, ls: *LevelState, departures: []const Departure, u: *const sim.Unit, last: [2]u16) bool {
         const move = ls.moved.get(u.unit_id) orelse return false;
         if (move.count != 1 or !std.meta.eql(move.origin, last)) return false;
         const state = ls.ai.getPtr(u.unit_id) orelse return false;
@@ -3013,14 +3015,13 @@ pub const GameInstance = struct {
         if (state.walk_until <= self.tick_count + 1 or state.walk_delta[0] != u.x - last[0] or
             state.walk_delta[1] != u.y - last[1]) return false;
         const size = unitFootprint(u.collision) orelse return false;
-        var it = ls.moved.iterator();
-        while (it.next()) |entry| {
-            const id = entry.key_ptr.*;
-            if (id == u.unit_id or entry.value_ptr.count != 1) continue;
-            const origin = entry.value_ptr.origin;
+        for (departures) |departure| {
+            const id = departure.id;
+            if (id == u.unit_id) continue;
+            const origin = departure.origin;
             const dx = u.x - origin[0];
             const dy = u.y - origin[1];
-            if (@abs(dx) > 2 or @abs(dy) > 2 or !c.known.contains(id)) continue;
+            if (@abs(dx) > 2 or @abs(dy) > 2) continue;
             const leader = ls.units.getPtr(id) orelse continue;
             if (leader.unit_type != .monster or !leader.isAlive() or leader.mount_guid != null) continue;
             const claim = switch (leader.collision.stamp) {
@@ -3144,9 +3145,13 @@ pub const GameInstance = struct {
         // Exits: known units gone/dead/out of range.
         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
         defer to_remove.deinit(self.gpa);
-        var kit = c.known.keyIterator();
-        while (kit.next()) |kp| {
-            const guid = kp.*;
+        // A held leader starts moving on this viewer one diff after
+        // ls.moved clears. Snapshot origins before updating any follower.
+        var departures: std.ArrayListUnmanaged(Departure) = .empty;
+        defer departures.deinit(self.gpa);
+        var kit = c.known.iterator();
+        while (kit.next()) |entry| {
+            const guid = entry.key_ptr.*;
             if (ls.units.getPtr(guid)) |unit| {
                 if (unit.unit_type == .monster and !unit.isAlive() and !unit.isPet() and
                     !ls.npcs.contains(guid) and inRange(px, py, unit.x, unit.y))
@@ -3197,6 +3202,16 @@ pub const GameInstance = struct {
             // unit below instead of trying to walk a dead client instance.
             const raised = u != null and u.?.unit_type == .monster and u.?.isAlive() and c.known.get(guid).?[0] == 0xffff;
             const gone = u == null or raised or !c.visibleInTown(u.?) or !u.?.isAlive() or !inRange(px, py, u.?.x, u.?.y);
+            const origin = entry.value_ptr.*;
+            if (!gone and u.?.unit_type == .monster and ls.moved.count() != 0 and
+                (u.?.x != origin[0] or u.?.y != origin[1]))
+            {
+                const moved = if (ls.moved.get(guid)) |move| move.count == 1 else false;
+                const held = if (c.known_states.get(guid)) |seen| seen.deferred_step != null else false;
+                if (moved or held) {
+                    departures.append(self.gpa, .{ .id = guid, .origin = origin }) catch {};
+                }
+            }
             if (gone) {
                 if (u == null and !actionUnit(c, guid)) {
                     const referenced = for (self.arrival_actions.items) |*event| {
@@ -3268,7 +3283,7 @@ pub const GameInstance = struct {
                     const teleported = if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
                     if (!teleported and x == last[0] and y == last[1]) continue;
                     const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
-                    if (walking and self.waitForDeparture(ls, c, u, last.*)) {
+                    if (walking and self.waitForDeparture(ls, departures.items, u, last.*)) {
                         if (c.known_states.getOrPut(self.gpa, guid) catch null) |entry| {
                             if (!entry.found_existing) entry.value_ptr.* = .{};
                             entry.value_ptr.deferred_step = .{ x, y };

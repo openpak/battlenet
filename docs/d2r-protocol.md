@@ -943,6 +943,27 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Following a delayed monster through a pack
+
+A follower can become the next leader. When its walk was held for
+one visibility update, the level's movement list no longer contained
+its departure on the next tick. A third monster could then walk into
+its starting footprint in the same update. The client saw two walks
+competing for space even though their simulation ticks differed.
+
+During the visibility pass, collect departures from the viewer's last
+known coordinates before writing any new positions. Include a monster
+with a held step as well as a fresh single-step move. Ignore unchanged
+positions and units leaving visibility. Only a fresh scheduled follower
+can wait, so each held step still goes out on the following update.
+The list is local to the viewer and is released after the pass.
+
+TestBloodMoorApproachPath reproduced this at ticks 78 and 98 on
+0x61170b60 from (5804,4830) and (5808,4826), and tick 135 on
+0x2781157c from (5735,5741). Each run now reaches four attackers
+without sharing a departure footprint. These checks cover packets
+and do not measure rendered interpolation.
+
 ### Melee after a supplied turn
 
 The engine can send a full 0x67 path when knockback interrupts a

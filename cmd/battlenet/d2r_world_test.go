@@ -968,6 +968,9 @@ func TestBloodMoorApproachPath(t *testing.T) {
 	}{
 		{"turn", 0x2781157c, 5731, 5737},
 		{"pack", 0x61170b60, 5800, 4834},
+		{"following", 0x61170b60, 5804, 4830},
+		{"followingFar", 0x61170b60, 5808, 4826},
+		{"followingTurn", 0x2781157c, 5735, 5741},
 		{"wall", 0x36b05ff9, 6162, 5272},
 		{"trail", 0xa812b937, 5620, 5638},
 	} {
