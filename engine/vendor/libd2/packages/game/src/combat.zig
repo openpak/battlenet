@@ -356,7 +356,7 @@ pub fn blockChanceForUnit(u: *const Unit, block_factor: i32) i32 {
 }
 
 fn runningDefender(u: *const Unit) bool {
-    return u.unit_type == .player and u.running_step;
+    return u.unit_type == .player and u.run_ticks != 0;
 }
 
 /// Roll a block: rand = seed % 100 (D2_SEED_NEXT then low%100); blocked if rand < chance.

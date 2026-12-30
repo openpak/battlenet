@@ -57,6 +57,13 @@ pub const CharStats = struct {
     /// (dex-15)*factor/(2*clvl) scale. 1.14d: Paladin 30, Amazon/Barbarian/Assassin 25, the
     /// caster classes (Sorceress/Necromancer/Druid) 20.
     block_factor: i32 = 20,
+    movement: MovementStats = .{},
+};
+
+pub const MovementStats = struct {
+    walk_velocity: i32 = 6,
+    run_velocity: i32 = 9,
+    run_drain: i32 = 20,
 };
 
 /// eD2PlayerClassID order (1.14d): Amazon 0, Sorceress 1, Necromancer 2, Paladin 3,
@@ -98,6 +105,11 @@ fn buildCharStats() [CLASS_NAME.len]CharStats {
             .stamina_per_vitality = ctsv.cellInt(hdr, row, "StaminaPerVitality"),
             .mana_per_magic = ctsv.cellInt(hdr, row, "ManaPerMagic"),
             .stat_per_level = ctsv.cellInt(hdr, row, "StatPerLevel"),
+            .movement = .{
+                .walk_velocity = ctsv.cellInt(hdr, row, "WalkVelocity"),
+                .run_velocity = ctsv.cellInt(hdr, row, "RunVelocity"),
+                .run_drain = ctsv.cellInt(hdr, row, "RunDrain"),
+            },
             .block_factor = ctsv.cellInt(hdr, row, "BlockFactor"),
         };
     }
@@ -107,6 +119,12 @@ fn buildCharStats() [CLASS_NAME.len]CharStats {
 pub fn charStats(class: Class) CharStats {
     if (cached_char_stats == null) cached_char_stats = buildCharStats();
     return cached_char_stats.?[@backingInt(class)];
+}
+
+pub fn movementStats(class_id: u32) MovementStats {
+    if (class_id >= CLASS_NAME.len or d2data.file("CharStats").len == 0)
+        return .{ .run_drain = if (class_id == 6) 15 else 20 };
+    return charStats(@fromBackingInt(@intCast(@as(u8, @intCast(class_id))))).movement;
 }
 
 pub const Derived = struct {

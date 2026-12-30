@@ -4775,6 +4775,46 @@ func TestRunningStamina(t *testing.T) {
 		})
 	}
 }
+func TestSpacedAnalogRun(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class uint64
+		want  uint32
+	}{{"Sorceress", 1, 123}, {"Assassin", 6, 125}} {
+		t.Run(tc.name, func(t *testing.T) {
+			startProgressGame(t, d2rCharacter{Name: "Runner", Class: tc.class, Level: 90, HP: 9999, MaxHP: 9999, Stamina: 128, MaxStamina: 128, StarterReceived: true})
+			engineTickAll(555)
+			engineClientWarp(555, 1, 43)
+			engineTickAll(555)
+			move := func(x, stick uint16) {
+				t.Helper()
+				if ax, ay, ok := engineAnalogPosition(555, 1, 43, x, 4717, stick); !ok || ax != x || ay != 4717 {
+					t.Fatalf("position %d,%d want %d,4717", ax, ay, x)
+				}
+			}
+			move(4788, 0)
+			engineTickAll(555)
+			// At base speed a straight step spans two simulation frames.
+			for i := range 16 {
+				move(4789-uint16(i%2), 0xffff)
+				engineTickAll(555)
+				engineTickAll(555)
+			}
+			check := func(want uint32) {
+				t.Helper()
+				if got, ok := engineSnapshot(555, 1, engOpQuerySnap); !ok || got.Stamina != want {
+					t.Errorf("snapshot ok=%v stamina=%d want %d", ok, got.Stamina, want)
+				}
+			}
+			check(tc.want)
+			for range 12 {
+				engineTickAll(555)
+			}
+			check(128)
+		})
+	}
+}
+
 func TestAnalogRunFlag(t *testing.T) {
 	startProgressGame(t, d2rCharacter{Name: "Stick", Stamina: 128, MaxStamina: 128, Level: 90, HP: 9999, MaxHP: 9999, StarterReceived: true})
 	engineTickAll(555)

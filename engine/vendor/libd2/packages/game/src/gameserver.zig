@@ -2103,7 +2103,7 @@ pub const GameInstance = struct {
             if (c.shrine != null and (!u.isAlive() or self.tick_count >= c.shrine_until)) self.clearShrine(c, u);
             if (!u.isAlive()) {
                 c.stamina_fraction = 0;
-            } else if (c.run_frame == self.tick_count and !isTownLevelId(c.level_id)) {
+            } else if ((c.run_frame == self.tick_count or u.run_ticks != 0) and !isTownLevelId(c.level_id)) {
                 self.drainRunningStamina(c, u);
             } else {
                 recoverStamina(c, u, ls.moved.contains(u.unit_id) or u.analog_move_frame == self.tick_count);
@@ -2138,6 +2138,7 @@ pub const GameInstance = struct {
                 c.sequence = null;
                 c.recovery_until = 0;
                 player.stunned_until = 0;
+                player.run_ticks = 0;
                 c.charges = @splat(.{});
                 continue;
             }
@@ -2190,7 +2191,7 @@ pub const GameInstance = struct {
         for (self.clients.items) |c| {
             const zone = self.levels.get(c.level_id) orelse continue;
             const player = zone.units.getPtr(c.player_guid) orelse continue;
-            player.running_step = false;
+            player.run_ticks -|= 1;
         }
         // Level ownership is released in freeDungeons after iteration finishes.
 
@@ -2700,6 +2701,7 @@ pub const GameInstance = struct {
         // A cancellation followed by another command in the same frame
         // can reuse its still-armed timer. Never grant a second step.
         const entry = try ls.targets.getOrPut(self.gpa, guid);
+        if (ls.units.getPtr(guid)) |player| player.run_ticks = 0;
         entry.value_ptr.* = .{ .x = x, .y = y, .running = running };
         if (entry.found_existing) return;
         for (ls.timers.immediate[kind].items) |timer| {
@@ -2721,8 +2723,8 @@ pub const GameInstance = struct {
                 const y = u.y;
                 const reached = self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true);
                 // The final step removes the path before stamina is updated.
-                u.running_step = tgt.running and (x != u.x or y != u.y);
-                if (u.running_step) {
+                u.run_ticks = @intFromBool(tgt.running and (x != u.x or y != u.y));
+                if (u.run_ticks != 0) {
                     if (owner) |c| c.run_frame = self.tick_count;
                 }
                 if (!reached) return true;
@@ -3840,6 +3842,16 @@ pub const GameInstance = struct {
         return n;
     }
 
+    // A report gives a position, not a path. Cover at most one subtile
+    // of travel at 25 Hz, even when several coordinates were skipped.
+    fn stickRunTicks(u: *const sim.Unit, diagonal: bool) u8 {
+        const stats = sim.derive.movementStats(u.class_id);
+        const bonus = std.math.clamp(u.get(.velocitypercent), -75, 200);
+        const speed = @max(150, stats.run_velocity * 100 + stats.walk_velocity * bonus);
+        const distance: i32 = if (diagonal) 2500 else 1768;
+        return @intCast(@divTrunc(distance + speed - 1, speed));
+    }
+
     // Stick input reports the current subtile. Check terrain, including
     // updated doors, independently of moving units and our own footprint.
     // A coordinate outside this room graph can only enter a real seam
@@ -3850,6 +3862,7 @@ pub const GameInstance = struct {
         const ls = self.levels.get(c.level_id) orelse return false;
         const u = ls.units.getPtr(c.player_guid) orelse return false;
         if (!u.isAlive() or self.tick_count < c.recovery_until) return false;
+        const diagonal = u.x != x and u.y != y;
         if (ls.level) |level| {
             const pt = level.fromWorld(.{ .x = x, .y = y });
             const cell = level.at(pt.x, pt.y);
@@ -3868,7 +3881,7 @@ pub const GameInstance = struct {
                     if (c.level_id != dest) return false;
                     const moved = dst.units.getPtr(c.player_guid).?;
                     moved.analog_move_frame = self.tick_count + 1;
-                    moved.running_step = running;
+                    moved.run_ticks = if (running) stickRunTicks(moved, diagonal) else 0;
                     if (running) c.run_frame = self.tick_count + 1;
                     return true;
                 }
@@ -3878,11 +3891,11 @@ pub const GameInstance = struct {
         }
         if (u.x != x or u.y != y) {
             u.analog_move_frame = self.tick_count + 1;
-            u.running_step = running;
+            u.run_ticks = if (running) stickRunTicks(u, diagonal) else 0;
             if (running) c.run_frame = self.tick_count + 1;
         } else if (!running) {
             // A stop can arrive in the same frame as the last paid step.
-            u.running_step = false;
+            u.run_ticks = 0;
         }
         u.x = x;
         u.y = y;
@@ -3992,7 +4005,8 @@ pub const GameInstance = struct {
         src.unsettle(c.player_guid);
 
         var u = removed.value;
-        u.running_step = false;
+        c.run_frame = null;
+        u.run_ticks = 0;
         if (src.aura_debuffs.fetchRemove(c.player_guid)) |entry| {
             var effects = entry.value;
             effects.clearAll(&u);
@@ -4833,7 +4847,7 @@ pub const GameInstance = struct {
                 if (ref.table == .armor) weight += @intCast(std.math.clamp(tables.armor.int(ref.row, "speed"), 0, 10));
             }
         }
-        const base = 40 * (1 + @divTrunc(weight, 10));
+        const base = 2 * sim.derive.movementStats(player.class_id).run_drain * (1 + @divTrunc(weight, 10));
         const rate = 100 - std.math.clamp(player.get(.item_staminadrainpct), -100, 100);
         c.stamina_fraction -= @max(1, sim.combat.applyPercent(base, rate, 100));
         const spent: i32 = @intCast(@divTrunc(-c.stamina_fraction, 256));
@@ -5867,6 +5881,7 @@ pub const GameInstance = struct {
             }
             if (chance < 8 and self.combat_seed.pick(8) >= chance) return;
             const weapon = if (player.class_id == 3 or player.class_id == 5) self.recoveryWeapon(c) else "";
+            player.run_ticks = 0;
             c.recovery_until = self.tick_count + recoveryFrames(player.class_id, c.form_skill, weapon, player.get(.item_fastergethitrate));
             c.sequence = null;
             var hit: [13]u8 = @splat(0);
@@ -7763,7 +7778,7 @@ pub const GameInstance = struct {
 
         // Instant reposition — ignore intervening walls/monsters, snap straight to the landing.
         _ = ls.targets.remove(guid);
-        caster.running_step = false;
+        caster.run_ticks = 0;
         caster.x = landing.x;
         caster.y = landing.y;
         ls.settle(guid, caster);
@@ -8503,6 +8518,7 @@ pub const GameInstance = struct {
     fn placePlayer(self: *GameInstance, ls: *LevelState, c: *Client, caster: *sim.Unit, x: i32, y: i32) void {
         c.pickup_target = 0;
         _ = ls.targets.remove(c.player_guid);
+        caster.run_ticks = 0;
         caster.x = x;
         caster.y = y;
         c.x = x;
@@ -10524,7 +10540,7 @@ pub const GameInstance = struct {
             return chance > 0 and sim.combat.rollHit(&self.combat_seed, chance);
         }
         if (victim.unit_type != .player) return false;
-        const moving = victim.running_step or ls.targets.contains(victim.unit_id) or if (victim.analog_move_frame) |frame| frame >= self.tick_count else false;
+        const moving = victim.run_ticks != 0 or ls.targets.contains(victim.unit_id) or if (victim.analog_move_frame) |frame| frame >= self.tick_count else false;
         const claw_block = victim.get(.passive_weaponblock);
         if (!moving and claw_block > 0 and self.dualClaws(victim) and sim.combat.rollHit(&self.combat_seed, claw_block)) return true;
         const chance = victim.get(if (moving) .passive_evade else if (missile) .passive_avoid else .passive_dodge);
@@ -23166,17 +23182,27 @@ test "hostile attacks skip accuracy and reduce shield block only on a running st
     const hit = sim.combat.resolveMonsterAttack(strike, u, &gi.combat_seed, null);
     try std.testing.expect(hit.hit and hit.chance == 100);
     try std.testing.expectEqual(100, sim.combat.resolveAttack(&foe, u, &gi.combat_seed, .{}).chance);
-    gi.tick(struct {
+    const sink = struct {
         fn write(_: i32, b: []const u8) isize {
             return @intCast(b.len);
         }
-    }.write);
+    }.write;
+    gi.tick(sink);
+    try std.testing.expectEqual(25, sim.combat.blockChanceForUnit(ls.units.getPtr(1).?, 60));
+    try std.testing.expect(gi.analogPosition(c, 22, 20, 0xffff));
+    gi.tick(sink);
     const idle = ls.units.getPtr(1).?;
     try std.testing.expectEqual(75, sim.combat.blockChanceForUnit(idle, 60));
     try std.testing.expect(sim.combat.resolveMonsterAttack(strike, idle, &gi.combat_seed, null).chance < 100);
     try std.testing.expect(gi.analogPosition(c, 22, 20, 0xffff));
     try std.testing.expectEqual(75, sim.combat.blockChanceForUnit(idle, 60));
+    try std.testing.expect(gi.analogPosition(c, 21, 21, 0xffff));
+    try std.testing.expectEqual(3, idle.run_ticks);
+    try std.testing.expect(gi.analogPosition(c, 21, 21, 0));
+    try std.testing.expectEqual(0, idle.run_ticks);
+    try std.testing.expect(gi.analogPosition(c, 22, 20, 0xffff));
     try gi.setMovementPath(ls, 1, 23, 20, true);
+    try std.testing.expectEqual(0, idle.run_ticks);
     try std.testing.expect(!gi.playerPathStep(ls, 1));
     try std.testing.expectEqual(25, sim.combat.blockChanceForUnit(idle, 60));
     try std.testing.expect(gi.analogPosition(c, 23, 20, 0x83ff));
@@ -27747,7 +27773,7 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     for ([_]u16{ pf.Colbit.wall, pf.Colbit.door, 0xffff }) |block| {
         lv.cells[index] = block;
         try std.testing.expect(!gi.analogPosition(c, sx + 1, sy, 0xffff));
-        try std.testing.expect(!src.units.getPtr(c.player_guid).?.running_step);
+        try std.testing.expect(src.units.getPtr(c.player_guid).?.run_ticks == 0);
         try std.testing.expectEqual(sx, src.units.getPtr(c.player_guid).?.x);
         try std.testing.expectEqual(sx, c.x);
         try std.testing.expectEqual(77, c.pickup_target);
@@ -27770,7 +27796,7 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     try std.testing.expectEqual(2, c.level_id);
     try std.testing.expect(!src.units.contains(c.player_guid));
     const moved = gi.levels.get(2).?.units.getPtr(c.player_guid).?;
-    try std.testing.expect(moved.running_step);
+    try std.testing.expect(moved.run_ticks != 0);
     try std.testing.expectEqual(landing.x, moved.x);
     try std.testing.expectEqual(landing.y, moved.y);
     try std.testing.expectEqual(gi.tick_count + 1, moved.analog_move_frame);

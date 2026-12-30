@@ -1288,6 +1288,31 @@ with angle bits set, minimum and maximum running deflection, multiple
 steps per tick and the peer packet. The server does not extrapolate
 running between reports or change client speed at exhaustion.
 
+### Time between controller steps in v0.18.241
+
+On v0.18.240 a character running one subtile every two ticks could
+regenerate the entire step cost on the intervening tick. The player
+also regained full defense and blocking during that tick.
+
+An accepted 0x42 running step now covers the time to traverse one
+subtile, rounded up to whole frames at 25 Hz. Use CharStats RunVelocity
+plus WalkVelocity times the unit's velocity percentage bonus. At base
+speed this gives two frames for a straight step and three for a
+diagonal. See [movement and stamina](https://d2r.org/mechanics/run-walk).
+The timer counts down after combat. A new step replaces the timer.
+A duplicate position cannot extend it. A stop restores defense
+immediately and preserves any cost already incurred that frame.
+Path movement continues to count its own committed steps.
+
+The estimate never advances the player's coordinates or multiplies
+a charge by a position correction's distance. Longer gaps, partial
+stick deflection and the client's exact animation phase remain
+unverified. The existing armor and shield calculation is unchanged.
+Base drain per frame outside town is twice CharStats RunDrain in
+256ths. TestSpacedAnalogRun alternates adjacent cells every two
+ticks for 32 frames. A Sorceress goes from 128 to 123 stamina and
+an Assassin to 125. Both recover to 128 after stopping.
+
 ### Running defense and shield blocking in v0.18.240
 
 A player who moves on a running path or reports an accepted running

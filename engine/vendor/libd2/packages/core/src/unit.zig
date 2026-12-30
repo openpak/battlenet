@@ -257,8 +257,8 @@ pub const Unit = struct {
     unit_id: u32 = 0,
     class_id: u32 = 0, // char class (player) or monster type id
     analog_move_frame: ?u64 = null,
-    // Set only by a committed player run step. Cleared after combat each tick.
-    running_step: bool = false,
+    // Remaining simulation frames for a committed run step, including combat.
+    run_ticks: u8 = 0,
     release_group: u32 = 0,
     release_until: u64 = 0,
     maul_until: u64 = 0,
