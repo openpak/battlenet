@@ -1637,6 +1637,22 @@ both attack resolvers. The analog position test covers blocked terrain
 and outdoor transitions. TestAnalogRunFlag covers the gateway inputs
 and stamina accounting.
 
+### Peer assignment in v0.18.262
+
+The first engine visibility update and the gateway's town roster can
+arrive in either order. Both used to emit 0x59 for the same peer.
+A replay on seed 0xf376e714 confirmed that each client receives a
+peer assignment on the first tick even after the gateway introduced
+both characters.
+
+Track assigned peer IDs per viewer under worldsMu. The first source
+sends 0x59 with 0xA8 alignment. Suppress further assignments until
+0x0A removal, disconnect or a level transition. A same-level warp
+refreshes both sides at the new positions. The local character and
+shared stash registrations use separate paths. TestPeerAssignmentOrder
+covers both join orders and disappearance followed by re-entry.
+TestOutdoorPeerTransition checks old and new neighbors across a border.
+
 ### Queued movement seen by other players in v0.18.261
 
 In engine games, the gateway no longer announces a requested point or
@@ -1661,7 +1677,25 @@ active room window without sending a position correction back to the
 client. TestPeerPlayerSteps checks both movement modes with two clients
 on a generated town map. TestPeerStepRooms and TestLocalWalkRoomWindow
 cover boundaries, unknown cells and the following sound packet.
-These tests measure delivery. Client animation remains unverified.
+
+On 2026-12-30 a Harbor host running Switch 1.0.35.0 on firmware
+23.0.1 observed a second, lightweight client in a private Normal game
+on v0.18.261. In Rogue Encampment (seed 0xf376e714), the guest walked
+from (3992,4947) to (4000,4939) across a room boundary and ran back.
+The host saw about 1.33 s of walking and 0.85 s of running. A replay
+of the same seed produced eight diagonal steps each way, spanning
+30 and 20 ticks respectively from first to last step at 25 Hz.
+
+In five further trials the guest reversed from walk to run after
+720 ms. The host saw a turn short of the goal and a stop on return
+each time. The guest also followed the moving host with 0x02 and
+0x04 and stopped nearby. TestPeerRoomReversal checks the peer's
+step origins, destinations, modes, turn and stop on that seed.
+
+These observations cover one receiving screen in town. An earlier
+trial had a delayed start, and some disk captures had gaps up to
+720 ms. The five repeats used in-memory sampling. They do not establish
+behavior under network stalls, in combat or on physical hardware.
 
 ### Entity approaches in v0.18.260
 

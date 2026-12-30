@@ -907,6 +907,72 @@ func TestPeerPlayerSteps(t *testing.T) {
 	}
 }
 
+// Replay the two-client Rogue Encampment route across the x=4000 room edge.
+func TestPeerRoomReversal(t *testing.T) {
+	hero := d2rCharacter{Name: "Host", Class: 1, Level: 1, HP: 40, MaxHP: 40, StarterReceived: true}
+	startProgressMode(t, hero, 0xf376e714, 0, 0)
+	hero.Name, hero.Class = "Guest", 4
+	peer, ok := engineAddClient(555, 2, hero)
+	if !ok {
+		t.Fatal("join")
+	}
+	x, y := uint16(4000), uint16(4939)
+	engineClientPos(555, 2, x, y)
+	engineTickAll(555)
+	// A second command 18 ticks (720 ms) into the walk must replace
+	// the remaining path without replaying it or jumping to either end.
+	leg := func(op, action byte, dx int, ticks int) int {
+		t.Helper()
+		cmd := make([]byte, 210)
+		cmd[0] = op
+		tx, ty := uint16(3992), uint16(4947)
+		if dx > 0 {
+			tx, ty = 4000, 4939
+		}
+		for i, v := range []uint16{tx, ty, x, y} {
+			binary.LittleEndian.PutUint16(cmd[1+2*i:], v)
+		}
+		engineClientCmd(555, 2, translateC2SUPDTo114d(cmd))
+		count := 0
+		for i := 0; i < ticks; i++ {
+			packets, _, _ := engineTickAll(555)
+			for _, msg := range packets {
+				if msg.ConnID != 1 {
+					continue
+				}
+				for _, b := range splitGamePackets(t, []engineS2C{msg}) {
+					if (b[0] != 0x0f && b[0] != 0x15) || b[1] != 0 || binary.LittleEndian.Uint32(b[2:]) != peer.PlayerGUID {
+						continue
+					}
+					u16 := binary.LittleEndian.Uint16
+					if len(b) != 16 || b[0] != 0x0f || b[6] != action || u16(b[12:]) != x || u16(b[14:]) != y || int(u16(b[7:])) != int(x)+dx || int(u16(b[9:])) != int(y)-dx {
+						t.Fatalf("op %d tick %d from (%d,%d), unexpected peer update %x", op, i, x, y, b)
+					}
+					x, y = u16(b[7:]), u16(b[9:])
+					count++
+				}
+			}
+		}
+		return count
+	}
+	if n := leg(3, 23, -1, 40); n != 8 {
+		t.Fatalf("run steps = %d", n)
+	}
+	if n := leg(1, 1, 1, 40); n != 8 {
+		t.Fatalf("walk steps = %d", n)
+	}
+	out := leg(1, 1, -1, 18)
+	if out < 1 || out >= 8 {
+		t.Fatalf("steps before turn = %d", out)
+	}
+	if back := leg(3, 23, 1, 45); back != out {
+		t.Fatalf("out = %d, back = %d", out, back)
+	}
+	if n := leg(3, 23, 1, 20); n != 0 {
+		t.Fatalf("steps at rest = %d", n)
+	}
+}
+
 func TestLocalWalkRoomWindow(t *testing.T) {
 	w := &gsWorld{gameID: 7730, engineBacked: true}
 	current := engineRoom{TileX: 100, TileY: 100, TileW: 5, TileH: 5, Area: 2}

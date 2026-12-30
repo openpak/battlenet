@@ -95,6 +95,7 @@ type gsPlayer struct {
 	waypointOpen  bool
 	partyID       uint16
 	invitedBy     map[uint32]bool     // sender unit ids that invited this player
+	visiblePeers  map[uint32]bool     // guarded by worldsMu
 	monsterPaths  monsterPaths        // movement actually sent to this viewer, guarded by worldsMu
 	knownRooms    map[engineRoom]bool // rooms received from d2engine for current act
 	activeRooms   map[engineRoom]bool // rooms currently loaded on client via 0x07/0x08
@@ -402,6 +403,19 @@ func (p *gsPlayer) send(b []byte) {
 	}
 }
 
+// The first visibility update can arrive on either side of enterTown.
+// Assign a peer once per viewer until it leaves view or changes levels.
+func (p *gsPlayer) assignPeerLocked(id uint32, class byte, name string, x, y uint16) []byte {
+	if p.visiblePeers[id] {
+		return nil
+	}
+	if p.visiblePeers == nil {
+		p.visiblePeers = make(map[uint32]bool)
+	}
+	p.visiblePeers[id] = true
+	return append(assignPlayer(id, class, name, x, y), buildPlayerAlignmentA8(id)...)
+}
+
 // enterTown runs once the player's own join burst is queued: every player
 // receives PlayerInGame (5B) roster entries and AssignPlayer (59) units for
 // players in the same level.
@@ -426,8 +440,8 @@ func (p *gsPlayer) enterTown() {
 		o.send(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID))
 		// Physical unit assignment when in the same level.
 		if o.levelID == p.levelID {
-			p.send(append(assignPlayer(o.id, o.class, o.name, o.x, o.y), buildPlayerAlignmentA8(o.id)...))
-			o.send(append(assignPlayer(p.id, p.class, p.name, p.x, p.y), buildPlayerAlignmentA8(p.id)...))
+			p.send(p.assignPeerLocked(o.id, o.class, o.name, o.x, o.y))
+			o.send(o.assignPeerLocked(p.id, p.class, p.name, p.x, p.y))
 		}
 	}
 }
@@ -506,6 +520,7 @@ func (p *gsPlayer) leave() {
 	}
 	for _, o := range p.world.players {
 		delete(o.invitedBy, p.id)
+		delete(o.visiblePeers, p.id)
 		if !p.ready || !o.ready {
 			continue
 		}
@@ -1200,6 +1215,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	sameActWarp := lr.Act == prevAct && !seamless
 	if fullReload || sameActWarp || prevLevelID != lr.LevelID {
 		clear(p.monsterPaths)
+		clear(p.visiblePeers)
 	}
 
 	p.act = lr.Act
@@ -1312,10 +1328,10 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 			if o == p || !o.ready {
 				continue
 			}
+			delete(o.visiblePeers, p.id)
 			if o.levelID == lr.LevelID {
-				out = append(out, assignPlayer(o.id, o.class, o.name, o.x, o.y)...)
-				out = append(out, buildPlayerAlignmentA8(o.id)...)
-				o.send(append(assignPlayer(p.id, p.class, p.name, lr.X, lr.Y), buildPlayerAlignmentA8(p.id)...))
+				out = append(out, p.assignPeerLocked(o.id, o.class, o.name, o.x, o.y)...)
+				o.send(o.assignPeerLocked(p.id, p.class, p.name, lr.X, lr.Y))
 			} else if o.levelID == prevLevelID {
 				o.send(binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, p.id))
 				if !fullReload {
@@ -1484,7 +1500,7 @@ func dispatchEngineS2C(msg engineS2C) {
 	if p.monsterPaths == nil {
 		p.monsterPaths = make(monsterPaths)
 	}
-	upd := p.monsterPaths.translate(msg.Raw114d, p.id, false, time.Now(), func(x, y uint16) ([]byte, bool) {
+	upd := p.monsterPaths.translateForViewer(p, msg.Raw114d, p.id, false, time.Now(), func(x, y uint16) ([]byte, bool) {
 		addPkt, ok := p.ensureRoomForSubtileLocked(x, y)
 		if !ok {
 			droppedUnits++

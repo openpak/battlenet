@@ -223,6 +223,10 @@ func appendMonsterPosition(out, id, pos []byte) []byte {
 }
 
 func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLocalReassign bool, now time.Time, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
+	return paths.translateForViewer(nil, stream, localUnitID, allowLocalReassign, now, ensureRoom)
+}
+
+func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, localUnitID uint32, allowLocalReassign bool, now time.Time, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
 	var out []byte
 	off := 0
 	for off < len(stream) {
@@ -315,8 +319,14 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 			if pkt[1] == 3 {
 				continue
 			}
-			if pkt[1] == 0 && binary.LittleEndian.Uint32(pkt[2:6]) == localUnitID {
-				continue
+			if pkt[1] == 0 {
+				id := binary.LittleEndian.Uint32(pkt[2:6])
+				if id == localUnitID {
+					continue
+				}
+				if viewer != nil {
+					delete(viewer.visiblePeers, id)
+				}
 			}
 			out = append(out, pkt...)
 		case 0x4C, 0x4D:
@@ -536,7 +546,11 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 			}
 			x := binary.LittleEndian.Uint16(pkt[22:24])
 			y := binary.LittleEndian.Uint16(pkt[24:26])
-			out = append(out, assignPlayer(id, class, string(nameBytes[:nameEnd]), x, y)...)
+			if viewer != nil {
+				out = append(out, viewer.assignPeerLocked(id, class, string(nameBytes[:nameEnd]), x, y)...)
+			} else {
+				out = append(out, assignPlayer(id, class, string(nameBytes[:nameEnd]), x, y)...)
+			}
 		case 0x63: // WaypointMenu: 1.14d [63|u32 objId|02 01|10B mask] -> UPD [63|02 01|10B mask|0 0 0 0] (0x40c670 checks u16@1 == 0x0102)
 			b := make([]byte, 17)
 			b[0] = 0x63

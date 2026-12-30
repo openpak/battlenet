@@ -1106,3 +1106,59 @@ func checkApproachPath(t *testing.T, seed uint32, position func(int)) {
 		t.Fatal("missing approach or attack")
 	}
 }
+
+func TestPeerAssignmentOrder(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		w := &gsWorld{gameID: 9903, engineBacked: true, players: map[uint32]*gsPlayer{}, byConn: map[uint32]*gsPlayer{}}
+		add := func(id uint32, name string) *gsPlayer {
+			p := &gsPlayer{world: w, id: id, connID: id, name: name, levelID: 1, x: 3988, y: 4951, out: make(chan []byte, 16)}
+			w.players[id], w.byConn[id] = p, p
+			return p
+		}
+		host, guest := add(1, "Host"), add(2, "Guest")
+		worldsMu.Lock()
+		worlds[w.gameID] = w
+		worldsMu.Unlock()
+		t.Cleanup(func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() })
+		host.enterTown()
+		emit := func(viewer, other *gsPlayer) {
+			b := make([]byte, 26)
+			b[0] = 0x59
+			binary.LittleEndian.PutUint32(b[1:], other.id)
+			copy(b[6:22], other.name)
+			binary.LittleEndian.PutUint16(b[22:], other.x)
+			binary.LittleEndian.PutUint16(b[24:], other.y)
+			dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: viewer.connID, Raw114d: b})
+		}
+		if !early {
+			guest.enterTown()
+		}
+		emit(host, guest)
+		emit(guest, host)
+		if early {
+			guest.enterTown()
+		}
+		check := func(viewer, other *gsPlayer) {
+			t.Helper()
+			n := 0
+			for len(viewer.out) > 0 {
+				b := <-viewer.out
+				if b[0] != 0x59 {
+					continue
+				}
+				n++
+				if len(b) != 83 || binary.LittleEndian.Uint32(b[1:]) != other.id || b[71] != 0xa8 {
+					t.Fatalf("early=%v viewer=%s assignment %x", early, viewer.name, b)
+				}
+			}
+			if n != 1 {
+				t.Fatalf("early=%v viewer=%s got %d assignments", early, viewer.name, n)
+			}
+		}
+		check(host, guest)
+		check(guest, host)
+		dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: host.connID, Raw114d: []byte{0x0a, 0, 2, 0, 0, 0}})
+		emit(host, guest)
+		check(host, guest)
+	}
+}
