@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"log"
 )
@@ -169,7 +170,7 @@ func translateS2C114dToUPD(stream []byte, localUnitID uint32, allowLocalReassign
 
 // translateS2C114dToUPDGuarded is translateS2C114dToUPD with an optional
 // room-coverage guard. When ensureRoom is non-nil, every coordinate-bearing
-// unit packet (0x09, 0x15, 0x4C, 0x4D, 0x51, 0xAC) checks that its target tile lies in an
+// unit packet (0x09, 0x15, 0x4C, 0x4D, 0x51, 0x67, 0x6C, 0xAC) checks that its target tile lies in an
 // active room on the client, prepending any needed 0x07 AddRoom packet or
 // dropping out-of-world coordinates so S2C 0x15 never asserts on pRoom1 == nil.
 func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalReassign bool, ensureRoom func(x, y uint16) ([]byte, bool)) []byte {
@@ -314,6 +315,23 @@ func translateS2C114dToUPDGuarded(stream []byte, localUnitID uint32, allowLocalR
 					continue
 				}
 				out = append(out, add...)
+				if op == 0x67 {
+					// A turn can cross a different room from the destination.
+					// Keep any adds already recorded in the active room set.
+					for point := 22; point < len(pkt); point += 4 {
+						if bytes.Equal(pkt[point:point+4], pkt[6:10]) {
+							continue
+						}
+						add, ok = ensureRoom(binary.LittleEndian.Uint16(pkt[point:]), binary.LittleEndian.Uint16(pkt[point+2:]))
+						if !ok {
+							break
+						}
+						out = append(out, add...)
+					}
+					if !ok {
+						continue
+					}
+				}
 			}
 			out = append(out, pkt...)
 			if op == 0x67 && needsMonsterStepPath(pkt) {

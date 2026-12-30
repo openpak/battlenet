@@ -943,6 +943,27 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Multiple steps in one update in v0.18.247
+
+Two knockbacks before the same visibility pass moved a monster from
+(20,20) through (21,20) to (22,21). The old 22-byte 0x67 omitted the
+turn. The gateway only fills empty paths for adjacent endpoints, so
+the client received no path for this move.
+
+Keep up to eight consecutive adjacent steps per unit until all viewers
+have received the frame. Only include a multi-point path when its start
+matches the viewer's last position and its end matches the unit. A gap
+or overflow starts a new sequence. The existing eight-subtile walk
+limit and explicit teleport corrections still apply. The new two-hit
+engine regression requires both viewers to receive the same 30-byte
+packet once, with both points in order.
+
+TestMonsterTurnRooms checks the room at the turn as well as the final
+room. Admit the rooms before the walk. If a point lies outside known
+rooms, omit that walk and continue parsing the following sound packet.
+These tests cover the wire data. They do not establish how the client
+plays the turn or identify the cause of the reported jumps.
+
 ### Fallen melee decisions in v0.18.210
 
 Before this change a class 19 Fallen in the seeded Blood Moor encounter
@@ -2798,7 +2819,7 @@ The movement code checks that flag at 0x59fb20 (68064e39).
 
 After room admission, the gateway appends one little-endian x,y pair
 copied from +6 for adjacent walk and run actions (1 and 23) with
-no supplied path or continuation. The engine still emits 22 bytes.
+no supplied path or continuation. For a single step the engine emits 22 bytes.
 The client receives 26. Never infer intermediate cells for larger
 moves. TestMonsterStepPath checks room ordering, rejection and the
 following 0x6c attack. TestMovementBatch covers an existing path.

@@ -3219,7 +3219,7 @@ pub const GameInstance = struct {
                     defer last.* = .{ x, y };
                     if (walking) {
                         // Switch 0x67 carries the destination, previous position and an optional path.
-                        var move: [22]u8 = @splat(0);
+                        var move: [22 + 8 * 4]u8 = @splat(0);
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
                         // Coordinate actions for RN (15) and WL (2).
@@ -3229,7 +3229,21 @@ pub const GameInstance = struct {
                         std.mem.writeInt(u16, move[8..10], y, .little);
                         std.mem.writeInt(u16, move[10..12], last[0], .little);
                         std.mem.writeInt(u16, move[12..14], last[1], .little);
-                        pw.appendBytes(&move);
+                        // Two hits before visibility can push a unit around a
+                        // corner. Only use the route if both endpoints match.
+                        if (ls.moved.getPtr(guid)) |path| {
+                            if (path.count > 1 and std.meta.eql(path.origin, last.*) and
+                                std.meta.eql(path.points[path.count - 1], [2]u16{ x, y }))
+                            {
+                                move[20] = path.count;
+                                for (path.points[0..path.count], 0..) |point, i| {
+                                    const offset = 22 + 4 * i;
+                                    std.mem.writeInt(u16, move[offset..][0..2], point[0], .little);
+                                    std.mem.writeInt(u16, move[offset + 2 ..][0..2], point[1], .little);
+                                }
+                            }
+                        }
+                        pw.appendBytes(move[0 .. 22 + 4 * move[20]]);
                         continue;
                     }
                 }
@@ -7782,7 +7796,7 @@ pub const GameInstance = struct {
         caster.x = landing.x;
         caster.y = landing.y;
         ls.settle(guid, caster);
-        ls.moved.put(self.gpa, guid, {}) catch {};
+        ls.moved.put(self.gpa, guid, .{}) catch {};
         return .moved;
     }
 
@@ -8524,7 +8538,7 @@ pub const GameInstance = struct {
         c.x = x;
         c.y = y;
         ls.settle(c.player_guid, caster);
-        ls.moved.put(self.gpa, c.player_guid, {}) catch {};
+        ls.moved.put(self.gpa, c.player_guid, .{}) catch {};
         var scratch: [16]u8 = undefined;
         self.queueToClient(c, (sc.ReassignPlayer{
             .unit_type = @backingInt(caster.unit_type),
@@ -13561,7 +13575,7 @@ pub const GameInstance = struct {
             state.step_percent = 100;
             state.walk_delta = .{ 0, 0 };
         }
-        ls.moved.put(self.gpa, guid, {}) catch {};
+        ls.moved.put(self.gpa, guid, .{}) catch {};
     }
 
     // A close ranged attacker can escape even at full life. A wounded
@@ -14597,7 +14611,11 @@ pub const GameInstance = struct {
                 state.scheduleStep(self.tick_count, dist, rate);
             }
         }
-        ls.moved.put(self.gpa, guid, {}) catch {};
+        const entry = ls.moved.getOrPut(self.gpa, guid) catch return;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (@abs(u.x - old_x) <= 1 and @abs(u.y - old_y) <= 1) {
+            entry.value_ptr.step(.{ clampU16(old_x), clampU16(old_y) }, .{ clampU16(u.x), clampU16(u.y) });
+        } else entry.value_ptr.count = 0;
     }
 
     // --- death + loot -------------------------------------------------------
@@ -25490,7 +25508,7 @@ test "crowded visibility sends each monster walk exactly once in whole packets" 
         const id: u32 = @intCast(i + 2);
         try ls.units.put(gpa, id, testMonster(id, 11, 10, 100));
         // Commands before timer dispatch can lose the movement flag.
-        if (i % 2 == 0) try ls.moved.put(gpa, id, {});
+        if (i % 2 == 0) try ls.moved.put(gpa, id, .{});
         try c.known.put(gpa, id, .{ 10, 10 });
     }
     const Sink = struct {
@@ -29616,6 +29634,50 @@ test "hostile weapon knockback respects monster modes, active hand and missile s
     try std.testing.expectEqual(13, victim.x);
     gi.applyWeaponHit(&ls, &player, &victim, hit, .{ .launch = &hand, .ranged = true });
     try std.testing.expectEqual(14, victim.x);
+}
+
+test "hostile successive knockbacks preserve the turn for both viewers" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 48, 48);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 20, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 20, 20, 100));
+    try ls.ai.put(gpa, 2, .{});
+    const m = ls.units.getPtr(2).?;
+    const player = ls.units.getPtr(1).?;
+    m.class_id = 5;
+    m.collision = pf.UnitCollision.monster(2, false, .{});
+    gi.tick_count = 10;
+    gi.knockMonsterBack(&ls, player, m);
+    const second = testPlayer(3, 10, 10, 100);
+    gi.knockMonsterBack(&ls, &second, m);
+    try std.testing.expectEqual(22, m.x);
+    try std.testing.expectEqual(21, m.y);
+    gi.tick_count += 1;
+    for (1..3) |conn| {
+        var c = Client{ .player_guid = 1, .conn = @intCast(conn), .level_id = 0, .outbuf = &.{} };
+        defer c.known.deinit(gpa);
+        defer c.known_states.deinit(gpa);
+        c.last_hp = player.life();
+        c.last_mana = player.get(.mana);
+        c.last_stamina = player.get(.stamina);
+        try c.known.put(gpa, 1, .{ 10, 20 });
+        try c.known.put(gpa, 2, .{ 20, 20 });
+        var packet: [128]u8 = undefined;
+        var pw = sc.PacketWriter.init(&packet);
+        gi.diffClient(&c, &ls, &pw);
+        gi.diffClient(&c, &ls, &pw);
+        try std.testing.expectEqual(30, pw.bytes().len);
+        try std.testing.expectEqualSlices(u8, &.{ 0x67, 2, 0, 0, 0, 1, 22, 0, 21, 0, 20, 0, 20, 0 }, pw.bytes()[0..14]);
+        try std.testing.expectEqualSlices(u8, &.{ 2, 0, 21, 0, 20, 0, 22, 0, 21, 0 }, pw.bytes()[20..]);
+    }
 }
 
 test "hostile knockback reaches both viewers before pursuit resumes" {

@@ -5005,3 +5005,30 @@ func TestBloodMoorCrossings(t *testing.T) {
 		}
 	}
 }
+
+func TestMonsterTurnRooms(t *testing.T) {
+	walk := []byte{0x67, 2, 0, 0, 0, 1, 21, 0, 20, 0, 19, 0, 19, 0, 0, 0, 0, 0, 0, 0, 2, 0, 20, 0, 19, 0, 21, 0, 20, 0}
+	sound := []byte{0x2c, 1, 2, 0, 0, 0, 3, 0}
+	batch := append(bytes.Clone(walk), sound...)
+	room := buildAddRoom07(4, 3, 2)
+	for _, valid := range []bool{false, true} {
+		got := translateS2C114dToUPDGuarded(batch, 1, false, func(x, y uint16) ([]byte, bool) {
+			switch {
+			case x == 21 && y == 20:
+				return nil, true
+			case x == 20 && y == 19:
+				return room, valid
+			default:
+				t.Fatalf("unexpected point %d,%d", x, y)
+				return nil, false
+			}
+		})
+		want := sound
+		if valid {
+			want = append(bytes.Clone(room), batch...)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("turn valid=%v: got %x want %x", valid, got, want)
+		}
+	}
+}

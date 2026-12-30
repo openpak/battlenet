@@ -106,6 +106,23 @@ pub const GroundEffect = struct {
 
 /// A single hosted level's live world state. Owned by the host's `levels` map.
 pub const LevelState = struct {
+    // Keep consecutive verified cells through the last viewer's diff.
+    // Other movement (e.g. teleportation) only sets the dirty flag.
+    pub const FrameMove = struct {
+        origin: [2]u16 = .{ 0, 0 },
+        points: [8][2]u16 = undefined,
+        count: u8 = 0,
+
+        pub fn step(self: *FrameMove, from: [2]u16, to: [2]u16) void {
+            if (self.count == 0 or self.count == self.points.len or !std.meta.eql(self.points[self.count - 1], from)) {
+                self.origin = from;
+                self.count = 0;
+            }
+            self.points[self.count] = to;
+            self.count += 1;
+        }
+    };
+
     pub const Detour = struct {
         alloc: std.mem.Allocator,
         target: pf.Point,
@@ -184,7 +201,7 @@ pub const LevelState = struct {
 
     units: std.AutoHashMapUnmanaged(u32, Unit) = .empty,
     targets: std.AutoHashMapUnmanaged(u32, MoveTarget) = .empty,
-    moved: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    moved: std.AutoHashMapUnmanaged(u32, FrameMove) = .empty,
     detours: std.AutoHashMapUnmanaged(u32, Detour) = .empty,
     ai: std.AutoHashMapUnmanaged(u32, MonsterAI) = .empty,
     /// Per-unit fractional life-regen accumulator (<<8): the engine keeps hitpoints in
