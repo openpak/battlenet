@@ -203,7 +203,13 @@ const DeathGold = struct {
 /// outbound scratch buffer. `pending_loadact` flags a just-warped client so the next diff
 /// leads with a fresh LoadAct before re-populating its new surroundings.
 pub const Client = struct {
-    const VisibleState = struct { flags: u128 = 0, velocity: u16 = 100, attack: u16 = 100, other: u16 = 100 };
+    const VisibleState = struct {
+        flags: u128 = 0,
+        velocity: u16 = 100,
+        attack: u16 = 100,
+        other: u16 = 100,
+        deferred_step: ?[2]u16 = null,
+    };
     const stock_limit = 48;
     const Remedy = struct {
         frames: u32 = 0,
@@ -3242,6 +3248,8 @@ pub const GameInstance = struct {
                 self.emitCreate(pw, guid, u);
                 c.known.put(self.gpa, guid, .{ clampU16(u.x), clampU16(u.y) }) catch {};
             }
+            // diffStates replaces the previous snapshot, consuming any held cell.
+            const held = if (c.known_states.get(guid)) |seen| seen.deferred_step else null;
             self.diffStates(c, ls, pw, u);
             // Compare against the last monster position each viewer saw.
             if (known and (u.unit_type == .monster or ls.moved.contains(guid))) {
@@ -3252,11 +3260,17 @@ pub const GameInstance = struct {
                     const teleported = if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
                     if (!teleported and x == last[0] and y == last[1]) continue;
                     const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
-                    if (walking and self.waitForDeparture(ls, c, u, last.*)) continue;
+                    if (walking and self.waitForDeparture(ls, c, u, last.*)) {
+                        if (c.known_states.getOrPut(self.gpa, guid) catch null) |entry| {
+                            if (!entry.found_existing) entry.value_ptr.* = .{};
+                            entry.value_ptr.deferred_step = .{ x, y };
+                            continue;
+                        }
+                    }
                     defer last.* = .{ x, y };
                     if (walking) {
                         // Switch 0x67 carries the destination, previous position and an optional path.
-                        var move: [22 + 8 * 4]u8 = @splat(0);
+                        var move: [22 + 9 * 4]u8 = @splat(0);
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
                         // Coordinate actions for RN (15) and WL (2).
@@ -3266,14 +3280,17 @@ pub const GameInstance = struct {
                         std.mem.writeInt(u16, move[8..10], y, .little);
                         std.mem.writeInt(u16, move[10..12], last[0], .little);
                         std.mem.writeInt(u16, move[12..14], last[1], .little);
-                        // Two hits before visibility can push a unit around a
-                        // corner. Only use the route if both endpoints match.
+                        // A hit can turn the monster before a deferred walk is sent.
+                        // Join only at the exact cell this viewer missed.
                         if (ls.moved.getPtr(guid)) |path| {
-                            if (path.count > 1 and std.meta.eql(path.origin, last.*) and
+                            const join = held != null and std.meta.eql(path.origin, held.?);
+                            if (path.count > 0 and (join or (path.count > 1 and std.meta.eql(path.origin, last.*))) and
                                 std.meta.eql(path.points[path.count - 1], [2]u16{ x, y }))
                             {
-                                move[20] = path.count;
-                                for (path.points[0..path.count], 0..) |point, i| {
+                                const prefix: u8 = @intFromBool(join);
+                                move[20] = path.count + prefix;
+                                for (0..move[20]) |i| {
+                                    const point = if (i < prefix) path.origin else path.points[i - prefix];
                                     const offset = 22 + 4 * i;
                                     std.mem.writeInt(u16, move[offset..][0..2], point[0], .little);
                                     std.mem.writeInt(u16, move[offset + 2 ..][0..2], point[1], .little);
@@ -29417,6 +29434,14 @@ test "large and small monster clearance is symmetric and releases on death" {
 }
 
 test "pack departure separates conflicting walks for each viewer without stalling AI" {
+    try checkPackDeparture(false);
+}
+
+test "knockback across a delayed pack step preserves both cells" {
+    try checkPackDeparture(true);
+}
+
+fn checkPackDeparture(knockback: bool) !void {
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
     defer gi.deinit();
@@ -29457,12 +29482,23 @@ test "pack departure separates conflicting walks for each viewer without stallin
         try std.testing.expectEqual(21, ls.units.getPtr(3).?.y);
     }
     ls.moved.clearRetainingCapacity();
+    if (knockback) {
+        const caster = testPlayer(4, 10, 21, 100);
+        gi.knockMonsterBack(&ls, &caster, ls.units.getPtr(3).?);
+        try std.testing.expectEqual(21, ls.units.getPtr(3).?.x);
+    }
     gi.tick_count += 1;
     for (&clients) |*c| {
         var packet: [256]u8 = undefined;
         var pw = sc.PacketWriter.init(&packet);
         gi.diffClient(c, &ls, &pw);
         gi.diffClient(c, &ls, &pw);
+        if (knockback) {
+            try std.testing.expectEqual(30, pw.bytes().len);
+            try std.testing.expectEqualSlices(u8, &.{ 0x67, 3, 0, 0, 0, 1, 21, 0, 21, 0, 20, 0, 22, 0 }, pw.bytes()[0..14]);
+            try std.testing.expectEqualSlices(u8, &.{ 2, 0, 20, 0, 21, 0, 21, 0, 21, 0 }, pw.bytes()[20..]);
+            continue;
+        }
         try std.testing.expectEqual(22, pw.bytes().len);
         try std.testing.expectEqualSlices(u8, &.{ 0x67, 3, 0, 0, 0, 23, 20, 0, 21, 0, 20, 0, 22, 0 }, pw.bytes()[0..14]);
     }

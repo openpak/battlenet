@@ -943,6 +943,21 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Knockback during a deferred step in v0.18.253
+
+A viewer can still have (20,22) while the simulation has stepped to
+(20,21) behind another monster. If a hit pushes the follower sideways
+to (21,21) before the next visibility update, the gateway sees adjacent
+endpoints and would supply a single diagonal step. That skips the turn.
+
+Remember the deferred cell in the viewer's state until the next diff.
+Prepend it to the frame path only when the path begins there and ends
+at the monster's current position. This allows one held cell plus up to
+eight recorded cells. Teleports still use the existing reassignment.
+The two-viewer test checks one 30-byte 0x67 per viewer with (20,21)
+followed by (21,21). Without a hit, both viewers still receive a single
+run step. This case does not explain jumps during uninterrupted pursuit.
+
 ### Pack movement during a step in v0.18.252
 
 On v0.18.251 in Harbor, Normal Blood Moor seed 0xa812b937, a trailing
