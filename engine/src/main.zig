@@ -758,7 +758,7 @@ pub fn main() !void {
         switch (op) {
             OP_PING => {
                 var p: [4]u8 = undefined;
-                std.mem.writeInt(u32, &p, 5, .little);
+                std.mem.writeInt(u32, &p, 6, .little);
                 writeFrame(REP_PONG, &p);
             },
             OP_CREATE_GAME => {
@@ -1048,6 +1048,8 @@ pub fn main() !void {
                             const worn = hc.client.equipped.get(@intCast(slot)) orelse continue;
                             if (worn.guid != std.mem.readInt(u32, cmd_bytes[5..9], .little)) continue;
                             _ = hg.gi.handleCommand(hc.client, cmd_bytes[0..9]);
+                        } else if (cmd_bytes[0] == 0x16 and cmd_bytes.len == 17) {
+                            hg.gi.pickUpAt(hc.client, cmd_bytes);
                         } else _ = hg.gi.handleCommand(hc.client, cmd_bytes);
                         if (hc.client.level_id != prev_lvl) {
                             emitLevelRooms(gpa, hg, hc);

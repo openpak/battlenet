@@ -119,12 +119,17 @@ func TestTranslateC2SUPDTo114d(t *testing.T) {
 		t.Fatalf("talk translate = %x", got)
 	}
 
-	pickup := make([]byte, 17)
-	pickup[0] = 0x16
-	binary.LittleEndian.PutUint32(pickup[1:5], 99)
-	got = translateC2SUPDTo114d(pickup)
-	if len(got) != 13 || got[0] != 0x16 || binary.LittleEndian.Uint32(got[1:5]) != 4 || binary.LittleEndian.Uint32(got[5:9]) != 99 {
-		t.Fatalf("pickup translate = %x", got)
+	// The first word is the ID even when it equals UNIT_ITEM.
+	for _, id := range []uint32{4, 99} {
+		pickup := goldRequest(0x16, id, 3988, 4951, 1)
+		if got := translateC2SUPDTo114d(bytes.Clone(pickup)); !bytes.Equal(got, pickup) {
+			t.Fatalf("pickup translate = %x", got)
+		}
+	}
+	for _, bad := range [][]byte{goldRequest(0x16, 0, 1, 1, 0), goldRequest(0x16, 0xffffffff, 1, 1, 0), goldRequest(0x16, 4, 99, 0)} {
+		if translateC2SUPDTo114d(bad) != nil {
+			t.Fatalf("invalid pickup accepted %x", bad)
+		}
 	}
 }
 

@@ -354,7 +354,7 @@ func TestSharedStashEngine(t *testing.T) {
 	if len(sharedTabs["owner"][s.mode].Items) != 0 {
 		t.Fatal("shared drop was not saved")
 	}
-	manual(0x16, 4, stored, 0, 0)
+	manual(0x16, stored, uint32(x+1), uint32(y), 1)
 	if got, _ := findCharacter("owner", c.ID); len(got.Items) != 2 {
 		t.Fatal("ground pickup failed")
 	}

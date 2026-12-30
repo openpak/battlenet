@@ -1428,7 +1428,7 @@ corpse expiry, object timers, occupancy and teardown while suspended.
 
 ### Controller position confirmation in v0.18.117
 
-The gateway now requires engine PONG version 5. C2S 0x42 sends CLIENT_POS
+The gateway now requires engine PONG version 6. C2S 0x42 sends CLIENT_POS
 (0x06) with game and connection IDs (u32), X, Y, expected level
 and packed stick input (u16 each). The 14-byte OK reply contains the two IDs followed by the
 actual level, X and Y. Level zero indicates no live matching player
@@ -5810,7 +5810,7 @@ the gateway timing, standing animation and town position.
 ### Unpublished drop recovery in v0.18.201
 
 Deploy both binaries together. Drop recovery introduced PONG version 4.
-The current gateway requires version 5 for death recovery.
+Death recovery introduced version 5. Ground selection requires version 6.
 Keep the character store parent writable even with PostgreSQL. An item,
 belt or gold drop requires a synced recovery file before the roster debit.
 The file holds the earlier inventory and matches the expected post-debit
@@ -6725,8 +6725,41 @@ connection 1. TestRebuiltWorldRejectsLateEvents checks that an old Act
 clear cannot reach the replacement player. This only identifies sessions
 after admission. The opening heartbeat still lacks a verified account ID.
 
-Controller pickup (0x43 or 0x13 targeting type 4) and 0x16 normalize to
-PickUpItem. A request outside the pickup radius can start a walk. Its
+### Ground selection and pickup in v0.18.265
+
+Deploy the gateway and engine together. PONG version 6 prevents
+an older engine from treating a ground coordinate as an item ID.
+
+Switch 1.0.35.0 constructs a 17-byte 0x16 at 0x4b7af8 (cb028052)
+and 0x4b7afc (eb230039). The stores at 0x4b7b00 (f39300b8),
+0x4b7b08 (e8d300b8), 0x4b7b0c (e91301b8) and 0x4b7b10 (ea5301b8)
+write the GUID, X, Y and mode as four little-endian words. The length
+is 17 at 0x4b7b14 (21028052). A GUID of 4 used to make the gateway
+interpret X as the ID. Keep all 17 bytes through the hosted command.
+
+The matching handler loads all four words at 0x6d5978–0x6d5984
+(541040b8 495040b8 489040b8 56d040b8). Both coordinate comparisons
+at 0x6d5a40 (bf01096b) and 0x6d5a68 (3f01086b) precede the distance
+call at 0x6d5a78 (76c5fb97). The comparisons at 0x6d5a7c (1fc80071)
+and 0x6d5a84 (1f100071) use 50 and 4. Use the existing unit distance
+function with player size 2 and item size 1. The size table at
+0x1dae63c (3500371e3c34) selects 0x5c834c (20008052) for type 4.
+Recheck the selected coordinates on every walk retry.
+
+Mode interpretation is inferred. The handler passes a boolean at
+0x6d5b40–0x6d5b44 (df020071 e2079f1a). The zero branch at 0x647054
+(da020036) and 0x6470ac (f9390036) keeps destination 4 from
+0x647040 (880080d2) through the transfer at 0x6477fc (05020094).
+Use cursor placement for zero and automatic placement otherwise.
+Held items reserve backpack cells for recovery and bypass automatic
+tome and belt storage. A failed reservation leaves the pile in place.
+TestPositionedPickup and TestGroundCursorReservation cover re-drops,
+range, delayed completion, cursor conflicts and subsequent release.
+Switch rendering of these paths still needs verification.
+
+Controller pickup (0x43 or 0x13 targeting type 4) retains the 13-byte
+PickUpItem command and its existing distance tolerance. A request
+outside the pickup radius can start a walk. Its
 initial checkpoint still describes the inventory before arrival. In
 v0.18.92 a direct selection in reach and in sight clears both the
 previous pickup target and its path before inventory processing. The

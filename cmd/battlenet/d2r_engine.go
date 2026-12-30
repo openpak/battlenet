@@ -251,10 +251,10 @@ func (p *d2EngineProc) spawnLocked() error {
 		p.killLocked()
 		return errors.New("d2engine failed ping handshake")
 	}
-	// Older engines can revive a dead hero on ordinary waypoint travel.
-	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 5 {
+	// Older engines read the ground X coordinate as the item ID for a 17-byte pickup.
+	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 6 {
 		p.killLocked()
-		return errors.New("d2engine protocol mismatch: death recovery requires version 5")
+		return errors.New("d2engine protocol mismatch: positioned pickup requires version 6")
 	}
 	return nil
 }

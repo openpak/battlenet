@@ -88,6 +88,7 @@ pub const StoredItem = struct {
 
 /// A dropped ground item (moved to d2-game — see levelstate.zig).
 const GroundItem = sim.GroundItem;
+const GroundSelection = struct { x: i32, y: i32, cursor: bool };
 
 /// An inter-level warp instantiated in a level (moved to d2-game — see levelstate.zig).
 const Warp = sim.Warp;
@@ -300,6 +301,7 @@ pub const Client = struct {
     light_phase: u8 = 255,
     staged_drop: ?struct { level: u16, item: GroundItem } = null,
     pickup_target: u32 = 0,
+    pickup_selection: ?GroundSelection = null,
     pickup_until: u64 = 0,
     pickup_completed: bool = false,
     malah_ground: u32 = 0,
@@ -2181,7 +2183,7 @@ pub const GameInstance = struct {
             } else if (c.pickup_target != 0) {
                 const target = c.pickup_target;
                 c.pickup_target = 0;
-                if (self.tick_count < c.pickup_until) self.pickUpAndNotify(c, zone, target, PICKUP_RANGE);
+                if (self.tick_count < c.pickup_until) self.pickUpWithin(c, zone, .{ .guid = target, .unit_type = 4 }, PICKUP_RANGE, true, c.pickup_selection);
                 if (c.pickup_target == 0) _ = zone.targets.remove(c.player_guid);
             }
             for (&c.bodies) |*body| {
@@ -4275,26 +4277,30 @@ pub const GameInstance = struct {
         _ = c.known.remove(c.player_guid); // re-emit CreatePlayer after LoadAct
     }
 
-    /// Pickup adjacency in subtiles. SERVER_InteractOrPick @0x548b00's UNIT_ITEM branch
-    /// only picks up when GetDistanceBetweenUnits < 5 AND no wall/door between; the outer
-    /// gate allows a bounded approach. The hosted pickup tolerance is wider to
-    /// accommodate position updates. Our distance is Euclidean over
-    /// subtiles, an approximation of the engine's metric.
+    // Controller shortcuts specify only the item ID. The positioned
+    // Switch command below uses unit distance instead of this tolerance.
     const PICKUP_RANGE: i32 = 12;
 
-    /// C->S 0x16 (SCMD_0x16_InteractWithEntityEx @0x54aad0 -> SERVER_InteractOrPick):
-    /// an ITEM target picks the ground item up (bSetting 0 = to-inventory, else cursor).
-    /// Gold folds into the gold stat, clamped to the inventory limit GetInventoryGoldLimit
-    /// @0x622e70 = level * 10000; the client is notified with GoldPickup 0x19 for amounts
-    /// < 255, else SetDWordAttr 0x1F carrying stat 0x0E (gold) and the NEW total — the exact
-    /// size switch of the 0x19 sender @0x53e9b0. Items: confirm with ItemAction action=1
-    /// (picked) and retain the item on the owning client for later use or drop.
+    // Switch 0x16 carries an item ID followed by its ground coordinates.
+    // The same ID can be dropped again before a delayed selection arrives.
+    pub fn pickUpAt(self: *GameInstance, c: *Client, packet: []const u8) void {
+        if (packet.len != 17 or packet[0] != 0x16) return;
+        const ls = self.levels.get(c.level_id) orelse return;
+        const player = ls.units.getPtr(c.player_guid) orelse return;
+        if (!player.isAlive()) return;
+        const id = std.mem.readInt(u32, packet[1..5], .little);
+        const x = std.mem.readInt(i32, packet[5..9], .little);
+        const y = std.mem.readInt(i32, packet[9..13], .little);
+        const cursor = std.mem.readInt(u32, packet[13..17], .little) == 0;
+        self.pickUpWithin(c, ls, .{ .unit_type = 4, .guid = id }, PICKUP_RANGE, false, .{ .x = x, .y = y, .cursor = cursor });
+    }
+
     fn pickUpItem(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem) void {
-        self.pickUpWithin(c, ls, cmd, PICKUP_RANGE, false);
+        self.pickUpWithin(c, ls, cmd, PICKUP_RANGE, false, null);
     }
     // A walk or Telekinesis can complete outside the direct pickup command.
     fn pickUpAndNotify(self: *GameInstance, c: *Client, ls: *LevelState, guid: u32, reach: i32) void {
-        self.pickUpWithin(c, ls, .{ .guid = guid, .unit_type = 4 }, reach, true);
+        self.pickUpWithin(c, ls, .{ .guid = guid, .unit_type = 4 }, reach, true, null);
     }
 
     fn shareGold(self: *GameInstance, picker: *Client, ls: *LevelState, player: *sim.Unit, amount: i32) bool {
@@ -4388,12 +4394,17 @@ pub const GameInstance = struct {
         return null;
     }
 
-    fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32, notify: bool) void {
+    fn pickUpWithin(self: *GameInstance, c: *Client, ls: *LevelState, cmd: cs.PickUpItem, reach: i32, notify: bool, selection: ?GroundSelection) void {
         const player = ls.units.getPtr(c.player_guid) orelse return;
         const idx = for (ls.ground_items.items, 0..) |*gi, i| {
             if (gi.guid == cmd.guid) break i;
         } else return;
         const gi = ls.ground_items.items[idx];
+        if (selection) |sel| {
+            if (gi.x != sel.x or gi.y != sel.y) return;
+        }
+        const held = if (selection) |sel| sel.cursor and !gi.is_gold else false;
+        if (held and c.cursor != null) return;
         if (std.mem.eql(u8, gi.code[0..3], "box") and c.hasCube()) return;
         const potion = std.mem.eql(u8, gi.code[0..3], "ice");
         if (potion and (!player.isAlive() or c.quests.isDone(37) or c.stages[37] & 5 != 1 or
@@ -4422,9 +4433,12 @@ pub const GameInstance = struct {
         const dx = player.x - gi.x;
         const dy = player.y - gi.y;
         const dist = @as(i64, dx) * dx + @as(i64, dy) * dy;
-        if (dist >= reach * reach) {
+        const distance = if (selection != null) sim.select.meleeDistance(@abs(dx), @abs(dy), self.unitSize(player), 1) else null;
+        const outside = if (distance) |steps| steps > 4 else dist >= reach * reach;
+        if (outside) {
             if (reach != PICKUP_RANGE) return;
-            if (dist < 51 * 51 and ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) {
+            const can_walk = if (distance) |steps| steps <= 50 else dist < 51 * 51;
+            if (can_walk and ls.hasLineOfSight(player.x, player.y, gi.x, gi.y)) {
                 self.setPath(ls, c.player_guid, gi.x, gi.y) catch return;
                 if (!notify) {
                     const rate = playerMoveRate(player, false, self.chillEffect(ls, player));
@@ -4432,6 +4446,7 @@ pub const GameInstance = struct {
                     c.pickup_until = self.tick_count + @as(u64, @intCast(@max(125, @divTrunc(51 * stepDistance(false) + rate - 1, rate))));
                 }
                 c.pickup_target = gi.guid;
+                c.pickup_selection = selection;
             }
             return;
         }
@@ -4449,12 +4464,12 @@ pub const GameInstance = struct {
             // Try a tome and the belt before requiring backpack space.
             const code_slice = std.mem.sliceTo(&gi.code, 0);
             if (duplicateCharm(c, &gi.drop)) return;
-            if (self.refillBook(c, ls, code_slice, null)) {
+            if (!held and self.refillBook(c, ls, code_slice, null)) {
                 self.finishPickup(c, ls, idx, notify);
                 return;
             }
             const dims: [2]u8 = if (self.item_tables) |*t| (t.itemDims(code_slice) orelse .{ 1, 1 }) else .{ 1, 1 };
-            if (dims[0] == 1 and dims[1] == 1) {
+            if (!held and dims[0] == 1 and dims[1] == 1) {
                 if (self.pickupBeltSlot(c, code_slice)) |belt_slot| {
                     const incoming = StoredItem{
                         .guid = gi.guid,
@@ -4489,6 +4504,9 @@ pub const GameInstance = struct {
                 .drop = gi.drop, // carry the rolled identity so the item is equippable with its stats
                 .item_seed = gi.drop.item_seed,
             }) catch return;
+            // Reserve a real backpack cell while held, as for a grid pickup.
+            // Death, travel and disconnect can then restore the same item.
+            if (held) c.cursor = gi.guid;
             if (potion) c.advance(37, 2);
             if (hand_in) |quest| c.advance(quest, if (quest == 19) 35 else 33);
             if (jade or bird) c.advance(20, bird_items | @as(u8, if (jade) 1 else 3));
@@ -4496,17 +4514,19 @@ pub const GameInstance = struct {
 
             var body: [239]u8 = @splat(0);
             var n: usize = 0;
+            const dest: u8 = if (held) 4 else 0;
+            const x = if (held) 0 else slot[0];
+            const y = if (held) 0 else slot[1];
             if (gi.drop.quality != .invalid) {
-                const si = StoredItem{ .guid = gi.guid, .code = gi.code, .quantity = gi.quantity, .wear = gi.wear, .drop = gi.drop, .item_seed = gi.drop.item_seed, .x = slot[0], .y = slot[1], .w = dims[0], .h = dims[1] };
-                n = self.serializeItem(&body, &si, 0, slot[0], slot[1]); // dest 0 = stored in inventory
+                n = self.serializeItem(&body, &c.inventory.items[c.inventory.items.len - 1], dest, x, y);
             } else {
                 var it = items.wire.Item{
                     .flags = items.wire.flag.COMPACT,
                     .version = 0x60,
-                    .dest = 0,
-                    .x = slot[0],
-                    .y = slot[1],
-                    .page_raw = 1, // Inventory
+                    .dest = dest,
+                    .x = x,
+                    .y = y,
+                    .page_raw = if (held) 0 else 1,
                     .code = gi.code,
                     .compact = true,
                     .d2r_v105 = true,

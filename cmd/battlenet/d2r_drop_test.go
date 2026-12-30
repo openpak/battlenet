@@ -408,6 +408,12 @@ func TestBeltGroundPickupFullBag(t *testing.T) {
 	for i, id := range ids {
 		engineClientCmd(555, 1, selectItemDrop(id))
 		collectGamePackets(t)
+		// A held pickup needs a recoverable cell. A failed reservation
+		// must leave both the item and its pickup sound for the next try.
+		engineClientCmd(555, 2, translateC2SUPDTo114d(goldRequest(0x16, id, uint32(host.X), uint32(host.Y), 0)))
+		if got, _, ok := engineQueryState(555, 2); !ok || len(got) != 40 {
+			t.Fatal("full bag accepted cursor pickup")
+		}
 		for range 2 {
 			engineClientCmd(555, 2, goldRequest(0x16, 4, id, 0))
 		}
@@ -532,7 +538,7 @@ func TestControllerCursorDrop(t *testing.T) {
 			if saved, _, ok := engineQueryState(555, 1); !ok || len(saved) != len(items)-1 {
 				t.Fatalf("unexpected state after drop %+v", saved)
 			}
-			send(0x16, 4, id, 0, 0)
+			send(0x16, id, uint32(x+1), uint32(y), 1)
 			saved, _, ok := engineQueryState(555, 1)
 			if !ok || len(saved) != len(items) {
 				t.Fatal("pickup failed")
@@ -904,4 +910,125 @@ func TestMultiplayerDropInFlight(t *testing.T) {
 		t.Fatal("publish")
 	}
 	check(1)
+}
+
+func TestPositionedPickup(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Gather", StarterReceived: true}, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "cap", Quality: 2, ItemLevel: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing cap")
+	}
+	drop := func() {
+		t.Helper()
+		engineClientCmd(555, 1, selectItemDrop(id))
+		checkDropSequence(t, id, "remove ground ")
+	}
+	check := func(n int) {
+		t.Helper()
+		items, _, ok := engineQueryState(555, 1)
+		if !ok || len(items) != n || n == 1 && items[0].Code != "cap" {
+			t.Fatalf("inventory after pickup %v want %d cap", items, n)
+		}
+	}
+	pick := func(x, y uint16, flag uint32) {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x16, id, uint32(x), uint32(y), flag)))
+	}
+	drop()
+	pick(j.X, j.Y, 1)
+	check(1)
+	engineTickAll(555)
+	engineClientPos(555, 1, j.X-1, j.Y)
+	drop()
+	// The same ID now refers to a different pile. Ignore both stale axes.
+	pick(j.X, j.Y, 1)
+	pick(j.X-1, j.Y+1, 0)
+	check(0)
+	engineClientPos(555, 1, j.X-6, j.Y)
+	pick(j.X-1, j.Y, 1)
+	check(0)
+	events := 0
+	for range 40 {
+		_, _, evs := engineTickAll(555)
+		for _, ev := range evs {
+			if ev.Kind == engEventPickup {
+				events++
+			}
+		}
+	}
+	if events != 1 {
+		t.Fatalf("pickup completions %d", events)
+	}
+	check(1)
+	engineClientPos(555, 1, j.X, j.Y)
+	drop()
+	engineClientPos(555, 1, j.X-4, j.Y)
+	pick(j.X, j.Y, 0)
+	check(1)
+
+	cursor := false
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9c && b[1] == 1 && binary.LittleEndian.Uint32(b[4:]) == id && readBitsLE(b[8:], 42, 3) == 4 {
+			cursor = true
+		}
+	}
+	if !cursor {
+		t.Fatal("missing cursor pickup")
+	}
+	engineClientCmd(555, 1, selectItemDrop(id))
+	checkDropSequence(t, id, "place remove ground ")
+	check(0)
+}
+
+func TestGroundCursorReservation(t *testing.T) {
+	j := startProgressMode(t, d2rCharacter{Name: "Gather", StarterReceived: true}, 0x01403123, 0, 0)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "hp1", Quantity: 1, Quality: 2, ItemLevel: 1}, {Code: "hp2", Quantity: 1, Quality: 2, ItemLevel: 1, X: 1}}, nil) {
+		t.Fatal("load")
+	}
+	var ids []uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			ids = append(ids, binary.LittleEndian.Uint32(b[4:]))
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatal("missing potions")
+	}
+	for _, id := range ids {
+		engineClientCmd(555, 1, selectItemDrop(id))
+		checkDropSequence(t, id, "remove ground ")
+	}
+	pick := func(id, flag uint32) {
+		engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x16, id, uint32(j.X), uint32(j.Y), flag)))
+	}
+	engineClientPos(555, 1, j.X-8, j.Y)
+	pick(ids[0], 0)
+	cursor := false
+	for range 40 {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9c && b[1] == 1 && binary.LittleEndian.Uint32(b[4:]) == ids[0] && readBitsLE(b[8:], 42, 3) == 4 {
+				cursor = true
+			}
+		}
+	}
+	if !cursor {
+		t.Fatal("walk lost cursor selection")
+	}
+	pick(ids[1], 0)
+	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 1 || items[0].Container != 0 {
+		t.Fatal("cursor reservation was replaced or sent to belt")
+	}
+	engineClientCmd(555, 1, selectItemDrop(ids[0]))
+	checkDropSequence(t, ids[0], "place remove ground ")
+	pick(ids[1], 1)
+	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 1 || items[0].Container != 2 {
+		t.Fatal("automatic pickup missed belt")
+	}
 }

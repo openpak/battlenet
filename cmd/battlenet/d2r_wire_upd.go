@@ -22,8 +22,9 @@ import (
 //   - S2C 0xAC AssignMonster: guarantees totalLen >= 0x0E and mode >= 1 (neutral)
 //   - S2C 0x12/0x13/0x14 (invalid in UPD): stripped so the client never aborts
 //   - S2C 0x15 ReassignPlayer for local player: suppressed unless explicit warp
-//   - C2S 0x01/0x03 (210B), 0x02/0x04 (214B), 0x16 (17B), 0x2F (5B), 0x40 (5B),
+//   - C2S 0x01/0x03 (210B), 0x02/0x04 (214B), 0x2F (5B), 0x40 (5B),
 //     0x41 (13B) -> translated to 1.14d C2S commands for d2engine.
+//   - C2S 0x16 (17B) retains the selected ground position and pickup mode.
 
 // Classic stat IDs (ItemStatCost.txt).
 const (
@@ -803,19 +804,15 @@ func translateC2SUPDTo114d(pkt []byte) []byte {
 		}
 		copy(out[1:9], pkt[1:9])
 		return out
-	case 0x16: // PickUpItem (17B UPD -> 13B 1.14d: [16 | u32 type=4 | u32 itemId | u32 toCursor=0])
-		if len(pkt) < 5 {
+	case 0x16: // Switch ground selection: GUID, X, Y and mode.
+		if len(pkt) != 17 {
 			return nil
 		}
-		out := make([]byte, 13)
-		out[0] = 0x16
-		binary.LittleEndian.PutUint32(out[1:5], 4) // unit type = item
-		if len(pkt) >= 9 && binary.LittleEndian.Uint32(pkt[1:5]) == 4 {
-			copy(out[5:9], pkt[5:9])
-		} else {
-			copy(out[5:9], pkt[1:5])
+		id := binary.LittleEndian.Uint32(pkt[1:])
+		if id == 0 || id == 0xffffffff {
+			return nil
 		}
-		return out
+		return pkt
 	case 0x19:
 		if len(pkt) != 17 {
 			return nil
