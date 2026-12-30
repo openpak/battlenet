@@ -2714,20 +2714,66 @@ pub const GameInstance = struct {
     }
 
     fn setMovementPath(self: *GameInstance, ls: *LevelState, guid: u32, x: i32, y: i32, running: bool) !void {
+        return self.queueMovement(ls, guid, .{ .goal = .{ .point = .{ .x = x, .y = y } }, .running = running });
+    }
+
+    fn queueMovement(self: *GameInstance, ls: *LevelState, guid: u32, target: MoveTarget) !void {
         const kind = @backingInt(sim.UnitType.player);
         // A cancellation followed by another command in the same frame
         // can reuse its still-armed timer. Never grant a second step.
         const entry = try ls.targets.getOrPut(self.gpa, guid);
         if (ls.units.getPtr(guid)) |player| {
-            if (!running or self.tick_count >= player.path_until) player.run_ticks = 0;
+            if (!target.running or self.tick_count >= player.path_until) player.run_ticks = 0;
         }
-        entry.value_ptr.* = .{ .x = x, .y = y, .running = running };
+        entry.value_ptr.* = target;
         if (entry.found_existing) return;
         for (ls.timers.immediate[kind].items) |timer| {
             if (timer.unit_guid == guid and timer.timer_type == .modechange) return;
         }
         errdefer _ = ls.targets.remove(guid);
         try ls.timers.trigger(self.gpa, guid, kind, .modechange);
+    }
+
+    const MovementGoal = struct {
+        x: i32,
+        y: i32,
+        size: ?i32 = null,
+
+        fn contact(goal: MovementGoal, ls: *const LevelState, player: *const sim.Unit) bool {
+            const size = goal.size orelse return false;
+            const dx = @abs(player.x - goal.x);
+            const dy = @abs(player.y - goal.y);
+            const near = if (size == 0) @max(dx, dy) <= 1 else sim.select.meleeDistance(dx, dy, 2, size) == 0;
+            return near and ls.hasLineOfSight(player.x, player.y, goal.x, goal.y);
+        }
+    };
+
+    // Resolve by type and ID each step. Unit maps and ground lists can move
+    // or lose entries between the command and its next timer.
+    fn movementGoal(self: *GameInstance, ls: *LevelState, player: *const sim.Unit, target: MoveTarget) ?MovementGoal {
+        const ref = switch (target.goal) {
+            .point => |p| return .{ .x = p.x, .y = p.y },
+            .entity => |e| e,
+        };
+        const goal: MovementGoal = switch (ref.kind) {
+            0, 1 => unit: {
+                const u = ls.units.getPtr(ref.guid) orelse return null;
+                if (ref.guid == player.unit_id or ref.kind != @backingInt(u.unit_type) or !u.isAlive()) return null;
+                break :unit .{ .x = u.x, .y = u.y, .size = self.unitSize(u) };
+            },
+            2 => findMovementGoal(ls.objects.items, ref.guid) orelse return null,
+            4 => findMovementGoal(ls.ground_items.items, ref.guid) orelse return null,
+            5 => findMovementGoal(ls.warps.items, ref.guid) orelse return null,
+            else => return null,
+        };
+        return if (inRange(player.x, player.y, goal.x, goal.y)) goal else null;
+    }
+
+    fn findMovementGoal(entries: anytype, guid: u32) ?MovementGoal {
+        for (entries) |*entry| {
+            if (entry.guid == guid) return .{ .x = entry.x, .y = entry.y, .size = 0 };
+        }
+        return null;
     }
 
     fn playerPathStep(self: *GameInstance, ls: *LevelState, guid: u32) bool {
@@ -2737,11 +2783,13 @@ pub const GameInstance = struct {
         } else null;
         if (owner) |c| if (self.tick_count < c.recovery_until) return true;
         if (ls.units.getPtr(guid)) |u| {
-            if (u.isAlive()) {
+            if (u.isAlive()) follow: {
+                const goal = self.movementGoal(ls, u, tgt) orelse break :follow;
+                if (goal.contact(ls, u)) break :follow;
                 if (self.tick_count < u.path_until) return true;
                 const x = u.x;
                 const y = u.y;
-                const reached = self.moveUnitToward(ls, u, guid, tgt.x, tgt.y, MOVE_STEP, true);
+                const reached = self.moveUnitToward(ls, u, guid, goal.x, goal.y, MOVE_STEP, true);
                 if (x != u.x or y != u.y) {
                     const exhausted = u.get(.maxstamina) > 0 and u.get(.stamina) == 0 and !isTownLevelId(ls.level_id);
                     const running = tgt.running and !exhausted;
@@ -2758,7 +2806,7 @@ pub const GameInstance = struct {
                         if (owner) |c| c.run_frame = self.tick_count;
                     }
                 }
-                if (!reached) return true;
+                if (!reached and !goal.contact(ls, u)) return true;
             }
         }
         _ = ls.targets.remove(guid);
@@ -3695,7 +3743,6 @@ pub const GameInstance = struct {
             .equip_item, .unequip_item, .swap_body, .repair => return n,
             else => {},
         };
-        if (op == .walk_to_location or op == .run_to_location or op == .walk_to_entity or op == .run_to_entity) c.pickup_target = 0;
 
         switch (op) {
             .walk_to_location, .run_to_location => {
@@ -3704,15 +3751,20 @@ pub const GameInstance = struct {
                 // opcode-gated on 0x01 and would reject a 0x03 run).
                 const x = std.mem.readInt(u16, buf[1..3], .little);
                 const y = std.mem.readInt(u16, buf[3..5], .little);
-                self.setMovementPath(ls, c.player_guid, x, y, op == .run_to_location) catch {};
+                self.setMovementPath(ls, c.player_guid, x, y, op == .run_to_location) catch return n;
+                c.pickup_target = 0;
             },
             .walk_to_entity, .run_to_entity => {
-                // Walk (0x02) and run (0x04) share the EntityCmd payload; decode the guid
-                // directly (the opcode-gated decoders would reject the other opcode).
-                const guid = std.mem.readInt(u32, buf[5..9], .little);
-                if (ls.units.getPtr(guid)) |t| {
-                    self.setMovementPath(ls, c.player_guid, t.x, t.y, op == .run_to_entity) catch {};
-                }
+                const target = MoveTarget{
+                    .goal = .{ .entity = .{
+                        .kind = std.mem.readInt(u32, buf[1..5], .little),
+                        .guid = std.mem.readInt(u32, buf[5..9], .little),
+                    } },
+                    .running = op == .run_to_entity,
+                };
+                _ = self.movementGoal(ls, actor, target) orelse return n;
+                self.queueMovement(ls, c.player_guid, target) catch return n;
+                c.pickup_target = 0;
             },
             .select_skill => {
                 const cmd = cs.SelectSkill.decode(buf) catch return n;
@@ -22624,7 +22676,7 @@ test "weapon combat separates evasion, thorns, critical and elemental damage" {
     try std.testing.expect(!gi.evades(&ls, &u, true));
     u.set(.passive_avoid, 100);
     try std.testing.expect(gi.evades(&ls, &u, true));
-    try ls.targets.put(gpa, 1, .{ .x = 10, .y = 1 });
+    try ls.targets.put(gpa, 1, .{ .goal = .{ .point = .{ .x = 10, .y = 1 } } });
     try std.testing.expect(!gi.evades(&ls, &u, true));
     m.set(.damageresist, 50);
     try std.testing.expect(gi.monsterMelee(&ls, &m, &u, 10 << 8, false));
@@ -25511,6 +25563,95 @@ test "dispatch follows wire types and replacing a path only moves once" {
     try std.testing.expect(!ls.targets.contains(1));
 }
 
+test "entity movement follows a turn at the next paid step and stops at contact" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |running| {
+        var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+        defer gi.deinit();
+        const ls = try gpa.create(LevelState);
+        ls.* = testLevelState();
+        try gi.levels.put(gpa, 0, ls);
+        var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{}, .pickup_target = 77 };
+        try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+        try ls.units.put(gpa, 2, testMonster(2, 30, 10, 100));
+        const player = ls.units.getPtr(1).?;
+        const enemy = ls.units.getPtr(2).?;
+        var cmd: [9]u8 = undefined;
+        _ = (cs.WalkToEntity{ .unit_type = 1, .guid = 2 }).encode(&cmd);
+        if (running) cmd[0] = cs.RunToEntity.OPCODE;
+        try std.testing.expectEqual(9, gi.handleCommand(&c, &cmd));
+        try std.testing.expectEqual(0, c.pickup_target);
+        gi.dispatchAllTimers(ls);
+        try std.testing.expectEqual(11, player.x);
+        try std.testing.expectEqual(running, player.run_ticks > 0);
+        enemy.x = 11;
+        enemy.y = 18;
+        gi.tick_count = if (running) 1 else 2;
+        gi.dispatchAllTimers(ls);
+        try std.testing.expectEqual(10, player.y);
+        gi.tick_count += 1;
+        gi.dispatchAllTimers(ls);
+        try std.testing.expectEqual(11, player.x);
+        try std.testing.expectEqual(11, player.y);
+        for (0..30) |_| {
+            gi.tick_count += 1;
+            gi.dispatchAllTimers(ls);
+        }
+        try std.testing.expectEqual(11, player.x);
+        try std.testing.expectEqual(15, player.y);
+        try std.testing.expect(!ls.targets.contains(1));
+        try std.testing.expectEqual(0, ls.timers.count());
+    }
+}
+
+test "entity paths reject stale types and release lost targets without stale steps" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 0, 0, .normal);
+    defer gi.deinit();
+    const ls = try gpa.create(LevelState);
+    ls.* = testLevelState();
+    try gi.levels.put(gpa, 0, ls);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 0, .outbuf = &.{}, .pickup_target = 77 };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+    try ls.units.put(gpa, 2, testMonster(2, 30, 10, 100));
+    try ls.units.put(gpa, 3, testPlayer(3, 10, 30, 100));
+    try gi.setPath(ls, 1, 20, 10);
+    var buf: [9]u8 = undefined;
+    for ([_]cs.RunToEntity{
+        .{ .unit_type = 0, .guid = 2 },
+        .{ .unit_type = 257, .guid = 2 },
+        .{ .unit_type = 0, .guid = 1 },
+        .{ .unit_type = 1, .guid = 99 },
+    }) |cmd| {
+        try std.testing.expectEqual(9, gi.handleCommand(&c, cmd.encode(&buf)));
+        try std.testing.expectEqual(77, c.pickup_target);
+        try std.testing.expectEqual(20, ls.targets.get(1).?.goal.point.x);
+    }
+    try ls.objects.append(gpa, .{ .guid = 4, .class_id = 10, .x = 25, .y = 10 });
+    try ls.ground_items.append(gpa, .{ .guid = 5, .x = 25, .y = 10 });
+    try ls.warps.append(gpa, .{ .guid = 6, .class_id = 1, .x = 25, .y = 10, .dest_level = 2 });
+    for ([_]u32{ 1, 0, 2, 4, 5 }, 2..) |kind, id| {
+        const cmd = cs.RunToEntity{ .unit_type = kind, .guid = @intCast(id) };
+        try std.testing.expectEqual(9, gi.handleCommand(&c, cmd.encode(&buf)));
+        try std.testing.expectEqual(id, ls.targets.get(1).?.goal.entity.guid);
+        try std.testing.expectEqual(1, ls.timers.count());
+        switch (kind) {
+            1 => ls.units.getPtr(2).?.setLife(0),
+            0 => ls.units.getPtr(3).?.y = 200,
+            2 => ls.objects.clearRetainingCapacity(),
+            4 => ls.ground_items.clearRetainingCapacity(),
+            5 => ls.warps.clearRetainingCapacity(),
+            else => unreachable,
+        }
+        gi.dispatchAllTimers(ls);
+        try std.testing.expect(!ls.targets.contains(1));
+        try std.testing.expectEqual(0, ls.timers.count());
+        try std.testing.expectEqual(10, ls.units.get(1).?.x);
+        try std.testing.expectEqual(10, ls.units.get(1).?.y);
+        try std.testing.expectEqual(0, ls.units.get(1).?.run_ticks);
+    }
+}
+
 test "reissued paths respect class velocity, diagonal distance, bonuses and chill" {
     const gpa = std.testing.allocator;
     for ([_]struct { run: bool = false, diagonal: bool = false, bonus: i32 = 0, cold: bool = false, exhausted: bool = false, steps: i32 }{
@@ -28168,7 +28309,7 @@ test "analog position rejects walls and void and restores idle outdoor neighbors
     const index: usize = @intCast(origin.y * lv.w + origin.x + 1);
     const saved = lv.cells[index];
     c.pickup_target = 77;
-    try src.targets.put(gpa, c.player_guid, .{ .x = sx + 3, .y = sy });
+    try src.targets.put(gpa, c.player_guid, .{ .goal = .{ .point = .{ .x = sx + 3, .y = sy } } });
     for ([_]u16{ pf.Colbit.wall, pf.Colbit.door, 0xffff }) |block| {
         lv.cells[index] = block;
         try std.testing.expect(!gi.analogPosition(c, sx + 1, sy, 0xffff));

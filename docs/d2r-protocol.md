@@ -1637,6 +1637,24 @@ both attack resolvers. The analog position test covers blocked terrain
 and outdoor transitions. TestAnalogRunFlag covers the gateway inputs
 and stamina accounting.
 
+### Entity approaches in v0.18.260
+
+The 214-byte Switch walk and run requests (0x02 and 0x04) keep the
+32-bit unit type and GUID in the nine-byte engine command. A queued
+entity approach resolves both fields in the current level before
+each step. An invalid initial selection leaves the prior path and
+pending pickup intact. A point command still has a fixed destination.
+
+For a player or monster, stop at zero melee distance with line of
+sight. For an object, ground item or level warp, stop within one
+cell. Movement alone never operates a device, collects loot or uses
+a warp. A dead, removed or out-of-view target ends the approach.
+Turning preserves the time owed for the previous step.
+
+TestEntityApproach moves a second player back into contact on a
+generated town map. Both commands must stop without an extra step.
+Engine tests cover turns, target loss, mismatched types and timers.
+
 ### Running and stick movement in v0.18.196
 
 The point and entity paths retain the walk or run choice from 0x01–04.

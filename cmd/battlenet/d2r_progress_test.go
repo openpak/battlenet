@@ -833,6 +833,54 @@ func TestSkillPrerequisites(t *testing.T) {
 	}
 }
 
+func TestEntityApproach(t *testing.T) {
+	hero := d2rCharacter{Name: "Walker", Level: 1, HP: 100, MaxHP: 100, StarterReceived: true}
+	j := startProgressMode(t, hero, 0x01403123, 0, 0)
+	hero.Name = "Guide"
+	peer, ok := engineAddClient(555, 2, hero)
+	if !ok {
+		t.Fatal("join")
+	}
+	engineTickAll(555)
+	move := func(id uint32, x, y uint16) {
+		t.Helper()
+		if ax, ay, ok := engineAnalogPosition(555, id, j.LevelID, x, y, 0); !ok || ax != x || ay != y {
+			t.Fatalf("position %d,%d want %d,%d", ax, ay, x, y)
+		}
+	}
+	// The invalid origin is rejected, returning the committed position
+	// without replacing or cancelling the pending movement timer.
+	position := func() (uint16, uint16) {
+		t.Helper()
+		x, y, ok := engineAnalogPosition(555, 1, j.LevelID, 0, 0, 0)
+		if !ok || x == 0 || y == 0 {
+			t.Fatal("missing position")
+		}
+		return x, y
+	}
+	for _, op := range []byte{2, 4} {
+		move(1, j.X-13, j.Y)
+		move(2, j.X, j.Y)
+		cmd := make([]byte, 214)
+		cmd[0] = op
+		binary.LittleEndian.PutUint32(cmd[5:], peer.PlayerGUID)
+		engineClientCmd(555, 1, translateC2SUPDTo114d(cmd))
+		engineTickAll(555)
+		x, y := position()
+		if x != j.X-12 {
+			t.Fatalf("op %d first step %d,%d from %d,%d", op, x, y, j.X-13, j.Y)
+		}
+		// The other player comes into contact before the next step.
+		move(2, j.X-13, j.Y)
+		for range 10 {
+			engineTickAll(555)
+		}
+		if ax, ay := position(); ax != x || ay != y {
+			t.Fatalf("op %d pursued old position from %d,%d to %d,%d", op, x, y, ax, ay)
+		}
+	}
+}
+
 func TestMovementBatch(t *testing.T) {
 	b := make([]byte, 26)
 	b[0], b[5], b[6], b[10], b[20], b[22] = 0x67, 1, 5, 6, 1, 4
