@@ -9711,20 +9711,19 @@ pub const GameInstance = struct {
         return combat.ai_params[n - 1][@backingInt(self.difficulty)];
     }
 
-    /// True when a fellow monster's corpse sits within `range` subtiles of `(x,y)` — the trigger for
-    /// the Fallen's flee reaction (AI_Function1_Fallen scans for a nearby dead monster, dist < 0xF).
-    fn monsterCorpseWithin(self: *GameInstance, ls: *LevelState, x: i32, y: i32, range: i32) bool {
-        _ = self;
+    // A group of simultaneous deaths causes one retreat. Pick the latest
+    // frame independently of hash order, even when an older body is closer.
+    fn newestCorpseTick(ls: *LevelState, x: i32, y: i32, range: i32) ?u64 {
         const r2: i64 = @as(i64, range) * range;
+        var newest: ?u64 = null;
         var it = ls.corpses.keyIterator();
         while (it.next()) |cg| {
             const cu = ls.units.getPtr(cg.*) orelse continue;
             if (cu.corpse_denied or cu.unit_type != .monster) continue;
-            const dx: i64 = cu.x - x;
-            const dy: i64 = cu.y - y;
-            if (dx * dx + dy * dy <= r2) return true;
+            if (newest) |frame| if (cu.corpse_tick <= frame) continue;
+            if (sim.select.dist2(cu.x, cu.y, x, y) <= r2) newest = cu.corpse_tick;
         }
-        return false;
+        return newest;
     }
 
     /// Spawn a hostile monster of `class_id` at (x,y) in `ls` (owner unset = hostile to the player), arming
@@ -13203,13 +13202,18 @@ pub const GameInstance = struct {
                 return;
             },
             .fallen => {
-                // AI_Function1_Fallen: flee from a fellow's corpse — run directly away from the player.
-                if (sim.monai.fallenShouldFlee(self.monsterCorpseWithin(ls, m.x, m.y, sim.monai.FALLEN_CORPSE_FLEE_RANGE))) {
-                    var pit = ls.units.valueIterator();
-                    if (sim.select.nearestMatching(&pit, m.x, m.y, sim.select.isLivePlayer)) |p| {
-                        if (self.retreatStep(ls, m, p.x, p.y)) return;
+                // Once clear, crossing the same boundary on the way back
+                // must not send this Fallen out again. A new death can.
+                if (newestCorpseTick(ls, m.x, m.y, sim.monai.FALLEN_CORPSE_FLEE_RANGE)) |death| {
+                    if (st.scatter.reacts(death)) {
+                        var pit = ls.units.valueIterator();
+                        if (sim.select.nearestMatching(&pit, m.x, m.y, sim.select.isLivePlayer)) |p| {
+                            st.scatter = .{ .death = death, .active = true };
+                            if (self.retreatStep(ls, m, p.x, p.y)) return;
+                        }
                     }
                 }
+                st.scatter.active = false;
                 // Use the ordinary chase until contact. The Fallen command
                 // roll (aip1) is not an approach chance. In melee, aip3
                 // gates the swing and aip4 selects the second attack.
@@ -14751,6 +14755,7 @@ pub const GameInstance = struct {
             }
             // A newly dead monster (not yet a tracked corpse) rolls its drops once, then becomes a corpse.
             if (u.unit_type == .monster and !u.isAlive() and !ls.corpses.contains(e.key_ptr.*)) {
+                u.corpse_tick = self.tick_count;
                 u.airborne = false;
                 if (u.rider_guid) |id| {
                     if (ls.units.getPtr(id)) |rider| self.dismount(ls, rider);
@@ -19833,7 +19838,7 @@ test "behavior: teleport lands the boss BOSS_TELEPORT_LANDING subtiles from the 
     try std.testing.expect(ls.moved.contains(3)); // broadcast as moved
 }
 
-test "behavior: monsterCorpseWithin sees a monster corpse only inside the range" {
+test "behavior: newestCorpseTick sees a monster corpse only inside the range" {
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 0x1, 0, .normal);
     defer gi.deinit();
@@ -19843,11 +19848,11 @@ test "behavior: monsterCorpseWithin sees a monster corpse only inside the range"
     corpse.setLife(0); // a corpse
     try ls.units.put(gpa, 1, corpse);
     try ls.corpses.put(gpa, 1, 500);
-    try std.testing.expect(gi.monsterCorpseWithin(&ls, 0, 0, 15)); // 15 >= 10 -> seen
-    try std.testing.expect(!gi.monsterCorpseWithin(&ls, 0, 0, 5)); // 5 < 10 -> not seen
+    try std.testing.expect(GameInstance.newestCorpseTick(&ls, 0, 0, 15) != null); // 15 >= 10 -> seen
+    try std.testing.expect(GameInstance.newestCorpseTick(&ls, 0, 0, 5) == null); // 5 < 10 -> not seen
     // A live unit that is not tracked as a corpse never counts.
     _ = ls.corpses.remove(1);
-    try std.testing.expect(!gi.monsterCorpseWithin(&ls, 0, 0, 15));
+    try std.testing.expect(GameInstance.newestCorpseTick(&ls, 0, 0, 15) == null);
 }
 
 test "behavior: a hostile monster approaches a nearby player (generic AI end-to-end)" {
@@ -19973,6 +19978,47 @@ test "behavior e2e: a suicide rusher detonates on contact and dies" {
     gi.aiThinkMonster(&ls, 2);
     try std.testing.expect(!ls.units.getPtr(2).?.isAlive()); // detonated + died
     try std.testing.expect(ls.units.getPtr(1).?.life() < 100); // player caught in the blast
+}
+
+test "hostile Fallen do not reverse repeatedly at the edge of the same corpse" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    var lv = try bareLevel(gpa, 80, 80);
+    defer lv.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level = &lv;
+    try ls.units.put(gpa, 1, testPlayer(1, 50, 40, 1000));
+    var fallen = testMonster(2, 40, 40, 100);
+    fallen.class_id = 19;
+    try ls.units.put(gpa, 2, fallen);
+    try ls.ai.put(gpa, 2, .{});
+    try ls.units.put(gpa, 3, testMonster(3, 41, 40, 0));
+    gi.sweepDeaths(&ls);
+    try std.testing.expect(ls.corpses.contains(3));
+    var returning = false;
+    for (0..60) |_| {
+        const before = ls.units.get(2).?.x;
+        gi.tick_count += 1;
+        gi.aiThinkMonster(&ls, 2);
+        const after = ls.units.get(2).?.x;
+        if (after > before) {
+            if (!returning) try std.testing.expectEqual(25, before);
+            returning = true;
+        }
+        if (returning) try std.testing.expectEqual(before + 1, after);
+        if (after == 39 and returning) break;
+        gi.tick_count = @max(gi.tick_count, ls.ai.get(2).?.walk_until);
+    } else return error.FallenNeverReturned;
+    try std.testing.expect(ls.corpses.contains(3));
+    try ls.units.put(gpa, 4, testMonster(4, 41, 40, 0));
+    gi.sweepDeaths(&ls);
+    gi.tick_count = ls.ai.get(2).?.walk_until;
+    gi.aiThinkMonster(&ls, 2);
+    try std.testing.expectEqual(38, ls.units.get(2).?.x);
 }
 
 test "behavior e2e: a fallen scatters from a fellow monster's corpse" {

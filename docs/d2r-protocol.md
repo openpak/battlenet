@@ -943,6 +943,32 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Fallen scatter and return in v0.18.248
+
+On Normal Blood Moor seed 2654435761 a stationary Barbarian at
+(5568,5864) killed a Fallen at (5567,5864) on tick 1. Fallen 53
+alternated between (5557,5854) and (5556,5853), reversing for the
+fourth consecutive time on tick 69. The two cells lie on opposite
+sides of the 15-subtile corpse check. The server switched from
+retreat to pursuit and immediately back to retreat. Every 0x67
+represented an actual adjacent step.
+
+Stamp a monster's body with the frame when the death sweep registers
+it. Each Fallen remembers the newest nearby death it reacted to.
+Continue retreat while that death is in range and a step is possible.
+Once the retreat ends, walking back into range of the same or older
+bodies allows ordinary pursuit. A later death can trigger another
+retreat even before the first body expires. Simultaneous deaths count
+as one event. This grouping is a server approximation.
+
+TestBloodMoorScatter repeats a kill on 14 maps and follows each Fallen
+by unit ID for 330 ticks. All 14 previously showed at least four
+successive reversals on the same edge. The test also requires a Fallen
+that moved away to at least 14 subtiles to attack the player afterward.
+The engine fixture checks the return past a body and a renewed retreat
+after a second death. These are server movement and action checks.
+They do not identify the monsters in the original player recording.
+
 ### Multiple steps in one update in v0.18.247
 
 Two knockbacks before the same visibility pass moved a monster from

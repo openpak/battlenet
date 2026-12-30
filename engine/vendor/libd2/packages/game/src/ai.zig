@@ -61,6 +61,7 @@ pub const MonsterAI = struct {
     roost_regen: i32 = 0,
     food_target: ?u32 = null,
     corpse_loaded: bool = false,
+    scatter: @import("monai.zig").Scatter = .{},
     decision_seed: ?@import("rng.zig").Seed = null,
     diablo_slot: u8 = 0,
     prison: ?struct { caster: u32, expires: u64 } = null,

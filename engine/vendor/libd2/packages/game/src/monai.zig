@@ -232,12 +232,16 @@ fn inAny(name: []const u8, lits: []const []const u8) bool {
 /// runs from the threat instead of engaging — the iconic "fallen scatter when one dies" behavior.
 pub const FALLEN_CORPSE_FLEE_RANGE: i32 = 15;
 
-/// AI_Function1_Fallen: the Fallen flees this tick iff a fellow monster's corpse is within
-/// FALLEN_CORPSE_FLEE_RANGE (the host supplies that proximity test). The flee is unconditional once
-/// the corpse is seen (dwArg0=1 forces the flee reaction — no roll), so this is a pure predicate.
-pub fn fallenShouldFlee(corpse_within_range: bool) bool {
-    return corpse_within_range;
-}
+/// A Fallen remembers a retreat even after it turns back toward the player.
+pub const Scatter = struct {
+    death: ?u64 = null,
+    active: bool = false,
+
+    pub fn reacts(self: Scatter, frame: u64) bool {
+        const previous = self.death orelse return true;
+        return frame > previous or (frame == previous and self.active);
+    }
+};
 
 /// One tick of AI_Function1_FallenShaman, resolved to the ordered set of actions the host applies.
 /// Fields are checked by the host in declaration order; a `true` in `flee`/`revive`/`cast_bolt`
@@ -450,9 +454,15 @@ test "monai: Script.fromName classifies AI names case-insensitively" {
     try testing.expectEqual(Script.generic, Script.fromName(""));
 }
 
-test "monai: Fallen flees exactly when a corpse is in range" {
-    try testing.expect(fallenShouldFlee(true));
-    try testing.expect(!fallenShouldFlee(false));
+test "monai: Fallen finish one retreat per death frame" {
+    var scatter = Scatter{};
+    try testing.expect(scatter.reacts(0));
+    scatter = .{ .death = 8, .active = true };
+    try testing.expect(!scatter.reacts(7));
+    try testing.expect(scatter.reacts(8));
+    scatter.active = false;
+    try testing.expect(!scatter.reacts(8));
+    try testing.expect(scatter.reacts(9));
 }
 
 test "monai: FallenShaman flees in combat when the aip3 roll passes" {
