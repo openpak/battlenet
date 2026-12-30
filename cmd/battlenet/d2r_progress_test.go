@@ -130,7 +130,7 @@ func TestBloodMoorMovement(t *testing.T) {
 						spawns++
 						id := binary.LittleEndian.Uint32(b[1:])
 						positions[id] = readPoint(b[7:])
-						if seed == 2802362286 && positions[id] == (point{4700, 4800}) && binary.LittleEndian.Uint16(b[5:]) == 19 {
+						if seed == 2802362286 && positions[id] == (point{4699, 4801}) && binary.LittleEndian.Uint16(b[5:]) == 19 {
 							pursuer = id
 						}
 						if spawns == 1 {
@@ -197,9 +197,9 @@ func TestBloodMoorCrowdPursuit(t *testing.T) {
 		x, y uint16
 	}{
 		{4055616904, 4904, 5512},
-		{3689921436, 6166, 5385},
-		{3894350619, 6126, 5188},
-		{2014468692, 4638, 5754},
+		{3689921436, 6165, 5385},
+		{3894350619, 6128, 5188},
+		{2014468692, 4638, 5753},
 	} {
 		seed := tc.seed
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -2915,14 +2915,14 @@ func TestMovingTargetReach(t *testing.T) {
 	engineClientWarp(555, 1, 2)
 	var target uint32
 	for _, b := range collectGamePackets(t) {
-		if (encounterTarget{19, 5740, 5740}).matches(b) {
+		if (encounterTarget{19, 5741, 5739}).matches(b) {
 			target = binary.LittleEndian.Uint32(b[1:])
 		}
 	}
 	if target == 0 {
 		t.Fatal("missing Fallen")
 	}
-	standNear(t, 555, 1, 2, 5735, 5740, 0)
+	standNear(t, 555, 1, 2, 5736, 5739, 0)
 	engineClientCmd(555, 1, []byte{0x3c, 152, 0, 0, 0, 255, 255, 255, 255})
 	for tick := 0; tick < 100; tick++ {
 		for _, b := range collectGamePackets(t) {
@@ -2930,7 +2930,7 @@ func TestMovingTargetReach(t *testing.T) {
 				continue
 			}
 			checkBloodMoorWalk(t, b)
-			if binary.LittleEndian.Uint16(b[6:]) != 5739 || binary.LittleEndian.Uint16(b[8:]) != 5740 {
+			if binary.LittleEndian.Uint16(b[6:]) != 5740 || binary.LittleEndian.Uint16(b[8:]) != 5739 {
 				t.Fatalf("unexpected Fallen step %x", b)
 			}
 			engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x0d, 1, target)))

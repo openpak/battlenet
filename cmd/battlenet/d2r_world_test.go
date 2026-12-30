@@ -934,20 +934,42 @@ func TestMonsterPathDelivery(t *testing.T) {
 	}
 }
 
-// Recreate a stationary encounter near the pack from the Harbor recording.
-// Positions after the gate are approximate. Follow the actual room-guarded
-// paths through the first attack instead of assuming a client frame rate.
+// Replay stationary encounters and a bridge crossing. Positions after
+// the gate are approximate. Follow room-guarded paths to the first swing.
 func TestBloodMoorApproachPath(t *testing.T) {
-	t.Run("turn", func(t *testing.T) { checkApproachPath(t, 0x2781157c, 5731, 5737) })
-	t.Run("pack", func(t *testing.T) { checkApproachPath(t, 0x61170b60, 5800, 4834) })
-	t.Run("wall", func(t *testing.T) { checkApproachPath(t, 0x36b05ff9, 6162, 5272) })
-	t.Run("trail", func(t *testing.T) { checkApproachPath(t, 0xa812b937, 5620, 5638) })
+	for _, tc := range []struct {
+		name string
+		seed uint32
+		x, y uint16
+	}{
+		{"turn", 0x2781157c, 5731, 5737},
+		{"pack", 0x61170b60, 5800, 4834},
+		{"wall", 0x36b05ff9, 6162, 5272},
+		{"trail", 0xa812b937, 5620, 5638},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkApproachPath(t, tc.seed, func(tick int) {
+				switch tick {
+				case 0:
+					engineClientWarp(555, 1, 2)
+				case 1:
+					standNear(t, 555, 1, 2, tc.x, tc.y, 3)
+				}
+			})
+		})
+	}
+	t.Run("bridge", func(t *testing.T) {
+		checkApproachPath(t, 0xc57de9a2, func(tick int) {
+			if tick < 68 {
+				engineClientPos(555, 1, uint16(4600+tick/2), 4642)
+			}
+		})
+	})
 }
 
-func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
+func checkApproachPath(t *testing.T, seed uint32, position func(int)) {
 	join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Level: 1, HP: 900, MaxHP: 900}, seed, 0, 0)
 	engineTickAll(555)
-	engineClientWarp(555, 1, 2)
 	viewer := gsPlayer{knownRooms: map[engineRoom]bool{}, activeRooms: map[engineRoom]bool{}}
 	paths := make(monsterPaths)
 	u32, u16 := binary.LittleEndian.Uint32, binary.LittleEndian.Uint16
@@ -956,9 +978,7 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 	struck := map[uint32]bool{}
 	var extended, fresh, synced int
 	for tick := 0; tick < 200; tick++ {
-		if tick == 1 {
-			standNear(t, 555, 1, 2, x, y, 3)
-		}
+		position(tick)
 		pkts, rooms, _ := engineTickAll(555)
 		for _, level := range rooms {
 			for _, room := range level.Rooms {

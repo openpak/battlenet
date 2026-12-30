@@ -943,6 +943,30 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Fallen starting positions in v0.18.255
+
+The first three candidates for an ordinary Fallen's companions used to be
+the diagonals around the leader. Each center passed the placement check.
+In an open room with three companions the resulting formation blocked
+all four cardinal steps for the leader. A diagonal move needs clear
+shoulders too. Eight of sixteen pack rolls on seed 1 left no way out
+until a companion moved.
+
+When placing companions of an ordinary Fallen, first check the full
+monster footprint against other monsters. If this finds no position,
+retry the original search. Both searches observe the same eight-subtile
+limit, terrain, line of sight and class mask. This preserves pack size
+in the five-by-five confined-room test. The open-room test checks all
+four first steps for each of the same sixteen rolls. No pursuit timer
+or combat collision mask changes.
+
+TestBloodMoorApproachPath now includes the Normal bridge crossing on
+seed 0xc57de9a2 from the observed (4600,4642) boundary. The following
+run is approximate. Move east at one subtile per two ticks and hold
+at (4633,4642). Six distinct attackers reached the player within 200
+ticks. This replay checks transmitted paths. Client animation needs
+a separate check.
+
 ### Monster speed on each walk and run
 
 In the Switch 1.0.35.0 client, the 0x67 handler loads a signed little-endian

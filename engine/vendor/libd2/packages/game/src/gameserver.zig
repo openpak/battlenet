@@ -1545,7 +1545,15 @@ pub const GameInstance = struct {
             const cls = if (i < size) spawn.class_id else if (row.minion[1] >= 0) row.minion[seed.pick(2)] else row.minion[0];
             var collision = self.world.?.monCollision(cls, false);
             collision.path_mask |= self.world.?.spawnMask(cls);
-            const at = companionSpot(ls, x, y, collision, 8) orelse continue;
+            // The first three diagonal slots can box a Fallen in on open
+            // ground. Prefer disjoint footprints, keeping the ordinary
+            // search as a fallback for confined rooms.
+            const spaced = if (stats.base_id == 19 and !spawn.unique) blk: {
+                var separate = collision;
+                separate.path_mask |= pf.Colbit.monster;
+                break :blk companionSpot(ls, x, y, separate, 8);
+            } else null;
+            const at = spaced orelse companionSpot(ls, x, y, collision, 8) orelse continue;
             const member = self.spawnHostileMonster(ls, ls.level_id, cls, at.x, at.y);
             if (spawn.unique) {
                 if (ls.units.getPtr(member)) |u| {
@@ -26771,6 +26779,44 @@ test "normal monster packs honor group and party bounds without duplicating pres
         }
     }
     try std.testing.expect(std.mem.min(usize, &sizes) < std.mem.max(usize, &sizes));
+}
+
+test "Fallen pack egress stays open in clear terrain" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    var sizes: [16]usize = undefined;
+    for ([_]bool{ false, true }) |confined| {
+        for (0..sizes.len) |index| {
+            var lv = try bareLevel(gpa, 48, 48);
+            defer lv.deinit();
+            var ls = testLevelState();
+            defer ls.deinit(gpa);
+            ls.level = &lv;
+            ls.level_id = 2;
+            if (confined) {
+                @memset(lv.cells, pf.Colbit.wall);
+                for (18..23) |y| @memset(lv.cells[y * 48 + 18 .. y * 48 + 23], 0);
+            }
+            const id = gi.spawnHostileMonster(&ls, 2, 19, 20, 20);
+            gi.populatePack(&ls, .{ .class_id = 19, .x = 20, .y = 20, .count = 2, .unique = false }, id, index);
+            if (confined) {
+                try std.testing.expectEqual(sizes[index], ls.units.count());
+                continue;
+            }
+            try std.testing.expect(ls.units.count() == 3 or ls.units.count() == 4);
+            sizes[index] = ls.units.count();
+            const leader = ls.units.getPtr(id).?;
+            ls.unsettle(id);
+            const size = GameInstance.unitFootprint(leader.collision).?;
+            for ([_][2]i32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } }) |dir| {
+                try std.testing.expect(GameInstance.unitStepClear(&ls, 20, 20, dir[0], dir[1], size, leader.collision.path_mask));
+            }
+        }
+    }
 }
 
 test "normal group count includes its leader and respects blocked cells" {
