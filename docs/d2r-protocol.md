@@ -2372,6 +2372,25 @@ The AI decision interval, fixed line, impact timing and knockback are
 estimates. The server uses accelerated walk packets. Client animation
 and audio still need verification.
 
+### Reanimated Horde action delivery in v0.18.242
+
+Previously a viewer who knew the body received 0x6C selector 13 on
+the dead actor immediately before removal. A viewer entering range
+could miss the action altogether. The replacement could already charge.
+
+MonStats 436–440 use Skill1 Self-resurrect with Sk1mode S1 even though
+MonStats2 lists NU for an external resurrection. After a successful
+self-resurrection, remove the old body from viewers who knew it, assign
+the live replacement with 0xAC and queue a single self-targeted S1 at
+its actual spawn coordinates. Delay movement and attacks for one
+MonStats aidel interval (15/14/13 ticks by difficulty). This is an
+estimate of the rise time. The pre-spawn countdown remains separate.
+
+The hostile Horde test checks both viewers' outgoing bytes and the
+Normal movement and attack deadlines. The repeated reanimation test
+checks all three returns, actor and target IDs, kill credit and loot.
+Client animation and sound playback still need confirmation.
+
 ### Self-resurrection and corpse visibility in v0.18.152
 
 MonStats 436–440 have Self-resurrect (293). We interpret aip8 as a
@@ -2382,7 +2401,7 @@ interpretation, elite exclusions and 90-subtile living-player radius
 are estimates. Pending timers and corpse age pause out of range and
 during idle eviction. A consumed body cancels its own timer.
 
-S1 uses 0x6C selector 13 before removal. A successful placement creates
+A successful placement creates
 a fresh ordinary monster with full life and the incremented return count.
 It can award [experience and loot again](https://classic.battle.net/diablo2exp/monsters/act5-reanimatedhorde.shtml).
 Caster-raised monsters retain their existing reward exclusion.

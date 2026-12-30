@@ -9778,6 +9778,12 @@ pub const GameInstance = struct {
         return self.raiseMonster(ls, caster_guid, level_id, best, family);
     }
 
+    fn delayRevival(self: *GameInstance, ls: *LevelState, id: u32, frames: i32, hold_position: bool) void {
+        const ai = ls.ai.getPtr(id).?;
+        ai.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, frames)));
+        if (hold_position) ai.walk_until = ai.next_attack_tick;
+    }
+
     fn raiseMonster(self: *GameInstance, ls: *LevelState, caster_guid: u32, level_id: u16, best: u32, family: Revival) bool {
         const body = ls.units.getPtr(best) orelse return false;
         const id = self.spawnHostileMonster(ls, level_id, @intCast(body.class_id), body.x, body.y);
@@ -9799,9 +9805,7 @@ pub const GameInstance = struct {
                 }
             }
             if (family == .fallen or rise or raise_rank > 0) {
-                const ai = ls.ai.getPtr(id).?;
-                ai.next_attack_tick = self.tick_count + @as(u64, @intCast(@max(1, delay)));
-                if (rise or raise_rank > 0) ai.walk_until = ai.next_attack_tick;
+                self.delayRevival(ls, id, delay, rise or raise_rank > 0);
             }
         }
         // Spawning may have relocated both units. Announce the cast
@@ -14638,9 +14642,15 @@ pub const GameInstance = struct {
         }
         // A self-raised Horde is a new, reward-bearing monster. Reacquire
         // pointers after spawn because inserting a unit may move the map.
-        ls.units.getPtr(id).?.reanimations = count + 1;
-        const old = ls.units.getPtr(guid).?;
-        self.emitMonsterAction(ls, old, old, 13); // Self-resurrect S1
+        const raised = ls.units.getPtr(id).?;
+        raised.reanimations = count + 1;
+        // Self-resurrect uses Skill1 S1, even though ResurrectMode is NU.
+        // Let the new actor finish one decision interval before it can charge.
+        if (self.mon_combat) |*tables| {
+            if (tables.combat(@intCast(raised.class_id))) |row|
+                self.delayRevival(ls, id, row.ai_delay[@backingInt(self.difficulty)], true);
+        }
+        self.emitMonsterAction(ls, raised, raised, 13);
         removeUnit(ls, guid);
     }
 
@@ -30258,6 +30268,48 @@ test "scarab Jab follows the same target six frames later only in reach" {
     try std.testing.expect(attempts > 10 and landed > 0);
 }
 
+test "hostile Horde sends S1 after live assignment and delays the first charge" {
+    if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    try gi.ensureSkillTables();
+    try gi.ensureMonCombat();
+    gi.world = try drlg.World.init(gpa, 1, .normal);
+    gi.next_guid = 10;
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    ls.level_id = 122;
+    var body = testMonster(3, 23, 20, 0);
+    body.class_id = 440;
+    try ls.units.put(gpa, 3, body);
+    try ls.corpses.put(gpa, 3, 500);
+    for (1..3) |id| {
+        const c = try gpa.create(Client);
+        c.* = .{ .player_guid = @intCast(id), .conn = @intCast(id), .level_id = 122, .outbuf = try gpa.alloc(u8, OUT_BUF), .x = 20, .y = 20 };
+        try gi.clients.append(gpa, c);
+        if (id == 1) try c.known.put(gpa, 3, .{ 0xffff, 20 });
+    }
+    gi.tick_count = 100;
+    gi.riseFromCorpse(&ls, 3);
+    for (gi.clients.items) |c| {
+        try std.testing.expectEqual(0, c.pending.items.len);
+        var pw = sc.PacketWriter.init(c.outbuf);
+        gi.diffClient(c, &ls, &pw);
+        var b = pw.bytes();
+        if (c.player_guid == 1) {
+            try std.testing.expectEqualSlices(u8, &.{ 0x0a, 1, 3, 0, 0, 0 }, b[0..6]);
+            b = b[6..];
+        }
+        try std.testing.expectEqualSlices(u8, &.{ 0xac, 10, 0, 0, 0 }, b[0..5]);
+        const action = b[b[12]..];
+        try std.testing.expectEqualSlices(u8, &.{ 0x6c, 10, 0, 0, 0, 13, 1, 10, 0, 0, 0, 0, 23, 0, 20, 0 }, action);
+    }
+    const ai = ls.ai.getPtr(10).?;
+    try std.testing.expectEqual(115, ai.walk_until);
+    try std.testing.expectEqual(115, ai.next_attack_tick);
+}
+
 test "Horde reanimation waits for a nearby player, replaces one body and restores kill rewards" {
     if (std.testing.environ.getPosix("BATTLENET_D2_DATA_DIR") == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -30321,8 +30373,12 @@ test "Horde reanimation waits for a nearby player, replaces one body and restore
         gi.sweepDeaths(&ls);
         try std.testing.expect(!ls.corpses.contains(id) and !ls.units.contains(id));
         try std.testing.expect(ls.ai.contains(next));
-        try std.testing.expectEqual(13, viewer.pending.items[5]);
-        viewer.pending.clearRetainingCapacity();
+        try std.testing.expectEqual(1, gi.arrival_actions.items.len);
+        const rise = gi.arrival_actions.items[0];
+        try std.testing.expectEqual(next, rise.actor);
+        try std.testing.expectEqual(next, rise.target.?);
+        try std.testing.expectEqual(13, rise.packet.swing[5]);
+        gi.arrival_actions.clearRetainingCapacity();
         id = next;
     }
 }
