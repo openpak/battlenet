@@ -199,7 +199,7 @@ func (paths monsterPaths) step(pkt []byte, now time.Time) (continuation byte, sy
 	next := monsterPath{at: now, end: u32(pkt[6:]), mode: pkt[5], count: 1,
 		dx: int(u16(pkt[6:])) - int(u16(pkt[10:])), dy: int(u16(pkt[8:])) - int(u16(pkt[12:]))}
 	prev, ok := paths[id]
-	if ok && prev.end == u32(pkt[10:]) && now.Sub(prev.at) <= 400*time.Millisecond {
+	if ok && prev.count != 0 && prev.end == u32(pkt[10:]) && now.Sub(prev.at) <= 400*time.Millisecond {
 		// Cap drift across turns too. Restart from the last delivered cell,
 		// never the next destination, so the new step still animates.
 		if prev.count >= 3 {
@@ -424,6 +424,12 @@ func (paths monsterPaths) translate(stream []byte, localUnitID uint32, allowLoca
 						out = appendMonsterPosition(out, pkt[1:5], source)
 					}
 				}
+			} else if paths != nil && op == 0x67 && pkt[20] != 0 && (pkt[5] == 1 || pkt[5] == 23) &&
+				bytes.Equal(pkt[len(pkt)-4:], pkt[6:10]) {
+				// Remember an admitted turn for the first swing. A zero count
+				// keeps the next generated step independent of the supplied path.
+				u32 := binary.LittleEndian.Uint32
+				paths[u32(pkt[1:])] = monsterPath{end: u32(pkt[6:])}
 			}
 			out = append(out, pkt...)
 			if step {

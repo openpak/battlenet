@@ -943,6 +943,25 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Melee after a supplied turn
+
+The engine can send a full 0x67 path when knockback interrupts a
+deferred step. The gateway used to discard the viewer's movement record
+on receipt of this path, even when it delivered every point. A subsequent
+0x6C A1 or A2 against a player then skipped the first-swing 0x15 check.
+
+Record the endpoint after room admission for selectors 1 and 23 when
+the final supplied cell matches the destination. Leave the packet
+unchanged. A zero step count allows a single matching swing correction
+and prevents appending generated steps to the supplied path.
+TestMonsterPathDelivery covers both selectors and a second viewer
+whose intermediate cell is unavailable.
+
+TestBloodMoorApproachPath includes the gate on Normal seed 0x2500e874.
+Start at the observed crossing (5826,4800), then approximate the run
+to (5809,4802). Four Fallen attacked in 200 ticks. This replay covers
+ordinary pursuit. The two-viewer test exercises the interrupted turn.
+
 ### Fallen starting positions in v0.18.255
 
 The first three candidates for an ordinary Fallen's companions used to be

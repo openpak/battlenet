@@ -878,6 +878,30 @@ func TestMonsterPathDelivery(t *testing.T) {
 			t.Fatalf("unexpected correction %+v: %x", tc, got)
 		}
 	}
+	// A deferred step followed by knockback supplies the turn explicitly.
+	// Only the viewer admitted to both cells should reconcile the swing.
+	for _, mode := range []byte{1, 23} {
+		route := step(510, 511, 511, 510)
+		route[5], route[20] = mode, 2
+		route = append(route, 254, 1, 254, 1, 255, 1, 254, 1)
+		if got := send(1, route); !bytes.Equal(got, route) {
+			t.Fatalf("changed turn %x", got)
+		}
+		rejected := w.byConn[2].monsterPaths.translate(route, 2, false, time.Now(), func(x, y uint16) ([]byte, bool) {
+			return nil, x != 510 || y != 510
+		})
+		if len(rejected) != 0 || !bytes.Equal(send(2, attack), attack) {
+			t.Fatal("reconciled a rejected turn")
+		}
+		if got := send(1, attack); !bytes.Equal(got, want) {
+			t.Fatalf("first swing after turn got %x want %x", got, want)
+		}
+		if !bytes.Equal(send(1, attack), attack) {
+			t.Fatal("repeated turn correction")
+		}
+		send(1, route)
+		check(1, step(511, 510, 512, 510), 0)
+	}
 	check(1, step(511, 510, 510, 510), 0)
 	if got := send(1, step(510, 510, 499, 510)); len(got) != 0 {
 		t.Fatal("outside room")
@@ -958,6 +982,13 @@ func TestBloodMoorApproachPath(t *testing.T) {
 			})
 		})
 	}
+	t.Run("gate", func(t *testing.T) {
+		checkApproachPath(t, 0x2500e874, func(tick int) {
+			if tick < 36 {
+				engineClientPos(555, 1, 5826-uint16(tick/2), 4800+uint16(tick/12))
+			}
+		})
+	})
 	t.Run("bridge", func(t *testing.T) {
 		checkApproachPath(t, 0xc57de9a2, func(tick int) {
 			if tick < 68 {
