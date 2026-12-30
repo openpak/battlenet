@@ -2343,6 +2343,25 @@ Shout radius, lateral offsets, Whirlwind targeting and the meaning of
 the individual leap events are estimates. Client rendering and exact
 retail timing remain unverified.
 
+### Mounted movement in v0.18.268
+
+A mounted Imp keeps its own GUID, attached state 143, attack events and
+last position per viewer. For a live, reciprocal mount at the same cell,
+use the beast’s movement rate, departure check, run selector and recorded
+path for both units. A short relocation of the beast sends 0x15 for both.
+The Imp’s initial boarding still relocates only the rider. A stale link
+during a blocked dismount cannot supply movement.
+
+The two-viewer pack test checks that a follower and rider wait for the
+same occupied footprint, then receive matching 0x67 run steps or the
+same two-cell turn after a sideways hit. It also checks a short relocation.
+TestMountedEncounter uses the Frigid Highlands on Normal. On seed 10,
+v0.18.267 moved the rider at tick 155 and the beast at 156. Require both
+moves on the same tick with matching payloads after the GUID. On seed 5,
+boarding coincides with a step. Require the rider’s landing to match the
+beast’s destination. This verifies engine packets. Client interpolation
+remains unverified.
+
 ### Siege Beasts and Imp riders in v0.18.172
 
 SiegeBeast uses MonStats aip2 for melee chance, aip4 for delay,

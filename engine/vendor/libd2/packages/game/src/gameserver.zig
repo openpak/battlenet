@@ -2934,6 +2934,15 @@ pub const GameInstance = struct {
     const wisp_invis: u64 = 1 << 50;
     const infected: u64 = 1 << 51;
 
+    // A mounted Imp has its own actions and visibility history, but the
+    // beast owns the path. A blocked dismount may leave a stale link.
+    fn movementUnit(ls: *LevelState, u: *const sim.Unit) *const sim.Unit {
+        const id = u.mount_guid orelse return u;
+        const mount = ls.units.getPtr(id) orelse return u;
+        if (mount.rider_guid != u.unit_id or !mount.isAlive() or mount.x != u.x or mount.y != u.y) return u;
+        return mount;
+    }
+
     // 1.14d state flags. The gateway widens the state number for Switch.
     // Send removals first when swapping mutually exclusive effects.
     fn diffStates(self: *GameInstance, c: *Client, ls: *LevelState, pw: *sc.PacketWriter, u: *const sim.Unit) void {
@@ -3035,8 +3044,8 @@ pub const GameInstance = struct {
         // The gateway initializes monster animation rates to 100 on assignment.
         // Match the movement and strike clocks before the next walk, including
         // restoring the default as slows expire and resending on re-entry.
-        if (u.mount_guid) |mount| {
-            if (ls.units.getPtr(mount)) |beast| current.velocity = @intCast(self.monsterMoveRate(ls, beast));
+        if (u.mount_guid != null) {
+            current.velocity = @intCast(self.monsterMoveRate(ls, movementUnit(ls, u)));
         } else if (u.airborne or sim.select.isHostileMonster(u)) {
             const frenzy = self.monsterFrenzyRate(ls, u);
             if (frenzy > 0) current.flags |= 1 << 47;
@@ -3376,10 +3385,14 @@ pub const GameInstance = struct {
                     const last = c.known.getPtr(guid).?;
                     const x = clampU16(u.x);
                     const y = clampU16(u.y);
-                    const teleported = if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
+                    const mover = movementUnit(ls, u);
+                    const motion = ls.ai.getPtr(mover.unit_id);
+                    // The initial attachment relocates only the rider.
+                    const attached = mover != u and if (ls.ai.getPtr(guid)) |ai| ai.last_teleport == self.tick_count else false;
+                    const teleported = attached or if (motion) |ai| ai.last_teleport == self.tick_count else false;
                     if (!teleported and x == last[0] and y == last[1]) continue;
                     const walking = !teleported and @abs(u.x - @as(i32, last[0])) <= 8 and @abs(u.y - @as(i32, last[1])) <= 8;
-                    if (walking and self.waitForDeparture(ls, departures.items, u, last.*)) {
+                    if (walking and self.waitForDeparture(ls, departures.items, mover, last.*)) {
                         if (c.known_states.getOrPut(self.gpa, guid) catch null) |entry| {
                             if (!entry.found_existing) entry.value_ptr.* = .{};
                             entry.value_ptr.deferred_step = .{ x, y };
@@ -3393,7 +3406,7 @@ pub const GameInstance = struct {
                         move[0] = 0x67;
                         std.mem.writeInt(u32, move[1..5], guid, .little);
                         // Coordinate actions for RN (15) and WL (2).
-                        const ran = if (ls.ai.getPtr(guid)) |ai| ai.last_run_step == self.tick_count or (ai.last_run_step == self.tick_count -| 1 and ai.walk_until > self.tick_count) else false;
+                        const ran = if (motion) |ai| ai.last_run_step == self.tick_count or (ai.last_run_step == self.tick_count -| 1 and ai.walk_until > self.tick_count) else false;
                         move[5] = if (ran) 23 else 1;
                         std.mem.writeInt(u16, move[6..8], x, .little);
                         std.mem.writeInt(u16, move[8..10], y, .little);
@@ -3405,7 +3418,7 @@ pub const GameInstance = struct {
                         std.mem.writeInt(u16, move[17..19], rate, .little);
                         // A hit can turn the monster before a deferred walk is sent.
                         // Join only at the exact cell this viewer missed.
-                        if (ls.moved.getPtr(guid)) |path| {
+                        if (ls.moved.getPtr(mover.unit_id)) |path| {
                             const join = held != null and std.meta.eql(path.origin, held.?);
                             if (path.count > 0 and (join or (path.count > 1 and std.meta.eql(path.origin, last.*))) and
                                 std.meta.eql(path.points[path.count - 1], [2]u16{ x, y }))
@@ -29971,14 +29984,19 @@ test "monster walks carry effective velocity even without a stat change" {
 }
 
 test "pack departure separates conflicting walks for each viewer without stalling AI" {
-    try checkPackDeparture(false);
+    try checkPackDeparture(false, false);
 }
 
 test "knockback across a delayed pack step preserves both cells" {
-    try checkPackDeparture(true);
+    try checkPackDeparture(true, false);
 }
 
-fn checkPackDeparture(knockback: bool) !void {
+test "mounted movement follows a delayed run, turn and relocation for both viewers" {
+    try checkPackDeparture(false, true);
+    try checkPackDeparture(true, true);
+}
+
+fn checkPackDeparture(knockback: bool, mounted: bool) !void {
     const gpa = std.testing.allocator;
     var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
     defer gi.deinit();
@@ -29995,6 +30013,16 @@ fn checkPackDeparture(knockback: bool) !void {
         gi.recordStep(&ls, &fallen, id, 20, fallen.y + 1, 5, 100);
     }
     ls.ai.getPtr(3).?.last_run_step = gi.tick_count;
+    if (mounted) {
+        const beast = ls.units.getPtr(3).?;
+        beast.class_id = 442;
+        beast.rider_guid = 5;
+        var imp = testMonster(5, 20, 21, 100);
+        imp.class_id = 492;
+        imp.mount_guid = 3;
+        try ls.units.put(gpa, 5, imp);
+        try ls.ai.put(gpa, 5, .{});
+    }
     var clients: [2]Client = undefined;
     for (&clients, 0..) |*c, index| {
         c.* = .{ .player_guid = 1, .conn = @intCast(index + 1), .level_id = 0, .outbuf = &.{} };
@@ -30004,6 +30032,10 @@ fn checkPackDeparture(knockback: bool) !void {
         try c.known.put(gpa, 1, .{ 20, 10 });
         try c.known.put(gpa, 2, .{ 20, 20 });
         try c.known.put(gpa, 3, .{ 20, 22 });
+        if (mounted) {
+            try c.known.put(gpa, 5, .{ 20, 22 });
+            try c.known_states.put(gpa, 5, .{ .flags = 1 << 52 });
+        }
     }
     defer for (&clients) |*c| {
         c.known.deinit(gpa);
@@ -30030,6 +30062,17 @@ fn checkPackDeparture(knockback: bool) !void {
         var pw = sc.PacketWriter.init(&packet);
         gi.diffClient(c, &ls, &pw);
         gi.diffClient(c, &ls, &pw);
+        if (mounted) {
+            const n: usize = if (knockback) 30 else 22;
+            const both = pw.bytes();
+            try std.testing.expectEqual(2 * n, both.len);
+            try std.testing.expect((both[1] == 3 and both[n + 1] == 5) or (both[1] == 5 and both[n + 1] == 3));
+            try std.testing.expectEqual(0x67, both[0]);
+            try std.testing.expectEqual(0x67, both[n]);
+            try std.testing.expectEqualSlices(u8, both[5..n], both[n + 5 ..]);
+            try std.testing.expectEqual(@as(u8, if (knockback) 1 else 23), both[5]);
+            continue;
+        }
         if (knockback) {
             try std.testing.expectEqual(30, pw.bytes().len);
             try std.testing.expectEqualSlices(u8, &.{ 0x67, 3, 0, 0, 0, 1, 21, 0, 21, 0, 20, 0, 22, 0 }, pw.bytes()[0..14]);
@@ -30038,6 +30081,20 @@ fn checkPackDeparture(knockback: bool) !void {
         }
         try std.testing.expectEqual(22, pw.bytes().len);
         try std.testing.expectEqualSlices(u8, &.{ 0x67, 3, 0, 0, 0, 23, 20, 0, 21, 0, 20, 0, 22, 0 }, pw.bytes()[0..14]);
+    }
+    if (mounted) {
+        gi.tick_count += 1;
+        gi.relocateMonster(&ls, ls.units.getPtr(3).?, 23, 21);
+        for (&clients) |*c| {
+            var packet: [256]u8 = undefined;
+            var pw = sc.PacketWriter.init(&packet);
+            gi.diffClient(c, &ls, &pw);
+            try std.testing.expectEqual(22, pw.bytes().len);
+            for ([_]usize{ 0, 11 }) |off| {
+                try std.testing.expectEqualSlices(u8, &.{ 0x15, 1 }, packet[off..][0..2]);
+                try std.testing.expectEqualSlices(u8, &.{ 23, 0, 21, 0, 1 }, packet[off + 6 ..][0..5]);
+            }
+        }
     }
 }
 

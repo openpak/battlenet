@@ -19,6 +19,10 @@ OpenPak's Battle.net Server.
 can save one displaced item on the cursor when the backpack has no room.
 Quick transfers still need space for all displaced items.
 
+[Mounted Imps](docs/d2r-protocol.md#mounted-movement-in-v018268)
+follow the Siege Beast’s path and movement timing while retaining
+their own attacks.
+
 ## Networks
 
 | Network | Reached through |
