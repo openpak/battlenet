@@ -259,6 +259,74 @@ func TestBloodMoorCrowdPursuit(t *testing.T) {
 	}
 }
 
+func TestFallenGateArrival(t *testing.T) {
+	for _, hp := range []uint32{1, 40} {
+		t.Run(fmt.Sprint(hp), func(t *testing.T) {
+			join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Level: 1, HP: hp, MaxHP: 40}, 0xbdbda936, 0, 0)
+			engineTickAll(555)
+			engineClientPos(555, 1, 4799, 5667)
+			seen := map[uint32]bool{}
+			u32 := binary.LittleEndian.Uint32
+			life, swings, deaths := hp, 0, 0
+			for tick := 0; tick <= 2; tick++ {
+				for _, b := range collectGamePackets(t) {
+					switch b[0] {
+					case 0xac:
+						if tick == 0 && binary.LittleEndian.Uint16(b[5:]) == 19 {
+							seen[u32(b[1:])] = true
+						}
+					case 0x6c:
+						if b[6] == 0 && u32(b[7:]) == join.PlayerGUID {
+							if tick != 2 || !seen[u32(b[1:])] {
+								t.Fatalf("tick %d unexpected arrival attack %x", tick, b)
+							}
+							swings++
+						}
+					case 0x0d:
+						if b[6] == 8 && u32(b[2:]) == join.PlayerGUID {
+							if swings == 0 {
+								t.Fatal("death before attack")
+							}
+							deaths++
+						}
+					case 0x18:
+						life = readBitsLE(b, 8, 15)
+						if life < hp && swings == 0 {
+							t.Fatal("damage before attack")
+						}
+					}
+				}
+			}
+			if swings != 1 || life != hp-1 || (hp == 1 && deaths != 1) || (hp > 1 && deaths != 0) {
+				t.Fatalf("swings=%d life=%d deaths=%d", swings, life, deaths)
+			}
+		})
+	}
+}
+
+func TestFallenGateRetreat(t *testing.T) {
+	join := startProgressMode(t, d2rCharacter{Name: "Ward", Class: 1, Level: 1, HP: 1, MaxHP: 40}, 0xbdbda936, 0, 0)
+	engineTickAll(555)
+	engineClientPos(555, 1, 4799, 5667)
+	for tick := 0; tick < 10; tick++ {
+		if tick == 1 {
+			engineClientPos(555, 1, 4800, 5667)
+		}
+		pkts, rooms, _ := engineTickAll(555)
+		if tick <= 1 && (len(rooms) == 0 || rooms[0].LevelID != uint16(2-tick)) {
+			t.Fatalf("tick %d missing gate crossing", tick)
+		}
+		for _, b := range splitGamePackets(t, pkts) {
+			if b[0] == 0x6c && b[6] == 0 && binary.LittleEndian.Uint32(b[7:]) == join.PlayerGUID {
+				t.Fatalf("tick %d stale attack %x", tick, b)
+			}
+			if b[0] == 0x18 && readBitsLE(b, 8, 15) == 0 {
+				t.Fatalf("tick %d lethal hit after retreat", tick)
+			}
+		}
+	}
+}
+
 func TestArrivalCombat(t *testing.T) {
 	for _, hp := range []uint32{1, 40} {
 		t.Run(fmt.Sprint(hp), func(t *testing.T) {

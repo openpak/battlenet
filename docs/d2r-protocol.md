@@ -943,6 +943,27 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Fallen in melee range at an area crossing
+
+On v0.18.257 in Harbor, Switch 1.0.35.0, Normal seed 0xbdbda936,
+the Sorceress crossed into Blood Moor at (4799,5667). Life changed
+from 40 to 39 at sample 40. The first visible Fallen appeared at
+sample 41, 71 ms later. A replay showed assignment of monster 61,
+its 0x6C and an 0x18 with 39 life in the same simulation tick.
+
+For a player entering an area, hold Fallen melee decisions until two
+ticks after the initial visibility update. The 80 ms interval is a
+presentation estimate. Recheck the target and distance on each tick.
+No attack roll, cooldown or damage is queued while waiting. Pursuit
+and attacks against pets or players already in the area continue.
+Other AI scripts retain their existing arrival timing.
+
+TestFallenGateArrival checks first assignment, two ticks without a
+swing, then one point of damage at 40 and 1 starting life. Only the
+latter emits a death. TestFallenGateRetreat crosses back to town
+on the next tick and checks that no hit follows. The previous version's
+zombie case in TestArrivalCombat still exercises same-tick action order.
+
 ### Following a delayed monster through a pack
 
 A follower can become the next leader. When its walk was held for

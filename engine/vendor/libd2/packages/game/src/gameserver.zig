@@ -318,6 +318,7 @@ pub const Client = struct {
     shop: [stock_limit]u32 = @splat(0),
     gambling: bool = false,
     pending_loadact: bool = false,
+    fallen_contact_after: u64 = 0,
     keep_idle: ?struct { x: i32, y: i32, area: u16, due: u64 } = null,
     keep_seed: ?sim.Seed = null,
     skill_sources: [4]u32 = @splat(0xffffffff),
@@ -3050,6 +3051,9 @@ pub const GameInstance = struct {
                 .automap = 0xFFFFFFFF,
             });
             c.pending_loadact = false;
+            // A pack at the gate can render after the life update. Give
+            // this viewer two 40 ms ticks from the initial assignments.
+            c.fallen_contact_after = self.tick_count + 2;
             c.known_states.clearRetainingCapacity();
             c.known_items.clearRetainingCapacity();
             c.known_missiles.clearRetainingCapacity();
@@ -13299,6 +13303,15 @@ pub const GameInstance = struct {
                 // roll (aip1) is not an approach chance. In melee, aip3
                 // gates the swing and aip4 selects the second attack.
                 if (in_melee) {
+                    // Recheck range next tick without spending a roll or
+                    // delaying a swing against a different player.
+                    if (tgt.?.unit_type == .player) {
+                        for (self.clients.items) |viewer| {
+                            if (viewer.player_guid != tgt.?.unit_id) continue;
+                            if (viewer.pending_loadact or self.tick_count < viewer.fallen_contact_after) return;
+                            break;
+                        }
+                    }
                     self.meleeThink(ls, m, tgt.?, st, script, true, pace.attack_interval);
                     return;
                 }
