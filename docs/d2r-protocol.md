@@ -967,8 +967,17 @@ altered pursuit, charge and leap outcomes. The visibility change keeps
 AI decisions, combat clocks and collision on the original timeline.
 
 The two-viewer simulation test checks delivery once on the following
-frame. TestBloodMoorApproachPath checks same-frame departures on three
-maps. These checks cover server movement and packet delivery only.
+frame. TestBloodMoorApproachPath compares every delivered Fallen step
+with all other departures in that frame, regardless of packet order.
+Each of four maps must produce at least three distinct attackers after
+path continuation.
+
+The fourth replay uses seed 0x36b05ff9 and a stationary target near
+(6162,5272). It produced three attackers and no same-frame conflicts.
+In Harbor on 1.0.35.0 one Fallen still changed position at intervals
+of six to seven frames at 15 fps. Both graphics modes showed this
+behavior. Passing the packet checks alone cannot establish smooth
+animation.
 
 ### Position checks during pursuit in v0.18.251
 

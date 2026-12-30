@@ -940,6 +940,7 @@ func TestMonsterPathDelivery(t *testing.T) {
 func TestBloodMoorApproachPath(t *testing.T) {
 	t.Run("turn", func(t *testing.T) { checkApproachPath(t, 0x2781157c, 5731, 5737) })
 	t.Run("pack", func(t *testing.T) { checkApproachPath(t, 0x61170b60, 5800, 4834) })
+	t.Run("wall", func(t *testing.T) { checkApproachPath(t, 0x36b05ff9, 6162, 5272) })
 	t.Run("trail", func(t *testing.T) { checkApproachPath(t, 0xa812b937, 5620, 5638) })
 }
 
@@ -964,9 +965,9 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 				viewer.knownRooms[room] = true
 			}
 		}
-		// A Fallen still occupies its starting cell when another walk
-		// arrives in the same frame. Check before updating the viewer.
-		origins := make(map[uint32]uint32)
+		// Keep both endpoints so the departure check is independent of packet order.
+		type step struct{ id, from, to uint32 }
+		var steps []step
 		for _, b := range splitGamePackets(t, pkts) {
 			walking := false
 			if b[0] == 0x6c {
@@ -1007,15 +1008,9 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 				} else {
 					fresh++
 				}
-				origins[id] = from
-				x, y := int(u16(b[6:])), int(u16(b[8:]))
-				for other, at := range origins {
-					dx, dy := x-int(uint16(at)), y-int(at>>16)
-					if id != other && dx*dx+dy*dy <= 1 {
-						t.Fatalf("tick %d Fallen %d entered %d's departure cell at (%d,%d)", tick, id, other, x, y)
-					}
-				}
-				last[id] = u32(b[6:])
+				to := u32(wire[22:])
+				steps = append(steps, step{id, from, to})
+				last[id] = to
 			case 0x6c:
 				id := u32(b[1:])
 				if _, ok := last[id]; !ok || b[6] != 0 || u32(b[7:]) != join.PlayerGUID {
@@ -1038,10 +1033,19 @@ func checkApproachPath(t *testing.T, seed uint32, x, y uint16) {
 				}
 			}
 		}
+		for _, walk := range steps {
+			x, y := int(uint16(walk.to)), int(walk.to>>16)
+			for _, other := range steps {
+				dx, dy := x-int(uint16(other.from)), y-int(other.from>>16)
+				if walk.id != other.id && dx*dx+dy*dy <= 1 {
+					t.Fatalf("tick %d Fallen %d entered %d's departure cell at (%d,%d)", tick, walk.id, other.id, x, y)
+				}
+			}
+		}
 	}
 	t.Logf("%d fresh paths, %d continuations, %d attackers", fresh, extended, len(struck))
 	t.Logf("%d source updates", synced)
-	if synced == 0 || fresh == 0 || extended == 0 || len(struck) < 2 {
+	if synced == 0 || fresh == 0 || extended == 0 || len(struck) < 3 {
 		t.Fatal("missing approach or attack")
 	}
 }
