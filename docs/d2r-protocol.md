@@ -6613,8 +6613,21 @@ v0.18.92 a direct selection in reach and in sight clears both the
 previous pickup target and its path before inventory processing. The
 armed movement timer checks for a path before stepping. Ordinary
 movement with no pending pickup is unaffected. Only starting a walk
-from a direct request sets the 125-tick deadline. A stale GUID or an
-automatic retry cannot extend it.
+from a direct request sets the deadline. The allowance is the greater of
+125 frames and the time to walk 51 axial subtiles at the initial speed,
+rounded up. A stale GUID or an automatic retry cannot extend it.
+
+Queued player movement advances one path cell at a time. At 25 Hz the
+first step starts immediately. Each axial or diagonal step costs 1768 or
+2500 units respectively. Each frame pays 100 times the CharStats walk
+or run velocity plus walk velocity times the combined velocity bonus
+and chill percentage (clamped to −75 through 200), with a floor of 150.
+Only consecutive steps at the same rate carry fractional credit.
+Replacing the destination preserves time owed for the previous step.
+Stamina and running defense account for the final step even after its
+target clears. Outside town an exhausted runner walks on the next queued
+step. Direct controller positions still use terrain validation
+and their existing timing.
 
 A successful
 walk pickup or Telekinesis pickup now sets a per-client completion flag when

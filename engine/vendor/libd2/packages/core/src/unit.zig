@@ -259,6 +259,10 @@ pub const Unit = struct {
     analog_move_frame: ?u64 = null,
     // Remaining simulation frames for a committed run step, including combat.
     run_ticks: u8 = 0,
+    // Travel time belongs to the player even when a command replaces the destination.
+    path_until: u64 = 0,
+    path_rate: i32 = 0,
+    path_remainder: i32 = 0,
     release_group: u32 = 0,
     release_until: u64 = 0,
     maul_until: u64 = 0,
