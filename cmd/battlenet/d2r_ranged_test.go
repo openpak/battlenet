@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"testing"
 )
 
@@ -913,5 +914,55 @@ func TestSkeletonRaiseCast(t *testing.T) {
 				t.Fatalf("got %x, want %x", got, want)
 			}
 		})
+	}
+}
+
+func TestShamanSpacing(t *testing.T) {
+	if testing.Short() || os.Getenv("BATTLENET_D2_DATA_DIR") == "" {
+		t.Skip("requires engine tables and full run")
+	}
+	startProgressGameSeed(t, d2rCharacter{Name: "Hero", Level: 1, Class: 1, HP: 9999, MaxHP: 9999}, 2563011894)
+	engineTickAll(555)
+	engineClientWarp(555, 1, 3)
+	u16, u32 := binary.LittleEndian.Uint16, binary.LittleEndian.Uint32
+	var shaman, prev, pos uint32
+	var reversals, steps, casts int
+	for tick := 0; tick < 300; tick++ {
+		for _, b := range collectGamePackets(t) {
+			switch b[0] {
+			case 0xac:
+				if u16(b[5:]) == 58 && u16(b[7:]) == 5700 && u16(b[9:]) == 5377 {
+					shaman, pos = u32(b[1:]), u32(b[7:])
+					engineClientPos(555, 1, 5700, 5376)
+				}
+			case 0x67:
+				if shaman == 0 || u32(b[1:]) != shaman {
+					continue
+				}
+				checkBloodMoorWalk(t, b)
+				if u32(b[10:]) != pos {
+					t.Fatalf("tick %d discontinuous walk %x", tick, b)
+				}
+				dst := u32(b[6:])
+				if dst == prev {
+					reversals++
+					if reversals >= 3 {
+						t.Fatalf("tick %d shaman repeatedly reversed between spells %x", tick, b)
+					}
+				} else {
+					reversals = 0
+				}
+				prev, pos = pos, dst
+				steps++
+			case 0x6c:
+				if shaman != 0 && u32(b[1:]) == shaman {
+					casts++
+					prev, reversals = 0, 0
+				}
+			}
+		}
+	}
+	if steps == 0 || casts == 0 {
+		t.Fatalf("shaman %d walks %d actions %d", shaman, steps, casts)
 	}
 }

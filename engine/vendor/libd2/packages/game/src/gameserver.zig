@@ -11050,13 +11050,17 @@ pub const GameInstance = struct {
     }
 
     fn monsterContact(self: *GameInstance, ls: *LevelState, attacker: *const sim.Unit, target: *const sim.Unit) bool {
+        return self.monsterContactAt(ls, attacker, attacker.x, attacker.y, target);
+    }
+
+    fn monsterContactAt(self: *GameInstance, ls: *LevelState, attacker: *const sim.Unit, x: i32, y: i32, target: *const sim.Unit) bool {
         if (self.mon_combat) |*tables| {
             if (tables.combat(@intCast(attacker.class_id))) |row| {
-                return self.meleeContact(ls, attacker.x, attacker.y, row.size_x, target, row.melee_rng, false);
+                return self.meleeContact(ls, x, y, row.size_x, target, row.melee_rng, false);
             }
         }
-        return sim.select.dist2(attacker.x, attacker.y, target.x, target.y) <= AI_CONFIG.melee_range * AI_CONFIG.melee_range and
-            ls.hasLineOfSight(attacker.x, attacker.y, target.x, target.y);
+        return sim.select.dist2(x, y, target.x, target.y) <= AI_CONFIG.melee_range * AI_CONFIG.melee_range and
+            ls.hasLineOfSight(x, y, target.x, target.y);
     }
 
     fn nextJab(self: *GameInstance, c: *Client, ls: *LevelState) void {
@@ -11177,6 +11181,7 @@ pub const GameInstance = struct {
     }
 
     const StepSpeed = struct {
+        avoid_contact: ?*const sim.Unit = null,
         cached_only: bool = false,
         run_velocity: i32 = 0,
         percent: i32 = 100,
@@ -13135,7 +13140,13 @@ pub const GameInstance = struct {
                     return;
                 }
                 if (!visible or (plan.approach and !close)) {
-                    _ = self.advanceUnit(ls, m, guid, t.x, t.y, pace.monster_step, false, 1);
+                    // With a clear shot, don't walk into the same melee
+                    // range that triggers retreat on the next decision.
+                    const hold_range = visible and d2 <= limit and reach > 0;
+                    const stopped = self.advanceAtSpeed(ls, m, guid, t.x, t.y, pace.monster_step, false, 1, .{
+                        .avoid_contact = if (hold_range) t else null,
+                    });
+                    if (hold_range and stopped) st.next_attack_tick = self.tick_count + pace.attack_interval;
                     return;
                 }
                 if (!close) {
@@ -14424,6 +14435,9 @@ pub const GameInstance = struct {
             // occupied destination or second step in the same frame.
             const dest = self.pathStepMode(ls, u, guid, goal_x, goal_y, is_player, step, speed.cached_only) orelse return true;
             if (dest.x == u.x and dest.y == u.y) return true;
+            if (speed.avoid_contact) |target| {
+                if (self.monsterContactAt(ls, u, dest.x, dest.y, target)) return true;
+            }
             u.x = dest.x;
             u.y = dest.y;
             break :checked u.x == goal_x and u.y == goal_y;

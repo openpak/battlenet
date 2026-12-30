@@ -2679,6 +2679,30 @@ four belt potions and two scrolls. Tapping Y separately on a Minor
 Healing Potion and a backpack Scroll of Identify produced ground
 labels. A picked each up and inventory showed both items again.
 
+### Fallen Shaman spacing in v0.18.239
+
+On Normal Cold Plains seed 2563011894, place a stationary character
+at (5700,5376). The shaman starting at (5700,5377) backed away to
+(5703,5379), then alternated between there and (5702,5378) eight times
+from ticks 91 through 135. Each 0x67 started where the last one ended.
+The shaman kept choosing an approach that put it back in melee range
+and triggered another retreat.
+
+When the player is visible and within bolt range, check the proposed
+path cell with the same size, reach and collision rules as melee AI.
+If that step would enter melee, hold position for a decision interval.
+The shaman can still retreat, resurrect a Fallen, approach a distant
+target or move to regain sight. This changes AI decisions only.
+
+TestShamanSpacing checks for three consecutive reversals between
+actions and requires movement and attacks. On the fixed seed the
+shaman took three steps and sent ten actions in 300 ticks. A separate
+96-seed replay checked for four repetitions of routes two to six
+cells long, including repetitions separated by attacks. It found
+38 sequences across 23 layouts before the change and zero after.
+These are server observations. They do not establish that the same
+behavior caused the reported jumps on screen.
+
 ### Skeleton and Fetish resurrection in v0.18.238
 
 The 31 MonStats2 rows with ResurrectSkill SkeletonRaise select a
