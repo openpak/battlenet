@@ -259,3 +259,48 @@ func TestDeathTravelRace(t *testing.T) {
 		})
 	}
 }
+
+func TestHeldLootDeathReturn(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Gather", Class: 1, Level: 1, HP: 1, MaxHP: 40, StarterReceived: true})
+	if !engineLoadState(555, 1, []d2rSavedItem{{Container: handContainer, Code: "cap", Quality: 2, Quantity: 1, ItemSeed: 395}}, nil) {
+		t.Fatal("load held cap")
+	}
+	engineTickAll(555)
+	engineClientWarp(555, 1, 2)
+	placed, dead := false, false
+	for i := 0; i < 500 && !dead; i++ {
+		for _, b := range collectGamePackets(t) {
+			if !placed && b[0] == 0xac {
+				engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
+				placed = true
+			}
+			if b[0] == 0x0d && b[1] == 0 && b[6] == 8 {
+				dead = true
+			}
+		}
+	}
+	if !dead {
+		t.Fatal("missing death")
+	}
+	engineReturnTown(555, 1)
+	packets, rooms, _ := engineTickAll(555)
+	if len(rooms) != 1 || rooms[0].LevelID != 1 {
+		t.Fatal("missing town")
+	}
+	var id uint32
+	for _, b := range append(splitGamePackets(t, packets), collectGamePackets(t)...) {
+		if b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4 {
+			if id != 0 {
+				t.Fatal("duplicate return")
+			}
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing held cap on return")
+	}
+	engineClientCmd(555, 1, selectItemDrop(id))
+	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 0 {
+		t.Fatal("cap stuck after death")
+	}
+}

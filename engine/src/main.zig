@@ -614,13 +614,14 @@ fn sendClientState(gpa: std.mem.Allocator, hg: *HostedGame, hc: *HostedClient) v
     for (hc.client.merc_gear) |it| hire_items += @intFromBool(it != null);
     var tab_items: usize = 0;
     for (&hc.client.shared) |*tab| tab_items += tab.items.len;
-    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + tab_items + hc.client.equipped.count() + hire_items + @as(usize, @intFromBool(hc.client.iron_core != null))));
+    const total_items: u16 = @intCast(@min(65535, hc.client.inventory.items.len + hc.client.hand.items.len + hc.client.belt.items.len + hc.client.cube.items.len + hc.client.stash.items.len + tab_items + hc.client.equipped.count() + hire_items + @as(usize, @intFromBool(hc.client.iron_core != null))));
     var cnt: [2]u8 = undefined;
     std.mem.writeInt(u16, &cnt, total_items, .little);
     out.appendSlice(gpa, &cnt) catch return;
     for (hc.client.inventory.items) |*si| {
         appendSerializedItem(gpa, &out, 0, 0, si) catch return;
     }
+    for (hc.client.hand.items) |*si| appendSerializedItem(gpa, &out, gs.GameInstance.hand_container, 0, si) catch return;
     for (hc.client.belt.items) |*si| appendSerializedItem(gpa, &out, 2, 0, si) catch return;
     for (hc.client.cube.items) |*si| appendSerializedItem(gpa, &out, 3, 0, si) catch return;
     for (hc.client.stash.items) |*si| {
@@ -758,7 +759,7 @@ pub fn main() !void {
         switch (op) {
             OP_PING => {
                 var p: [4]u8 = undefined;
-                std.mem.writeInt(u32, &p, 6, .little);
+                std.mem.writeInt(u32, &p, 7, .little);
                 writeFrame(REP_PONG, &p);
             },
             OP_CREATE_GAME => {

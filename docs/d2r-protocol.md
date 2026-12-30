@@ -1428,7 +1428,7 @@ corpse expiry, object timers, occupancy and teardown while suspended.
 
 ### Controller position confirmation in v0.18.117
 
-The gateway now requires engine PONG version 6. C2S 0x42 sends CLIENT_POS
+The gateway now requires engine PONG version 7. C2S 0x42 sends CLIENT_POS
 (0x06) with game and connection IDs (u32), X, Y, expected level
 and packed stick input (u16 each). The 14-byte OK reply contains the two IDs followed by the
 actual level, X and Y. Level zero indicates no live matching player
@@ -5810,7 +5810,7 @@ the gateway timing, standing animation and town position.
 ### Unpublished drop recovery in v0.18.201
 
 Deploy both binaries together. Drop recovery introduced PONG version 4.
-Death recovery introduced version 5. Ground selection requires version 6.
+Death recovery introduced version 5. Ground selection introduced version 6. Held loot requires version 7.
 Keep the character store parent writable even with PostgreSQL. An item,
 belt or gold drop requires a synced recovery file before the roster debit.
 The file holds the earlier inventory and matches the expected post-debit
@@ -6725,6 +6725,30 @@ connection 1. TestRebuiltWorldRejectsLateEvents checks that an old Act
 clear cannot reach the replacement player. This only identifies sessions
 after admission. The opening heartbeat still lacks a verified account ID.
 
+### Held loot in v0.18.266
+
+Deploy the gateway and engine together with PONG version 7. A cursor
+pickup that cannot reserve a backpack cell uses one private item record
+with container 254, zero body location and zero coordinates. The record
+uses the existing item format, including seed, wear and socket contents.
+Never split it into a shared tab. Older binaries cannot restore a character
+with this record. Before rolling back, have affected players place or
+drop the held item and save.
+
+The live cursor uses the item GUID. Reject duplicate hand records and
+stale grid drops. A failed placement keeps the item held. A successful
+move or drop removes its private record. Reload and area changes replay
+0x9C action 1 with destination 4. A held item has no original cell to
+restore on death. It remains held through the return to town. Ordinary
+grid selections still return to their reserved cells. Automatic pickup
+does not use this extra slot.
+
+TestFullBagHeldLoot covers a two-player pickup, failed placement, private
+checkpoint, reload and drop. TestHeldLootTravel checks the area replay,
+a stale drop and subsequent placement. TestHeldLootDeathReturn verifies
+replay after death. TestHeldLootEquip and TestVendorUnplacedSale cover
+replacing worn gear and selling the held item. Client rendering is unverified.
+
 ### Ground selection and pickup in v0.18.265
 
 Deploy the gateway and engine together. PONG version 6 prevents
@@ -6751,8 +6775,8 @@ Mode interpretation is inferred. The handler passes a boolean at
 (da020036) and 0x6470ac (f9390036) keeps destination 4 from
 0x647040 (880080d2) through the transfer at 0x6477fc (05020094).
 Use cursor placement for zero and automatic placement otherwise.
-Held items reserve backpack cells for recovery and bypass automatic
-tome and belt storage. A failed reservation leaves the pile in place.
+When possible, held items reserve backpack cells and bypass automatic
+tome and belt storage. Before v0.18.266 a failed reservation left the pile in place.
 TestPositionedPickup and TestGroundCursorReservation cover re-drops,
 range, delayed completion, cursor conflicts and subsequent release.
 Switch rendering of these paths still needs verification.

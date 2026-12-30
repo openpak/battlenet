@@ -389,6 +389,8 @@ pub const Client = struct {
     /// footprint until moved/dropped, instead of vanishing.
     belt: std.ArrayListUnmanaged(StoredItem) = .empty,
     inventory: std.ArrayListUnmanaged(StoredItem) = .empty,
+    // At most one held item without a reserved grid cell.
+    hand: std.ArrayListUnmanaged(StoredItem) = .empty,
     /// Cube (3x4) and personal stash (10x10) are independent persisted grids.
     cube: std.ArrayListUnmanaged(StoredItem) = .empty,
     stash: std.ArrayListUnmanaged(StoredItem) = .empty,
@@ -531,6 +533,7 @@ pub const Client = struct {
         self.known_objects.deinit(gpa);
         self.belt.deinit(gpa);
         self.inventory.deinit(gpa);
+        self.hand.deinit(gpa);
         self.stash.deinit(gpa);
         for (&self.shared) |*tab| tab.deinit(gpa);
         self.cube.deinit(gpa);
@@ -583,10 +586,25 @@ pub const Client = struct {
         return GameInstance.nearStash(ls, player);
     }
 
-    const GridSource = struct { page: u8, grid: *std.ArrayListUnmanaged(StoredItem), index: usize };
+    const GridSource = struct {
+        page: u8,
+        grid: *std.ArrayListUnmanaged(StoredItem),
+        index: usize,
+
+        // A held ground item uses private move rules but has no cell
+        // to insert into when clearing the cursor on the client.
+        fn retirementPage(src: GridSource, c: *Client) u8 {
+            return if (src.grid == &c.hand) GameInstance.hand_container else src.page;
+        }
+    };
+
+    fn inHand(c: *const Client, guid: u32) bool {
+        return c.hand.items.len == 1 and c.hand.items[0].guid == guid;
+    }
 
     fn gridSource(c: *Client, ls: *LevelState, guid: u32) ?GridSource {
         if (c.cursor != null and c.cursor != guid) return null;
+        if (c.cursor == guid and c.inHand(guid)) return .{ .page = 0, .grid = &c.hand, .index = 0 };
         for ([_]u8{ 0, 3, 4 }, [_]*std.ArrayListUnmanaged(StoredItem){ &c.inventory, &c.cube, &c.stash }) |page, grid| {
             for (grid.items, 0..) |item, index| {
                 if (item.guid != guid) continue;
@@ -611,6 +629,10 @@ pub const Client = struct {
             }
             return null;
         };
+    }
+
+    fn ownsCube(self: *const Client) bool {
+        return self.hasCube() or (self.hand.items.len != 0 and std.mem.eql(u8, self.hand.items[0].code[0..3], "box"));
     }
 
     fn hasCube(self: *const Client) bool {
@@ -3145,6 +3167,7 @@ pub const GameInstance = struct {
                 self.emitOwnedItem(c, 0x06, eq.value_ptr, 1, eq.key_ptr.*, 0);
             }
             self.announceBelt(c, 0, 0);
+            self.replayHand(c);
         }
 
         const px = if (ls.units.getPtr(c.player_guid)) |pu| pu.x else c.x;
@@ -4405,14 +4428,14 @@ pub const GameInstance = struct {
         }
         const held = if (selection) |sel| sel.cursor and !gi.is_gold else false;
         if (held and c.cursor != null) return;
-        if (std.mem.eql(u8, gi.code[0..3], "box") and c.hasCube()) return;
+        if (std.mem.eql(u8, gi.code[0..3], "box") and c.ownsCube()) return;
         const potion = std.mem.eql(u8, gi.code[0..3], "ice");
         if (potion and (!player.isAlive() or c.quests.isDone(37) or c.stages[37] & 5 != 1 or
             gi.drop.item_level != self.questItemLevel() or self.hasMalahPotion(c))) return;
         if (std.mem.eql(u8, gi.code[0..3], "tr2")) {
             if (!player.isAlive() or !c.quests.isDone(37) or c.stages[37] & (reward_issued | reward_used) != reward_issued or
                 gi.drop.item_level != self.questItemLevel()) return;
-            for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+            for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items, c.hand.items }) |grid| {
                 for (grid) |item| if (item.drop.item_level == self.questItemLevel() and std.mem.eql(u8, item.code[0..3], "tr2")) return;
             }
         }
@@ -4491,8 +4514,11 @@ pub const GameInstance = struct {
                     return;
                 }
             }
-            const slot = (if (bookForScroll(code_slice) != null) bottomRightSlot(c) else c.invFindSlot(dims[0], dims[1])) orelse return;
-            c.inventory.append(self.gpa, .{
+            const cell = if (bookForScroll(code_slice) != null) bottomRightSlot(c) else c.invFindSlot(dims[0], dims[1]);
+            if (cell == null and (!held or c.hand.items.len != 0)) return;
+            const slot = cell orelse [2]u8{ 0, 0 };
+            const grid = if (cell == null) &c.hand else &c.inventory;
+            grid.append(self.gpa, .{
                 .guid = gi.guid,
                 .code = gi.code,
                 .wear = gi.wear,
@@ -4504,46 +4530,52 @@ pub const GameInstance = struct {
                 .drop = gi.drop, // carry the rolled identity so the item is equippable with its stats
                 .item_seed = gi.drop.item_seed,
             }) catch return;
-            // Reserve a real backpack cell while held, as for a grid pickup.
-            // Death, travel and disconnect can then restore the same item.
             if (held) c.cursor = gi.guid;
             if (potion) c.advance(37, 2);
             if (hand_in) |quest| c.advance(quest, if (quest == 19) 35 else 33);
             if (jade or bird) c.advance(20, bird_items | @as(u8, if (jade) 1 else 3));
             if (gi.drop.isCharm()) self.refreshEquipmentSkills(c, player);
 
-            var body: [239]u8 = @splat(0);
-            var n: usize = 0;
-            const dest: u8 = if (held) 4 else 0;
-            const x = if (held) 0 else slot[0];
-            const y = if (held) 0 else slot[1];
-            if (gi.drop.quality != .invalid) {
-                n = self.serializeItem(&body, &c.inventory.items[c.inventory.items.len - 1], dest, x, y);
-            } else {
-                var it = items.wire.Item{
-                    .flags = items.wire.flag.COMPACT,
-                    .version = 0x60,
-                    .dest = dest,
-                    .x = x,
-                    .y = y,
-                    .page_raw = if (held) 0 else 1,
-                    .code = gi.code,
-                    .compact = true,
-                    .d2r_v105 = true,
-                };
-                var cl: u8 = 0;
-                while (cl < 4 and gi.code[cl] != 0 and gi.code[cl] != ' ') cl += 1;
-                it.code_len = cl;
-                n = items.wire.writeItemInto(&body, &it);
-            }
-            var abuf: [255]u8 = undefined;
-            self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = gi.guid, .body = body[0..n] }).encode(&abuf));
-            self.emitSocketContents(c, &c.inventory.items[c.inventory.items.len - 1]);
+            self.emitPickup(c, &grid.items[grid.items.len - 1], held);
             // The ItemAction moves it off the ground client-side; drop it from the picker's known set so
             // finishPickup doesn't also send RemoveObject.
             _ = c.known_items.remove(gi.guid);
         }
         self.finishPickup(c, ls, idx, notify);
+    }
+
+    fn replayHand(self: *GameInstance, c: *Client) void {
+        if (c.hand.items.len == 1) self.emitPickup(c, &c.hand.items[0], true);
+    }
+
+    fn emitPickup(self: *GameInstance, c: *Client, si: *const StoredItem, held: bool) void {
+        var body: [239]u8 = @splat(0);
+        var n: usize = 0;
+        const dest: u8 = if (held) 4 else 0;
+        const x = if (held) 0 else si.x;
+        const y = if (held) 0 else si.y;
+        if (si.drop.quality != .invalid) {
+            n = self.serializeItem(&body, si, dest, x, y);
+        } else {
+            var it = items.wire.Item{
+                .flags = items.wire.flag.COMPACT,
+                .version = 0x60,
+                .dest = dest,
+                .x = x,
+                .y = y,
+                .page_raw = if (held) 0 else 1,
+                .code = si.code,
+                .compact = true,
+                .d2r_v105 = true,
+            };
+            var cl: u8 = 0;
+            while (cl < 4 and si.code[cl] != 0 and si.code[cl] != ' ') cl += 1;
+            it.code_len = cl;
+            n = items.wire.writeItemInto(&body, &it);
+        }
+        var abuf: [255]u8 = undefined;
+        self.queueToClient(c, (sc.ItemAction{ .action = 1, .guid = si.guid, .body = body[0..n] }).encode(&abuf));
+        self.emitSocketContents(c, si);
     }
 
     // A player can drop the same GUID again before the next visibility
@@ -4974,7 +5006,7 @@ pub const GameInstance = struct {
             self.broadcastObjectState(ls, o);
             return;
         }
-        if (ls.level_id == 60 and o.class_id == 354 and !c.hasCube()) {
+        if (ls.level_id == 60 and o.class_id == 354 and !c.ownsCube()) {
             const slot = c.invFindSlot(2, 2) orelse return;
             const code = [4]u8{ 'b', 'o', 'x', 0 };
             const box = StoredItem{ .guid = self.allocGuid(), .code = code, .x = slot[0], .y = slot[1], .w = 2, .h = 2, .drop = .{ .kind = .item, .item_code = code, .quality = .normal, .item_level = 1 } };
@@ -7228,6 +7260,7 @@ pub const GameInstance = struct {
     }
 
     // Private item record, never an addressable inventory page.
+    pub const hand_container: u8 = 254;
     pub const iron_container: u8 = 255;
 
     fn metalBase(self: *GameInstance, code: [4]u8) bool {
@@ -15590,7 +15623,7 @@ pub const GameInstance = struct {
 
     fn duplicateCharm(c: *Client, drop: *const items.Drop) bool {
         if (!drop.isCharm() or drop.unique_id == 0) return false;
-        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items, c.hand.items }) |grid| {
             for (grid) |it| if (it.drop.unique_id == drop.unique_id) return true;
         }
         return false;
@@ -15840,8 +15873,13 @@ pub const GameInstance = struct {
                     dest = dest_page;
                     break :place pos;
                 }
-                // A manual swap leaves the previous item on the player's
-                // cursor, backed by a backpack cell. Past tabs never accept it.
+                // Reuse a held item's private slot for displaced equipment.
+                if (grid == &c.hand) {
+                    dest = hand_container;
+                    break :place [2]u8{ 0, 0 };
+                }
+                // A manual swap from a grid leaves the previous item on
+                // the cursor, backed by a cell. Past tabs never accept it.
                 if (shared and !held and page < 9 and self.shareable(prev)) {
                     if (c.storageSlot(page, prev.*, si.x, si.y)) |pos| {
                         dest = page;
@@ -15874,12 +15912,17 @@ pub const GameInstance = struct {
             if (dest >= 6) self.retireOwnedItem(c, prev.guid) else self.emitOwnedItem(c, 8, &prev, 1, old_slot, 0);
             if (opposite) _ = c.equipped.remove(old_slot);
             if (dest == 0) c.inventory.appendAssumeCapacity(prev) else grid.appendAssumeCapacity(prev);
-            if (dest >= 6) {
-                self.emitForGuid(c, c.shared_ids[dest - 6], false, 4, &prev, 0, prev.x, prev.y, 5);
-            } else self.emitOwnedItemPage(c, 4, &prev, 0, prev.x, prev.y, dest + 1);
-            if (held) {
+            if (dest == hand_container) {
                 c.cursor = prev.guid;
-                self.emitOwnedItemPage(c, 5, &prev, 4, 0, 0, dest + 1);
+                self.replayHand(c);
+            } else {
+                if (dest >= 6) {
+                    self.emitForGuid(c, c.shared_ids[dest - 6], false, 4, &prev, 0, prev.x, prev.y, 5);
+                } else self.emitOwnedItemPage(c, 4, &prev, 0, prev.x, prev.y, dest + 1);
+                if (held) {
+                    c.cursor = prev.guid;
+                    self.emitOwnedItemPage(c, 5, &prev, 4, 0, 0, dest + 1);
+                }
             }
         }
         c.equipped.putAssumeCapacity(slot, si);
@@ -16126,6 +16169,7 @@ pub const GameInstance = struct {
             c.inventory.ensureUnusedCapacity(self.gpa, 1) catch return false;
         }
         var found: ?StoredItem = null;
+        const from_hand = c.inHand(guid);
         var src_kind: u8 = 0; // 0=inv, 1=equipped, 2=belt, 3=cube, 4=stash
         var src_slot: u8 = 0;
         var src_page: u8 = 1;
@@ -16170,6 +16214,10 @@ pub const GameInstance = struct {
                 src_page = 4;
                 break;
             }
+        }
+        if (from_hand) {
+            if (container == 3 and std.mem.eql(u8, c.hand.items[0].code[0..3], "box")) return false;
+            found = c.hand.orderedRemove(0);
         }
         if (found == null and c.corpse_id == 0) {
             var eq_it = c.equipped.iterator();
@@ -16236,7 +16284,9 @@ pub const GameInstance = struct {
         }
 
         // Destination full: restore item to its source container.
-        if (src_kind == 2) {
+        if (from_hand) {
+            c.hand.appendAssumeCapacity(si);
+        } else if (src_kind == 2) {
             c.belt.appendAssumeCapacity(si);
         } else if (src_kind == 3) {
             c.cube.appendAssumeCapacity(si);
@@ -16283,6 +16333,7 @@ pub const GameInstance = struct {
         }
         var equipped: [13]bool = @splat(false);
         var hire: [6]bool = @splat(false);
+        var held = c.cursor != null or c.hand.items.len != 0;
         var iron = c.iron_core != null or c.golem_guid != 0;
         var worn: u32 = 0;
         for (slots) |*slot| {
@@ -16322,6 +16373,11 @@ pub const GameInstance = struct {
                 5 => {
                     if (!has_merc or !validHireSlot(loc) or hire[loc] or c.merc_gear[loc] != null) return error.InvalidHireSlot;
                     hire[loc] = true;
+                },
+                hand_container => {
+                    if (held or loc != 0 or si.x != 0 or si.y != 0) return error.InvalidContainer;
+                    try c.hand.ensureUnusedCapacity(self.gpa, 1);
+                    held = true;
                 },
                 iron_container => {
                     if (iron or loc == 0 or si.x != 0 or si.y != 0 or !self.metalBase(si.code)) return error.InvalidContainer;
@@ -16422,7 +16478,11 @@ pub const GameInstance = struct {
             .item_seed = item_seed,
         };
         for (si.drop.fillers[0..si.drop.filled()]) |*part| part.guid = self.allocGuid();
-        if (container == iron_container) {
+        if (container == hand_container) {
+            c.hand.appendAssumeCapacity(si);
+            c.cursor = si.guid;
+            self.replayHand(c);
+        } else if (container == iron_container) {
             c.iron_core = si;
             c.iron_rank = body_loc;
         } else if (container >= 6) {
@@ -16525,6 +16585,9 @@ pub const GameInstance = struct {
 
     fn cancelCursor(self: *GameInstance, c: *Client, ls: *LevelState, player: *sim.Unit, reason: enum { travel, death }) void {
         const id = c.cursor orelse return;
+        // An unplaced item has no original cell to return to. Keep it
+        // through death and reannounce it when the client reloads the act.
+        if (c.inHand(id)) return;
         const source = cursorSource(c, ls, id);
         c.cursor = null;
         const src = source orelse return;
@@ -16575,7 +16638,7 @@ pub const GameInstance = struct {
         committed = true;
         c.cursor = null;
         if (page >= 6) {
-            self.retireCursor(c, &original, src.page);
+            self.retireCursor(c, &original, src.retirementPage(c));
         }
         self.emitForGuid(c, if (page >= 6) c.shared_ids[page - 6] else c.player_guid, false, 4, &moved, 0, x, y, if (page >= 6) 5 else @intCast(page + 1));
         if (moved.drop.isCharm()) self.refreshEquipmentSkills(c, player);
@@ -16849,7 +16912,7 @@ pub const GameInstance = struct {
         // Reserve both destinations before updating equipment or queueing packets.
         // Past cannot receive deposits. A held swap needs personal cells
         // for the opposite item and the cursor's saved reservation.
-        const backpack = shared and (!quick or src.page >= 9);
+        const backpack = src.grid == &c.hand or (shared and (!quick or src.page >= 9));
         const dst = if (backpack) &c.inventory else src.grid;
         const page: u8 = if (backpack) 0 else src.page;
         if (page >= 6 and (!self.shareable(&other) or !self.shareable(&target))) return;
@@ -17531,6 +17594,7 @@ pub const GameInstance = struct {
         const src = c.gridSource(ls, id) orelse return;
         const si = src.grid.items[src.index];
         if (!held) {
+            if (src.grid == &c.hand) return;
             if (packet.len == 5 and si.pickup_cancelled) return;
             if (page != src.page) return;
             if (packet.len == 17 and pos != (@as(u32, si.x) | (@as(u32, si.y) << 16))) return;
@@ -17538,7 +17602,7 @@ pub const GameInstance = struct {
         if (c.cube.items.len != 0 and std.mem.eql(u8, si.code[0..3], "box")) return;
         if (!self.publishDrop(c, ls, player, si)) return;
         _ = src.grid.orderedRemove(src.index);
-        if (c.cursor == id) self.retireCursor(c, &si, src.page) else self.retireOwnedItem(c, id);
+        if (c.cursor == id) self.retireCursor(c, &si, src.retirementPage(c)) else self.retireOwnedItem(c, id);
         if (si.drop.isCharm()) self.refreshEquipmentSkills(c, player);
     }
 
@@ -17572,11 +17636,10 @@ pub const GameInstance = struct {
         _ = self.moveItemToBuffer(c, ls, id, @intCast(x), @intCast(y), 3);
     }
 
-    // A held ingredient still occupies its original cells. Close the local
-    // cursor there before retiring its GUID or reusing it as a socket child.
+    // Close the cursor before retiring the GUID or reusing it as a socket child.
     fn consumeGridItem(self: *GameInstance, c: *Client, source: Client.GridSource) void {
         const item = source.grid.orderedRemove(source.index);
-        if (c.cursor == item.guid) self.retireCursor(c, &item, source.page) else self.retireOwnedItem(c, item.guid);
+        if (c.cursor == item.guid) self.retireCursor(c, &item, source.retirementPage(c)) else self.retireOwnedItem(c, item.guid);
     }
 
     fn mergeStacks(self: *GameInstance, c: *Client, ls: *LevelState, packet: []const u8) void {
@@ -17602,7 +17665,7 @@ pub const GameInstance = struct {
         const limit = tbl.int(ref.row, "maxstack");
         if (limit <= target.quantity or limit > 511) return;
         const amount: i32 = @intCast(@min(src.quantity, limit - target.quantity));
-        c.pending.ensureUnusedCapacity(self.gpa, 2 * 252 + 6) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 2 * 252 + 6 + (if (source.grid == &c.hand) cursorBytes(&source.grid.items[source.index]) else 0)) catch return;
         target.quantity += amount;
         target.drop.quantity = target.quantity;
         src.quantity -= amount;
@@ -17610,6 +17673,8 @@ pub const GameInstance = struct {
         if (slot != 0) self.emitOwnedItem(c, 6, target, 1, @intCast(slot), 0) else self.emitOwnedItemPage(c, 4, target, 0, target.x, target.y, @intCast(page + 1));
         if (src.quantity == 0) {
             self.consumeGridItem(c, source);
+        } else if (source.grid == &c.hand) {
+            self.replayHand(c);
         } else {
             c.cursor = null;
             self.emitOwnedItemPage(c, 4, src, 0, src.x, src.y, source.page + 1);
@@ -17652,7 +17717,7 @@ pub const GameInstance = struct {
         }
         const player = ls.units.getPtr(c.player_guid) orelse return;
         if (slot != 0 and player.get(.level) < requiredItemLevel(t, &updated.drop)) return;
-        c.pending.ensureUnusedCapacity(self.gpa, 8 * 252 + 6) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 8 * 252 + 6 + (if (source.grid == &c.hand) cursorBytes(&source.grid.items[source.index]) else 0)) catch return;
         if (slot != 0 and slot <= 10) self.applyItemMods(player, target, false);
         target.* = updated;
         if (slot != 0 and slot <= 10) self.applyItemMods(player, target, true);
@@ -17666,7 +17731,7 @@ pub const GameInstance = struct {
         const id = std.mem.readInt(u32, packet[1..5], .little);
         const source = c.gridSource(ls, id) orelse return;
         const scroll = &source.grid.items[source.index];
-        c.pending.ensureUnusedCapacity(self.gpa, 2 * 252 + 6) catch return;
+        c.pending.ensureUnusedCapacity(self.gpa, 2 * 252 + 6 + (if (source.grid == &c.hand) cursorBytes(&source.grid.items[source.index]) else 0)) catch return;
         if (!self.refillBook(c, ls, scroll.code[0..3], packet)) return;
         self.consumeGridItem(c, source);
     }
@@ -18855,7 +18920,7 @@ pub const GameInstance = struct {
     }
 
     fn hasHandInItem(self: *const GameInstance, c: *Client, slot: u6) bool {
-        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items, c.hand.items }) |grid| {
             for (grid) |item| {
                 if (item.drop.item_level == self.questItemLevel() and handInSlot(item.code[0..3]) == slot) return true;
             }
@@ -18960,7 +19025,7 @@ pub const GameInstance = struct {
     }
 
     fn hasBirdItem(self: *const GameInstance, c: *const Client) bool {
-        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items, c.hand.items }) |grid| {
             for (grid) |item| {
                 if (item.drop.item_level != self.questItemLevel()) continue;
                 if (std.mem.eql(u8, item.code[0..3], "j34") or std.mem.eql(u8, item.code[0..3], "g34")) return true;
@@ -19072,7 +19137,7 @@ pub const GameInstance = struct {
     }
 
     fn hasMalahPotion(self: *const GameInstance, c: *Client) bool {
-        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items }) |grid| {
+        for ([_][]const StoredItem{ c.inventory.items, c.cube.items, c.stash.items, c.hand.items }) |grid| {
             for (grid) |item| if (self.isMalahPotion(item)) return true;
         }
         return false;
@@ -19390,7 +19455,8 @@ pub const GameInstance = struct {
         if (npc.class_id >= online.merchants.len or std.mem.allEqual(u32, &c.shop, 0)) return 0x0c;
         const tables = &self.item_tables.?;
         if (sell) {
-            for (c.inventory.items, 0..) |*si, index| {
+            const grid = if (c.inHand(guid)) &c.hand else &c.inventory;
+            for (grid.items, 0..) |*si, index| {
                 if (si.guid != guid) continue;
                 const ref = tables.itemRef(std.mem.sliceTo(&si.code, 0)) orelse return 0x0c;
                 const tbl = tables.itemTable(ref.table);
@@ -19398,7 +19464,8 @@ pub const GameInstance = struct {
                 const price = self.merchantPrices(c, p, npc.class_id, si, ref).resale;
                 if (@as(i64, p.get(.gold)) + price > 10000 * p.get(.level)) return 0x0c;
                 const charm = si.drop.isCharm();
-                self.consumeOwned(c, false, index);
+                if (grid == &c.hand) c.pending.ensureUnusedCapacity(self.gpa, cursorBytes(si)) catch return 0x0c;
+                self.consumeGridItem(c, .{ .grid = grid, .page = 0, .index = index });
                 if (charm) self.refreshEquipmentSkills(c, p);
                 self.setGold(c, p, p.get(.gold) + price);
                 return 1;

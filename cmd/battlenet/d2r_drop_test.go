@@ -408,12 +408,6 @@ func TestBeltGroundPickupFullBag(t *testing.T) {
 	for i, id := range ids {
 		engineClientCmd(555, 1, selectItemDrop(id))
 		collectGamePackets(t)
-		// A held pickup needs a recoverable cell. A failed reservation
-		// must leave both the item and its pickup sound for the next try.
-		engineClientCmd(555, 2, translateC2SUPDTo114d(goldRequest(0x16, id, uint32(host.X), uint32(host.Y), 0)))
-		if got, _, ok := engineQueryState(555, 2); !ok || len(got) != 40 {
-			t.Fatal("full bag accepted cursor pickup")
-		}
 		for range 2 {
 			engineClientCmd(555, 2, goldRequest(0x16, 4, id, 0))
 		}
@@ -1030,5 +1024,167 @@ func TestGroundCursorReservation(t *testing.T) {
 	pick(ids[1], 1)
 	if items, _, ok := engineQueryState(555, 1); !ok || len(items) != 1 || items[0].Container != 2 {
 		t.Fatal("automatic pickup missed belt")
+	}
+}
+
+func TestFullBagHeldLoot(t *testing.T) {
+	host := startProgressMode(t, d2rCharacter{Name: "Giver", StarterReceived: true}, 0x01403123, 0, 0)
+	hero := d2rCharacter{Name: "Picker", StarterReceived: true}
+	if _, ok := engineAddClient(555, 2, hero); !ok {
+		t.Fatal("join")
+	}
+	engineClientPos(555, 2, host.X, host.Y)
+	var bag []d2rSavedItem
+	for i := range 40 {
+		bag = append(bag, d2rSavedItem{Code: "isc", Quality: 2, Quantity: 1, X: uint8(i % 10), Y: uint8(i / 10)})
+	}
+	if !engineLoadState(555, 2, bag, nil) {
+		t.Fatal("load bag")
+	}
+	collectGamePackets(t)
+	if !engineLoadState(555, 1, []d2rSavedItem{{Code: "cap", Quality: 2, Quantity: 1, ItemSeed: 563}}, nil) {
+		t.Fatal("load cap")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9d && b[1] == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing cap")
+	}
+	engineClientCmd(555, 1, selectItemDrop(id))
+	collectGamePackets(t)
+	pick := translateC2SUPDTo114d(goldRequest(0x16, id, uint32(host.X), uint32(host.Y), 0))
+	engineClientCmd(555, 2, pick)
+	engineClientCmd(555, 2, pick)
+	engineClientCmd(555, 2, goldRequest(0x18, id, 0, 0, 0))
+	saved, _, ok := engineQueryState(555, 2)
+	if !ok || len(saved) != 41 || saved[40].Container != handContainer || saved[40].Code != "cap" || saved[40].ItemSeed != 563 {
+		t.Fatalf("full backpack lost held cap, got %d items", len(saved))
+	}
+	player := &gsPlayer{world: &gsWorld{}, stash: &stashLease{}}
+	checkpoint := player.inventoryCheckpoint(&charSnapshot{SharedGold: &tabGold{}}, append(saved, d2rSavedItem{Container: 6, Code: "key"}), nil, 0, nil)
+	if checkpoint == nil || len(checkpoint.Items) != 41 || checkpoint.Items[40].Container != handContainer || len(checkpoint.writes) != 1 || len(checkpoint.writes[0].data.Items) != 1 || checkpoint.writes[0].data.Items[0].Code != "key" {
+		t.Fatal("held item crossed shared stash boundary")
+	}
+	if _, ok := engineRemoveClient(555, 2); !ok {
+		t.Fatal("remove")
+	}
+	if _, ok := engineAddClient(555, 2, hero); !ok {
+		t.Fatal("rejoin")
+	}
+	if engineLoadState(555, 2, append(saved, saved[40]), nil) {
+		t.Fatal("loaded multiple held items")
+	}
+	hero.Items = saved
+	items, ok := (*stashLease)(nil).restore(hero)
+	if !ok || !engineLoadState(555, 2, items, nil) {
+		t.Fatal("reload")
+	}
+	packets, _, _ := engineTickAll(555)
+	var restored uint32
+	for _, pkt := range packets {
+		if pkt.ConnID != 2 {
+			continue
+		}
+		for b := pkt.Raw114d; len(b) > 0; {
+			n := s2cPacketLen114d(b)
+			if n <= 0 || n > len(b) {
+				t.Fatal("malformed replay")
+			}
+			if b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:n], 42, 3) == 4 {
+				restored = binary.LittleEndian.Uint32(b[4:])
+			}
+			b = b[n:]
+		}
+	}
+	if restored == 0 {
+		t.Fatal("cursor missing on reload")
+	}
+	engineClientCmd(555, 2, selectItemDrop(restored))
+	left, _, ok := engineQueryState(555, 2)
+	if !ok || len(left) != 40 {
+		t.Fatal("held drop failed")
+	}
+	for _, it := range left {
+		if it.Code != "isc" || it.Container != 0 {
+			t.Fatal("changed backpack")
+		}
+	}
+}
+
+func TestHeldLootTravel(t *testing.T) {
+	startProgressMode(t, d2rCharacter{Name: "Gather", StarterReceived: true}, 0x01403123, 0, 0)
+	item := d2rSavedItem{Code: "hp1", Container: handContainer, Quantity: 1, Quality: 2}
+	bad := item
+	bad.X = 1
+	if engineLoadState(555, 1, []d2rSavedItem{bad}, nil) {
+		t.Fatal("cursor with grid coordinates")
+	}
+	if !engineLoadState(555, 1, []d2rSavedItem{item}, nil) {
+		t.Fatal("load")
+	}
+	collectGamePackets(t)
+	engineClientWarp(555, 1, 2)
+	var id uint32
+	for range 2 {
+		for _, b := range collectGamePackets(t) {
+			if b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4 {
+				if id != 0 {
+					t.Fatal("duplicate cursor replay")
+				}
+				id = binary.LittleEndian.Uint32(b[4:])
+			}
+		}
+	}
+	if id == 0 {
+		t.Fatal("held item missing after travel")
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x5c, id, 0xffffffff, 0, 0)))
+	if got, _, ok := engineQueryState(555, 1); !ok || len(got) != 1 || got[0].Container != handContainer {
+		t.Fatal("stale grid drop consumed cursor")
+	}
+	engineClientCmd(555, 1, goldRequest(0x18, id, 3, 2, 0))
+	if got, _, ok := engineQueryState(555, 1); !ok || len(got) != 1 || got[0].Container != 0 || got[0].X != 3 || got[0].Y != 2 {
+		t.Fatal("manual placement after travel")
+	}
+}
+
+func TestHeldLootEquip(t *testing.T) {
+	startProgressGame(t, d2rCharacter{Name: "Gather", Level: 12, Strength: 45, StarterReceived: true})
+	items := []d2rSavedItem{{Container: handContainer, Code: "cap", ItemLevel: 1, Quality: 2, Quantity: 1, ItemSeed: 395}, {Container: 1, BodyLoc: 1, Code: "hlm", ItemLevel: 1, Quality: 2, Quantity: 1, ItemSeed: 473}}
+	for i := range 40 {
+		items = append(items, d2rSavedItem{Code: "isc", Quality: 2, Quantity: 1, X: uint8(i % 10), Y: uint8(i / 10)})
+	}
+	if !engineLoadState(555, 1, items, nil) {
+		t.Fatal("load")
+	}
+	var id uint32
+	for _, b := range collectGamePackets(t) {
+		if b[0] == 0x9c && b[1] == 1 && readBitsLE(b[8:], 42, 3) == 4 {
+			id = binary.LittleEndian.Uint32(b[4:])
+		}
+	}
+	if id == 0 {
+		t.Fatal("held cap missing")
+	}
+	engineClientCmd(555, 1, translateC2SUPDTo114d(goldRequest(0x1a, id, 1)))
+	got, _, ok := engineQueryState(555, 1)
+	if !ok || len(got) != 42 {
+		t.Fatal("gear lost")
+	}
+	var worn, held bool
+	for _, it := range got {
+		if it.Container == 1 && it.BodyLoc == 1 && it.Code == "cap" && it.ItemSeed == 395 {
+			worn = true
+		}
+		if it.Container == handContainer && it.Code == "hlm" && it.ItemSeed == 473 {
+			held = true
+		}
+	}
+	if !worn || !held {
+		t.Fatal("equipment exchange with full backpack failed")
 	}
 }

@@ -445,6 +445,10 @@ func TestVendorModifiers(t *testing.T) {
 	}
 }
 
+func TestVendorUnplacedSale(t *testing.T) {
+	checkResaleCursor(t, d2rSavedItem{Code: "key", Quantity: 3, Quality: 2, Container: handContainer}, 66, true)
+}
+
 func TestVendorHeldSale(t *testing.T) {
 	checkResaleCursor(t, d2rSavedItem{Code: "key", Quantity: 3, Quality: 2, X: 2, Y: 1}, 66, true)
 }
@@ -466,7 +470,7 @@ func checkResaleCursor(t *testing.T, gearItem d2rSavedItem, want uint32, held bo
 			npc = binary.LittleEndian.Uint32(b[1:])
 			engineClientPos(555, 1, binary.LittleEndian.Uint16(b[7:])+1, binary.LittleEndian.Uint16(b[9:]))
 		}
-		if b[0] == 0x9d && b[1] == 4 {
+		if (b[0] == 0x9d && b[1] == 4) || (gearItem.Container == handContainer && b[0] == 0x9c && b[1] == 1) {
 			item = binary.LittleEndian.Uint32(b[4:])
 		}
 	}
@@ -476,7 +480,7 @@ func checkResaleCursor(t *testing.T, gearItem d2rSavedItem, want uint32, held bo
 	send := func(raw []byte) { engineClientCmd(555, 1, translateC2SUPDTo114d(raw)) }
 	send(goldRequest(0x2f, npc))
 	send(goldRequest(0x38, 1, npc))
-	if held {
+	if held && gearItem.Container != handContainer {
 		send(goldRequest(0x19, item, uint32(gearItem.X), uint32(gearItem.Y), 0))
 		picked := false
 		for _, b := range collectGamePackets(t) {

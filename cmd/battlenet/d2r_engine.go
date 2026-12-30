@@ -251,10 +251,10 @@ func (p *d2EngineProc) spawnLocked() error {
 		p.killLocked()
 		return errors.New("d2engine failed ping handshake")
 	}
-	// Older engines read the ground X coordinate as the item ID for a 17-byte pickup.
-	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 6 {
+	// Older engines cannot restore a held item without a backpack cell.
+	if len(version) != 4 || binary.LittleEndian.Uint32(version) != 7 {
 		p.killLocked()
-		return errors.New("d2engine protocol mismatch: positioned pickup requires version 6")
+		return errors.New("d2engine protocol mismatch: held loot requires version 7")
 	}
 	return nil
 }
