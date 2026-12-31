@@ -1132,6 +1132,15 @@ func TestLateSendAfterLeave(t *testing.T) {
 }
 
 func TestNearbyPartyKillCredit(t *testing.T) {
+	checkNearbyPartyKillCredit(t, false)
+}
+
+func TestPartyKillCreditAfterDisband(t *testing.T) {
+	checkNearbyPartyKillCredit(t, true)
+}
+
+func checkNearbyPartyKillCredit(t *testing.T, regroup bool) {
+	t.Helper()
 	c := d2rCharacter{Name: "Hero", Level: 1, Class: 4, Strength: 150, HP: 500, MaxHP: 500}
 	startProgressGame(t, c)
 	for id := uint32(2); id <= 3; id++ {
@@ -1140,8 +1149,25 @@ func TestNearbyPartyKillCredit(t *testing.T) {
 			t.Fatal("join")
 		}
 	}
-	engineParty(555, 1, 1)
-	engineParty(555, 2, 1)
+	ally := uint32(2)
+	if regroup {
+		w := &gsWorld{gameID: 555, nextPartyID: 1, engineBacked: true, players: map[uint32]*gsPlayer{}}
+		for id := uint32(1); id <= 3; id++ {
+			w.players[id] = &gsPlayer{world: w, id: id, connID: id, ready: true, partyID: noPartyID, invitedBy: map[uint32]bool{}, out: make(chan []byte, 24)}
+		}
+		action := func(from, op, to byte) { w.players[uint32(from)].handlePartyAction([]byte{0x4f, op, to, 0, 0, 0}) }
+		action(1, 4, 2)
+		action(3, 4, 2)
+		action(2, 6, 1)
+		action(2, 6, 3) // obsolete acceptance
+		action(2, 7, 2)
+		action(3, 4, 1)
+		action(1, 6, 3)
+		ally = 3
+	} else {
+		engineParty(555, 1, 1)
+		engineParty(555, 2, 1)
+	}
 	engineTickAll(555)
 	for id := uint32(1); id <= 3; id++ {
 		engineClientWarp(555, id, 2)
@@ -1197,7 +1223,7 @@ func TestNearbyPartyKillCredit(t *testing.T) {
 			t.Errorf("client %d received %d death actions", id, deaths[id])
 		}
 		s, ok := engineSnapshot(555, id, engOpQuerySnap)
-		if !ok || (s.XP > 0) != (id != 3) {
+		if !ok || (s.XP > 0) != (id == 1 || id == ally) {
 			t.Errorf("client %d target %d snapshot %+v", id, target, s)
 		}
 	}

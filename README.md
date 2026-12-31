@@ -40,7 +40,8 @@ keep their position checks even when each step needs a new animation.
 
 [Party invitations](docs/d2r-protocol.md#party-invitations-in-v018273)
 expire when the recipient joins a party or the inviter leaves it.
-A late cancellation keeps the new party intact.
+A late cancellation keeps the new party intact. When only one member
+remains, the party ends and that player can accept a new invitation.
 
 ## Networks
 

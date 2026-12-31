@@ -954,13 +954,28 @@ Accept (6) requires a current offer. Both newly grouped players clear
 their other incoming invitations. Send 0x8D assignments, clear outsiders’
 stale relations with 0x8B state 0, and set state 1 between teammates.
 Leave (7) withdraws offers made by the departing member. Invitations
-from other members remain available.
+from other members remain available while their party exists.
 
 Serialize party actions per game through engine delivery. Write both
 initial membership changes under one engine lock so a simulation tick
 cannot split them. No engine update is needed for an invitation alone.
 TestPartyInvitations checks client relations and engine frames.
 TestPartyShoutAndLiveGameDetail covers a socket exchange.
+
+### Last party member in v0.18.274
+
+After a leave action or disconnect, count the remaining members across
+the entire game. When only one remains, send 0x8D with that player's ID
+and party 0xFFFF to every ready viewer. Withdraw outstanding invitations
+from the dissolved party and clear the survivor's engine membership.
+A disconnected character leaves the roster through 0x0A and 0x5C before
+the survivor's reset. Groups with two or more members keep their ID.
+
+Queue each level-up roster update (0x5B, party ID at +0x4F) under the
+same lock used for party changes, so it cannot overwrite a newer 0x8D.
+TestPartyInvitations checks fresh invitations across levels, engine
+assignments and larger groups. TestPartyShoutAndLiveGameDetail checks
+both leave and disconnect ordering on two sockets.
 
 ### Fallen in melee range at an area crossing
 

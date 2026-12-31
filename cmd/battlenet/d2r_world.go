@@ -526,6 +526,7 @@ func (p *gsPlayer) leave() {
 	}
 	lock := &gameLifecycle[p.world.gameID%64]
 	lock.Lock()
+	p.world.partyMu.Lock()
 	worldsMu.Lock()
 	engineBacked := p.world.engineBacked
 	gameID := p.world.gameID
@@ -545,11 +546,16 @@ func (p *gsPlayer) leave() {
 		o.send([]byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)})
 		o.send(buildPlayerLeft5C(p.id))
 	}
+	changes := p.world.disbandSoloLocked(p.partyID, nil)
 	p.sendMu.Lock()
 	p.closed = true
 	close(p.out)
 	p.sendMu.Unlock()
 	worldsMu.Unlock()
+	if engineBacked && len(changes) != 0 {
+		enginePartyChanges(gameID, changes)
+	}
+	p.world.partyMu.Unlock()
 
 	if engineBacked {
 		snap, items, merc, ok := d2Engine.checkpoint(gameID, connID, true)
@@ -606,6 +612,10 @@ func (p *gsPlayer) broadcastLevelLocked(b []byte) {
 func (p *gsPlayer) broadcastGame(b []byte, includeSelf bool) {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
+	p.broadcastGameLocked(b, includeSelf)
+}
+
+func (p *gsPlayer) broadcastGameLocked(b []byte, includeSelf bool) {
 	for _, o := range p.world.players {
 		if !o.ready {
 			continue
@@ -747,6 +757,44 @@ func (p *gsPlayer) clearInvitationsLocked() {
 	clear(p.invitedBy)
 }
 
+// Called with partyMu and worldsMu held. A dissolved party must not leave
+// a member unable to receive fresh invitations, even in a different area.
+func (w *gsWorld) disbandSoloLocked(id uint16, changes []partyChange) []partyChange {
+	if id == noPartyID || id == 0 {
+		return changes
+	}
+	var last *gsPlayer
+	for _, member := range w.players {
+		if member.partyID != id {
+			continue
+		}
+		if last != nil {
+			return changes
+		}
+		last = member
+	}
+	if last != nil {
+		changes = append(changes, last.releasePartyLocked())
+	}
+	return changes
+}
+
+func (p *gsPlayer) releasePartyLocked() partyChange {
+	p.partyID = noPartyID
+	for _, o := range p.world.players {
+		if !o.ready {
+			continue
+		}
+		o.send(buildAssignToParty8D(p.id, noPartyID))
+		if o.invitedBy[p.id] {
+			delete(o.invitedBy, p.id)
+			o.send(buildPartyRelation8B(p.id, 0))
+			p.send(buildPartyRelation8B(o.id, 0))
+		}
+	}
+	return partyChange{p.connID, noPartyID}
+}
+
 // handlePartyAction handles D2R UPD c2s 4F `4F | u8 action | u32 targetPlayerId`
 // (verified against D2R Switch v1.0.35.0 0x2e1cc0 + 0x2e1de0):
 //   - 0x04: invite player to party (8B state=2 "ACCEPT" to target, state=4 "CANCEL" to inviter)
@@ -840,19 +888,7 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 	case 0x07: // leave party (client sends targetID == p.id or another member)
 		if p.partyID != noPartyID {
 			oldParty := p.partyID
-			p.partyID = noPartyID
-			changes = append(changes, partyChange{p.connID, noPartyID})
-			for _, o := range w.players {
-				if !o.ready {
-					continue
-				}
-				o.send(buildAssignToParty8D(p.id, noPartyID))
-				if o.invitedBy[p.id] {
-					delete(o.invitedBy, p.id)
-					o.send(buildPartyRelation8B(p.id, 0))
-					p.send(buildPartyRelation8B(o.id, 0))
-				}
-			}
+			changes = append(changes, p.releasePartyLocked())
 			for _, o := range w.players {
 				if !o.ready || o.partyID != oldParty {
 					continue
@@ -860,6 +896,7 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 				o.send(buildPartyRelation8B(p.id, 0))
 				p.send(buildPartyRelation8B(o.id, 0))
 			}
+			changes = w.disbandSoloLocked(oldParty, changes)
 		}
 	}
 	engineBacked := w.engineBacked
@@ -1707,10 +1744,11 @@ func (p *gsPlayer) applyTickSave(job tickSave) {
 		}
 		p.applySnapshot(snap)
 		worldsMu.Lock()
-		c, level, party := p.char, p.level, p.partyID
+		// Queue the roster under the same lock as party changes. Otherwise
+		// a delayed level update can restore a party the player just left.
+		p.send(buildCharacterStats(p.char))
+		p.broadcastGameLocked(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID), true)
 		worldsMu.Unlock()
-		p.send(buildCharacterStats(c))
-		p.broadcastGame(buildPlayerInGame5B(p.id, p.class, p.name, level, party), true)
 		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
 		emitD2RLevelUp(p.subject, p.charID, newLvl)
 	case engEventStage:

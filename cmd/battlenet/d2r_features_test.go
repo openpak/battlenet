@@ -172,10 +172,16 @@ func TestPartyShoutAndLiveGameDetail(t *testing.T) {
 	if _, err := b.Write([]byte{0x4F, 0x07, 2, 0, 0, 0}); err != nil {
 		t.Fatal(err)
 	}
-	aLeave := readN(t, a, 7+6)
-	bLeave := readN(t, b, 7+6)
+	aLeave := readN(t, a, 7+6+7)
+	bLeave := readN(t, b, 7+6+7)
 	if aLeave[0] != 0x8D || binary.LittleEndian.Uint16(aLeave[5:7]) != noPartyID || bLeave[0] != 0x8D {
 		t.Fatalf("party leave = %x / %x", aLeave, bLeave)
+	}
+
+	for _, wire := range [][]byte{aLeave, bLeave} {
+		if !bytes.Equal(wire[13:], buildAssignToParty8D(1, noPartyID)) {
+			t.Fatalf("missing final party reset %x", wire)
+		}
 	}
 
 	// HostHero sends emote shout 3D (sound 0x1A): both players get 2C PlaySound.
@@ -192,6 +198,27 @@ func TestPartyShoutAndLiveGameDetail(t *testing.T) {
 	body, tune := gameDetailBody("HostHero")
 	if tune.Players != 2 || len(body) == 0 {
 		t.Fatalf("live GameDetail players=%d len=%d", tune.Players, len(body))
+	}
+
+	// Form the party again, then lose the guest connection without a
+	// leave action. The surviving client must see its own reset too.
+	if _, err := a.Write(inv); err != nil {
+		t.Fatal(err)
+	}
+	readN(t, a, 6)
+	readN(t, b, 6)
+	if _, err := b.Write(acc); err != nil {
+		t.Fatal(err)
+	}
+	readN(t, a, 20)
+	readN(t, b, 20)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte{0x0a, 0, 2, 0, 0, 0}, buildPlayerLeft5C(2)...)
+	want = append(want, buildAssignToParty8D(1, noPartyID)...)
+	if got := readN(t, a, len(want)); !bytes.Equal(got, want) {
+		t.Fatalf("guest disconnect got %x want %x", got, want)
 	}
 }
 

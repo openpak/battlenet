@@ -1461,7 +1461,7 @@ func TestPartyInvitations(t *testing.T) {
 			t.Fatal("former member's invitation outlived departure")
 		}
 		var want []byte
-		for _, change := range []partyChange{{11, 1}, {12, 1}, {11, noPartyID}} {
+		for _, change := range []partyChange{{11, 1}, {12, 1}, {11, noPartyID}, {12, noPartyID}} {
 			want = append(want, 11, 0, 0, 0, engOpParty, 42, 0, 0, 0)
 			want = binary.LittleEndian.AppendUint32(want, change.connID)
 			want = binary.LittleEndian.AppendUint16(want, change.party)
@@ -1505,6 +1505,56 @@ func TestPartyInvitations(t *testing.T) {
 			t.Fatal("missing guest assignment")
 		}
 	})
+	for _, mode := range []string{"leave", "disconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b, c := newGroup()
+			a.levelID, b.levelID = 1, 2
+			action(a, 4, b)
+			action(b, 6, a)
+			drain(a)
+			drain(b)
+			drain(c)
+			if mode == "disconnect" {
+				b.leave()
+			} else {
+				action(b, 7, b)
+			}
+			if a.partyID != noPartyID {
+				t.Fatal("last member still grouped")
+			}
+			reset := buildAssignToParty8D(a.id, noPartyID)
+			for _, viewer := range []*gsPlayer{a, c} {
+				found := false
+				for len(viewer.out) > 0 {
+					found = bytes.Equal(<-viewer.out, reset) || found
+				}
+				if !found {
+					t.Fatalf("viewer %d missed reset", viewer.id)
+				}
+			}
+			action(c, 4, a)
+			action(a, 6, c)
+			if a.partyID == noPartyID || a.partyID != c.partyID {
+				t.Fatal("last member could not join another party")
+			}
+		})
+		t.Run("larger-"+mode, func(t *testing.T) {
+			a, b, c := newGroup()
+			action(a, 4, b)
+			action(b, 6, a)
+			action(b, 4, c)
+			action(c, 6, b)
+			before := a.partyID
+			if mode == "disconnect" {
+				b.leave()
+			} else {
+				action(b, 7, b)
+			}
+			if before == noPartyID || a.partyID != before || c.partyID != before {
+				t.Fatal("split remaining teammates")
+			}
+		})
+	}
 	t.Run("loading", func(t *testing.T) {
 		a, b, _ := newGroup()
 		b.ready = false
