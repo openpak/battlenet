@@ -561,7 +561,11 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 			b := make([]byte, 7)
 			b[0] = 0x1E
 			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[1]))
-			binary.LittleEndian.PutUint16(b[3:5], binary.LittleEndian.Uint16(pkt[2:4]))
+			value := binary.LittleEndian.Uint16(pkt[2:4])
+			binary.LittleEndian.PutUint16(b[3:5], value)
+			if viewer != nil && pkt[1] >= statVelocityPercent && pkt[1] <= statOtherAnimRate {
+				viewer.rates[pkt[1]-statVelocityPercent] = value
+			}
 			out = append(out, b...)
 		case 0x1F: // SetDWordAttr: 1.14d [1F|stat:u8|val:u32] -> UPD [1F|stat:u16|param:u16|val:u32]
 			b := make([]byte, 9)
@@ -570,6 +574,11 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 			binary.LittleEndian.PutUint32(b[5:9], binary.LittleEndian.Uint32(pkt[2:6]))
 			out = append(out, b...)
 		case 0x20: // PlayerAttribute: 1.14d 10B [20|uid:u32|stat:u8|val:u32] -> UPD 13B [20|stat:u16|param:u16|uid:u32|val:u32]
+			// Only animation rates require a visible player. Shared stash
+			// balances also use this opcode with non-player unit IDs.
+			if viewer != nil && pkt[5] >= statVelocityPercent && pkt[5] <= statOtherAnimRate && !viewer.visiblePeers[binary.LittleEndian.Uint32(pkt[1:])] {
+				continue
+			}
 			b := make([]byte, 13)
 			b[0] = 0x20
 			binary.LittleEndian.PutUint16(b[1:3], uint16(pkt[5]))
@@ -1273,9 +1282,11 @@ func buildStatU32(stat uint16, value uint32) []byte {
 
 var animationRates = [...]uint16{statVelocityPercent, statAttackRate, statOtherAnimRate}
 
+type playerRates [len(animationRates)]uint16
+
 // buildCharacterStats encodes the base attribute sheet after 0x0B SetLocalPlayer.
 func buildCharacterStats(c d2rCharacter) []byte {
-	return encodeCharacterStats(c.withDefaults())
+	return encodeCharacterStats(c.withDefaults(), playerRates{})
 }
 
 // Login defaults restore regular heroes. During play the engine's last
@@ -1289,10 +1300,10 @@ func (p *gsPlayer) liveStatsLocked() []byte {
 	if p.dead {
 		c.HP = 0
 	}
-	return encodeCharacterStats(c)
+	return encodeCharacterStats(c, p.rates)
 }
 
-func encodeCharacterStats(c d2rCharacter) []byte {
+func encodeCharacterStats(c d2rCharacter, rates playerRates) []byte {
 	var out []byte
 	out = append(out, buildStatU16(statStrength, c.Strength)...)
 	out = append(out, buildStatU16(statDexterity, c.Dexterity)...)
@@ -1301,8 +1312,12 @@ func encodeCharacterStats(c d2rCharacter) []byte {
 	out = append(out, buildStatU16(statLevel, uint16(c.Level))...)
 	out = append(out, buildStatU16(statStatPts, c.StatPts)...)
 	out = append(out, buildStatU16(statNewSkills, c.SkillPts)...)
-	for _, stat := range animationRates {
-		out = append(out, buildStatU16(stat, 100)...)
+	for i, stat := range animationRates {
+		rate := rates[i]
+		if rate == 0 {
+			rate = 100
+		}
+		out = append(out, buildStatU16(stat, rate)...)
 	}
 	out = append(out, buildStatU32(statExperience, c.XP)...)
 	out = append(out, buildStatU32(statGold, c.Gold)...)

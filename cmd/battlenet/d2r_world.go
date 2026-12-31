@@ -86,7 +86,8 @@ type gsPlayer struct {
 	levelID       uint16
 	x, y          uint16
 	dead          bool
-	livePools     bool // received the first 0x18 for this session
+	rates         playerRates // local animation percentages since the last area change
+	livePools     bool        // received the first 0x18 for this session
 	diedAt        time.Time
 	deathFinal    bool
 	returning     bool
@@ -1359,7 +1360,18 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 	}
 	sameActWarp := lr.Act == prevAct && !seamless
 	var previousPeers map[uint32]bool
+	var reset []byte
 	if fullReload || sameActWarp || prevLevelID != lr.LevelID {
+		// The engine starts a new visibility snapshot at the destination.
+		// A seamless crossing has no stat sheet to clear old modifiers.
+		if seamless {
+			for i, rate := range p.rates {
+				if rate != 0 && rate != 100 {
+					reset = append(reset, buildStatU16(animationRates[i], 100)...)
+				}
+			}
+		}
+		p.rates = playerRates{}
 		clear(p.monsterPaths)
 		previousPeers, p.visiblePeers = p.visiblePeers, nil
 	}
@@ -1467,6 +1479,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		out = append(out, addBuf...)
 		out = append(out, remBuf...)
 	}
+	out = append(out, reset...)
 	// A seamless border changes the recipients of movement just like a
 	// portal. Publish both sides while positions and membership are stable.
 	if p.ready && (fullReload || sameActWarp || prevLevelID != lr.LevelID) {

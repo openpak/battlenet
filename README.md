@@ -50,6 +50,10 @@ follow any queued appearance for the same viewer during a load or stash save.
 keep the most recent life, mana and stamina values during saves.
 A regular character stays at zero life until the return to town.
 
+[Player animation rates](docs/d2r-protocol.md#player-animation-rates-in-v018277)
+track chill and aura changes for the owner and nearby players, including
+the return to normal speed when the effect ends.
+
 ## Networks
 
 | Network | Reached through |

@@ -3044,7 +3044,13 @@ pub const GameInstance = struct {
         // The gateway initializes monster animation rates to 100 on assignment.
         // Match the movement and strike clocks before the next walk, including
         // restoring the default as slows expire and resending on re-entry.
-        if (u.mount_guid != null) {
+        if (u.unit_type == .player) {
+            const chill = self.chillEffect(ls, u);
+            current.velocity = @intCast(playerVelocityPercent(u, chill));
+            // The client has equipment IAS separately. Only send the
+            // attackrate stat plus timed effects, never fold IAS in twice.
+            current.attack = @intCast(std.math.clamp(100 + u.get(.attackrate) + chill, 15, 250));
+        } else if (u.mount_guid != null) {
             current.velocity = @intCast(self.monsterMoveRate(ls, movementUnit(ls, u)));
         } else if (u.airborne or sim.select.isHostileMonster(u)) {
             const frenzy = self.monsterFrenzyRate(ls, u);
@@ -3056,6 +3062,21 @@ pub const GameInstance = struct {
         if (std.meta.eql(current, seen)) return;
         for ([_]sim.Stat{ .velocitypercent, .attackrate, .other_animrate }, [_]u16{ seen.velocity, seen.attack, seen.other }, [_]u16{ current.velocity, current.attack, current.other }) |stat, before, after| {
             if (before == after) continue;
+            if (u.unit_type == .player) {
+                if (guid == c.player_guid) {
+                    var rate = [_]u8{ 0x1e, @intCast(@backingInt(stat)), 0, 0 };
+                    std.mem.writeInt(u16, rate[2..4], after, .little);
+                    pw.appendBytes(&rate);
+                } else {
+                    var rate: [10]u8 = undefined;
+                    rate[0] = 0x20;
+                    std.mem.writeInt(u32, rate[1..5], guid, .little);
+                    rate[5] = @intCast(@backingInt(stat));
+                    std.mem.writeInt(u32, rate[6..10], after, .little);
+                    pw.appendBytes(&rate);
+                }
+                continue;
+            }
             var rate: [8]u8 = undefined;
             rate[0] = 0x9f;
             rate[1] = @intCast(@backingInt(stat));
@@ -4071,12 +4092,16 @@ pub const GameInstance = struct {
         return n;
     }
 
+    fn playerVelocityPercent(u: *const sim.Unit, chill: i32) i32 {
+        return 100 + std.math.clamp(u.get(.velocitypercent) + chill, -75, 200);
+    }
+
     // A report gives a position, not a path. Cover at most one subtile
     // of travel at 25 Hz, even when several coordinates were skipped.
     fn playerMoveRate(u: *const sim.Unit, running: bool, chill: i32) i32 {
         const stats = sim.derive.movementStats(u.class_id);
         const base = if (running) stats.run_velocity else stats.walk_velocity;
-        const bonus = std.math.clamp(u.get(.velocitypercent) + chill, -75, 200);
+        const bonus = playerVelocityPercent(u, chill) - 100;
         return @max(150, base * 100 + stats.walk_velocity * bonus);
     }
 
@@ -4085,8 +4110,8 @@ pub const GameInstance = struct {
         return if (diagonal) 2500 else 1768;
     }
 
-    fn stickRunTicks(u: *const sim.Unit, diagonal: bool) u8 {
-        const speed = playerMoveRate(u, true, 0);
+    fn stickRunTicks(self: *GameInstance, ls: *LevelState, u: *const sim.Unit, diagonal: bool) u8 {
+        const speed = playerMoveRate(u, true, self.chillEffect(ls, u));
         return @intCast(@divTrunc(stepDistance(diagonal) + speed - 1, speed));
     }
 
@@ -4119,7 +4144,7 @@ pub const GameInstance = struct {
                     if (c.level_id != dest) return false;
                     const moved = dst.units.getPtr(c.player_guid).?;
                     moved.analog_move_frame = self.tick_count + 1;
-                    moved.run_ticks = if (running) stickRunTicks(moved, diagonal) else 0;
+                    moved.run_ticks = if (running) self.stickRunTicks(dst, moved, diagonal) else 0;
                     if (running) c.run_frame = self.tick_count + 1;
                     return true;
                 }
@@ -4131,7 +4156,7 @@ pub const GameInstance = struct {
             u.path_until = 0;
             u.path_rate = 0;
             u.analog_move_frame = self.tick_count + 1;
-            u.run_ticks = if (running) stickRunTicks(u, diagonal) else 0;
+            u.run_ticks = if (running) self.stickRunTicks(ls, u, diagonal) else 0;
             if (running) c.run_frame = self.tick_count + 1;
         } else if (!running) {
             // A stop can arrive in the same frame as the last paid step.
@@ -24052,10 +24077,10 @@ test "Ghostly melee and missiles chill on hit and report cold expiry" {
     try std.testing.expect(gi.monsterMelee(&ls, source, player, 0, false));
     gi.tick_count += 149;
     gi.diffStates(&c, &ls, &writer, player);
-    try std.testing.expectEqualSlices(u8, &.{ 0xa7, 0, 1, 0, 0, 0, 11 }, writer.bytes());
+    try std.testing.expectEqualSlices(u8, &.{ 0x1e, 67, 50, 0, 0x1e, 68, 50, 0, 0xa7, 0, 1, 0, 0, 0, 11 }, writer.bytes());
     gi.tick_count += 1;
     gi.diffStates(&c, &ls, &writer, player);
-    try std.testing.expectEqualSlices(u8, &.{ 0xa9, 0, 1, 0, 0, 0, 11 }, writer.bytes()[7..]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x1e, 67, 100, 0, 0x1e, 68, 100, 0, 0xa9, 0, 1, 0, 0, 0, 11 }, writer.bytes()[15..]);
     ls.chilled.clearRetainingCapacity();
     // A native cold projectile has no rank bonus. Overcapped resistance
     // must use the player cap for both damage and duration.
@@ -27971,7 +27996,7 @@ test "hostile auras pulse on players and pets, respect Conviction and clear on t
     var pw = sc.PacketWriter.init(&bytes);
     gi.diffStates(&c, &ls, &pw, source);
     gi.diffStates(&c, &ls, &pw, player);
-    try std.testing.expectEqualSlices(u8, &.{ 0xa7, 1, 2, 0, 0, 0, 43, 0xa7, 0, 1, 0, 0, 0, 44 }, pw.bytes());
+    try std.testing.expectEqualSlices(u8, &.{ 0xa7, 1, 2, 0, 0, 0, 43, 0x1e, 67, 51, 0, 0x1e, 68, 51, 0, 0xa7, 0, 1, 0, 0, 0, 44 }, pw.bytes());
     gi.warpClient(&c, 3);
     for ([_]u32{ 1, 3 }) |guid| {
         const moved = dst.units.getPtr(guid).?;
@@ -35628,4 +35653,56 @@ test "hostile utility searches route Telekinesis object packets, reject walls an
         gi.castSkill(&c, &ls, 43, .{ .guid = 2 });
     }
     try std.testing.expect(foe.life() < 5000 and foe.x == 17);
+}
+
+test "player speed delivery follows changes for the owner and each peer" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    var u = testPlayer(1, 10, 10, 100);
+    var bytes: [128]u8 = undefined;
+    for ([_]u32{ 1, 2 }) |viewer| {
+        var c = Client{ .player_guid = viewer, .conn = 1, .level_id = 2, .outbuf = &.{} };
+        defer c.known_states.deinit(gpa);
+        var pw = sc.PacketWriter.init(&bytes);
+        u.set(.velocitypercent, 45);
+        u.set(.attackrate, 14);
+        gi.diffStates(&c, &ls, &pw, &u);
+        gi.diffStates(&c, &ls, &pw, &u);
+        u.set(.velocitypercent, 0);
+        u.set(.attackrate, 0);
+        gi.diffStates(&c, &ls, &pw, &u);
+        if (viewer == 1) {
+            try std.testing.expectEqualSlices(u8, &.{ 0x1e, 67, 145, 0, 0x1e, 68, 114, 0, 0x1e, 67, 100, 0, 0x1e, 68, 100, 0 }, pw.bytes());
+        } else {
+            var off: usize = 0;
+            for ([_]u8{ 67, 68, 67, 68 }, [_]u8{ 145, 114, 100, 100 }) |stat, rate| {
+                try std.testing.expect(pw.bytes().len >= off + 10);
+                try std.testing.expectEqualSlices(u8, &.{ 0x20, 1, 0, 0, 0, stat, rate, 0, 0, 0 }, pw.bytes()[off..][0..10]);
+                off += 10;
+            }
+            try std.testing.expectEqual(off, pw.bytes().len);
+        }
+    }
+}
+
+test "chilled stick running uses the same class speed as path movement" {
+    const gpa = std.testing.allocator;
+    var gi = GameInstance.init(gpa, 1, 1, 0, .normal);
+    defer gi.deinit();
+    var ls = testLevelState();
+    defer ls.deinit(gpa);
+    try gi.levels.put(gpa, 2, &ls);
+    defer _ = gi.levels.remove(2);
+    var c = Client{ .player_guid = 1, .conn = 1, .level_id = 2, .outbuf = &.{} };
+    try ls.units.put(gpa, 1, testPlayer(1, 10, 10, 100));
+    const u = ls.units.getPtr(1).?;
+    try ls.chilled.put(gpa, 1, 1);
+    try std.testing.expect(gi.analogPosition(&c, 11, 11, 0xffff));
+    const cold = u.run_ticks;
+    gi.tick_count = 1;
+    try std.testing.expect(gi.analogPosition(&c, 12, 12, 0xffff));
+    try std.testing.expect(cold > u.run_ticks);
 }

@@ -1680,3 +1680,39 @@ func TestPeerDepartureFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestPlayerRateDelivery(t *testing.T) {
+	w := &gsWorld{gameID: 9908, engineBacked: true, players: map[uint32]*gsPlayer{}}
+	w.byConn = w.players
+	room := engineRoom{Area: 2, TileX: 100, TileY: 100, TileW: 8, TileH: 8}
+	p := &gsPlayer{world: w, id: 1, connID: 1, levelID: 2, ready: true, x: 501, y: 502, out: make(chan []byte, 12), visiblePeers: map[uint32]bool{2: true}, activeRooms: map[engineRoom]bool{room: true}, knownRooms: map[engineRoom]bool{room: true}}
+	w.players[1] = p
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	send := func(b []byte) { dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: p.connID, Raw114d: b}) }
+	check := func(want []byte) {
+		t.Helper()
+		var got []byte
+		for len(p.out) > 0 {
+			got = append(got, (<-p.out)...)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("rate update got %x want %x", got, want)
+		}
+	}
+	slow := append(buildStatU16(67, 50), buildStatU16(68, 64)...)
+	send([]byte{0x1e, 67, 50, 0, 0x1e, 68, 64, 0})
+	check(slow)
+	send([]byte{0x20, 2, 0, 0, 0, 67, 145, 0, 0, 0, 0x20, 3, 0, 0, 0, 68, 114, 0, 0, 0, 0x20, 4, 0, 0, 0, 15, 37, 0, 0, 0})
+	check([]byte{0x20, 67, 0, 0, 0, 2, 0, 0, 0, 145, 0, 0, 0, 0x20, 15, 0, 0, 0, 4, 0, 0, 0, 37, 0, 0, 0})
+	p.sendLiveStats()
+	if b := <-p.out; !bytes.Contains(b, slow) {
+		t.Error("stat refresh lost current movement and attack rates")
+	}
+	dispatchEngineLevelRooms(engineLevelRooms{GameID: w.gameID, ConnID: p.connID, LevelID: 3, X: 502, Y: 502, Rooms: []engineRoom{room}})
+	check(append(buildStatU16(67, 100), buildStatU16(68, 100)...))
+	p.sendLiveStats()
+	check(buildCharacterStats(p.char))
+}

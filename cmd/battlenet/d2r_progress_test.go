@@ -5445,3 +5445,46 @@ func TestMonsterTurnRooms(t *testing.T) {
 		}
 	}
 }
+
+func TestPartyAnimationRates(t *testing.T) {
+	hero := d2rCharacter{Name: "Knight", Class: 3, Level: 40, HP: 500, MaxHP: 500, Skills: map[uint16]uint8{122: 1}, StarterReceived: true}
+	host := startProgressMode(t, hero, 0x01403123, 0, 0)
+	hero.Name = "Guest"
+	guest, ok := engineAddClient(555, 2, hero)
+	if !ok {
+		t.Fatal("guest join")
+	}
+	engineParty(555, 1, 1)
+	engineParty(555, 2, 1)
+	engineTickAll(555)
+	for _, tc := range []struct {
+		skill byte
+		rate  uint16
+	}{{122, 114}, {0, 100}} {
+		engineClientCmd(555, 1, []byte{0x3c, tc.skill, 0, 0, 0, 255, 255, 255, 255})
+		var local, remote int
+		for range 2 {
+			packets, _, _ := engineTickAll(555)
+			for _, packet := range packets {
+				for _, b := range splitGamePackets(t, []engineS2C{packet}) {
+					if packet.ConnID == 1 && b[0] == 0x1e && b[1] == statAttackRate {
+						local++
+						if !bytes.Equal(translateS2C114dToUPD(b, host.PlayerGUID, false), buildStatU16(statAttackRate, tc.rate)) {
+							t.Fatalf("owner rate %x", b)
+						}
+					}
+					if packet.ConnID == 2 && b[0] == 0x20 && b[5] == statAttackRate && binary.LittleEndian.Uint32(b[1:]) == host.PlayerGUID {
+						remote++
+						wire := translateS2C114dToUPD(b, guest.PlayerGUID, false)
+						if len(wire) != 13 || wire[1] != statAttackRate || binary.LittleEndian.Uint32(wire[5:]) != host.PlayerGUID || binary.LittleEndian.Uint32(wire[9:]) != uint32(tc.rate) {
+							t.Fatalf("peer rate %x", wire)
+						}
+					}
+				}
+			}
+		}
+		if local != 1 || remote != 1 {
+			t.Fatalf("skill %d rate updates owner=%d peer=%d", tc.skill, local, remote)
+		}
+	}
+}

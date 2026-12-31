@@ -943,6 +943,32 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Player animation rates in v0.18.277
+
+For each visible player, track movement (67) and attack (68) alongside
+the state flags. Send a changed percentage once per viewer. Local 0x1E
+sets a word attribute. Targeted 0x20 carries the other player's GUID.
+Suppress targeted animation updates for players the viewer has not
+been assigned. Shared stash gold uses the same opcode with stat 15
+and remains independent of player visibility.
+
+Movement uses 100 plus velocity modifiers and chill, clamped to 25–300.
+Stick running and path movement both use the class velocities and chill
+when computing step duration. Attack uses 100 plus attackrate and chill,
+clamped to 15–250. Equipment attack speed remains a separate input.
+Monster 0x9F updates and other animation rate (69) are unchanged.
+
+Live stat sheets reuse the latest local percentages. On an area change,
+the destination starts with fresh state. A seamless crossing has no
+full sheet, so reset any modified percentages there before the next
+visibility pass sends active effects. No persistence changes.
+
+TestPlayerRateDelivery covers the owner, visible and hidden peers,
+shared gold, a stat refresh and a seamless crossing. TestPartyAnimationRates
+checks rank 1 Fanaticism at 114 and the return to 100 for the caster
+and a second connection watching the caster. The Zig game tests
+cover effect expiry, hostile auras, chilled movement and repeated updates.
+
 ### Live character updates in v0.18.276
 
 Login fills missing starting values and restores regular characters.
