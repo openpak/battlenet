@@ -108,6 +108,7 @@ type gsPlayer struct {
 }
 
 type gsWorld struct {
+	partyMu      sync.Mutex // serialize membership changes through engine delivery
 	gameID       uint32
 	seed         uint32
 	difficulty   byte
@@ -734,6 +735,18 @@ func (p *gsPlayer) handleShout(pkt []byte) {
 	p.broadcastGame(buildPlaySound2C(0, p.id, soundID), true)
 }
 
+// Once grouped, a player cannot accept a competing or reciprocal offer.
+// Members of the new party receive their shared relation below.
+func (p *gsPlayer) clearInvitationsLocked() {
+	for id := range p.invitedBy {
+		if other := p.world.players[id]; other != nil && other.ready && other.partyID != p.partyID {
+			other.send(buildPartyRelation8B(p.id, 0))
+			p.send(buildPartyRelation8B(id, 0))
+		}
+	}
+	clear(p.invitedBy)
+}
+
 // handlePartyAction handles D2R UPD c2s 4F `4F | u8 action | u32 targetPlayerId`
 // (verified against D2R Switch v1.0.35.0 0x2e1cc0 + 0x2e1de0):
 //   - 0x04: invite player to party (8B state=2 "ACCEPT" to target, state=4 "CANCEL" to inviter)
@@ -751,28 +764,40 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 	var gameID uint32
 	var createdNano int64
 
-	worldsMu.Lock()
 	w := p.world
+	w.partyMu.Lock()
+	worldsMu.Lock()
+	if !p.ready || w.players[p.id] != p {
+		worldsMu.Unlock()
+		w.partyMu.Unlock()
+		return
+	}
+	var changes []partyChange
 	gameID = w.gameID
 	createdNano = w.createdAt.UnixNano()
 	target := w.players[targetID]
 
 	switch action {
 	case 0x04: // invite
-		if target != nil && target != p && target.ready {
+		if target != nil && target != p && target.ready && target.partyID == noPartyID && !target.invitedBy[p.id] {
 			target.invitedBy[p.id] = true
 			target.send(buildPartyRelation8B(p.id, 2)) // 2 = they invited you (ACCEPT)
 			p.send(buildPartyRelation8B(target.id, 4)) // 4 = you invited them (CANCEL)
 		}
 	case 0x05: // cancel invite
-		if target != nil && target != p {
+		if target != nil && target != p && target.ready && target.invitedBy[p.id] {
 			delete(target.invitedBy, p.id)
-			target.send(buildPartyRelation8B(p.id, 0))
-			p.send(buildPartyRelation8B(target.id, 0))
+			if p.invitedBy[target.id] {
+				// The reverse offer is still open.
+				target.send(buildPartyRelation8B(p.id, 4))
+				p.send(buildPartyRelation8B(target.id, 2))
+			} else {
+				target.send(buildPartyRelation8B(p.id, 0))
+				p.send(buildPartyRelation8B(target.id, 0))
+			}
 		}
 	case 0x06: // accept invite from target
-		if target != nil && target != p && target.ready && p.invitedBy[target.id] {
-			delete(p.invitedBy, target.id)
+		if target != nil && target != p && target.ready && p.partyID == noPartyID && p.invitedBy[target.id] {
 			pid := target.partyID
 			if pid == noPartyID {
 				pid = w.nextPartyID
@@ -781,8 +806,10 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 					w.nextPartyID = 1
 				}
 				target.partyID = pid
+				changes = append(changes, partyChange{target.connID, pid})
 			}
 			p.partyID = pid
+			changes = append(changes, partyChange{p.connID, pid})
 			for _, o := range w.players {
 				if !o.ready {
 					continue
@@ -790,6 +817,11 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 				o.send(buildAssignToParty8D(target.id, pid))
 				o.send(buildAssignToParty8D(p.id, pid))
 			}
+			// Both newly grouped players may have other pending offers.
+			// Publish the roster first so neutral updates cannot overwrite
+			// the final in-party relation on either client.
+			p.clearInvitationsLocked()
+			target.clearInvitationsLocked()
 			for _, o := range w.players {
 				if !o.ready || o == p || o.partyID != pid {
 					continue
@@ -809,11 +841,17 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 		if p.partyID != noPartyID {
 			oldParty := p.partyID
 			p.partyID = noPartyID
+			changes = append(changes, partyChange{p.connID, noPartyID})
 			for _, o := range w.players {
 				if !o.ready {
 					continue
 				}
 				o.send(buildAssignToParty8D(p.id, noPartyID))
+				if o.invitedBy[p.id] {
+					delete(o.invitedBy, p.id)
+					o.send(buildPartyRelation8B(p.id, 0))
+					p.send(buildPartyRelation8B(o.id, 0))
+				}
 			}
 			for _, o := range w.players {
 				if !o.ready || o.partyID != oldParty {
@@ -824,17 +862,12 @@ func (p *gsPlayer) handlePartyAction(pkt []byte) {
 			}
 		}
 	}
-	var parties map[uint32]uint16
-	if w.engineBacked {
-		parties = make(map[uint32]uint16)
-		for _, member := range w.players {
-			parties[member.connID] = member.partyID
-		}
-	}
+	engineBacked := w.engineBacked
 	worldsMu.Unlock()
-	for conn, party := range parties {
-		engineParty(gameID, conn, party)
+	if engineBacked && len(changes) != 0 {
+		enginePartyChanges(gameID, changes)
 	}
+	w.partyMu.Unlock()
 
 	for _, subj := range partyEmit {
 		emitD2RPartySession(subj, gameID, createdNano)

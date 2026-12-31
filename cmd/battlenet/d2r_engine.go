@@ -717,7 +717,18 @@ func engineClientCmd(gameID, connID uint32, raw114d []byte) {
 	_ = d2Engine.writeFrameLocked(engOpClientCmd, body)
 }
 
+type partyChange struct {
+	connID uint32
+	party  uint16
+}
+
 func engineParty(gameID, connID uint32, party uint16) {
+	enginePartyChanges(gameID, []partyChange{{connID, party}})
+}
+
+// Hold the engine lock across both assignments so a tick never sees
+// only one member of a newly formed party.
+func enginePartyChanges(gameID uint32, changes []partyChange) {
 	if d2Engine == nil {
 		return
 	}
@@ -728,9 +739,13 @@ func engineParty(gameID, connID uint32, party uint16) {
 	}
 	var body [10]byte
 	binary.LittleEndian.PutUint32(body[:4], gameID)
-	binary.LittleEndian.PutUint32(body[4:8], connID)
-	binary.LittleEndian.PutUint16(body[8:], party)
-	_ = d2Engine.writeFrameLocked(engOpParty, body[:])
+	for _, change := range changes {
+		binary.LittleEndian.PutUint32(body[4:8], change.connID)
+		binary.LittleEndian.PutUint16(body[8:], change.party)
+		if d2Engine.writeFrameLocked(engOpParty, body[:]) != nil {
+			return
+		}
+	}
 }
 
 // A room transition can precede this reply. Leave it queued for the

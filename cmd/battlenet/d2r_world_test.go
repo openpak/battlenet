@@ -1377,3 +1377,141 @@ func TestCombatRoomDelivery(t *testing.T) {
 		expect(hidden, withRoom(withSound(append(append(want, pose...), link...))))
 	}
 }
+
+func TestPartyInvitations(t *testing.T) {
+	newGroup := func() (a, b, c *gsPlayer) {
+		w := &gsWorld{nextPartyID: 1, players: make(map[uint32]*gsPlayer)}
+		for id := uint32(1); id <= 3; id++ {
+			w.players[id] = &gsPlayer{world: w, id: id, connID: id + 10, ready: true, partyID: noPartyID, invitedBy: make(map[uint32]bool), out: make(chan []byte, 32)}
+		}
+		return w.players[1], w.players[2], w.players[3]
+	}
+	action := func(from *gsPlayer, op byte, to *gsPlayer) {
+		from.handlePartyAction(binary.LittleEndian.AppendUint32([]byte{0x4f, op}, to.id))
+	}
+	drain := func(p *gsPlayer) (last []byte) {
+		for len(p.out) > 0 {
+			last = <-p.out
+		}
+		return last
+	}
+	t.Run("competing", func(t *testing.T) {
+		a, b, c := newGroup()
+		action(a, 4, b)
+		action(c, 4, b)
+		action(b, 6, a)
+		if len(b.invitedBy) != 0 || !bytes.Equal(drain(c), buildPartyRelation8B(b.id, 0)) {
+			t.Error("unselected invitation remained active")
+		}
+		drain(a)
+		drain(b)
+		action(b, 6, c)
+		action(c, 4, b)
+		action(a, 5, b)
+		if a.partyID == noPartyID || b.partyID != a.partyID || c.partyID != noPartyID || len(a.out)+len(b.out)+len(c.out) != 0 {
+			t.Fatal("late invite, acceptance or cancellation changed the party")
+		}
+	})
+	t.Run("crossed", func(t *testing.T) {
+		a, b, _ := newGroup()
+		action(a, 4, b)
+		action(b, 4, a)
+		action(b, 6, a)
+		if len(a.invitedBy)+len(b.invitedBy) != 0 {
+			t.Fatal("reciprocal invitation survived acceptance")
+		}
+		drain(a)
+		drain(b)
+		action(b, 7, b)
+		drain(a)
+		drain(b)
+		action(a, 6, b)
+		if b.partyID != noPartyID || len(a.out)+len(b.out) != 0 {
+			t.Fatal("old invitation rejoined former members")
+		}
+	})
+	t.Run("reverse", func(t *testing.T) {
+		a, b, _ := newGroup()
+		action(a, 4, b)
+		action(b, 4, a)
+		action(b, 5, a)
+		if !bytes.Equal(drain(a), buildPartyRelation8B(b.id, 4)) || !bytes.Equal(drain(b), buildPartyRelation8B(a.id, 2)) {
+			t.Fatal("cancel hid the remaining offer")
+		}
+		action(b, 6, a)
+		if a.partyID == noPartyID || b.partyID != a.partyID {
+			t.Fatal("remaining offer unusable")
+		}
+	})
+	t.Run("engine", func(t *testing.T) {
+		a, b, c := newGroup()
+		a.world.engineBacked = true
+		a.world.gameID = 42
+		buf := &checkpointWriter{}
+		prev := d2Engine
+		d2Engine = &d2EngineProc{alive: true, stdin: buf}
+		defer func() { d2Engine = prev }()
+		action(a, 4, b)
+		action(a, 4, b)
+		action(b, 6, a)
+		action(a, 4, c)
+		action(a, 7, a)
+		action(c, 6, a)
+		if c.partyID != noPartyID || len(c.invitedBy) != 0 {
+			t.Fatal("former member's invitation outlived departure")
+		}
+		var want []byte
+		for _, change := range []partyChange{{11, 1}, {12, 1}, {11, noPartyID}} {
+			want = append(want, 11, 0, 0, 0, engOpParty, 42, 0, 0, 0)
+			want = binary.LittleEndian.AppendUint32(want, change.connID)
+			want = binary.LittleEndian.AppendUint16(want, change.party)
+		}
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("party updates got %x want %x", buf.Bytes(), want)
+		}
+	})
+	t.Run("simultaneous", func(t *testing.T) {
+		a, b, c := newGroup()
+		a.world.engineBacked = true
+		buf := &checkpointWriter{}
+		prev := d2Engine
+		d2Engine = &d2EngineProc{alive: true, stdin: buf}
+		defer func() { d2Engine = prev }()
+		action(a, 4, b)
+		action(a, 4, c)
+		start, done := make(chan struct{}), make(chan struct{}, 2)
+		for _, guest := range []*gsPlayer{b, c} {
+			go func() { <-start; action(guest, 6, a); done <- struct{}{} }()
+		}
+		close(start)
+		<-done
+		<-done
+		if a.partyID == noPartyID || b.partyID != a.partyID || c.partyID != a.partyID {
+			t.Fatal("guests entered different parties")
+		}
+		seen := map[uint32]bool{}
+		for buf.Len() != 0 {
+			frame := buf.Next(15)
+			if len(frame) != 15 || frame[4] != engOpParty || binary.LittleEndian.Uint16(frame[13:]) != a.partyID {
+				t.Fatalf("invalid assignment %x", frame)
+			}
+			id := binary.LittleEndian.Uint32(frame[9:])
+			if seen[id] || len(seen) == 0 && id != a.connID {
+				t.Fatalf("duplicate or misordered assignment for %d", id)
+			}
+			seen[id] = true
+		}
+		if !seen[b.connID] || !seen[c.connID] {
+			t.Fatal("missing guest assignment")
+		}
+	})
+	t.Run("loading", func(t *testing.T) {
+		a, b, _ := newGroup()
+		b.ready = false
+		action(a, 4, b)
+		action(a, 5, b)
+		if len(a.out)+len(b.out) != 0 {
+			t.Fatal("party update before join burst")
+		}
+	})
+}

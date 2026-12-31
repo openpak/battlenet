@@ -38,6 +38,10 @@ start moving before the followers enter its space.
 [Slow monster walks](docs/d2r-protocol.md#slow-monster-walks-in-v018272)
 keep their position checks even when each step needs a new animation.
 
+[Party invitations](docs/d2r-protocol.md#party-invitations-in-v018273)
+expire when the recipient joins a party or the inviter leaves it.
+A late cancellation keeps the new party intact.
+
 ## Networks
 
 | Network | Reached through |

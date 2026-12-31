@@ -943,6 +943,25 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Party invitations in v0.18.273
+
+For Switch 1.0.35.0, C2S 0x4F carries an action byte and a little-endian
+player ID. Invite (4) requires a ready, ungrouped recipient. Cancel (5)
+only withdraws an outstanding offer. If the opposite offer is still open,
+send 0x8B states 2 and 4 to restore the accept and cancel controls.
+
+Accept (6) requires a current offer. Both newly grouped players clear
+their other incoming invitations. Send 0x8D assignments, clear outsiders’
+stale relations with 0x8B state 0, and set state 1 between teammates.
+Leave (7) withdraws offers made by the departing member. Invitations
+from other members remain available.
+
+Serialize party actions per game through engine delivery. Write both
+initial membership changes under one engine lock so a simulation tick
+cannot split them. No engine update is needed for an invitation alone.
+TestPartyInvitations checks client relations and engine frames.
+TestPartyShoutAndLiveGameDetail covers a socket exchange.
+
 ### Fallen in melee range at an area crossing
 
 On v0.18.257 in Harbor, Switch 1.0.35.0, Normal seed 0xbdbda936,
