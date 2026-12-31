@@ -127,7 +127,7 @@ func (p *gsPlayer) learnSkill(id uint16, engine bool) {
 		log.Print("skill save failed, retaining ranks for next checkpoint")
 	}
 	p.send(buildUpdateSkill21(p.id, id, rank+1))
-	p.send(buildCharacterStats(c))
+	p.sendLiveStats()
 }
 
 func canTrain(class byte, id uint16, level uint64, rank uint8) bool {

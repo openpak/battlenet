@@ -427,6 +427,34 @@ func TestCombatAndDeath(t *testing.T) {
 	}
 }
 
+func checkResourceStat(t *testing.T, stats []byte, id uint16, want uint32) {
+	t.Helper()
+	found := false
+	for len(stats) > 0 {
+		n := 7
+		switch stats[0] {
+		case 0x1e:
+		case 0x1f:
+			n = 9
+		default:
+			t.Fatalf("unexpected stat opcode %x", stats[0])
+		}
+		if len(stats) < n {
+			t.Fatal("truncated stat")
+		}
+		if binary.LittleEndian.Uint16(stats[1:]) == id {
+			if found || !bytes.Equal(stats[:n], buildStatU32(id, want<<8)) {
+				t.Fatalf("stat %d got %x want %d", id, stats[:n], want)
+			}
+			found = true
+		}
+		stats = stats[n:]
+	}
+	if !found {
+		t.Fatalf("missing stat %d", id)
+	}
+}
+
 func TestDeathReturn(t *testing.T) {
 	t.Run("manual", func(t *testing.T) { checkDeathReturn(t, true) })
 	t.Run("automatic", func(t *testing.T) { checkDeathReturn(t, false) })
@@ -515,6 +543,34 @@ func checkDeathReturn(t *testing.T, manual bool) {
 	if !seenDeath {
 		t.Fatal("missing initial death action")
 	}
+	seedJoinRoster(t)
+	defer resetCharacters()
+	stored, _ := addCharacter("return", hero)
+	if stored.ID == 0 {
+		t.Fatal("create recovery character")
+	}
+	p.subject, p.charID = "return", stored.ID
+	// The engine delivered lethal damage while a level-up was waiting
+	// for its checkpoint. The refresh must not refill a dead character.
+	p.applyTickSave(tickSave{event: engineEvent{GameID: 555, ConnID: 1, Kind: engEventLevelUp, Arg1: 2}})
+	if len(p.out) != 2 {
+		t.Fatalf("missing level update: %d packets", len(p.out))
+	}
+	checkResourceStat(t, <-p.out, statLife, 0)
+	if !p.dead || p.char.HP != 0 {
+		t.Fatal("level refresh revived the player")
+	}
+	if roster := <-p.out; roster[0] != 0x5b {
+		t.Fatalf("missing roster update %x", roster)
+	}
+	p.applyTickSave(tickSave{event: engineEvent{GameID: 555, ConnID: 1, Kind: engEventQuest, Arg1: 1, Arg2: 1}})
+	if len(p.out) != 3 || (<-p.out)[0] != 0x52 || (<-p.out)[0] != 0x28 {
+		t.Fatal("missing quest refresh")
+	}
+	checkResourceStat(t, <-p.out, statLife, 0)
+	if saved, ok := findCharacter(p.subject, p.charID); !ok || saved.Quests[2]&1 == 0 || p.pending != nil {
+		t.Fatal("quest save failed during death")
+	}
 	advanceDeaths(p.diedAt.Add(2 * time.Second))
 	advanceDeaths(p.diedAt.Add(3 * time.Second))
 	if len(p.out) != 1 {
@@ -558,6 +614,11 @@ func checkDeathReturn(t *testing.T, manual bool) {
 			binary.LittleEndian.Uint16(snap[6:]) != rooms[0].X || binary.LittleEndian.Uint16(snap[8:]) != rooms[0].Y || snap[10] != 1 {
 			t.Fatal("expected a snap to the town spawn immediately after revival")
 		}
+		stats := snap[11:]
+		for len(stats) >= 6 && stats[0] == 8 {
+			stats = stats[6:]
+		}
+		checkResourceStat(t, stats, statLife, 40)
 	default:
 		t.Fatal("missing recovery warp")
 	}

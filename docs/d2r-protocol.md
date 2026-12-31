@@ -943,6 +943,28 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Live character updates in v0.18.276
+
+Login fills missing starting values and restores regular characters.
+Applying the same defaults to a level update after lethal damage could
+send a full life orb while the engine still had zero life.
+
+After the first 0x18, use its current life, mana and stamina for live
+stat sheets. A delayed inventory checkpoint still supplies base maxima,
+attributes and skill ranks. Preserve current values even if equipment
+raises them above the saved base maxima. Queue the sheet under the same
+lock as combat updates. This covers stat and skill spending, quest
+rewards, level changes and travel. No save format changes.
+
+For a regular character, the town transition restores life and mana.
+Queue position retries behind the standing pose and reassignment during
+a pending stash commit. Hardcore death remains permanent.
+
+TestDeathReturn injects level and quest events after lethal damage and
+checks the 0x1F life value before and after both manual and automatic
+return. TestResourceUpdate covers stale checkpoints and empty or boosted
+pools. TestTownSpawnConfirmation checks retry ordering.
+
 ### Player departures in v0.18.275
 
 A viewer can receive a physical player assignment (0x59 and 0xA8) before

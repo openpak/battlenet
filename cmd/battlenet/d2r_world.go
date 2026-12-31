@@ -86,6 +86,7 @@ type gsPlayer struct {
 	levelID       uint16
 	x, y          uint16
 	dead          bool
+	livePools     bool // received the first 0x18 for this session
 	diedAt        time.Time
 	deathFinal    bool
 	returning     bool
@@ -957,10 +958,7 @@ func (p *gsPlayer) handleStatAlloc(pkt []byte) {
 		if snap, ok := engineClientStat(p.world.gameID, p.connID, statID, count); ok {
 			p.applySnapshot(snap)
 			saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
-			worldsMu.Lock()
-			c := p.char
-			worldsMu.Unlock()
-			p.send(buildCharacterStats(c))
+			p.sendLiveStats()
 		}
 		return
 	}
@@ -994,6 +992,12 @@ func (p *gsPlayer) handleStatAlloc(pkt []byte) {
 	p.send(buildCharacterStats(c))
 }
 
+func (p *gsPlayer) sendLiveStats() {
+	worldsMu.Lock()
+	defer worldsMu.Unlock()
+	p.sendOrQueueEngineLocked(p.liveStatsLocked())
+}
+
 func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 	if snap == nil {
 		return
@@ -1021,15 +1025,21 @@ func (p *gsPlayer) applySnapshot(snap *charSnapshot) {
 	}
 	if snap.MaxHP > 0 {
 		p.char.MaxHP = snap.MaxHP
-		p.char.HP = snap.HP
+		if !p.livePools {
+			p.char.HP = snap.HP
+		}
 	}
 	if snap.MaxMana > 0 {
 		p.char.MaxMana = snap.MaxMana
-		p.char.Mana = snap.Mana
+		if !p.livePools {
+			p.char.Mana = snap.Mana
+		}
 	}
 	if snap.MaxStamina > 0 {
 		p.char.MaxStamina = snap.MaxStamina
-		p.char.Stamina = snap.Stamina
+		if !p.livePools {
+			p.char.Stamina = snap.Stamina
+		}
 	}
 	p.char.Gold = snap.Gold
 	if snap.HasStashGold {
@@ -1430,7 +1440,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		local[0] = 0x0B
 		binary.LittleEndian.PutUint32(local[2:6], p.id)
 		out = append(out, local...)
-		out = append(out, buildCharacterStats(c)...)
+		out = append(out, p.liveStatsLocked()...)
 		out = append(out, buildPlayerAlignmentA8(p.id)...)
 		for skillID, lvl := range c.Skills {
 			if lvl > 0 {
@@ -1452,7 +1462,7 @@ func dispatchEngineLevelRooms(lr engineLevelRooms) {
 		}
 		out = append(out, playerReassign(p.id, lr.X, lr.Y)...)
 		out = append(out, remBuf...)
-		out = append(out, buildCharacterStats(c)...)
+		out = append(out, p.liveStatsLocked()...)
 	} else {
 		out = append(out, addBuf...)
 		out = append(out, remBuf...)
@@ -1529,7 +1539,7 @@ func advanceDeaths(now time.Time) {
 					p.spawnRetry = p.spawnFallback
 				}
 				p.spawnFallback = time.Time{}
-				p.send(playerReassign(p.id, p.x, p.y))
+				p.sendOrQueueEngineLocked(playerReassign(p.id, p.x, p.y))
 			}
 			if !p.dead || p.returning || p.diedAt.IsZero() {
 				continue
@@ -1623,6 +1633,7 @@ func dispatchEngineS2C(msg engineS2C) {
 			q := p.char.clientQuests()
 			copy(raw[7:103], q[:])
 		case 0x18:
+			p.livePools = true
 			p.char.HP = readBitsLE(raw, 8, 15)
 			p.char.Mana = readBitsLE(raw, 23, 15)
 			p.char.Stamina = readBitsLE(raw, 38, 15)
@@ -1775,7 +1786,7 @@ func (p *gsPlayer) applyTickSave(job tickSave) {
 		worldsMu.Lock()
 		// Queue the roster under the same lock as party changes. Otherwise
 		// a delayed level update can restore a party the player just left.
-		p.send(buildCharacterStats(p.char))
+		p.sendOrQueueEngineLocked(p.liveStatsLocked())
 		p.broadcastGameLocked(buildPlayerInGame5B(p.id, p.class, p.name, p.level, p.partyID), true)
 		worldsMu.Unlock()
 		saveCharacterSnapshot(p.subject, p.charID, snap, 0, nil, nil, p.world.difficulty)
@@ -1814,7 +1825,7 @@ func (p *gsPlayer) applyTickSave(job tickSave) {
 		p.saveInventory(snap, items, merc, c.Progression, &c.Quests)
 		p.send(buildQuestList52(c.clientQuests()))
 		p.send(buildQuestUpdate28(c.clientQuests()))
-		p.send(buildCharacterStats(c))
+		p.sendLiveStats()
 	case engEventActClear:
 		actNum := ev.Arg1
 		diff := ev.Arg2

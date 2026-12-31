@@ -46,6 +46,10 @@ remains, the party ends and that player can accept a new invitation.
 [Player departures](docs/d2r-protocol.md#player-departures-in-v018275)
 follow any queued appearance for the same viewer during a load or stash save.
 
+[Live character updates](docs/d2r-protocol.md#live-character-updates-in-v018276)
+keep the most recent life, mana and stamina values during saves.
+A regular character stays at zero life until the return to town.
+
 ## Networks
 
 | Network | Reached through |

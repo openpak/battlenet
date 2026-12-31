@@ -561,7 +561,7 @@ func TestResourceUpdate(t *testing.T) {
 	worlds[w.gameID] = w
 	worldsMu.Unlock()
 	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
-	for _, pools := range [][3]uint32{{995, 616, 308}, {995, 0, 0}} {
+	for _, pools := range [][3]uint32{{995, 616, 308}, {995, 0, 0}, {1200, 980, 500}} {
 		raw := make([]byte, 15)
 		raw[0] = 0x18
 		binary.LittleEndian.PutUint64(raw[1:], uint64(pools[0])|uint64(pools[1])<<15|uint64(pools[2])<<30)
@@ -572,6 +572,19 @@ func TestResourceUpdate(t *testing.T) {
 		if len(p.out) != 1 || !bytes.Equal(<-p.out, append(raw, 0, 0, 0, 0)) {
 			t.Fatal("missing or corrupted resource update")
 		}
+		// A snapshot requested before this tick can finish saving later.
+		p.applySnapshot(&charSnapshot{HP: 1000, MaxHP: 1100, Mana: 900, MaxMana: 930, Stamina: 400, MaxStamina: 440})
+		if p.char.HP != pools[0] || p.char.Mana != pools[1] || p.char.Stamina != pools[2] || p.char.MaxHP != 1100 {
+			t.Errorf("checkpoint replaced live pools: %d/%d/%d", p.char.HP, p.char.Mana, p.char.Stamina)
+		}
+		p.sendLiveStats()
+		if len(p.out) != 1 {
+			t.Fatal("missing resource refresh")
+		}
+		stats := <-p.out
+		checkResourceStat(t, stats, statLife, pools[0])
+		checkResourceStat(t, stats, statMana, pools[1])
+		checkResourceStat(t, stats, statStamina, pools[2])
 	}
 }
 
@@ -800,6 +813,13 @@ func TestTownSpawnConfirmation(t *testing.T) {
 	}
 	if !p.acceptMove(546, 525, 547, 525) || p.awaitingSpawn {
 		t.Fatal("town report rejected")
+	}
+	p.tabSaving = true
+	p.dead, p.returning = true, true
+	dispatchEngineLevelRooms(engineLevelRooms{GameID: w.gameID, ConnID: 1, LevelID: 1, X: 545, Y: 525, Rooms: []engineRoom{town}})
+	advanceDeaths(p.spawnRetry)
+	if len(p.out) != 0 || len(p.pendingEngine) != 2 || !bytes.Equal(p.pendingEngine[1], playerReassign(p.id, 545, 525)) {
+		t.Fatal("position retry overtook the queued revival")
 	}
 }
 

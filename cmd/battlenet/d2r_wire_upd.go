@@ -1275,7 +1275,24 @@ var animationRates = [...]uint16{statVelocityPercent, statAttackRate, statOtherA
 
 // buildCharacterStats encodes the base attribute sheet after 0x0B SetLocalPlayer.
 func buildCharacterStats(c d2rCharacter) []byte {
-	c = c.withDefaults()
+	return encodeCharacterStats(c.withDefaults())
+}
+
+// Login defaults restore regular heroes. During play the engine's last
+// resource packet owns the current pools, including zero and gear bonuses.
+// Call under worldsMu so the refresh cannot pass a newer combat update.
+func (p *gsPlayer) liveStatsLocked() []byte {
+	c := p.char.withDefaults()
+	if p.livePools {
+		c.HP, c.Mana, c.Stamina = p.char.HP, p.char.Mana, p.char.Stamina
+	}
+	if p.dead {
+		c.HP = 0
+	}
+	return encodeCharacterStats(c)
+}
+
+func encodeCharacterStats(c d2rCharacter) []byte {
 	var out []byte
 	out = append(out, buildStatU16(statStrength, c.Strength)...)
 	out = append(out, buildStatU16(statDexterity, c.Dexterity)...)
