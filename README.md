@@ -43,6 +43,9 @@ expire when the recipient joins a party or the inviter leaves it.
 A late cancellation keeps the new party intact. When only one member
 remains, the party ends and that player can accept a new invitation.
 
+[Player departures](docs/d2r-protocol.md#player-departures-in-v018275)
+follow any queued appearance for the same viewer during a load or stash save.
+
 ## Networks
 
 | Network | Reached through |

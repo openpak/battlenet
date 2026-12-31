@@ -957,4 +957,27 @@ func TestJoinInitialVisibility(t *testing.T) {
 	if missing || len(res.initialUPD) == 0 || len(guest.activeRooms) == 0 || len(guest.pendingEngine) == 0 || items[guest.connID] == 0 {
 		t.Fatalf("unregistered=%t burst=%d rooms=%d pending=%d items=%d", missing, len(res.initialUPD), len(guest.activeRooms), len(guest.pendingEngine), items[guest.connID])
 	}
+
+	// Disconnect before either roster is sent. The host already has the
+	// guest assignment buffered alongside the first inventory update.
+	if !host.visiblePeers[guest.id] {
+		t.Fatal("no early assignment")
+	}
+	guest.leave()
+	if host.visiblePeers[guest.id] || !host.world.departures[guest.id] {
+		t.Fatal("left visible")
+	}
+	got := host.pendingEngine[len(host.pendingEngine)-1]
+	want := binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, guest.id)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("departure after buffered appearance: %x", got)
+	}
+	if !beginEngineFrame() {
+		t.Fatal("missing host")
+	}
+	tick()
+	if host.visiblePeers[guest.id] || len(host.world.departures) > 0 {
+		t.Fatal("guest reappeared")
+	}
+
 }

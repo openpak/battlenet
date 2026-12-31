@@ -943,6 +943,27 @@ and character stats together after transactions and on exit.
 On Switch v1.0.34.0, ordinary monster steps use 0x67 (22 bytes plus four per
 path entry). Position corrections use 0x15. Attack modes use 0x6C.
 
+### Player departures in v0.18.275
+
+A viewer can receive a physical player assignment (0x59 and 0xA8) before
+either player enters the roster. A shared stash commit can also hold
+that assignment. Queue the matching 0x0A removal behind it even when
+one client is still loading. Send 0x5C only if both roster entries were
+announced. A distant viewer with no assigned unit needs only 0x5C.
+
+The gateway removes a player from its world before the engine finishes
+the final checkpoint. Reject assignments for that departing ID until
+the engine has finished removal and the ticker has dispatched any
+previously captured frame. Forget completed departures before taking
+the next frame. This preserves separately assigned corpse IDs, which
+do not represent active connections. Suppress duplicate removals and
+0x4C or 0x4D player casts for units absent from the viewer's screen.
+
+TestPeerDepartureOrder covers both sides of loading, held updates,
+offscreen departures and delayed engine data. TestPeerDepartureFrames
+checks the lifetime of those IDs and casts by visible players.
+TestCombatRoomDelivery checks separate body assignments and links.
+
 ### Party invitations in v0.18.273
 
 For Switch 1.0.35.0, C2S 0x4F carries an action byte and a little-endian

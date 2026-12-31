@@ -1235,7 +1235,7 @@ func runEngineTicker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !hasActiveEngineWorlds() {
+			if !beginEngineFrame() {
 				continue
 			}
 			started := time.Now()

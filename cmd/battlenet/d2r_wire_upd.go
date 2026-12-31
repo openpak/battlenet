@@ -330,6 +330,9 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 					continue
 				}
 				if viewer != nil {
+					if !viewer.visiblePeers[id] {
+						continue
+					}
 					delete(viewer.visiblePeers, id)
 				}
 			}
@@ -347,7 +350,8 @@ func (paths monsterPaths) translateForViewer(viewer *gsPlayer, stream []byte, lo
 				allowed = true
 			}
 			monsterCast := op == 0x4d && pkt[1] == 1 && allowed && pkt[10] > 0
-			if !monsterCast && (pkt[1] != 0 || binary.LittleEndian.Uint32(pkt[2:]) == localUnitID) {
+			caster := binary.LittleEndian.Uint32(pkt[2:])
+			if !monsterCast && (pkt[1] != 0 || caster == localUnitID || (viewer != nil && !viewer.visiblePeers[caster])) {
 				continue
 			}
 			if ensureRoom != nil {

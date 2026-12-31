@@ -1565,3 +1565,98 @@ func TestPartyInvitations(t *testing.T) {
 		}
 	})
 }
+
+func TestPeerDepartureOrder(t *testing.T) {
+	for _, mode := range []string{"stash", "viewer-loading", "peer-loading", "offscreen", "in-flight"} {
+		t.Run(mode, func(t *testing.T) {
+			w := &gsWorld{gameID: 9905, engineBacked: true, players: map[uint32]*gsPlayer{}}
+			w.byConn = w.players
+			for id := uint32(1); id <= 2; id++ {
+				w.players[id] = &gsPlayer{world: w, id: id, connID: id, partyID: noPartyID, ready: true, levelID: 2, x: 501, y: 502,
+					out: make(chan []byte, 16), activeRooms: map[engineRoom]bool{{Area: 2, TileX: 100, TileY: 100, TileW: 8, TileH: 8}: true}}
+			}
+			viewer, peer := w.players[1], w.players[2]
+			viewer.tabSaving = mode == "stash"
+			viewer.ready = mode != "viewer-loading"
+			peer.ready = mode != "peer-loading"
+			worldsMu.Lock()
+			worlds[w.gameID] = w
+			worldsMu.Unlock()
+			defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+			assign := make([]byte, 26)
+			assign[0], assign[1] = 0x59, 2
+			copy(assign[6:], "Guest")
+			binary.LittleEndian.PutUint16(assign[22:], 501)
+			binary.LittleEndian.PutUint16(assign[24:], 502)
+			emit := func() { dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: 1, Raw114d: assign}) }
+			visible := mode != "offscreen" && mode != "in-flight"
+			if visible {
+				emit()
+			}
+			peer.leave()
+			if mode == "in-flight" {
+				if !w.departures[peer.id] {
+					t.Fatal("missing departure after checkpoint")
+				}
+				emit()
+				// Neither a late cast nor a duplicate removal belongs on
+				// this client's wire. Preserve the trailing update.
+				stale := []byte{}
+				for _, op := range []byte{0x4c, 0x4d} {
+					n := int(s2cFixed114d[op])
+					cast := make([]byte, n)
+					cast[0], cast[2], cast[6] = op, 2, 38
+					binary.LittleEndian.PutUint16(cast[n-6:], 501)
+					binary.LittleEndian.PutUint16(cast[n-4:], 502)
+					stale = append(stale, cast...)
+				}
+				stale = append(stale, 0x0a, 0, 2, 0, 0, 0, 2)
+				dispatchEngineS2C(engineS2C{GameID: w.gameID, ConnID: 1, Raw114d: stale})
+			}
+			var got, want []byte
+			for len(viewer.out) > 0 {
+				got = append(got, (<-viewer.out)...)
+			}
+			for _, b := range viewer.pendingEngine {
+				got = append(got, b...)
+			}
+			if visible {
+				want = append(assignPlayer(2, 0, "Guest", 501, 502), buildPlayerAlignmentA8(2)...)
+				want = append(want, 0x0a, 0, 2, 0, 0, 0)
+			}
+			if viewer.ready && peer.ready {
+				want = append(want, buildPlayerLeft5C(2)...)
+			}
+			if mode == "in-flight" {
+				want = append(want, 2)
+			}
+			if !bytes.Equal(got, want) || viewer.visiblePeers[2] {
+				t.Fatalf("departure got %x want %x", got, want)
+			}
+		})
+	}
+}
+
+func TestPeerDepartureFrames(t *testing.T) {
+	w := &gsWorld{gameID: 9906, engineBacked: true, players: map[uint32]*gsPlayer{}, departures: map[uint32]bool{2: false, 3: true}}
+	viewer := &gsPlayer{world: w, id: 1, activeRooms: map[engineRoom]bool{{Area: 2, TileX: 100, TileY: 100, TileW: 8, TileH: 8}: true}}
+	w.players[1] = viewer
+	worldsMu.Lock()
+	worlds[w.gameID] = w
+	worldsMu.Unlock()
+	defer func() { worldsMu.Lock(); delete(worlds, w.gameID); worldsMu.Unlock() }()
+	if !beginEngineFrame() || len(w.departures) != 1 || viewer.assignPeerLocked(2, 0, "Guest", 501, 502) != nil {
+		t.Fatal("unfinished departure lost between ticks")
+	}
+	w.departures[2] = true
+	if !beginEngineFrame() || len(w.departures) != 0 || len(viewer.assignPeerLocked(2, 0, "Guest", 501, 502)) == 0 {
+		t.Fatal("completed departure retained")
+	}
+	for _, op := range []byte{0x4c, 0x4d} {
+		cast := make([]byte, s2cFixed114d[op])
+		cast[0], cast[2], cast[6] = op, 2, 38
+		if got := viewer.monsterPaths.translateForViewer(viewer, cast, 1, false, time.Now(), nil); !bytes.Equal(got, cast) {
+			t.Fatalf("missing visible cast %x", got)
+		}
+	}
+}

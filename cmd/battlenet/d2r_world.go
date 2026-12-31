@@ -117,6 +117,7 @@ type gsWorld struct {
 	nextPartyID  uint16
 	players      map[uint32]*gsPlayer
 	byConn       map[uint32]*gsPlayer
+	departures   map[uint32]bool // player GUID -> engine removal finished, guarded by worldsMu
 }
 
 var (
@@ -415,7 +416,7 @@ func (p *gsPlayer) inPeerRange(x, y uint16) bool {
 // The first visibility update can arrive on either side of enterTown.
 // Assign a peer once per viewer until it leaves view or changes levels.
 func (p *gsPlayer) assignPeerLocked(id uint32, class byte, name string, x, y uint16) []byte {
-	if p.visiblePeers[id] {
+	if _, gone := p.world.departures[id]; gone || p.visiblePeers[id] {
 		return nil
 	}
 	var out []byte
@@ -459,7 +460,7 @@ func (p *gsPlayer) enterTown() {
 		// Physical unit assignment when in the same level.
 		if o.levelID == p.levelID && (!p.world.engineBacked || p.inPeerRange(o.x, o.y)) {
 			p.send(p.assignPeerLocked(o.id, o.class, o.name, o.x, o.y))
-			o.send(o.assignPeerLocked(p.id, p.class, p.name, p.x, p.y))
+			o.sendOrQueueEngineLocked(o.assignPeerLocked(p.id, p.class, p.name, p.x, p.y))
 		}
 	}
 }
@@ -537,14 +538,28 @@ func (p *gsPlayer) leave() {
 	if empty && worlds[gameID] == p.world {
 		delete(worlds, gameID)
 	}
+	if engineBacked && !empty {
+		// A tick can already contain this player, or still see it until
+		// the engine processes the final checkpoint.
+		if p.world.departures == nil {
+			p.world.departures = make(map[uint32]bool)
+		}
+		p.world.departures[p.id] = false
+	}
 	for _, o := range p.world.players {
 		delete(o.invitedBy, p.id)
+		visible := o.visiblePeers[p.id]
 		delete(o.visiblePeers, p.id)
-		if !p.ready || !o.ready {
-			continue
+		// A physical assignment may precede either roster entry. Keep
+		// removal behind that assignment through loading and stash saves.
+		var out []byte
+		if visible {
+			out = binary.LittleEndian.AppendUint32([]byte{0x0a, 0}, p.id)
 		}
-		o.send([]byte{0x0A, 0x00, byte(p.id), byte(p.id >> 8), byte(p.id >> 16), byte(p.id >> 24)})
-		o.send(buildPlayerLeft5C(p.id))
+		if p.ready && o.ready {
+			out = append(out, buildPlayerLeft5C(p.id)...)
+		}
+		o.sendOrQueueEngineLocked(out)
 	}
 	changes := p.world.disbandSoloLocked(p.partyID, nil)
 	p.sendMu.Lock()
@@ -561,6 +576,10 @@ func (p *gsPlayer) leave() {
 		snap, items, merc, ok := d2Engine.checkpoint(gameID, connID, true)
 		if empty {
 			engineDestroyGame(gameID)
+		} else {
+			worldsMu.Lock()
+			p.world.departures[p.id] = true
+			worldsMu.Unlock()
 		}
 		// The engine seat is gone. Keep character and stash reservations
 		// through persistence, without delaying unrelated game lifecycles.
@@ -1095,15 +1114,25 @@ func liveWorldPlayers(gameID uint32) []worldPlayerInfo {
 	return out
 }
 
-func hasActiveEngineWorlds() bool {
+// The single ticker calls this only after dispatching the previous frame.
+// A completed removal cannot appear in the next engine snapshot. Keep
+// unfinished departures blocked even if the checkpoint spans several ticks.
+func beginEngineFrame() bool {
 	worldsMu.Lock()
 	defer worldsMu.Unlock()
+	active := false
 	for _, w := range worlds {
-		if w.engineBacked && len(w.players) > 0 {
-			return true
+		if !w.engineBacked || len(w.players) == 0 {
+			continue
+		}
+		active = true
+		for id, removed := range w.departures {
+			if removed {
+				delete(w.departures, id)
+			}
 		}
 	}
-	return false
+	return active
 }
 
 func lookupWorldPlayer(gameID, connID uint32) *gsPlayer {
